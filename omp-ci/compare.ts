@@ -9,7 +9,7 @@
  *   node compare.ts self-check --tree <dir> --base <bun> --build <bun> --out <dir>
  *
  * `run` exits 0 when the job passes. `--earlier` holds the verdicts of this job's earlier attempts in the run: a file
- * one of them refused stays refused. `self-check` plants five files under <tree>/test, judges them the same way,
+ * one of them refused stays refused. `self-check` plants seven files under <tree>/test, judges them the same way,
  * removes them, and exits 0 when each got the verdict it was planted for.
  *
  * <out> keeps everything the runner wrote: each call's --results-json file, JUnit directory and log, and verdict.json
@@ -51,12 +51,16 @@ interface Outcome {
 
 type TestStatus = "pass" | "fail" | "skip";
 
-/** One `<testcase>` of a file's JUnit. `scope` is its describe path; `line` the line Bun says it was declared on. */
+/**
+ * One `<testcase>` of a file's JUnit. `scope` is its describe path; `line` the line Bun says it was declared on;
+ * `failure` the message and source location of a failure.
+ */
 interface TestCase {
   scope: string;
   name: string;
   line: number;
   status: TestStatus;
+  failure?: string;
 }
 
 /**
@@ -71,12 +75,16 @@ interface TestGroup {
   members: TestCase[];
 }
 
-/** One call of the runner. `outcomes` is null when it wrote no --results-json. */
+/**
+ * One call of the runner. `outcomes` is null when it wrote no --results-json. `hooks` holds each file's failed
+ * beforeAll and afterAll hooks, which are not tests and are kept out of `tests`.
+ */
 interface Call {
   side: Side;
   label: string;
   outcomes: Map<string, Outcome> | null;
   tests: Map<string, TestGroup[]>;
+  hooks: Map<string, TestCase[]>;
   problems: string[];
 }
 
@@ -253,20 +261,42 @@ function attribute(attributes: string, name: string): string | undefined {
 function testCases(xml: string): TestCase[] {
   return [...xml.matchAll(/<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g)].map(match => {
     const body = match[2] ?? "";
+    const failure = /<(?:failure|error)\b([^>]*)>?/.exec(body);
+    const message = failure && attribute(failure[1]!, "message");
+    const location = /\bat (?:\S+ \()?([^\s()&]+:\d+:\d+)/.exec(body)?.[1];
     return {
       scope: attribute(match[1]!, "classname") ?? "",
       name: attribute(match[1]!, "name") ?? "",
       line: Number(attribute(match[1]!, "line") ?? 0),
-      status: /<(failure|error)\b/.test(body) ? "fail" : /<skipped\b/.test(body) ? "skip" : "pass",
+      status: failure ? "fail" : /<skipped\b/.test(body) ? "skip" : "pass",
+      ...(failure ? { failure: [location && `at ${location}`, message].filter(Boolean).join(": ") } : {}),
     };
   });
+}
+
+/**
+ * Bun reports a beforeAll or afterAll hook only when it fails (src/runtime/test_runner/Execution.rs:661-672), as a
+ * test case named "(unnamed)", since a hook has no name (bun_test.rs:1870-1882, test_command.rs:1243), and with no
+ * line, which the reporter writes only for a test (test_command.rs:719-721). It does not say which kind of hook.
+ */
+const isFailedHook = (test: TestCase) => test.name === "(unnamed)" && test.line === 0 && test.status === "fail";
+
+function hookNames(hooks: TestCase[]): string {
+  return hooks
+    .map(
+      hook =>
+        `a beforeAll or afterAll hook ${hook.scope ? `in describe "${hook.scope}"` : "at the top level"}` +
+        (hook.failure ? ` (${hook.failure})` : ""),
+    )
+    .join("; ");
 }
 
 /** A name with every run of digits masked: a test name can hold a port, a path or a time that changes between runs. */
 const masked = (text: string) => text.replace(/\d+/g, "#");
 
 /**
- * Each file's tests from one call's JUnit directory, as groups (see TestGroup): `test-<sha1 of test/<file>>.xml` for
+ * Each file's tests from one call's JUnit directory, as groups (see TestGroup), with its failed hooks apart (see
+ * isFailedHook): `test-<sha1 of test/<file>>.xml` for
  * each file `bun test` ran (runner.node.ts:2184-2194), and one suite per file in non-bun-test-results.xml, one test
  * each, for the rest (:1408-1430). A group's position in the list is its identity: its describe path, then the line
  * Bun says its tests were declared on, then its masked name. Bun writes a test case when the test finishes
@@ -274,7 +304,7 @@ const masked = (text: string) => text.replace(/\d+/g, "#");
  * so the tests of a `test.concurrent` group are written in an order that changes from run to run; the line
  * (test_command.rs:719-721) does not.
  */
-function readJunit(dir: string, files: string[]): Map<string, TestGroup[]> {
+function readJunit(dir: string, files: string[]): { groups: Map<string, TestGroup[]>; hooks: Map<string, TestCase[]> } {
   const byHash = new Map(files.map(file => [createHash("sha1").update(`test/${file}`).digest("base64url"), file]));
   const tests = new Map<string, TestCase[]>();
   const walk = (path: string): string[] =>
@@ -295,9 +325,14 @@ function readJunit(dir: string, files: string[]): Map<string, TestGroup[]> {
     }
   }
   const groups = new Map<string, TestGroup[]>();
+  const hooks = new Map<string, TestCase[]>();
   for (const [file, list] of tests) {
     const byKey = new Map<string, TestGroup>();
     for (const test of list) {
+      if (isFailedHook(test)) {
+        hooks.set(file, [...(hooks.get(file) ?? []), test]);
+        continue;
+      }
       const scope = masked(test.scope);
       const name = masked(test.name);
       const key = `${scope}\0${test.line}\0${name}`;
@@ -309,7 +344,7 @@ function readJunit(dir: string, files: string[]): Map<string, TestGroup[]> {
       [...byKey.values()].sort((a, b) => a.scope.localeCompare(b.scope) || a.line - b.line || a.name.localeCompare(b.name)),
     );
   }
-  return groups;
+  return { groups, hooks };
 }
 
 function testName(test: TestCase): string {
@@ -407,7 +442,8 @@ async function runCall(context: Context, side: Side, label: string, files: strin
     console.log(`=== ${label}: the runner wrote no --results-json (${exit})`);
   }
   context.calls.push({ label, side, problems });
-  return { side, label, outcomes, tests: readJunit(junit, context.tests), problems };
+  const { groups, hooks } = readJunit(junit, context.tests);
+  return { side, label, outcomes, tests: groups, hooks, problems };
 }
 
 // ─── The rule ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -552,21 +588,30 @@ async function judge(context: Context, entries: string[]): Promise<Judgement> {
     };
     files.push(verdict);
     const lists = { base: first.base.tests.get(file), build: first.build.tests.get(file) };
-    // A capability test is judged on the build alone, and official Bun cannot load it, so its lists differ by design.
+    const hooks = { base: first.base.hooks.get(file) ?? [], build: first.build.hooks.get(file) ?? [] };
+    // A capability test is judged on the build alone, and official Bun cannot load it, so its lists differ by design. A
+    // failed beforeAll leaves its tests out of the list, so a side whose hook failed has no list to match.
     const mismatch =
-      kind === "listed" && lists.base && lists.build
+      kind === "listed" && !hooks.base.length && !hooks.build.length && lists.base && lists.build
         ? listMismatch(lists.base, lists.build, "base side", "build side")
         : undefined;
     const lacking = sides.find(side => !outcome[side] && !skipped[side]);
-    if (mismatch) {
-      verdict.verdict = "no-result";
-      verdict.reason = mismatch;
-    } else if (skipped.base && skipped.build) {
+    if (skipped.base && skipped.build) {
       verdict.verdict = "skipped";
       verdict.reason = "test/expectations.txt takes it out of the run on this platform";
     } else if (lacking || skipped.base || skipped.build) {
       verdict.verdict = "refused";
       verdict.reason = lacking ? `no outcome on the ${lacking} side` : "skipped by test/expectations.txt on one side only";
+    } else if (kind === "listed" && hooks.build.length && !hooks.base.length) {
+      verdict.verdict = "no-result";
+      verdict.reason = `${hookNames(hooks.build)} fails on the build side only`;
+    } else if (kind === "listed" && hooks.build.length) {
+      // A hook that fails on both sides is most likely the machine's, not the build's: judging it would fail every run.
+      verdict.verdict = "both-fail";
+      verdict.reason = `fails on both sides because ${hookNames(hooks.build)} fails on both; it decides nothing`;
+    } else if (mismatch) {
+      verdict.verdict = "no-result";
+      verdict.reason = mismatch;
     } else if (kind === "cap") {
       verdict.verdict = outcome.build!.ok ? "cap-pass" : "refused";
       verdict.reason = outcome.build!.ok ? "BUN-CAP file, judged on the build alone" : "BUN-CAP file fails on the build";
@@ -576,7 +621,12 @@ async function judge(context: Context, entries: string[]): Promise<Judgement> {
       candidates.push({ file, fails: { base: [], build: [] } });
     } else if (outcome.build!.ok) {
       verdict.verdict = "base-only-fail";
-      verdict.reason = "fails on the base side alone; recorded, not rerun";
+      verdict.reason = hooks.base.length
+        ? `${hookNames(hooks.base)} fails on the base side alone; recorded, not rerun`
+        : "fails on the base side alone; recorded, not rerun";
+    } else if (hooks.base.length) {
+      verdict.verdict = "both-fail";
+      verdict.reason = `fails on both sides, and ${hookNames(hooks.base)} fails on the base side, so its tests are not compared`;
     } else {
       verdict.verdict = "both-fail";
       verdict.reason = "fails on both sides; its tests are compared by position";
@@ -678,7 +728,7 @@ function markdown(title: string, record: Evidence, judgement: Judgement, extra: 
   lines.push(...extra);
   if (judgement.noResult.length) {
     lines.push(
-      "**No result, a failed setup: the two sides' test lists of these files do not match by position:**",
+      "**No result, a failed setup: these files cannot be compared, and fail the job:**",
       ...judgement.noResult.map(item => `- \`${item.file}\`: ${item.reason}`),
       "",
     );
@@ -770,14 +820,44 @@ if (process.env.OMP_CI_SIDE === "build") {
   });
 }
 `,
+  "group-member-regressed.test.ts": `import { expect, test } from "bun:test";
+
+test("fails on both sides", () => {
+  expect(process.env.OMP_CI_SELF_CHECK, "a planted file runs only in the self-check").toBeTruthy();
+  expect("planted").toBe("failing on both sides");
+});
+
+for (let i = 0; i < 3; i++) test(\`case \${Math.floor(Math.random() * 1e6)}\`, () => {
+  expect(process.env.OMP_CI_SELF_CHECK, "a planted file runs only in the self-check").toBeTruthy();
+  expect(i === 1 && process.env.OMP_CI_SIDE === "build").toBe(false);
+});
+`,
+  "hook-build-only.test.ts": `import { beforeAll, expect, test } from "bun:test";
+
+beforeAll(() => {
+  if (process.env.OMP_CI_SIDE === "build") throw new Error("planted beforeAll failure on the build side");
+});
+
+test("passes when its beforeAll passes", () => {
+  expect(process.env.OMP_CI_SELF_CHECK, "a planted file runs only in the self-check").toBeTruthy();
+});
+`,
 };
 
-const expected: Record<string, { verdict: Verdict; counts?: Pick<Counts, "runs" | "base" | "build"> }> = {
+type PlantedCounts = Pick<Counts, "runs" | "base" | "build">;
+
+/** Each planted file's verdict, and the verdicts of the tests it gets compared on. */
+const expected: Record<string, { verdict: Verdict; counts?: PlantedCounts; tests?: { verdict: Verdict; counts: PlantedCounts }[] }> = {
   [`${planted}/always-fails.test.ts`]: { verdict: "refused", counts: { runs: freshReruns, base: 0, build: freshReruns } },
   [`${planted}/first-run-fails.test.ts`]: { verdict: "flaky", counts: { runs: freshReruns, base: 0, build: 0 } },
   [`${planted}/no-outcome.ts`]: { verdict: "refused" },
   [`${planted}/renamed-test.test.ts`]: { verdict: "no-result" },
   [`${planted}/extra-test.test.ts`]: { verdict: "no-result" },
+  [`${planted}/group-member-regressed.test.ts`]: {
+    verdict: "both-fail",
+    tests: [{ verdict: "refused", counts: { runs: freshReruns, base: 0, build: freshReruns } }],
+  },
+  [`${planted}/hook-build-only.test.ts`]: { verdict: "no-result" },
 };
 
 async function main(): Promise<number> {
@@ -828,19 +908,22 @@ async function main(): Promise<number> {
       rmSync(state, { recursive: true, force: true });
     }
     const mismatches: string[] = [];
+    const pick = (counts: Counts | undefined) => counts && { runs: counts.runs, base: counts.base, build: counts.build };
     for (const [file, want] of Object.entries(expected)) {
       const got = judgement.files.find(verdict => verdict.file === file);
-      const counts = got?.counts && { runs: got.counts.runs, base: got.counts.base, build: got.counts.build };
-      if (got?.verdict !== want.verdict || JSON.stringify(counts) !== JSON.stringify(want.counts)) {
-        mismatches.push(
-          `- \`${file}\`: expected ${want.verdict}${want.counts ? ` ${JSON.stringify(want.counts)}` : ""}, got ${got?.verdict ?? "nothing"}${counts ? ` ${JSON.stringify(counts)}` : ""}`,
-        );
-      }
+      const wanted = JSON.stringify({ verdict: want.verdict, counts: want.counts, tests: want.tests ?? [] });
+      const found = JSON.stringify({
+        verdict: got?.verdict,
+        counts: pick(got?.counts),
+        tests: (got?.tests ?? []).map(test => ({ verdict: test.verdict, counts: pick(test.counts) })),
+      });
+      if (found !== wanted) mismatches.push(`- \`${file}\`: expected ${wanted}, got ${found}`);
     }
     const extra = mismatches.length
       ? ["**The planted files did not get the verdicts they were planted for:**", ...mismatches, ""]
       : [
-          "Each planted file got the verdict it was planted for: refused, accepted as flaky, refused, no result, no result.",
+          "Each planted file got the verdict it was planted for: refused, accepted as flaky, refused, no result, no result, " +
+            "a refused group in a file that fails on both sides, no result.",
           "",
         ];
     write(out, "self-check", { ...record, mode: "self-check", ...judgement, mismatches }, markdown("Self-check", record, judgement, extra));

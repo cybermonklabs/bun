@@ -90,15 +90,20 @@ The job passes when every listed file and test meets this rule (`compare.ts` app
 - If the two sides' test lists for a file differ in length, in a masked name or in a group's size, or a rerun's list
   differs from the first run's, the file gives no result. That is a failed setup: it fails the job and is listed apart
   from refusals, never as a pass or as flaky. Capability tests are exempt, since official Bun cannot load them.
+- A failing `beforeAll` or `afterAll` hook gives no result when it fails on the build side only. When it fails on both
+  sides, the file is recorded as failing on both and decides nothing. A hook that fails on the base side alone leaves
+  the file a base-side failure.
 - A file that fails on the base side alone is recorded and not rerun.
 - A side that lacks an outcome for a file it was given fails the job, as does an entry that names no file the runner
   runs. A file that `test/expectations.txt` takes out of the run on that platform is recorded as skipped on both sides.
 
-Before the comparison, a self-check step plants five files under `tree/test/js/omp-ci-self-check/`, runs them through
+Before the comparison, a self-check step plants seven files under `tree/test/js/omp-ci-self-check/`, runs them through
 the same comparison, and removes them. They act only while `OMP_CI_SELF_CHECK`, which only the self-check sets, names
 a directory. One fails on every build-side run and must be refused (5/5 against 0/5). One fails only on its first
 build-side run and must be listed as flaky. One is not a test file, so it gets no outcome, and must be refused. One
 names its test after the side it runs on, and one registers an extra test on the build side only; each must give no
+result. One fails on both sides and has a group of three tests whose middle one fails on every build-side run; the
+group must be refused (5/5 against 0/5). One has a `beforeAll` that fails on the build side only, and must give no
 result. The job fails unless each gets exactly that verdict.
 
 ### Attempts and the record
