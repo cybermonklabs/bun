@@ -9,7 +9,7 @@
  *   node compare.ts self-check --tree <dir> --base <bun> --build <bun> --out <dir>
  *
  * `run` exits 0 when the job passes. `--earlier` holds the verdicts of this job's earlier attempts in the run: a file
- * one of them refused stays refused. `self-check` plants seven files under <tree>/test, judges them the same way,
+ * one of them refused stays refused. `self-check` plants eight files under <tree>/test, judges them the same way,
  * removes them, and exits 0 when each got the verdict it was planted for.
  *
  * <out> keeps everything the runner wrote: each call's --results-json file, JUnit directory and log, and verdict.json
@@ -625,8 +625,14 @@ async function judge(context: Context, entries: string[]): Promise<Judgement> {
         ? `${hookNames(hooks.base)} fails on the base side alone; recorded, not rerun`
         : "fails on the base side alone; recorded, not rerun";
     } else if (hooks.base.length) {
-      verdict.verdict = "both-fail";
-      verdict.reason = `fails on both sides, and ${hookNames(hooks.base)} fails on the base side, so its tests are not compared`;
+      const failing = (lists.build ?? [])
+        .flatMap(group => group.members)
+        .filter(test => test.status === "fail")
+        .map(testName);
+      verdict.verdict = "no-result";
+      verdict.reason =
+        `${hookNames(hooks.base)} fails on the base side, so the build side's failure has no base result to compare ` +
+        `with (${failing.length ? `failing on the build: ${failing.join(", ")}` : `build: ${describe(outcome.build, false)}`})`;
     } else {
       verdict.verdict = "both-fail";
       verdict.reason = "fails on both sides; its tests are compared by position";
@@ -842,6 +848,17 @@ test("passes when its beforeAll passes", () => {
   expect(process.env.OMP_CI_SELF_CHECK, "a planted file runs only in the self-check").toBeTruthy();
 });
 `,
+  "hook-base-only-build-fails.test.ts": `import { beforeAll, expect, test } from "bun:test";
+
+beforeAll(() => {
+  if (process.env.OMP_CI_SIDE === "base") throw new Error("planted beforeAll failure on the base side");
+});
+
+test("fails on the build side", () => {
+  expect(process.env.OMP_CI_SELF_CHECK, "a planted file runs only in the self-check").toBeTruthy();
+  expect(process.env.OMP_CI_SIDE).not.toBe("build");
+});
+`,
 };
 
 type PlantedCounts = Pick<Counts, "runs" | "base" | "build">;
@@ -858,6 +875,7 @@ const expected: Record<string, { verdict: Verdict; counts?: PlantedCounts; tests
     tests: [{ verdict: "refused", counts: { runs: freshReruns, base: 0, build: freshReruns } }],
   },
   [`${planted}/hook-build-only.test.ts`]: { verdict: "no-result" },
+  [`${planted}/hook-base-only-build-fails.test.ts`]: { verdict: "no-result" },
 };
 
 async function main(): Promise<number> {
@@ -923,7 +941,7 @@ async function main(): Promise<number> {
       ? ["**The planted files did not get the verdicts they were planted for:**", ...mismatches, ""]
       : [
           "Each planted file got the verdict it was planted for: refused, accepted as flaky, refused, no result, no result, " +
-            "a refused group in a file that fails on both sides, no result.",
+            "a refused group in a file that fails on both sides, no result, no result.",
           "",
         ];
     write(out, "self-check", { ...record, mode: "self-check", ...judgement, mismatches }, markdown("Self-check", record, judgement, extra));
