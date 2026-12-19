@@ -134,6 +134,11 @@ pub struct TranspileExtra {
     /// `?*?*jsc.JSInternalPromise` — out-param for the async-module path.
     /// Null forbids async resolution.
     pub promise_ptr: *mut *mut JSInternalPromise,
+    /// Non-null for a text that `bun:loader`'s keyed load runs, whose table is asked about each import's
+    /// specifier as the text holds it: receives `(specifier linked, specifier written)` in source order for
+    /// each import whose builtin specifier the linker renames, and for each import written as such a rename's
+    /// target.
+    pub written_specifiers: *mut Vec<(Box<[u8]>, Box<[u8]>)>,
 }
 
 unsafe extern "Rust" {
@@ -244,7 +249,7 @@ extern "C" fn Bun__getDefaultLoader(
 }
 
 /// The namespace (`b""` for `file`) and path that plugins are asked about for `specifier`, if they are asked.
-pub(crate) fn plugin_namespace_and_path(specifier: &[u8]) -> Option<(&[u8], &[u8])> {
+pub fn plugin_namespace_and_path(specifier: &[u8]) -> Option<(&[u8], &[u8])> {
     if !could_be_plugin(specifier) {
         return None;
     }

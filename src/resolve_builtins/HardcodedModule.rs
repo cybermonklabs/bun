@@ -15,6 +15,8 @@ pub enum HardcodedModule {
     BunFfi,
     #[strum(serialize = "bun:jsc")]
     BunJsc,
+    #[strum(serialize = "bun:loader")]
+    BunLoader,
     #[strum(serialize = "bun:main")]
     BunMain,
     #[strum(serialize = "bun:test")]
@@ -210,6 +212,7 @@ bun_core::comptime_string_map! {
         b"bun:bake" => HardcodedModule::BunBake,
         b"bun:ffi" => HardcodedModule::BunFfi,
         b"bun:jsc" => HardcodedModule::BunJsc,
+        b"bun:loader" => HardcodedModule::BunLoader,
         b"bun:main" => HardcodedModule::BunMain,
         b"bun:test" => HardcodedModule::BunTest,
         b"bun:sqlite" => HardcodedModule::BunSqlite,
@@ -713,6 +716,7 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
     entry!("bun:bake"),
     entry!("bun:ffi"),
     entry!("bun:jsc"),
+    entry!("bun:loader"),
     entry!("bun:main"),
     entry!("bun:sqlite"),
     entry!("bun:wrap"),

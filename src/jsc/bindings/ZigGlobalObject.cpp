@@ -3619,6 +3619,13 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
     if (!useImportMap)
         RELEASE_AND_RETURN(scope, key.toPropertyKey(globalObject));
 
+    if (globalObject->m_loadTables.hasTables()) {
+        auto keyed = Bun::resolveKeyedImport(globalObject, loader, key, referrer);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (keyed)
+            return *keyed;
+    }
+
     WTF::String keyString;
     if (key.isString()) {
         auto moduleName = uncheckedDowncast<JSString>(key)->value(globalObject);
@@ -3763,6 +3770,7 @@ JSC::JSPromise* GlobalObject::moduleLoaderImportModule(JSGlobalObject* jsGlobalO
         sourceOriginStringHolder = sourceURL.path().toString();
     }
 
+    Bun::KeyedDynamicImport keyedImport(globalObject, loader, sourceOriginStringHolder, parameters.get());
     auto result = loader->requestImportModule(globalObject, JSC::Identifier::fromString(vm, moduleName),
         JSC::Identifier::fromString(vm, sourceOriginStringHolder), WTF::move(parameters), nullptr, /* deferred */ false, referrerAsyncOrder);
     if (scope.exception()) [[unlikely]] {

@@ -348,6 +348,9 @@ function layoutOrder(modules: string[], outputs: Map<string, string>): string[] 
 }
 
 function idToEnumName(id: string) {
+  // SyntheticModuleType's enumerators are unscoped, and `BunLoader` is a type of the native bundler plugin API
+  // (packages/bun-native-bundler-plugin-api/bundler_plugin.h), which the bindings include beside it.
+  if (id === "bun/loader.ts") return "BunLoaderModule";
   return id
     .replace(/\.[mc]?[tj]s$/, "")
     .replace(/[^a-zA-Z0-9]+/g, " ")

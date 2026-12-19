@@ -51,6 +51,7 @@ pub(crate) mod shell;
 // cycle the `bun_bun_js` shims were papering over.
 #[path = "api.rs"]
 pub(crate) mod api;
+pub(crate) mod bun_loader;
 #[cfg(debug_assertions)]
 pub(crate) mod class_ref_test;
 pub(crate) mod dispatch;

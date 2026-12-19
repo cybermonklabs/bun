@@ -5211,6 +5211,7 @@ impl VirtualMachine {
             source_code_printer: printer.as_ptr(),
             // `fetchWithoutOnLoadPlugins` forbids the async path.
             promise_ptr: core::ptr::null_mut(),
+            written_specifiers: core::ptr::null_mut(),
         };
         let args = ModuleLoader::TranspileArgs {
             specifier: lr.specifier,
@@ -5434,57 +5435,80 @@ impl VirtualMachine {
         query_string: Option<&mut bun_core::String>,
         mode: ResolveMode,
     ) -> JsResult<Result<bun_core::String, JSValue>> {
-        if global.has_plugins() {
+        let answer = if global.has_plugins() {
             match run_on_resolve(global, specifier, source)? {
-                None => {}
+                None => None,
                 Some(Err(error)) => return Ok(Err(error)),
-                Some(Ok(answer)) => {
-                    if let Some(name) = global.resolve_virtual_module(&answer, source) {
-                        return Ok(Ok(name));
-                    }
-                    // A bare name may be a package's in the registry. It is the plugin's own, and not
-                    // installed, if `onResolve` answers about it as well.
-                    let answer_utf8 = answer.to_utf8();
-                    let is_bare = bun_resolver::is_package_path(&answer_utf8)
-                        && ModuleLoader::plugin_namespace_and_path(&answer_utf8)
-                            .is_some_and(|(namespace, _)| namespace.is_empty());
-                    drop(answer_utf8);
-                    let is_own = is_bare
-                        && (answer.eql(specifier)
-                            || match run_on_resolve(global, &answer, source)? {
-                                None => false,
-                                Some(Ok(_)) => true,
-                                Some(Err(error)) => return Ok(Err(error)),
-                            });
-                    let global_cache = if is_own {
-                        bun_resolver::GlobalCache::disable
-                    } else {
-                        global.bun_vm().transpiler.resolver.opts.global_cache
-                    };
-                    let resolved = Self::resolve_without_on_resolve::<IS_A_FILE_PATH>(
-                        global,
-                        &answer,
-                        source,
-                        query_string,
-                        mode,
-                        global_cache,
-                    )?;
-                    // Not on disk, for an `onLoad` to serve.
-                    if resolved.is_err() && global.has_on_load(&answer.to_utf8())? {
-                        return Ok(Ok(answer));
-                    }
-                    return Ok(resolved);
-                }
+                Some(Ok(answer)) => Some(answer),
             }
-        }
-        Self::resolve_without_on_resolve::<IS_A_FILE_PATH>(
+        } else {
+            None
+        };
+        Self::resolve_after_on_resolve::<IS_A_FILE_PATH>(
             global,
             specifier,
             source,
             query_string,
             mode,
-            global.bun_vm().transpiler.resolver.opts.global_cache,
+            answer,
         )
+    }
+
+    /// The rest of [`Self::resolve_maybe_needs_trailing_slash`] once the `onResolve` hooks
+    /// answered `answer` (`None` when none did).
+    pub fn resolve_after_on_resolve<const IS_A_FILE_PATH: bool>(
+        global: &JSGlobalObject,
+        specifier: &bun_core::String,
+        source: &bun_core::String,
+        query_string: Option<&mut bun_core::String>,
+        mode: ResolveMode,
+        answer: Option<bun_core::String>,
+    ) -> JsResult<Result<bun_core::String, JSValue>> {
+        let Some(answer) = answer else {
+            return Self::resolve_without_on_resolve::<IS_A_FILE_PATH>(
+                global,
+                specifier,
+                source,
+                query_string,
+                mode,
+                global.bun_vm().transpiler.resolver.opts.global_cache,
+            );
+        };
+        if let Some(name) = global.resolve_virtual_module(&answer, source) {
+            return Ok(Ok(name));
+        }
+        // A bare name may be a package's in the registry. It is the plugin's own, and not
+        // installed, if `onResolve` answers about it as well.
+        let answer_utf8 = answer.to_utf8();
+        let is_bare = bun_resolver::is_package_path(&answer_utf8)
+            && ModuleLoader::plugin_namespace_and_path(&answer_utf8)
+                .is_some_and(|(namespace, _)| namespace.is_empty());
+        drop(answer_utf8);
+        let is_own = is_bare
+            && (answer.eql(specifier)
+                || match run_on_resolve(global, &answer, source)? {
+                    None => false,
+                    Some(Ok(_)) => true,
+                    Some(Err(error)) => return Ok(Err(error)),
+                });
+        let global_cache = if is_own {
+            bun_resolver::GlobalCache::disable
+        } else {
+            global.bun_vm().transpiler.resolver.opts.global_cache
+        };
+        let resolved = Self::resolve_without_on_resolve::<IS_A_FILE_PATH>(
+            global,
+            &answer,
+            source,
+            query_string,
+            mode,
+            global_cache,
+        )?;
+        // Not on disk, for an `onLoad` to serve.
+        if resolved.is_err() && global.has_on_load(&answer.to_utf8())? {
+            return Ok(Ok(answer));
+        }
+        Ok(resolved)
     }
 
     fn resolve_without_on_resolve<const IS_A_FILE_PATH: bool>(
@@ -7933,7 +7957,7 @@ fn wrap_unhandled_rejection_error_for_uncaught_exception(
 }
 
 /// `None` when no `Bun.plugin()` `onResolve` callback claimed the specifier.
-fn run_on_resolve(
+pub fn run_on_resolve(
     global: &JSGlobalObject,
     specifier: &bun_core::String,
     importer: &bun_core::String,

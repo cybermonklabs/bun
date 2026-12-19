@@ -53,6 +53,10 @@ struct OnLoadResult {
     WTF::Vector<uint8_t> sourceTextCopy;
 };
 
+// What Bun makes of a settled `onLoad` answer for `specifier`: its code and loader, its `exports`, or the error it
+// refuses the answer with.
+OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject*, JSC::JSValue, BunString* specifier, bool wasModuleMock);
+
 extern "C" bool isBunTest;
 
 class PendingVirtualModuleResult : public JSC::JSInternalFieldObjectImpl<3> {

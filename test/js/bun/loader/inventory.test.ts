@@ -1,0 +1,318 @@
+// The BUN-CAP inventory: every case of the BUN-CAP table is a test of its capability's file, no test of
+// those files is skipped, and `bun:loader`'s `capabilities` names exactly the seven capabilities, each
+// with its own file here.
+//
+// A case is held when one test's full name (its describe path, then its name) holds every term of the
+// case. Names and terms are compared as words: lowercased, split at every character other than a
+// letter, a digit or one of `# @ . $ _ ? -`, with trailing dots dropped; a term holds when its words
+// appear in the name as a run. So `Module._extensions[".js"]` is the words `module._extensions .js`,
+// `node:module` is `node module`, `import()` is `import` and `Bun's` is `bun s`.
+import { expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+
+type Case = readonly string[];
+
+const loaders = ["js", "jsx", "ts", "tsx"];
+const crossed = (left: string[], right: string[]): Case[] => left.flatMap(a => right.map(b => [a, b]));
+
+/** The cases of each row of the BUN-CAP table, by capability; each file is `<capability>.test.ts`. */
+const rows: Record<string, readonly Case[]> = {
+  "keyed-load": [
+    ["two queries", "dropped in one call"],
+    ["static import", "node:module"],
+    ["direct eval"],
+    ["new Function"],
+    ["{ boundModule: true }", "catch-all"],
+    ["--isolate", "two globals"],
+    ["Bun.ModuleGraph"],
+    ["Worker's realm"],
+    ["--isolate global", "only there"],
+    ["relative import"],
+    ["bare import"],
+    ["# import"],
+    ["export … from"],
+    ["type attribute"],
+    ["computed specifier"],
+    ["resolve returning null"],
+    ...crossed(
+      ["returning a path", "returning nothing", "returning another namespace"],
+      ["before registerLoad", "after registerLoad"],
+    ).map(terms => ["onResolve", ...terms]),
+    ["load returning contents"],
+    ["load returning null"],
+    ["line holding a keyed import"],
+    ["line holding none"],
+    ["one-line file"],
+    ["import.meta.url"],
+    ["import.meta.resolve"],
+    ["require.resolve", "under the key"],
+    ["dropped by the function registerLoad returned"],
+    ["registerLoad returned", "called again"],
+    ["registerLoad with empty queries"],
+    ["query a live table holds"],
+    ["old setPlainTable drop function", "after a replacement"],
+    ["unregistered query"],
+    ["null load answer", "edited after the table's own read"],
+    ["load callback", "compileCommonJS", "tsx"],
+    ["compiled callback", "null-load", "compileCommonJS"],
+    ["table.keyOf", "graph path's key"],
+    ["table.keyOf", "outside the graph"],
+  ],
+  "load-require": [
+    ["free require"],
+    ["typeof require"],
+    ["import.meta.require"],
+    ["require.resolve"],
+    ["require.cache"],
+    ["one module record reached twice"],
+    ["no registered key"],
+  ],
+  "user-load-hooks": [
+    ...loaders.map(loader => ["contents", loader]),
+    ["object", "exports"],
+    ...["json", "toml", "yaml", "md", "xml"].map(format => [`${format} answers`]),
+    ["pending", "by import"],
+    ["pending", "by require"],
+    ["CommonJS file reached by import", "counted"],
+    ["two matching hooks"],
+    ["hook that throws"],
+    ["what Bun refuses"],
+    ["blob", "catch-all"],
+    ["data", "catch-all"],
+    ...[
+      ["matching hook"],
+      ["handler user code assigned"],
+      ["written back after a wrap"],
+      ["assigned to .jsx"],
+      ["bunfig", "[loader]"],
+      ["none"],
+    ].map(terms => ["requireStep", ...terms]),
+    ...[
+      ["toml decision"],
+      ["yaml decision"],
+      ["exports decision"],
+      ["json file with no decision"],
+      ["ES", ".js"],
+      ["ES", ".ts"],
+      ["ES decision"],
+      ["imported and then required", "counted"],
+      ["ES hook decision", "owned call"],
+      ["JS-family", "compiled"],
+      ["tsx hook decision", "compileCommonJS"],
+      ["CommonJS result"],
+    ].map(terms => ["requireUnderKey", ...terms]),
+  ],
+  "compile-commonjs": [
+    ...loaders.map(loader => ["each loader", loader]),
+    ["bunfig", "factory"],
+    ["bunfig", "fragment"],
+    ["tsconfig", "decorators"],
+    ["tsconfig", "class fields"],
+    ["--jsx-side-effects"],
+    ["per-file pragmas"],
+    ["parse error"],
+    ["automatic-JSX error"],
+    ["onLoad", "file"],
+    ["onLoad", "blob"],
+    ["onLoad", "data"],
+    ["replaced Module._extensions handlers"],
+    ["replaced Module.prototype._compile"],
+    ...crossed(["user Module.wrapper", "Bun's own pair"], ["require", "import"]).map(([pair, reach]) => [pair, "reach", reach]),
+    ["body using import.meta"],
+    ...crossed(["import()", "process.getBuiltinModule"], ["compiled under a registered key", "content a user handler passes"]),
+    ["Module.prototype._compile", "makeModuleRecord"],
+    ["record whose table was dropped"],
+    ["saved original on a keyed record"],
+    ["saved .ts handler"],
+    ["ES file on a keyed record"],
+    ["another graph file's name"],
+    ["outside the load's graph"],
+    ["record as this"],
+    ["erased type"],
+    ["printer reflows"],
+    ["owned", "ES file"],
+    ["written back", "no loader"],
+    ...[
+      [".js", "without JSX"],
+      [".js", "with JSX"],
+      [".jsx"],
+      [".cjs"],
+      [".ts"],
+      [".cts"],
+      [".tsx"],
+      [".mjs"],
+      [".mts"],
+      ["hook contents"],
+    ].map(terms => ["loader: null", ...terms]),
+    ["compileCommonJS", "text: null"],
+    ["replaced _compile"],
+    ["line 1"],
+    ["makeModuleRecord", "no live table", "throws"],
+    ["makeModuleRecord", "parent"],
+    ["delete require.cache"],
+    ["onResolve", "namespace bun"],
+  ],
+  "module-wrapper": crossed(
+    ["no assignment", "a user pair", "own pair written back", "second user pair"],
+    ["by require", "by import"],
+  ),
+  "plain-load": [
+    ...crossed(
+      ["by import", "by require"],
+      [
+        "no user hook",
+        "installed before setPlainTable",
+        "installed after setPlainTable",
+        "two matching hooks",
+        "answering contents",
+        "answering exports",
+        "answering null",
+      ],
+    ),
+    ["path outside the set"],
+    ["type attribute"],
+    ["table replaced"],
+    ["dropped by its returned function"],
+  ],
+  "call-site": [
+    ...crossed(
+      [
+        "dot",
+        "computed member",
+        "destructured",
+        "once-assigned binding",
+        ".call",
+        ".apply",
+        "globalThis.process",
+        "default export of node:process",
+        "process?.getBuiltinModule",
+        "process.getBuiltinModule?.",
+      ],
+      [".mjs", ".js", ".ts", ".tsx"],
+    ),
+    ["on one line"],
+    ["across lines"],
+    ["two calls on one line"],
+    ["inside another's argument"],
+    ["erased TypeScript wrapper"],
+    ["non-ASCII"],
+    ["multi-line wrapper start"],
+    ...crossed(
+      [
+        "concise arrow body",
+        "return in a strict function",
+        "return g.call",
+        "return g.apply",
+        "conditional tail",
+        "logical tail",
+      ],
+      [".mjs", ".ts", "use strict"],
+    ),
+    ["table.builtin", "true"],
+    ["table.builtin", "false"],
+    ["module under no key"],
+    ["Reflect.apply"],
+    ["direct eval"],
+    ["new Function"],
+    ["called from another keyed module"],
+    ["inlined", "keyed text B"],
+    ["inlined", "host code"],
+    ...crossed(["tail-calls it", "does not"], ["host code", "another load"]).map(terms => ["replacement", ...terms]),
+    ["_extensions handler", "transformed content"],
+  ],
+};
+
+function words(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/[^a-z0-9#@.$_?-]+/)
+    .map(word => word.replace(/\.+$/, ""))
+    .filter(word => word.length > 0);
+}
+
+function holds(name: readonly string[], term: readonly string[]): boolean {
+  for (let start = 0; start + term.length <= name.length; start++) {
+    if (term.every((word, i) => name[start + i] === word)) return true;
+  }
+  return false;
+}
+
+const fileOf = (capability: string) => `${capability}.test.ts`;
+
+function unescapeXml(text: string): string {
+  return text.replace(/&(?:#(\d+)|(lt|gt|quot|apos|amp));/g, (_, code: string | undefined, name: string) =>
+    code ? String.fromCharCode(Number(code)) : { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" }[name]!,
+  );
+}
+
+let listing: Promise<Map<string, string[][]>> | undefined;
+
+/**
+ * The full name of every test that each capability file here registers, as words, read from the JUnit
+ * report of a child `bun test` whose name filter matches no test, so that no test body runs.
+ */
+function listTests(): Promise<Map<string, string[][]>> {
+  return (listing ??= (async () => {
+    const names = new Map<string, string[][]>();
+    const files = Object.keys(rows).map(fileOf).filter(file => existsSync(join(import.meta.dir, file)));
+    // With no file named, `bun test` would run every test under its working directory.
+    if (files.length === 0) return names;
+    using dir = tempDir("loader-inventory", {});
+    const report = join(String(dir), "junit.xml");
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--reporter=junit", `--reporter-outfile=${report}`, "-t", "(?!)", ...files.map(file => `./${file}`)],
+      cwd: import.meta.dir,
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    if (!existsSync(report)) throw new Error(`bun test wrote no JUnit report (exit code ${exitCode}):\n${stderr}`);
+    const xml = readFileSync(report, "utf8");
+    for (const match of xml.matchAll(/<testcase name="([^"]*)" classname="([^"]*)"[^>]*? file="([^"]*)"/g)) {
+      const [, name, classname, file] = match.map(unescapeXml);
+      // JUnit's classname lists the describe blocks innermost first.
+      const scopes = classname ? classname.split(" > ").toReversed() : [];
+      const list = names.get(file) ?? [];
+      list.push(words([...scopes, name].join(" ")));
+      names.set(file, list);
+    }
+    return names;
+  })());
+}
+
+const conditional = /\b(?:test|it|describe)(?:\.\w+)*\.(?:skip|todo|only|if|skipIf|todoIf|failing)\b/g;
+
+for (const [capability, cases] of Object.entries(rows)) {
+  const file = fileOf(capability);
+  test.concurrent(`${file} holds every case of its row of the BUN-CAP table`, async () => {
+    expect(existsSync(join(import.meta.dir, file)), `${file} does not exist`).toBe(true);
+    const names = (await listTests()).get(file) ?? [];
+    const missing = cases
+      .filter(terms => !names.some(name => terms.every(term => holds(name, words(term)))))
+      .map(terms => terms.join(" + "));
+    expect(missing).toEqual([]);
+  });
+
+  test.concurrent(`${file} skips no test`, () => {
+    expect(existsSync(join(import.meta.dir, file)), `${file} does not exist`).toBe(true);
+    expect(readFileSync(join(import.meta.dir, file), "utf8").match(conditional) ?? []).toEqual([]);
+  });
+}
+
+test.concurrent("capabilities names exactly the seven capabilities, each with its own test file", async () => {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", `console.log(JSON.stringify(require("bun:loader").capabilities));`],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  const capabilities: string[] = JSON.parse(stdout);
+  expect(capabilities.toSorted()).toEqual(Object.keys(rows).toSorted());
+  expect(capabilities.filter(capability => !existsSync(join(import.meta.dir, fileOf(capability))))).toEqual([]);
+  expect(exitCode).toBe(0);
+});

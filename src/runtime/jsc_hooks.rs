@@ -2217,8 +2217,13 @@ fn transpile_source_code_of_any_provenance(
     // `extra.loader` and re-enter without borrowck seeing aliased `&mut`.
     let path: &Fs::Path = unsafe { &(*extra).path };
     // SAFETY: per fn contract — `extra` is live for the call (see above).
-    let (loader, module_type): (Loader, ModuleType) =
-        unsafe { ((*extra).loader, (*extra).module_type) };
+    let (loader, module_type, written_specifiers) = unsafe {
+        (
+            (*extra).loader,
+            (*extra).module_type,
+            (*extra).written_specifiers,
+        )
+    };
 
     let disable_transpilying = args.flags.disable_transpiling();
     let specifier = args.specifier;
@@ -2657,7 +2662,10 @@ fn transpile_source_code_of_any_provenance(
                     keep_json_and_toml_as_one_statement: true,
                     allow_bytecode_cache: true,
                     set_breakpoint_on_first_line,
+                    // A cache hit returns printed output without parsing it, so it holds no import
+                    // records for the keyed load's second pass.
                     runtime_transpiler_cache: if !disable_transpilying
+                        && written_specifiers.is_null()
                         && !<RuntimeTranspilerCache as bun_bundler::RuntimeTranspilerCacheExt>::disabled()
                     {
                         Some(&mut cache)
@@ -3000,6 +3008,17 @@ fn transpile_source_code_of_any_provenance(
                     });
                 }
 
+                // The keyed load's second pass reads each import's specifier as written before the
+                // linker renames builtins.
+                let written: Option<Vec<Box<[u8]>>> = (!written_specifiers.is_null()).then(|| {
+                    parse_result
+                        .ast
+                        .import_records
+                        .as_slice()
+                        .iter()
+                        .map(|record| Box::<[u8]>::from(record.path.text))
+                        .collect()
+                });
                 // Link import records.
                 // SAFETY: per fn contract — `jsc_vm` is the live per-thread VM;
                 // `origin` is read-only and `linker` is JS-thread-exclusive.
@@ -3010,6 +3029,14 @@ fn transpile_source_code_of_any_provenance(
                         &(*jsc_vm).origin,
                         options::ImportPathFormat::AbsolutePath,
                     )?;
+                }
+                if let Some(written) = written {
+                    crate::bun_loader::note_written_specifiers(
+                        &written,
+                        parse_result.ast.import_records.as_slice().iter().map(|record| record.path.text),
+                        // SAFETY: non-null per the `then` above; the caller owns the vector for the call.
+                        unsafe { &mut *written_specifiers },
+                    );
                 }
 
                 // Pending imports → AsyncModule queue.
@@ -3946,14 +3973,14 @@ unsafe fn normalize_specifier_for_loader<'a>(
 
 /// Result of [`get_loader_and_virtual_source`] — mirrors
 /// `options.LoaderResult`.
-struct LoaderResult<'a> {
-    loader: Option<Loader>,
-    virtual_source: Option<&'a bun_ast::Source>,
-    path: Fs::Path<'a>,
-    is_main: bool,
-    specifier: &'a [u8],
+pub(crate) struct LoaderResult<'a> {
+    pub(crate) loader: Option<Loader>,
+    pub(crate) virtual_source: Option<&'a bun_ast::Source>,
+    pub(crate) path: Fs::Path<'a>,
+    pub(crate) is_main: bool,
+    pub(crate) specifier: &'a [u8],
     /// Always `None` for non-JS-like loaders (not needed there).
-    package_json: Option<&'a bun_resolver::package_json::PackageJSON>,
+    pub(crate) package_json: Option<&'a bun_resolver::package_json::PackageJSON>,
 }
 
 /// `options.getLoaderAndVirtualSource` — high-tier body.
@@ -3961,7 +3988,7 @@ struct LoaderResult<'a> {
 /// # Safety
 /// `jsc_vm` is the live per-thread VM; the returned borrows live as long as
 /// the input `specifier_str` / the VM's resolver caches.
-unsafe fn get_loader_and_virtual_source<'a>(
+pub(crate) unsafe fn get_loader_and_virtual_source<'a>(
     specifier_str: &'a [u8],
     jsc_vm: *mut VirtualMachine,
     virtual_source_to_use: &'a mut Option<bun_ast::Source>,
@@ -4095,6 +4122,37 @@ unsafe fn get_loader_and_virtual_source<'a>(
         specifier,
         package_json,
     })
+}
+
+/// The module type Bun gives the file of `lr`: from its `.cjs`/`.mjs`/`.cts`/`.mts`
+/// extension, else for `.js`/`.ts` from its `package.json`, else the contents decide.
+pub(crate) fn module_type_of(lr: &LoaderResult<'_>) -> ModuleType {
+    let ext = lr.path.name().ext;
+    // regex /\.[cm][jt]s$/
+    if ext.len() == b".cjs".len() {
+        if ext == b".cjs" {
+            return ModuleType::Cjs;
+        }
+        if ext == b".mjs" {
+            return ModuleType::Esm;
+        }
+        if ext == b".cts" {
+            return ModuleType::Cjs;
+        }
+        if ext == b".mts" {
+            return ModuleType::Esm;
+        }
+    }
+    // regex /\.[jt]s$/
+    if ext.len() == b".ts".len() && (ext == b".js" || ext == b".ts") {
+        // Use the package.json module type if it exists.
+        return lr
+            .package_json
+            .map(|pkg| pkg.module_type)
+            .unwrap_or(ModuleType::Unknown);
+    }
+    // For JSX/TSX and other extensions, let the file contents decide.
+    ModuleType::Unknown
 }
 
 thread_local! {
@@ -4266,35 +4324,7 @@ pub(crate) unsafe extern "C" fn Bun__transpileFile(
         }
     }
 
-    // ── module_type sniff from extension / package.json ─────────────────────
-    let module_type: ModuleType = 'brk: {
-        let ext = lr.path.name().ext;
-        // regex /\.[cm][jt]s$/
-        if ext.len() == b".cjs".len() {
-            if ext == b".cjs" {
-                break 'brk ModuleType::Cjs;
-            }
-            if ext == b".mjs" {
-                break 'brk ModuleType::Esm;
-            }
-            if ext == b".cts" {
-                break 'brk ModuleType::Cjs;
-            }
-            if ext == b".mts" {
-                break 'brk ModuleType::Esm;
-            }
-        }
-        // regex /\.[jt]s$/
-        if ext.len() == b".ts".len() && (ext == b".js" || ext == b".ts") {
-            // Use the package.json module type if it exists.
-            break 'brk lr
-                .package_json
-                .map(|pkg| pkg.module_type)
-                .unwrap_or(ModuleType::Unknown);
-        }
-        // For JSX/TSX and other extensions, let the file contents decide.
-        ModuleType::Unknown
-    };
+    let module_type = module_type_of(&lr);
     let pkg_name: Option<&[u8]> = lr
         .package_json
         .and_then(|pkg| (!pkg.name.is_empty()).then_some(&*pkg.name));
@@ -4450,6 +4480,7 @@ pub(crate) unsafe extern "C" fn Bun__transpileFile(
         } else {
             ptr::null_mut()
         },
+        written_specifiers: ptr::null_mut(),
     };
     let args = TranspileArgs {
         specifier: lr.specifier,
@@ -4524,6 +4555,63 @@ pub(crate) extern "C" fn Bun__transpileVirtualModule(
     use bun_options_types::schema::api;
 
     bun_jsc::mark_binding();
+    let jsc_vm: *mut VirtualMachine = global.bun_vm_ptr();
+    let specifier_slice = specifier_str.to_utf8();
+    let specifier = specifier_slice.slice();
+
+    // Pick the loader: the explicit API loader if given, else by file
+    // extension, else `.js` for the main module / `.file` otherwise.
+    let loader = if loader_ != api::Loader::_none {
+        Loader::from_api(loader_)
+    } else {
+        // SAFETY: `jsc_vm` is the live per-thread VM.
+        let opt = unsafe { &*jsc_vm }
+            .transpiler
+            .options
+            .loaders
+            .get(Fs::Path::init(specifier).name().ext)
+            .copied();
+        opt.unwrap_or_else(|| {
+            // SAFETY: `jsc_vm` is the live per-thread VM.
+            let main = unsafe { &*jsc_vm }.main();
+            if main.is_some_and(|main| bun_core::strings::eql_long(specifier, main, true)) {
+                Loader::Js
+            } else {
+                Loader::File
+            }
+        })
+    };
+
+    if transpile_virtual_source(
+        global,
+        specifier_str,
+        referrer_str,
+        source_code,
+        loader,
+        ModuleType::Unknown,
+        ptr::null_mut(),
+        ret,
+    ) {
+        bun_analytics::features::virtual_modules
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    true
+}
+
+/// Transpiles `source_code` as the text of `specifier_str` with `loader` and
+/// `module_type`, as a plugin's `onLoad` text is, writing the result or the error
+/// into `ret`; `written_specifiers` as on [`TranspileExtra`]. Returns whether it
+/// transpiled.
+pub(crate) fn transpile_virtual_source(
+    global: &JSGlobalObject,
+    specifier_str: &bun_core::String,
+    referrer_str: &bun_core::String,
+    source_code: &bun_core::EncodedSlice,
+    loader: Loader,
+    module_type: ModuleType,
+    written_specifiers: *mut Vec<(Box<[u8]>, Box<[u8]>)>,
+    ret: &mut ErrorableResolvedSource,
+) -> bool {
     // Note: `bun_vm_ptr()` returns the FFI `*mut VirtualMachine` directly;
     // going through `bun_vm() -> &VirtualMachine -> *const -> *mut` would
     // launder provenance through a shared ref and the `&mut *jsc_vm` /
@@ -4542,29 +4630,6 @@ pub(crate) extern "C" fn Bun__transpileVirtualModule(
     // struct is consumed by `transpile_source_code_inner` before
     // `specifier_slice` drops). Same erasure as `Bun__transpileFile` above.
     let path: Fs::Path<'static> = unsafe { Fs::Path::init(specifier).into_static() };
-
-    // Pick the loader: the explicit API loader if given, else by file
-    // extension, else `.js` for the main module / `.file` otherwise.
-    let loader = if loader_ != api::Loader::_none {
-        Loader::from_api(loader_)
-    } else {
-        // SAFETY: `jsc_vm` is the live per-thread VM.
-        let opt = unsafe { &*jsc_vm }
-            .transpiler
-            .options
-            .loaders
-            .get(path.name().ext)
-            .copied();
-        opt.unwrap_or_else(|| {
-            // SAFETY: `jsc_vm` is the live per-thread VM.
-            let main = unsafe { &*jsc_vm }.main();
-            if main.is_some_and(|main| bun_core::strings::eql_long(specifier, main, true)) {
-                Loader::Js
-            } else {
-                Loader::File
-            }
-        })
-    };
 
     // Reset the module loader's arena on scope exit.
     // `jsc_vm` is the live per-thread VM (BackRef invariant).
@@ -4586,9 +4651,10 @@ pub(crate) extern "C" fn Bun__transpileVirtualModule(
     let mut extra = TranspileExtra {
         path,
         loader,
-        module_type: ModuleType::Unknown,
+        module_type,
         source_code_printer: printer_ptr,
         promise_ptr: ptr::null_mut(), // null forbids async resolution
+        written_specifiers,
     };
     let args = TranspileArgs {
         specifier,
@@ -4604,8 +4670,6 @@ pub(crate) extern "C" fn Bun__transpileVirtualModule(
     match transpile_source_code_inner(jsc_vm, &args) {
         Ok(resolved) => {
             *ret = ErrorableResolvedSource::ok(resolved);
-            bun_analytics::features::virtual_modules
-                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             true
         }
         Err(err) => {
@@ -4614,7 +4678,7 @@ pub(crate) extern "C" fn Bun__transpileVirtualModule(
             {
                 *ret = ErrorableResolvedSource::err(value);
             }
-            true
+            false
         }
     }
 }

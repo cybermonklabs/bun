@@ -1003,6 +1003,20 @@ static JSValue fetchESMSourceCode(
 
     bool wasModuleMock = false;
 
+    // A module under a registered key is loaded through its load's table (BunLoaderKeyedLoad.h).
+    if (globalObject->m_loadTables.hasTables() && !graph) {
+        JSValue keyed = Bun::fetchKeyedSource(globalObject, specifier, referrer, typeAttribute);
+        if (auto* exception = scope.exception()) {
+            (void)scope.tryClearException();
+            RELEASE_AND_RETURN(scope, reject(exception));
+        }
+        if (keyed) {
+            if (auto* promise = dynamicDowncast<JSC::JSPromise>(keyed))
+                RELEASE_AND_RETURN(scope, promise);
+            RELEASE_AND_RETURN(scope, rejectOrResolve(keyed));
+        }
+    }
+
     // When "bun test" is enabled, allow users to override builtin modules
     // This is important for being able to trivially mock things like the filesystem.
     if (isBunTest) {

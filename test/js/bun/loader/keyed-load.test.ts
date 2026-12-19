@@ -1,0 +1,1482 @@
+// keyed-load: Bun resolves and loads a module whose key carries a registered query through the
+// registered `LoadTable`, and runs its text under the key. Each case runs a native twin (the same files
+// loaded by Bun's own `import` or `require`, no table registered) and the capability child, each in
+// its own process, and compares what they print.
+import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+import { join } from "node:path";
+
+const Q = "omp-context=1";
+
+// Shared by both children: records every call a table receives and prints one JSON line with the
+// temporary directory replaced by "<dir>".
+const observe = String.raw`
+import { createRequire } from "node:module";
+const dir = import.meta.dir;
+export const log = (globalThis.log ??= []);
+export const calls = [];
+export const requires = new Map();
+export const bound = { bound: true };
+export function boundCreateRequire() {
+  return () => "bound";
+}
+export const boundModule = { default: bound, createRequire: boundCreateRequire };
+export const plainOf = key => key.split("?")[0];
+export function rel(value) {
+  return JSON.parse(JSON.stringify(value ?? null, (_, v) => (typeof v === "string" ? v.replaceAll(dir, "<dir>") : v)));
+}
+export function report(record) {
+  console.log(JSON.stringify(rel(record)));
+}
+export function contents(answer) {
+  if (answer == null) return null;
+  if (answer.loader === "object") return { exports: Object.keys(answer.exports), loader: "object" };
+  const text = typeof answer.contents === "string" ? answer.contents : new TextDecoder().decode(answer.contents);
+  return { contents: text, loader: answer.loader ?? null };
+}
+export function frames(error) {
+  const out = [];
+  for (const line of String(error?.stack ?? "").split("\n")) {
+    const match = /^\s*at (?:(.*) \()?(\/.*?):(\d+):(\d+)\)?$/.exec(line);
+    if (match && match[2].startsWith(dir) && plainOf(match[2]) !== Bun.main)
+      out.push({ fn: match[1] ?? null, file: match[2], line: +match[3], column: +match[4] });
+  }
+  return out;
+}
+export function thrown(error) {
+  const list = frames(error);
+  return {
+    name: error?.name ?? null,
+    message: error?.message ?? String(error),
+    line: error?.line ?? null,
+    column: error?.column ?? null,
+    sourceURL: error?.sourceURL ?? null,
+    at: list[0]?.file ?? null,
+    frames: list,
+  };
+}
+export async function capture(fn) {
+  try {
+    await fn();
+    return null;
+  } catch (error) {
+    return thrown(error);
+  }
+}
+export function callsOf(fn, table) {
+  return calls
+    .filter(call => call.fn === fn && (table === undefined || call.table === table))
+    .map(({ table: _table, fn: _fn, ...rest }) => rest);
+}
+export function distinct(list) {
+  return [...new Set(list.map(item => JSON.stringify(item)))].map(item => JSON.parse(item));
+}
+export function resolvesBySpecifier() {
+  const grouped = {};
+  for (const call of callsOf("resolve")) (grouped[call.specifier] ??= []).push(call);
+  for (const specifier in grouped) grouped[specifier] = distinct(grouped[specifier]);
+  return grouped;
+}
+export function makeTable(spec = {}) {
+  const name = spec.name ?? "table";
+  const note = call => calls.push({ table: name, ...call });
+  return {
+    queries: spec.queries ?? ["omp-context=1"],
+    boundModule: spec.boundModule ?? boundModule,
+    resolve(specifier, referrer, type, user) {
+      note({ fn: "resolve", specifier, referrer, type, user });
+      return spec.resolve ? spec.resolve(specifier, referrer, type, user) : null;
+    },
+    load(key, user, text) {
+      note({ fn: "load", key, user: contents(user), text });
+      return spec.load ? spec.load(key, user, text) : null;
+    },
+    require(key) {
+      note({ fn: "require", key });
+      log.push("table.require " + key);
+      const fn = createRequire(plainOf(key));
+      requires.set(key, fn);
+      return fn;
+    },
+    compiled(key, text, source, ...reach) {
+      note({ fn: "compiled", key, text, source, reach });
+      spec.compiled?.(key, text, source, ...reach);
+    },
+    builtin(key, text, line, column) {
+      note({ fn: "builtin", key, text, line, column });
+      return spec.builtin ? spec.builtin(key, text, line, column) : false;
+    },
+    keyOf(path) {
+      note({ fn: "keyOf", path });
+      return spec.keyOf ? spec.keyOf(path) : null;
+    },
+  };
+}
+`;
+
+/** One JSON line a child printed; each test checks the fields it reads with the assertion that reads them. */
+type Rec = { readonly [key: string]: unknown };
+type Run = { record: Rec; records: Rec[]; stderr: string; exitCode: number | null };
+
+async function run(cwd: string, ...args: string[]): Promise<Run> {
+  await using proc = Bun.spawn({ cmd: [bunExe(), ...args], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const records = stdout
+    .split("\n")
+    .filter(line => line.startsWith("{"))
+    .map((line): Rec => JSON.parse(line));
+  if (records.length === 0) throw new Error(`${args.join(" ")} wrote no record (exit code ${exitCode}):\n${stderr}`);
+  return { record: records[records.length - 1], records, stderr, exitCode };
+}
+
+/** Runs the twin and the capability child at once; each getter throws what its child threw. */
+async function pair(files: Record<string, string>, twin = ["twin.mjs"], cap = ["cap.mjs"]) {
+  using dir = tempDir("keyed-load", { "observe.mjs": observe, ...files });
+  const [t, c] = await Promise.allSettled([run(String(dir), ...twin), run(String(dir), ...cap)]);
+  const settled = (result: PromiseSettledResult<Run>) => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  };
+  return { twin: () => settled(t), cap: () => settled(c) };
+}
+
+/** As `pair`, for hosts that `bun build --compile` makes of twin.mjs and cap.mjs, run as their own executables. */
+async function compiledPair(files: Record<string, string>) {
+  using dir = tempDir("keyed-load-compiled", { "observe.mjs": observe, ...files });
+  const cwd = String(dir);
+  const host = async (name: string): Promise<Run> => {
+    {
+      await using build = Bun.spawn({
+        cmd: [bunExe(), "build", "--compile", `./${name}.mjs`, "--outfile", `./${name}`],
+        cwd,
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([build.stderr.text(), build.exited]);
+      if (exitCode !== 0) throw new Error(`bun build --compile ./${name}.mjs exited with ${exitCode}:\n${stderr}`);
+    }
+    await using proc = Bun.spawn({ cmd: [join(cwd, name)], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const records = stdout
+      .split("\n")
+      .filter(line => line.startsWith("{"))
+      .map((line): Rec => JSON.parse(line));
+    if (records.length === 0) throw new Error(`${name} wrote no record (exit code ${exitCode}):\n${stderr}`);
+    return { record: records[records.length - 1], records, stderr, exitCode };
+  };
+  const [t, c] = await Promise.allSettled([host("twin"), host("cap")]);
+  const settled = (result: PromiseSettledResult<Run>) => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  };
+  return { twin: () => settled(t), cap: () => settled(c) };
+}
+
+function once<T>(fn: () => Promise<T>): () => Promise<T> {
+  let promise: Promise<T> | undefined;
+  return () => (promise ??= fn());
+}
+
+/** The capability child's values with the registered query taken off every key, to compare with the twin's plain paths. */
+function unkeyed<T>(value: T, query = Q): T {
+  return JSON.parse(JSON.stringify(value).replaceAll("?" + query, ""));
+}
+
+const capPrelude = `import { registerLoad } from "bun:loader";\n`;
+
+test.concurrent("a load registered under two queries and dropped in one call", async () => {
+  const keys = `
+    const a = import.meta.dir + "/a.mjs", b = import.meta.dir + "/b.mjs";
+    const load = async key => (await import(key)).default;
+  `;
+  const result = await pair({
+    "a.mjs": `export default "file a";\n`,
+    "b.mjs": `export default "file b";\n`,
+    "twin.mjs": `
+      import { report } from "./observe.mjs";
+      ${keys}
+      const before = [await load(a + "?omp-context=1"), await load(a + "?mtime=1")];
+      const after = [await load(b + "?omp-context=1"), await load(b + "?mtime=1")];
+      report({ before, after });
+    `,
+    "cap.mjs": `${capPrelude}
+      import { callsOf, makeTable, report } from "./observe.mjs";
+      ${keys}
+      const drop = registerLoad(makeTable({
+        queries: ["omp-context=1", "mtime=1"],
+        load: key => ({ contents: "export default " + JSON.stringify("table " + key.split("?")[1]) + ";", loader: "js" }),
+      }));
+      const before = [await load(a + "?omp-context=1"), await load(a + "?mtime=1")];
+      drop();
+      const after = [await load(b + "?omp-context=1"), await load(b + "?mtime=1")];
+      registerLoad(makeTable({ name: "again", queries: ["omp-context=1", "mtime=1"] }))();
+      report({ before, after, loads: callsOf("load") });
+    `,
+  });
+  const twin = result.twin();
+  expect(twin.record).toEqual({ before: ["file a", "file a"], after: ["file b", "file b"] });
+  const cap = result.cap();
+  expect(cap.record).toEqual({
+    before: ["table omp-context=1", "table mtime=1"],
+    after: twin.record.after,
+    loads: [
+      { key: "<dir>/a.mjs?omp-context=1", user: null, text: 1 },
+      { key: "<dir>/a.mjs?mtime=1", user: null, text: 1 },
+    ],
+  });
+  expect(cap.exitCode).toBe(0);
+});
+
+describe.concurrent("imports of node:module from a module under the key", () => {
+  const files = (module: string) => ({
+    "m.mjs": module,
+    "twin.mjs": `
+      import { report } from "./observe.mjs";
+      const bunModule = (await import("node:module")).default;
+      const ns = await import(import.meta.dir + "/m.mjs");
+      report({ first: ns.first === bunModule, second: ns.second === bunModule, same: ns.first === ns.second });
+    `,
+    "cap.mjs": `${capPrelude}
+      import { bound, callsOf, distinct, makeTable, report } from "./observe.mjs";
+      const bunModule = (await import("node:module")).default;
+      registerLoad(makeTable({ resolve: specifier => (specifier === "node:module" ? { boundModule: true } : null) }));
+      const ns = await import(import.meta.dir + "/m.mjs?omp-context=1");
+      report({
+        first: ns.first === bound,
+        second: ns.second === bound,
+        secondIsBun: ns.second === bunModule,
+        same: ns.first === ns.second,
+        resolves: distinct(callsOf("resolve")),
+      });
+    `,
+  });
+  const resolves = [{ specifier: "node:module", referrer: "<dir>/m.mjs", type: null, user: null }];
+
+  test("an import() and a static import of node:module from the module's text get the bound record", async () => {
+    const result = await pair(
+      files(`import first from "node:module";\nconst second = (await import("node:module")).default;\nexport { first, second };\n`),
+    );
+    expect(result.twin().record).toEqual({ first: true, second: true, same: true });
+    const cap = result.cap();
+    expect(cap.record).toEqual({ first: true, second: true, secondIsBun: false, same: true, resolves });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("an import() from a direct eval inside the module gets Bun's own resolution", async () => {
+    const result = await pair(
+      files(`import first from "node:module";\nconst second = (await eval('import("node:module")')).default;\nexport { first, second };\n`),
+    );
+    expect(result.twin().record).toEqual({ first: true, second: true, same: true });
+    const cap = result.cap();
+    expect(cap.record).toEqual({ first: true, second: false, secondIsBun: true, same: false, resolves });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("an import() from new Function code inside the module gets Bun's own resolution", async () => {
+    const result = await pair(
+      files(
+        `import first from "node:module";\nconst second = (await new Function('return import("node:module")')()).default;\nexport { first, second };\n`,
+      ),
+    );
+    expect(result.twin().record).toEqual({ first: true, second: true, same: true });
+    const cap = result.cap();
+    expect(cap.record).toEqual({ first: true, second: false, secondIsBun: true, same: false, resolves });
+    expect(cap.exitCode).toBe(0);
+  });
+});
+
+test.concurrent(
+  "a { boundModule: true } answer from resolve for module and for node:module gives one record, with a catch-all user file hook that must not run",
+  async () => {
+    const module = [
+      `import a from "module";`,
+      `import b from "node:module";`,
+      `import * as na from "module";`,
+      `import * as nb from "node:module";`,
+      `export const same = a === b;`,
+      `export const sameNamespace = na === nb;`,
+      `export { a, na };`,
+      ``,
+    ].join("\n");
+    const hook = `
+      import { readFileSync } from "node:fs";
+      const hookPaths = [];
+      const hook = () => Bun.plugin({
+        name: "catch-all",
+        setup(build) {
+          build.onLoad({ filter: /.*/ }, args => {
+            hookPaths.push(args.path);
+            return { contents: readFileSync(args.path, "utf8"), loader: "js" };
+          });
+        },
+      });
+    `;
+    const result = await pair({
+      "m.mjs": module,
+      "twin.mjs": `
+        import { report } from "./observe.mjs";
+        ${hook}
+        hook();
+        const ns = await import(import.meta.dir + "/m.mjs");
+        report({ same: ns.same, sameNamespace: ns.sameNamespace, hookPaths });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { bound, boundCreateRequire, callsOf, makeTable, report } from "./observe.mjs";
+        ${hook}
+        registerLoad(makeTable({
+          resolve: specifier => (specifier === "module" || specifier === "node:module" ? { boundModule: true } : null),
+          load: (key, user) => user,
+        }));
+        hook();
+        const ns = await import(import.meta.dir + "/m.mjs?omp-context=1");
+        report({
+          same: ns.same,
+          sameNamespace: ns.sameNamespace,
+          hookPaths,
+          isBound: ns.a === bound,
+          createRequire: ns.na.createRequire === boundCreateRequire,
+          resolves: [...new Set(callsOf("resolve").map(call => call.specifier))].sort(),
+          loads: callsOf("load"),
+        });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ same: true, sameNamespace: true, hookPaths: ["<dir>/m.mjs"] });
+    const cap = result.cap();
+    expect(cap.record).toEqual({
+      ...twin.record,
+      isBound: true,
+      createRequire: true,
+      resolves: ["module", "node:module"],
+      loads: [{ key: "<dir>/m.mjs?omp-context=1", user: { contents: module, loader: "js" }, text: 1 }],
+    });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+describe.concurrent("realms", () => {
+  const isolatedFile = (name: string, register: boolean) => `
+    import { test } from "bun:test";
+    ${register ? capPrelude : ""}
+    import { callsOf, makeTable, report } from "./observe.mjs";
+    test(${JSON.stringify(name)}, async () => {
+      ${register ? `registerLoad(makeTable({ load: () => ({ contents: 'export default "${name} table";', loader: "js" }) }));` : ""}
+      const { default: value } = await import(import.meta.dir + "/m.mjs?omp-context=1");
+      report({ file: ${JSON.stringify(name)}, value, loads: callsOf("load") });
+    });
+  `;
+  const byFile = (run: Run) => run.records.toSorted((a, b) => String(a.file).localeCompare(String(b.file)));
+  const key = `<dir>/m.mjs?${Q}`;
+
+  test("the same key under bun test --isolate in two globals gives each its own text", async () => {
+    const result = await pair(
+      {
+        "m.mjs": `export default "file m";\n`,
+        "twin-x.test.mjs": isolatedFile("x", false),
+        "twin-y.test.mjs": isolatedFile("y", false),
+        "cap-x.test.mjs": isolatedFile("x", true),
+        "cap-y.test.mjs": isolatedFile("y", true),
+      },
+      ["test", "--isolate", "./twin-x.test.mjs", "./twin-y.test.mjs"],
+      ["test", "--isolate", "./cap-x.test.mjs", "./cap-y.test.mjs"],
+    );
+    expect(byFile(result.twin())).toEqual([
+      { file: "x", value: "file m", loads: [] },
+      { file: "y", value: "file m", loads: [] },
+    ]);
+    const cap = result.cap();
+    expect(byFile(cap)).toEqual([
+      { file: "x", value: "x table", loads: [{ key, user: null, text: 1 }] },
+      { file: "y", value: "y table", loads: [{ key, user: null, text: 1 }] },
+    ]);
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("a table registered in an --isolate global answers only there", async () => {
+    const result = await pair(
+      {
+        "m.mjs": `export default "file m";\n`,
+        "twin-a.test.mjs": isolatedFile("a", false),
+        "cap-a.test.mjs": isolatedFile("a", true),
+        "plain-b.test.mjs": isolatedFile("b", false),
+      },
+      ["test", "--isolate", "./twin-a.test.mjs", "./plain-b.test.mjs"],
+      ["test", "--isolate", "./cap-a.test.mjs", "./plain-b.test.mjs"],
+    );
+    expect(byFile(result.twin())).toEqual([
+      { file: "a", value: "file m", loads: [] },
+      { file: "b", value: "file m", loads: [] },
+    ]);
+    const cap = result.cap();
+    expect(byFile(cap)).toEqual([
+      { file: "a", value: "a table", loads: [{ key, user: null, text: 1 }] },
+      { file: "b", value: "file m", loads: [] },
+    ]);
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("a table registered in a Worker's realm answers only there", async () => {
+    const worker = (register: boolean) => `
+      ${register ? capPrelude : ""}
+      import { callsOf, makeTable, rel } from "./observe.mjs";
+      ${register ? `registerLoad(makeTable({ queries: ["omp-context=1", "mtime=1"], load: () => ({ contents: 'export default "worker table";', loader: "js" }) }));` : ""}
+      const value = (await import(import.meta.dir + "/m.mjs?omp-context=1")).default;
+      postMessage(rel({ value, loads: callsOf("load") }));
+    `;
+    const main = (register: boolean, workerFile: string) => `
+      ${register ? capPrelude : ""}
+      import { callsOf, makeTable, report } from "./observe.mjs";
+      ${register ? `registerLoad(makeTable({ load: () => ({ contents: 'export default "main table";', loader: "js" }) }));` : ""}
+      const main = (await import(import.meta.dir + "/m.mjs?omp-context=1")).default;
+      const worker = new Worker(import.meta.dir + "/${workerFile}");
+      const { promise, resolve, reject } = Promise.withResolvers();
+      worker.onmessage = event => resolve(event.data);
+      worker.onerror = event => reject(event.error ?? new Error(event.message));
+      const fromWorker = await promise;
+      worker.terminate();
+      const mainOther = (await import(import.meta.dir + "/m.mjs?mtime=1")).default;
+      report({ main, worker: fromWorker, mainOther, loads: callsOf("load") });
+    `;
+    const result = await pair({
+      "m.mjs": `export default "file m";\n`,
+      "twin-worker.mjs": worker(false),
+      "cap-worker.mjs": worker(true),
+      "twin.mjs": main(false, "twin-worker.mjs"),
+      "cap.mjs": main(true, "cap-worker.mjs"),
+    });
+    expect(result.twin().record).toEqual({
+      main: "file m",
+      worker: { value: "file m", loads: [] },
+      mainOther: "file m",
+      loads: [],
+    });
+    const cap = result.cap();
+    expect(cap.record).toEqual({
+      main: "main table",
+      worker: { value: "worker table", loads: [{ key, user: null, text: 1 }] },
+      mainOther: "file m",
+      loads: [{ key, user: null, text: 1 }],
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("a Bun.ModuleGraph that user code makes keeps Bun's own behaviour", async () => {
+    const graph = `
+      const graph = new Bun.ModuleGraph();
+      const ns = await graph.import(import.meta.dir + "/m.mjs?omp-context=1");
+      const error = await capture(() => ns.boom());
+      const value = ns.default, url = ns.url;
+      graph.dispose();
+      const host = (await import(import.meta.dir + "/n.mjs?omp-context=1")).default;
+    `;
+    const result = await pair({
+      "m.mjs": `export default "file m";\nexport const url = import.meta.url;\nexport function boom() {\n  throw new Error("in the graph");\n}\n`,
+      "n.mjs": `export default "file n";\n`,
+      "twin.mjs": `
+        import { capture, report } from "./observe.mjs";
+        ${graph}
+        report({ value, url, error, host });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { callsOf, capture, makeTable, report } from "./observe.mjs";
+        registerLoad(makeTable({ load: () => ({ contents: 'export default "table";', loader: "js" }) }));
+        ${graph}
+        report({ value, url, error, host, loads: callsOf("load").map(call => call.key) });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toMatchObject({
+      value: "file m",
+      url: `file://<dir>/m.mjs?${Q}`,
+      error: { at: "<dir>/m.mjs" },
+      host: "file n",
+    });
+    const cap = result.cap();
+    expect(cap.record).toEqual({ ...twin.record, host: "table", loads: [`<dir>/n.mjs?${Q}`] });
+    expect(cap.exitCode).toBe(0);
+  });
+});
+
+describe.concurrent("a registered load whose resolve answers each import kind from a module under the key", () => {
+  const module = [
+    `import relative from "./rel.mjs";`,
+    `import bare from "bare-pkg";`,
+    `import hash from "#hash";`,
+    `import data from "./data.json" with { type: "json" };`,
+    `export { default as reexported } from "./reexp.mjs";`,
+    `const specifier = ["./comp", "uted.mjs"].join("");`,
+    `export const computed = (await import(specifier)).default;`,
+    `export { relative, bare, hash, data };`,
+    ``,
+  ].join("\n");
+  const shared = once(() =>
+    pair({
+      "package.json": JSON.stringify({ name: "keyed", imports: { "#hash": "./hash.mjs" } }),
+      "node_modules/bare-pkg/package.json": JSON.stringify({ name: "bare-pkg", type: "module", main: "index.js" }),
+      "node_modules/bare-pkg/index.js": `export default import.meta.url;\n`,
+      "rel.mjs": `export default import.meta.url;\n`,
+      "hash.mjs": `export default import.meta.url;\n`,
+      "reexp.mjs": `export default import.meta.url;\n`,
+      "computed.mjs": `export default import.meta.url;\n`,
+      "data.json": `{ "from": "data.json" }\n`,
+      "m.mjs": module,
+      "twin.mjs": `
+        import { report } from "./observe.mjs";
+        report({ ...(await import(import.meta.dir + "/m.mjs")) });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { makeTable, report, resolvesBySpecifier } from "./observe.mjs";
+        const dir = import.meta.dir;
+        const plain = {
+          "./rel.mjs": dir + "/rel.mjs",
+          "bare-pkg": dir + "/node_modules/bare-pkg/index.js",
+          "#hash": dir + "/hash.mjs",
+          "./data.json": dir + "/data.json",
+          "./reexp.mjs": dir + "/reexp.mjs",
+          "./computed.mjs": dir + "/computed.mjs",
+        };
+        registerLoad(makeTable({ resolve: specifier => (specifier in plain ? { key: plain[specifier] + "?omp-context=1" } : null) }));
+        const ns = await import(dir + "/m.mjs?omp-context=1");
+        report({ ...ns, resolves: resolvesBySpecifier() });
+      `,
+    }),
+  );
+  const cases = [
+    ["a relative import", "relative", "./rel.mjs", null],
+    ["a bare import", "bare", "bare-pkg", null],
+    ["a # import", "hash", "#hash", null],
+    ["an export … from", "reexported", "./reexp.mjs", null],
+    ["an import with a type attribute", "data", "./data.json", "json"],
+    ["an import() with a computed specifier", "computed", "./computed.mjs", null],
+  ] as const;
+  for (const [name, exported, specifier, type] of cases) {
+    test(name, async () => {
+      const result = await shared();
+      const twin = result.twin();
+      expect(twin.record).toHaveProperty([exported]);
+      const cap = result.cap();
+      expect(unkeyed(cap.record[exported])).toEqual(twin.record[exported]);
+      if (exported !== "data") expect(cap.record[exported]).toBe(`${twin.record[exported]}?${Q}`);
+      expect(cap.record.resolves).toHaveProperty([specifier], [{ specifier, referrer: "<dir>/m.mjs", type, user: null }]);
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+});
+
+test.concurrent(
+  "two static imports of one specifier with two type attributes, from a module under the key, get what Bun's own import gives each",
+  async () => {
+    const module = [
+      `import a from "./data.json" with { type: "json" };`,
+      `import b from "./data.json" with { type: "text" };`,
+      `export const out = { aType: typeof a, a, bType: typeof b, b };`,
+      ``,
+    ].join("\n");
+    const result = await pair({
+      "data.json": `{ "from": "data.json" }\n`,
+      "m.mjs": module,
+      "twin.mjs": `
+        import { capture, report } from "./observe.mjs";
+        let out;
+        const error = await capture(async () => (out = (await import(import.meta.dir + "/m.mjs")).out));
+        report({ out, error });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { callsOf, capture, makeTable, report } from "./observe.mjs";
+        registerLoad(makeTable({ resolve: specifier => (specifier === "./data.json" ? { key: import.meta.dir + "/data.json?omp-context=1" } : null) }));
+        let out;
+        const error = await capture(async () => (out = (await import(import.meta.dir + "/m.mjs?omp-context=1")).out));
+        report({ out, error, resolves: callsOf("resolve") });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({
+      out: { aType: "object", a: { from: "data.json" }, bType: "string", b: '{ "from": "data.json" }\n' },
+      error: null,
+    });
+    const cap = result.cap();
+    expect(cap.record).toEqual({ ...twin.record, resolves: [] });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+// A JSX runtime package whose runtimes name themselves in what they return, and a module whose pragma names it.
+const jsxFiles: Record<string, string> = {
+  "node_modules/my-jsx/package.json": JSON.stringify({
+    name: "my-jsx",
+    type: "module",
+    exports: { "./jsx-runtime": "./jsx-runtime.mjs", "./jsx-dev-runtime": "./jsx-dev-runtime.mjs" },
+  }),
+  "node_modules/my-jsx/jsx-runtime.mjs": [
+    `export const jsx = (type, props) => ({ runtime: "jsx-runtime", type, props });`,
+    `export const jsxs = jsx;`,
+    ``,
+  ].join("\n"),
+  "node_modules/my-jsx/jsx-dev-runtime.mjs": `export const jsxDEV = (type, props) => ({ runtime: "jsx-dev-runtime", type, props });\n`,
+  "m.jsx": `/** @jsxImportSource my-jsx */\nexport default <div a="1">x</div>;\n`,
+};
+// The capability child's answer for the import Bun's transpiler adds: the runtime's own file, under the key.
+const jsxResolve = `(specifier, referrer) =>
+  specifier.startsWith("my-jsx/") ? { key: Bun.resolveSync(specifier, dirname(referrer)) + "?omp-context=1" } : null`;
+const jsxCalls = `{
+  resolves: callsOf("resolve"),
+  compiled: callsOf("compiled").map(({ key, source, reach }) => ({ key, source, reach })),
+}`;
+
+/** The table calls that the twin's JSX value implies: the runtime it ran is the module Bun's transpiler imported. */
+function jsxCallsOf(twin: Rec) {
+  const value = twin.value;
+  const runtime = value && typeof value === "object" && "runtime" in value ? String(value.runtime) : "";
+  return {
+    resolves: [{ specifier: `my-jsx/${runtime}`, referrer: "<dir>/m.jsx", type: null, user: null }],
+    compiled: [
+      { key: `<dir>/m.jsx?${Q}`, source: jsxFiles["m.jsx"], reach: ["import", "jsx"] },
+      {
+        key: `<dir>/node_modules/my-jsx/${runtime}.mjs?${Q}`,
+        source: jsxFiles[`node_modules/my-jsx/${runtime}.mjs`],
+        reach: ["import", "js"],
+      },
+    ],
+  };
+}
+
+test.concurrent(
+  "the JSX runtime import that Bun's transpiler adds for @jsxImportSource is asked of resolve, with the pragma unchanged",
+  async () => {
+    const result = await pair({
+      ...jsxFiles,
+      "twin.mjs": `
+        import { report } from "./observe.mjs";
+        const { default: value } = await import(import.meta.dir + "/m.jsx");
+        report({ value });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { dirname } from "node:path";
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        registerLoad(makeTable({ resolve: ${jsxResolve} }));
+        const { default: value } = await import(import.meta.dir + "/m.jsx?omp-context=1");
+        report({ value, ...${jsxCalls} });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toMatchObject({ value: { type: "div", props: { a: "1", children: "x" } } });
+    const cap = result.cap();
+    expect(cap.record).toEqual({ value: twin.record.value, ...jsxCallsOf(twin.record) });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+describe.concurrent("a compiled host", () => {
+  // A package the host bundles and serves to every importer as one record, through a plugin namespace: c.mjs imports
+  // the namespace's key itself, as a text rewritten for the host does, since Bun runs no `onResolve` hook for a bare
+  // name with no dot. a.mjs and b.mjs import the package by name, which Bun's own import loads from disk.
+  const hostFiles = {
+    "node_modules/host-pkg/package.json": JSON.stringify({ name: "host-pkg", type: "module", exports: "./index.js" }),
+    "node_modules/host-pkg/index.js": [
+      `globalThis.hostPkgEvaluations = (globalThis.hostPkgEvaluations ?? 0) + 1;`,
+      `export const marker = { host: true };`,
+      ``,
+    ].join("\n"),
+    "a.mjs": `import * as ns from "host-pkg";\nexport { ns };\n`,
+    "b.mjs": `import * as ns from "host-pkg";\nexport { ns };\n`,
+    "c.mjs": `import * as ns from "host-served:host-pkg";\nexport { ns };\n`,
+  };
+  const host = `
+    import * as hostPkg from "host-pkg";
+    const dir = process.cwd();
+    const out = record => console.log(JSON.stringify(record).replaceAll(dir, "<dir>"));
+    Bun.plugin({
+      name: "host-served",
+      setup(build) {
+        build.onResolve({ filter: /.*/, namespace: "host-served" }, args => ({ path: args.path, namespace: "host-served" }));
+        build.onLoad({ filter: /.*/, namespace: "host-served" }, () => ({ exports: hostPkg, loader: "object" }));
+      },
+    });
+    const hostRecord = (a, b, c) => ({
+      part: "host",
+      sameAB: a.ns === b.ns,
+      aIsC: a.ns === c.ns,
+      cIsHost: c.ns.marker === hostPkg.marker,
+      evaluations: globalThis.hostPkgEvaluations,
+    });
+  `;
+  const shared = once(() =>
+    compiledPair({
+      ...jsxFiles,
+      ...hostFiles,
+      "twin.mjs": `${host}
+        const { default: value } = await import(dir + "/m.jsx");
+        out({ part: "jsx", value });
+        const a = await import(dir + "/a.mjs"), b = await import(dir + "/b.mjs"), c = await import(dir + "/c.mjs");
+        out(hostRecord(a, b, c));
+      `,
+      "cap.mjs": `${capPrelude}
+        import { dirname } from "node:path";
+        import { calls, callsOf, makeTable } from "./observe.mjs";
+        ${host}
+        registerLoad(makeTable({
+          resolve: (specifier, referrer) =>
+            specifier === "host-pkg" ? { key: "host-served:host-pkg" } : (${jsxResolve})(specifier, referrer),
+        }));
+        const { default: value } = await import(dir + "/m.jsx?omp-context=1");
+        out({ part: "jsx", value, ...${jsxCalls} });
+        calls.length = 0;
+        const a = await import(dir + "/a.mjs?omp-context=1"), b = await import(dir + "/b.mjs?omp-context=1");
+        const c = await import(dir + "/c.mjs");
+        out({ ...hostRecord(a, b, c), resolves: callsOf("resolve") });
+      `,
+    }),
+  );
+  const part = (run: Run, name: string): Rec => run.records.find(record => record.part === name) ?? {};
+
+  test("the JSX runtime import that Bun's transpiler adds for @jsxImportSource is asked of resolve", async () => {
+    const result = await shared();
+    const twin = part(result.twin(), "jsx");
+    expect(twin).toMatchObject({ value: { type: "div", props: { a: "1", children: "x" } } });
+    const cap = result.cap();
+    expect(part(cap, "jsx")).toEqual({ ...twin, ...jsxCallsOf(twin) });
+    expect(cap.exitCode).toBe(0);
+  }, 120_000);
+
+  test("a host-served package that resolve answers with the key of the host's plugin namespace gets the host's own record, not a copy per load", async () => {
+    const result = await shared();
+    const twin = part(result.twin(), "host");
+    expect(twin).toEqual({ part: "host", sameAB: true, aIsC: false, cIsHost: true, evaluations: 2 });
+    const cap = result.cap();
+    expect(part(cap, "host")).toEqual({
+      ...twin,
+      aIsC: true,
+      evaluations: 1,
+      resolves: [
+        { specifier: "host-pkg", referrer: "<dir>/a.mjs", type: null, user: null },
+        { specifier: "host-pkg", referrer: "<dir>/b.mjs", type: null, user: null },
+      ],
+    });
+    expect(cap.exitCode).toBe(0);
+  }, 120_000);
+});
+
+test.concurrent("resolve returning null leaves Bun's own resolution, which reaches the user's hook", async () => {
+  const hook = `
+    import { readFileSync } from "node:fs";
+    const hookPaths = [];
+    Bun.plugin({
+      name: "dep hook",
+      setup(build) {
+        build.onLoad({ filter: /dep\\.mjs$/ }, args => {
+          hookPaths.push(args.path);
+          return { contents: readFileSync(args.path, "utf8"), loader: "js" };
+        });
+      },
+    });
+  `;
+  const result = await pair({
+    "m.mjs": `import dep from "./dep.mjs";\nexport { dep };\n`,
+    "dep.mjs": `export default import.meta.url;\n`,
+    "twin.mjs": `
+      import { report } from "./observe.mjs";
+      ${hook}
+      report({ dep: (await import(import.meta.dir + "/m.mjs")).dep, hookPaths });
+    `,
+    "cap.mjs": `${capPrelude}
+      import { callsOf, distinct, makeTable, report } from "./observe.mjs";
+      ${hook}
+      registerLoad(makeTable());
+      const { dep } = await import(import.meta.dir + "/m.mjs?omp-context=1");
+      report({ dep, hookPaths, resolves: distinct(callsOf("resolve")), loads: callsOf("load").map(call => call.key) });
+    `,
+  });
+  const twin = result.twin();
+  expect(twin.record).toEqual({ dep: "file://<dir>/dep.mjs", hookPaths: ["<dir>/dep.mjs"] });
+  const cap = result.cap();
+  expect(cap.record).toEqual({
+    ...twin.record,
+    resolves: [{ specifier: "./dep.mjs", referrer: "<dir>/m.mjs", type: null, user: null }],
+    loads: [`<dir>/m.mjs?${Q}`],
+  });
+  expect(cap.exitCode).toBe(0);
+});
+
+describe.concurrent("a user onResolve hook of namespace file whose filter matches the import", () => {
+  const answers = [
+    // [case, what the hook returns, what the import gives natively, the path `table.resolve` gets (undefined: not asked)]
+    ["returning a path", `({ path: import.meta.dir + "/y.mjs" })`, "y file://<dir>/y.mjs", "<dir>/y.mjs"],
+    ["returning nothing", `undefined`, "x file://<dir>/x.mjs", null],
+    ["returning another namespace", `({ path: "x-virtual", namespace: "virt" })`, "virtual", undefined],
+  ] as const;
+  const hook = (answer: string) => `
+    const hookCalls = [];
+    const hook = () => Bun.plugin({
+      name: "x resolver",
+      setup(build) {
+        build.onResolve({ filter: /x\\.mjs$/ }, args => {
+          hookCalls.push({ path: args.path, importer: args.importer });
+          return ${answer};
+        });
+        build.onLoad({ filter: /.*/, namespace: "virt" }, () => ({ contents: 'export default "virtual";', loader: "js" }));
+      },
+    });
+  `;
+  const files = (answer: string, order: "before" | "after") => ({
+    "m.mjs": `import x from "./x.mjs";\nexport { x };\n`,
+    "x.mjs": `export default "x " + import.meta.url;\n`,
+    "y.mjs": `export default "y " + import.meta.url;\n`,
+    "twin.mjs": `
+      import { report } from "./observe.mjs";
+      ${hook(answer)}
+      hook();
+      report({ x: (await import(import.meta.dir + "/m.mjs")).x, hookCalls });
+    `,
+    "cap.mjs": `${capPrelude}
+      import { dirname, join } from "node:path";
+      import { callsOf, distinct, makeTable, report } from "./observe.mjs";
+      ${hook(answer)}
+      const table = makeTable({
+        resolve: (specifier, referrer, type, user) => ({ key: (user ?? join(dirname(referrer), specifier)) + "?omp-context=1" }),
+      });
+      ${order === "before" ? "hook();\nregisterLoad(table);" : "registerLoad(table);\nhook();"}
+      const { x } = await import(import.meta.dir + "/m.mjs?omp-context=1");
+      report({ x, hookCalls, resolves: distinct(callsOf("resolve")) });
+    `,
+  });
+  for (const [name, answer, native, user] of answers) {
+    for (const order of ["before", "after"] as const) {
+      test(`${name}, installed ${order} registerLoad`, async () => {
+        const result = await pair(files(answer, order));
+        const twin = result.twin();
+        expect(twin.record).toEqual({ x: native, hookCalls: [{ path: "./x.mjs", importer: "<dir>/m.mjs" }] });
+        const cap = result.cap();
+        expect(cap.record).toEqual({
+          x: user === undefined ? native : native.replace(".mjs", `.mjs?${Q}`),
+          hookCalls: twin.record.hookCalls,
+          resolves: user === undefined ? [] : [{ specifier: "./x.mjs", referrer: "<dir>/m.mjs", type: null, user }],
+        });
+        expect(cap.exitCode).toBe(0);
+      });
+    }
+  }
+});
+
+test.concurrent(
+  "a user onResolve hook of namespace node sees, from a module under the key, what it sees on Bun's own import",
+  async () => {
+    const hook = `
+      const hookCalls = [];
+      Bun.plugin({
+        name: "node namespace",
+        setup(build) {
+          build.onResolve({ filter: /.*/, namespace: "node" }, args => {
+            hookCalls.push({ path: args.path, importer: args.importer });
+          });
+        },
+      });
+    `;
+    const result = await pair({
+      "m.mjs": `import a from "module";\nimport b from "node:module";\nexport const same = a === b;\n`,
+      "twin.mjs": `
+        import { report } from "./observe.mjs";
+        ${hook}
+        const { same } = await import(import.meta.dir + "/m.mjs");
+        report({ same, hookCalls });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        ${hook}
+        registerLoad(makeTable());
+        const { same } = await import(import.meta.dir + "/m.mjs?omp-context=1");
+        report({ same, hookCalls, resolves: [...new Set(callsOf("resolve").map(call => call.specifier))].sort() });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record.same).toBe(true);
+    expect(twin.record.hookCalls).not.toEqual([]);
+    const cap = result.cap();
+    expect(cap.record).toEqual({ ...twin.record, resolves: ["module", "node:module"] });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+describe.concurrent("what load answers", () => {
+  const thrower = (what: string) =>
+    `export const v = "${what}";\nexport function boom() {\n  throw new Error("from the ${what} text");\n}\n`;
+  const key = `<dir>/a.mjs?${Q}`;
+  const capImport = `
+    const ns = await import(import.meta.dir + "/a.mjs?omp-context=1");
+    report({ v: ns.v, error: await capture(() => ns.boom()), loads: callsOf("load"), compiled: callsOf("compiled") });
+  `;
+  const twinImport = `
+    const ns = await import(import.meta.dir + "/a.mjs");
+    report({ v: ns.v, error: await capture(() => ns.boom()) });
+  `;
+
+  test("load returning contents runs them under the key", async () => {
+    const text = thrower("table");
+    const result = await pair({
+      "a.mjs": thrower("file"),
+      "twin.mjs": `
+        import { capture, report } from "./observe.mjs";
+        Bun.plugin({ name: "same text", setup(build) { build.onLoad({ filter: /a\\.mjs$/ }, () => ({ contents: ${JSON.stringify(text)}, loader: "js" })); } });
+        ${twinImport}
+      `,
+      "cap.mjs": `${capPrelude}
+        import { callsOf, capture, makeTable, report } from "./observe.mjs";
+        registerLoad(makeTable({ load: () => ({ contents: ${JSON.stringify(text)}, loader: "js" }) }));
+        ${capImport}
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toMatchObject({ v: "table", error: { at: "<dir>/a.mjs" } });
+    const cap = result.cap();
+    const { loads, compiled, ...outcome } = cap.record;
+    expect(unkeyed(outcome)).toEqual(twin.record);
+    expect(outcome).toMatchObject({ error: { sourceURL: key, at: key } });
+    expect({ loads, compiled }).toEqual({ loads: [{ key, user: null, text: 1 }], compiled: [] });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("load returning null reads the plain path and gives its bytes to compiled", async () => {
+    const text = thrower("file");
+    const result = await pair({
+      "a.mjs": text,
+      "twin.mjs": `
+        import { capture, report } from "./observe.mjs";
+        ${twinImport}
+      `,
+      "cap.mjs": `${capPrelude}
+        import { callsOf, capture, makeTable, report } from "./observe.mjs";
+        registerLoad(makeTable());
+        ${capImport}
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toMatchObject({ v: "file", error: { at: "<dir>/a.mjs" } });
+    const cap = result.cap();
+    const { loads, compiled, ...outcome } = cap.record;
+    expect(unkeyed(outcome)).toEqual(twin.record);
+    expect(outcome).toMatchObject({ error: { sourceURL: key, at: key } });
+    expect({ loads, compiled }).toEqual({
+      loads: [{ key, user: null, text: 1 }],
+      compiled: [{ key, text: 1, source: text, reach: ["import", "js"] }],
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+});
+
+describe.concurrent("thrown positions", () => {
+  const importAll = `
+    const errors = {};
+    for (const name of ["t1", "t2", "t3"]) errors[name] = await capture(() => import(import.meta.dir + "/" + name + ".mjs" + suffix));
+    report(errors);
+  `;
+  const shared = once(() =>
+    pair({
+      "dep.mjs": `export default "dep";\n`,
+      "t1.mjs": `import dep from "./dep.mjs";\nconst d = await import("./dep.mjs"); throw new Error("on a line holding a keyed import " + d.default + dep);\n`,
+      "t2.mjs": `import dep from "./dep.mjs";\nexport const d = dep;\nthrow new Error("on a line holding none");\n`,
+      "t3.mjs": `import dep from "./dep.mjs"; throw new Error("in a one-line file " + dep);`,
+      "twin.mjs": `
+        import { capture, report } from "./observe.mjs";
+        const suffix = "";
+        ${importAll}
+      `,
+      "cap.mjs": `${capPrelude}
+        import { capture, makeTable, report } from "./observe.mjs";
+        registerLoad(makeTable({ resolve: specifier => (specifier === "./dep.mjs" ? { key: import.meta.dir + "/dep.mjs?omp-context=1" } : null) }));
+        const suffix = "?omp-context=1";
+        ${importAll}
+      `,
+    }),
+  );
+  for (const [file, name] of [
+    ["t1", "a throw on a line holding a keyed import"],
+    ["t2", "a throw on a line holding none"],
+    ["t3", "a throw in a one-line file"],
+  ]) {
+    test(name, async () => {
+      const result = await shared();
+      const twin = result.twin();
+      expect(twin.record[file]).toMatchObject({ name: "Error", at: `<dir>/${file}.mjs` });
+      const cap = result.cap();
+      expect(unkeyed(cap.record[file])).toEqual(twin.record[file]);
+      expect(cap.record[file]).toMatchObject({ sourceURL: `<dir>/${file}.mjs?${Q}`, at: `<dir>/${file}.mjs?${Q}` });
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+});
+
+describe.concurrent("under the key", () => {
+  const shared = once(() =>
+    pair({
+      "b.mjs": `export default 1;\n`,
+      "m.mjs": `export const url = import.meta.url;\nexport const resolved = import.meta.resolve("./b.mjs");\nexport const required = require.resolve("./b.mjs");\n`,
+      "twin.mjs": `
+        import { report } from "./observe.mjs";
+        report({ ...(await import(import.meta.dir + "/m.mjs")) });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        registerLoad(makeTable({ resolve: () => ({ key: import.meta.dir + "/b.mjs?omp-context=1" }) }));
+        report({ ...(await import(import.meta.dir + "/m.mjs?omp-context=1")), resolves: callsOf("resolve") });
+      `,
+    }),
+  );
+
+  test("import.meta.url under the key", async () => {
+    const result = await shared();
+    expect(result.twin().record.url).toBe("file://<dir>/m.mjs");
+    const cap = result.cap();
+    expect(cap.record.url).toBe(`file://<dir>/m.mjs?${Q}`);
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("import.meta.resolve under the key gives the plain-path result", async () => {
+    const result = await shared();
+    const twin = result.twin();
+    expect(twin.record.resolved).toBe("file://<dir>/b.mjs");
+    const cap = result.cap();
+    expect({ resolved: cap.record.resolved, resolves: cap.record.resolves }).toEqual({
+      resolved: twin.record.resolved,
+      resolves: [],
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("require.resolve under the key gives the plain-path result", async () => {
+    const result = await shared();
+    const twin = result.twin();
+    expect(twin.record.required).toBe("<dir>/b.mjs");
+    const cap = result.cap();
+    expect({ required: cap.record.required, resolves: cap.record.resolves }).toEqual({
+      required: twin.record.required,
+      resolves: [],
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+});
+
+describe.concurrent("registration", () => {
+  const files = {
+    "a.mjs": `export default "file a";\n`,
+    "b.mjs": `export default "file b";\n`,
+  };
+  const twinSource = `
+    import { report } from "./observe.mjs";
+    const load = async key => (await import(import.meta.dir + key)).default;
+  `;
+  const capSource = `${capPrelude}
+    import { calls, callsOf, makeTable, report } from "./observe.mjs";
+    const load = async key => (await import(import.meta.dir + key)).default;
+    const answering = (name, queries = ["omp-context=1"]) =>
+      makeTable({ name, queries, load: () => ({ contents: "export default " + JSON.stringify(name) + ";", loader: "js" }) });
+    const threw = fn => {
+      try {
+        fn();
+        return null;
+      } catch (error) {
+        return { isError: error instanceof Error, name: error.name };
+      }
+    };
+  `;
+
+  test("the load dropped by the function registerLoad returned", async () => {
+    const result = await pair({
+      ...files,
+      "twin.mjs": `${twinSource}\nreport({ a: await load("/a.mjs?omp-context=1"), b: await load("/b.mjs?omp-context=1") });`,
+      "cap.mjs": `${capSource}
+        const drop = registerLoad(answering("table"));
+        const a = await load("/a.mjs?omp-context=1");
+        drop();
+        report({ a, b: await load("/b.mjs?omp-context=1"), loads: callsOf("load").map(call => call.key) });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ a: "file a", b: "file b" });
+    const cap = result.cap();
+    expect(cap.record).toEqual({ a: "table", b: twin.record.b, loads: [`<dir>/a.mjs?${Q}`] });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("the drop function registerLoad returned, called again, does nothing", async () => {
+    const result = await pair({
+      ...files,
+      "twin.mjs": `${twinSource}\nreport({ a: await load("/a.mjs?omp-context=1") });`,
+      "cap.mjs": `${capSource}
+        const dropOne = registerLoad(answering("one"));
+        dropOne();
+        registerLoad(answering("two"));
+        const again = dropOne();
+        report({ again: again === undefined, a: await load("/a.mjs?omp-context=1"), loads: calls.filter(call => call.fn === "load").map(call => call.table) });
+      `,
+    });
+    expect(result.twin().record).toEqual({ a: "file a" });
+    const cap = result.cap();
+    expect(cap.record).toEqual({ again: true, a: "two", loads: ["two"] });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("registerLoad with empty queries throws and registers nothing", async () => {
+    const result = await pair({
+      ...files,
+      "twin.mjs": `${twinSource}\nreport({ a: await load("/a.mjs?omp-context=1") });`,
+      "cap.mjs": `${capSource}
+        const error = threw(() => registerLoad(answering("empty", [])));
+        report({ error, a: await load("/a.mjs?omp-context=1"), loads: callsOf("load") });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ a: "file a" });
+    const cap = result.cap();
+    expect(cap.record).toEqual({ error: { isError: true, name: expect.any(String) }, a: twin.record.a, loads: [] });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("registerLoad with a query a live table holds throws and registers none of its queries", async () => {
+    const result = await pair({
+      ...files,
+      "twin.mjs": `${twinSource}\nreport({ a: await load("/a.mjs?omp-context=1"), b: await load("/b.mjs?mtime=1") });`,
+      "cap.mjs": `${capSource}
+        registerLoad(answering("live"));
+        const error = threw(() => registerLoad(answering("second", ["mtime=1", "omp-context=1"])));
+        report({
+          error,
+          a: await load("/a.mjs?omp-context=1"),
+          b: await load("/b.mjs?mtime=1"),
+          loads: calls.filter(call => call.fn === "load").map(call => call.table),
+        });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ a: "file a", b: "file b" });
+    const cap = result.cap();
+    expect(cap.record).toEqual({
+      error: { isError: true, name: expect.any(String) },
+      a: "live",
+      b: twin.record.b,
+      loads: ["live"],
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("an old setPlainTable drop function called after a replacement does nothing", async () => {
+    const result = await pair({
+      ...files,
+      "twin.mjs": `${twinSource}\nreport({ a: await load("/a.mjs") });`,
+      "cap.mjs": `
+        import { setPlainTable } from "bun:loader";
+        import { report } from "./observe.mjs";
+        const a = import.meta.dir + "/a.mjs";
+        const asked = [];
+        const plainTable = name => ({
+          paths: new Set([a]),
+          load(path) {
+            asked.push(name);
+            return { contents: "export default " + JSON.stringify(name) + ";", loader: "js" };
+          },
+        });
+        const dropOne = setPlainTable(plainTable("one"));
+        setPlainTable(plainTable("two"));
+        const again = dropOne();
+        report({ again: again === undefined, a: (await import(a)).default, asked });
+      `,
+    });
+    expect(result.twin().record).toEqual({ a: "file a" });
+    const cap = result.cap();
+    expect(cap.record).toEqual({ again: true, a: "two", asked: ["two"] });
+    expect(cap.exitCode).toBe(0);
+  });
+});
+
+test.concurrent("a key with an unregistered query loads as BUN-REL loads it", async () => {
+  const load = `
+    const ns = await import(import.meta.dir + "/m.mjs?omp-context=2");
+    const record = { v: ns.v, url: ns.url, error: await capture(() => ns.boom()) };
+  `;
+  const result = await pair({
+    "m.mjs": `export const v = "file m";\nexport const url = import.meta.url;\nexport function boom() {\n  throw new Error("unregistered");\n}\n`,
+    "twin.mjs": `
+      import { capture, report } from "./observe.mjs";
+      ${load}
+      report(record);
+    `,
+    "cap.mjs": `${capPrelude}
+      import { calls, capture, makeTable, report } from "./observe.mjs";
+      registerLoad(makeTable());
+      ${load}
+      report({ ...record, calls });
+    `,
+  });
+  const twin = result.twin();
+  expect(twin.record).toMatchObject({ v: "file m", url: "file://<dir>/m.mjs?omp-context=2" });
+  const cap = result.cap();
+  expect(cap.record).toEqual({ ...twin.record, calls: [] });
+  expect(cap.exitCode).toBe(0);
+});
+
+test.concurrent(
+  "a null load answer for a key whose file is edited after the table's own read and before Bun's",
+  async () => {
+    // An argument is never a tail call, whatever Bun's transpile folds; a const that is then returned can become one.
+    const owned = `const seen = []; seen.push(process.getBuiltinModule("module")); export const M = seen[0];\n`;
+    const original = `export const version = 1;\n${owned}`;
+    const edited = `export const version = 2;\n// edited after the table read the file\n${owned}`;
+    const result = await pair({
+      "edited.mjs": original,
+      "edited-twin.mjs": original,
+      "twin.mjs": `
+        import { writeFileSync } from "node:fs";
+        import { frames, report } from "./observe.mjs";
+        const file = import.meta.dir + "/edited-twin.mjs";
+        writeFileSync(file, ${JSON.stringify(edited)});
+        const getBuiltinModule = process.getBuiltinModule;
+        const sites = [];
+        process.getBuiltinModule = function (id) {
+          for (const frame of frames(new Error())) if (frame.file === file) sites.push({ line: frame.line, column: frame.column });
+          return getBuiltinModule.call(process, id);
+        };
+        const ns = await import(file);
+        process.getBuiltinModule = getBuiltinModule;
+        report({ version: ns.version, bun: ns.M === getBuiltinModule.call(process, "module"), sites });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { readFileSync, writeFileSync } from "node:fs";
+        import { bound, callsOf, makeTable, report } from "./observe.mjs";
+        const file = import.meta.dir + "/edited.mjs";
+        const sites = new Map();
+        let tableRead;
+        registerLoad(makeTable({
+          load() {
+            tableRead = readFileSync(file, "utf8");
+            writeFileSync(file, ${JSON.stringify(edited)});
+            return null;
+          },
+          compiled(key, text, source) {
+            sites.set(text, source.split("\\n").flatMap((line, i) => (line.includes("process.getBuiltinModule(") ? [i + 1] : [])));
+          },
+          builtin: (key, text, line) => sites.get(text)?.includes(line) ?? false,
+        }));
+        const ns = await import(file + "?omp-context=1");
+        const builtins = callsOf("builtin");
+        report({
+          version: ns.version,
+          owned: ns.M === bound,
+          tableRead,
+          loads: callsOf("load"),
+          compiled: callsOf("compiled"),
+          builtins: builtins.map(({ key, text }) => ({ key, text })),
+          sites: builtins.map(({ line, column }) => ({ line, column })),
+        });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ version: 2, bun: true, sites: [{ line: 3, column: expect.any(Number) }] });
+    const cap = result.cap();
+    const key = `<dir>/edited.mjs?${Q}`;
+    expect(cap.record).toEqual({
+      version: 2,
+      owned: true,
+      tableRead: original,
+      loads: [{ key, user: null, text: 1 }],
+      compiled: [{ key, text: 1, source: edited, reach: ["import", "js"] }],
+      builtins: [{ key, text: 1 }],
+      sites: twin.record.sites,
+    });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+describe.concurrent("compileCommonJS called from inside the table's callbacks", () => {
+  const tsx = (from: string) =>
+    [
+      `/** @jsxRuntime classic */`,
+      `/** @jsx h */`,
+      `const h = (type, props, ...children) => ({ type, props, children });`,
+      `export const element = <span id="${from}">hi</span>;`,
+      `export function boom() {`,
+      `  throw new Error("from the ${from} text");`,
+      `}`,
+      ``,
+    ].join("\n");
+  // Compiles the text's @jsx comments with one fixed element under a key that no table holds, as the
+  // loader's JSX probe does, and keeps what the compile returned.
+  const probe = String.raw`
+    import { compileCommonJS } from "bun:loader";
+    const probes = [];
+    function probe(source) {
+      const comments = (source.match(/\/\*[^]*?\*\//g) ?? []).filter(comment => comment.includes("@jsx"));
+      const result = compileCommonJS({
+        key: import.meta.dir + "/probe.tsx?omp-probe=1",
+        source: comments.join("\n") + "\n<div />;\n",
+        loader: "tsx",
+        reach: "import",
+        wrapper: null,
+      });
+      probes.push({
+        type: typeof result.fn,
+        fiveOrSixArguments: result.argumentCount === 5 || result.argumentCount === 6,
+        text: result.text,
+        classic: /\bh\(\s*"div"/.test(String(result.fn)),
+      });
+    }
+  `;
+  const outcome = `const ns = await import(file);\nconst record = { element: ns.element, error: await capture(() => ns.boom()) };`;
+  const expectedProbe = { type: "function", fiveOrSixArguments: true, text: null, classic: true };
+
+  test("a load callback that calls compileCommonJS on a key no table holds for a user hook's tsx text", async () => {
+    const hookText = tsx("hook");
+    const key = `<dir>/c.tsx?${Q}`;
+    const hook = `Bun.plugin({ name: "tsx hook", setup(build) { build.onLoad({ filter: /c\\.tsx$/ }, () => ({ contents: ${JSON.stringify(hookText)}, loader: "tsx" })); } });`;
+    const result = await pair({
+      "c.tsx": tsx("file"),
+      "twin.mjs": `
+        import { capture, report } from "./observe.mjs";
+        ${hook}
+        const file = import.meta.dir + "/c.tsx";
+        ${outcome}
+        report(record);
+      `,
+      "cap.mjs": `${capPrelude}
+        ${probe}
+        import { callsOf, capture, contents, makeTable, report } from "./observe.mjs";
+        ${hook}
+        registerLoad(makeTable({
+          load(key, user) {
+            probe(contents(user).contents);
+            return user;
+          },
+        }));
+        const file = import.meta.dir + "/c.tsx?omp-context=1";
+        ${outcome}
+        report({ ...record, probes, loads: callsOf("load") });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toMatchObject({
+      element: { type: "span", props: { id: "hook" }, children: ["hi"] },
+      error: { at: "<dir>/c.tsx" },
+    });
+    const cap = result.cap();
+    const { probes, loads, ...observed } = cap.record;
+    expect(unkeyed(observed)).toEqual(twin.record);
+    expect(observed).toMatchObject({ error: { at: key } });
+    expect({ probes, loads }).toEqual({
+      probes: [expectedProbe],
+      loads: [{ key, user: { contents: hookText, loader: "tsx" }, text: 1 }],
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("a compiled callback from the null-load reach that calls compileCommonJS on a key no table holds", async () => {
+    const fileText = tsx("file");
+    const key = `<dir>/d.tsx?${Q}`;
+    const result = await pair({
+      "d.tsx": fileText,
+      "twin.mjs": `
+        import { capture, report } from "./observe.mjs";
+        const file = import.meta.dir + "/d.tsx";
+        ${outcome}
+        report(record);
+      `,
+      "cap.mjs": `${capPrelude}
+        ${probe}
+        import { callsOf, capture, makeTable, report } from "./observe.mjs";
+        registerLoad(makeTable({ compiled: (key, text, source) => probe(source) }));
+        const file = import.meta.dir + "/d.tsx?omp-context=1";
+        ${outcome}
+        report({ ...record, probes, compiled: callsOf("compiled") });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toMatchObject({
+      element: { type: "span", props: { id: "file" }, children: ["hi"] },
+      error: { at: "<dir>/d.tsx" },
+    });
+    const cap = result.cap();
+    const { probes, compiled, ...observed } = cap.record;
+    expect(unkeyed(observed)).toEqual(twin.record);
+    expect(observed).toMatchObject({ error: { at: key } });
+    expect({ probes, compiled }).toEqual({
+      probes: [expectedProbe],
+      compiled: [{ key, text: 1, source: fileText, reach: ["import", "tsx"] }],
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+});
+
+describe.concurrent("table.keyOf, asked by the keyed builtinLoader for another file name", () => {
+  const other = `let error;\ntry {\n  throw new Error("other body");\n} catch (e) {\n  error = e;\n}\nmodule.exports = { filename: __filename, error };\n`;
+  const files = (inGraph: boolean) => ({
+    "main.js": `module.exports = "main";\n`,
+    "other.js": other,
+    "twin.mjs": `
+      import Module, { createRequire } from "node:module";
+      import { report, thrown } from "./observe.mjs";
+      const require = createRequire(import.meta.url);
+      const main = import.meta.dir + "/main.js", other = import.meta.dir + "/other.js";
+      const original = Module._extensions[".js"];
+      Module._extensions[".js"] = function (module, filename) {
+        return original(module, other);
+      };
+      const exports = require(main);
+      Module._extensions[".js"] = original;
+      report({ id: require.cache[main].id, filename: exports.filename, error: thrown(exports.error) });
+    `,
+    "cap.mjs": `
+      import { makeModuleRecord, registerLoad } from "bun:loader";
+      import Module from "node:module";
+      import { callsOf, makeTable, report, thrown } from "./observe.mjs";
+      const main = import.meta.dir + "/main.js", other = import.meta.dir + "/other.js";
+      registerLoad(makeTable({ keyOf: path => (${inGraph} && path === other ? other + "?omp-context=1" : null) }));
+      const original = Module._extensions[".js"];
+      function handler(module, filename) {
+        return original(module, other);
+      }
+      const record = makeModuleRecord(main + "?omp-context=1", null);
+      handler.call(record, record, record.filename);
+      report({
+        id: record.id,
+        filename: record.exports.filename,
+        error: thrown(record.exports.error),
+        keyOf: callsOf("keyOf"),
+        compiled: callsOf("compiled"),
+        requiresOfOther: callsOf("require").filter(call => call.key.startsWith(other)),
+        loads: callsOf("load"),
+      });
+    `,
+  });
+  const twinRecord = { id: "<dir>/main.js", filename: "<dir>/main.js", error: { at: "<dir>/other.js" } };
+
+  test("gives that graph path's key, and the handler runs the file under it", async () => {
+    const result = await pair(files(true));
+    const twin = result.twin();
+    expect(twin.record).toMatchObject(twinRecord);
+    const cap = result.cap();
+    const key = `<dir>/other.js?${Q}`;
+    const { keyOf, compiled, requiresOfOther, loads, ...outcome } = cap.record;
+    expect(unkeyed(outcome)).toEqual(twin.record);
+    expect(outcome).toMatchObject({ error: { at: key } });
+    expect({ keyOf, compiled, requiresOfOther, loads }).toEqual({
+      keyOf: [{ path: "<dir>/other.js" }],
+      compiled: [{ key, text: 1, source: other, reach: ["require", "js"] }],
+      requiresOfOther: [{ key }],
+      loads: [],
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("gives null for a path outside the graph, and the handler runs the file under its plain path", async () => {
+    const result = await pair(files(false));
+    const twin = result.twin();
+    expect(twin.record).toMatchObject(twinRecord);
+    const cap = result.cap();
+    const { keyOf, compiled, requiresOfOther, loads, ...outcome } = cap.record;
+    expect(outcome).toEqual(twin.record);
+    expect({ keyOf, compiled, requiresOfOther, loads }).toEqual({
+      keyOf: [{ path: "<dir>/other.js" }],
+      compiled: [],
+      requiresOfOther: [],
+      loads: [],
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+});

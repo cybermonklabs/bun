@@ -1,0 +1,674 @@
+#include "root.h"
+
+#include "BunLoaderKeyedLoad.h"
+
+#include "helpers.h"
+#include "JSCommonJSModule.h"
+#include "ModuleGraph.h"
+#include "ModuleLoader.h"
+#include "ObjectModule.h"
+#include "ZigGlobalObject.h"
+#include "ZigSourceProvider.h"
+
+#include <JavaScriptCore/AbstractModuleRecord.h>
+#include <JavaScriptCore/CodeBlock.h>
+#include <JavaScriptCore/FunctionExecutable.h>
+#include <JavaScriptCore/JSArray.h>
+#include <JavaScriptCore/JSCInlines.h>
+#include <JavaScriptCore/JSModuleLoader.h>
+#include <JavaScriptCore/JSNativeStdFunction.h>
+#include <JavaScriptCore/JSONObject.h>
+#include <JavaScriptCore/JSPromise.h>
+#include <JavaScriptCore/JSSourceCode.h>
+#include <JavaScriptCore/ModuleRegistryEntry.h>
+#include <JavaScriptCore/ScriptFetchParameters.h>
+#include <JavaScriptCore/StackVisitor.h>
+#include <wtf/URL.h>
+#include <wtf/text/MakeString.h>
+#include <wtf/text/StringToIntegerConversion.h>
+
+extern "C" bool Bun__hasPlugins(Zig::GlobalObject*);
+// src/runtime/bun_loader.rs
+extern "C" int32_t BunLoader__runOnResolve(JSC::JSGlobalObject*, const BunString* specifier, const BunString* importer, BunString* answer);
+extern "C" void BunLoader__resolveAfterOnResolve(ErrorableString*, JSC::JSGlobalObject*, const BunString* specifier, const BunString* source, BunString* query, const BunString* answer);
+extern "C" int32_t BunLoader__readKeyedFile(JSC::JSGlobalObject*, const BunString* key, const BunString* typeAttribute, BunLoaderType* loader, BunString* source, ErrorableResolvedSource*);
+extern "C" void BunLoader__transpileKeyed(JSC::JSGlobalObject*, const BunString* key, const BunString* referrer, const EncodedSlice* source, BunLoaderType loader, ErrorableResolvedSource*, BunString* written);
+
+namespace Bun {
+
+using namespace JSC;
+
+struct LoadTables::Table {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(Table);
+
+public:
+    uint64_t id { 0 };
+    WriteBarrier<JSObject> object;
+    Vector<String> queries;
+    // The number of each key's last text, counted from 1.
+    HashMap<String, unsigned> texts;
+    // Per key, each specifier that Bun's linker gave a builtin import of the key's text, with the specifiers the
+    // text wrote for it in source order: the linker's rename joins them in one module request, and the table is
+    // asked about each as written.
+    HashMap<String, HashMap<String, Vector<String>>> writtenSpecifiers;
+    // Per key, the table's answer for each static import of the key's text (null: Bun's own resolution), by
+    // type, specifier and the user hooks' answer. JSC resolves a static import again on later walks of the graph,
+    // up to once per module of it for a builtin, and must get the same module each time.
+    HashMap<String, HashMap<String, String>> staticAnswers;
+
+    unsigned nextText(const String& key) { return ++texts.add(key, 0).iterator->value; }
+};
+
+namespace KeyedLoad {
+
+// BunLoader__runOnResolve's answers.
+static constexpr int32_t fileAnswer = 1;
+static constexpr int32_t otherNamespaceAnswer = 2;
+// BunLoader__readKeyedFile's answers.
+static constexpr int32_t readJavaScript = 1;
+static constexpr int32_t readFailed = -1;
+
+static constexpr ASCIILiteral boundModulePrefix = "bun:loader/bound-module/"_s;
+
+static String plainPathOf(const String& key)
+{
+    size_t query = key.find('?');
+    return query == notFound ? key : key.left(query);
+}
+
+static String boundModuleKey(uint64_t tableId)
+{
+    return makeString(boundModulePrefix, tableId);
+}
+
+// The type attribute as moduleLoaderFetch hands it to Bun's own fetch.
+static String importTypeOf(const ScriptFetchParameters* parameters)
+{
+    if (!parameters)
+        return String();
+    switch (parameters->type()) {
+    case ScriptFetchParameters::Type::JSON:
+        return "json"_s;
+    case ScriptFetchParameters::Type::WebAssembly:
+        return "webassembly"_s;
+    case ScriptFetchParameters::Type::HostDefined:
+        return parameters->hostDefinedImportType();
+    default:
+        return String();
+    }
+}
+
+// JSC resolves a static import with no word of its attributes, so they are read from the requests of the referrer's
+// record. nullopt when the record requests `specifier` with two different types: JSC gives each its own, and which
+// request is resolving is not known here, so the import is left to Bun's own resolution.
+static std::optional<String> staticImportType(VM& vm, JSModuleLoader* loader, const String& referrer, const String& specifier)
+{
+    auto* entry = loader->registryEntry(Identifier::fromString(vm, referrer));
+    if (!entry)
+        return String();
+    auto* record = entry->record();
+    if (!record)
+        return String();
+    std::optional<String> type;
+    for (const auto& request : record->requestedModules()) {
+        if (request.m_specifier.string() != specifier)
+            continue;
+        String requestType = importTypeOf(request.m_attributes.get());
+        if (type && *type != requestType)
+            return std::nullopt;
+        type = WTF::move(requestType);
+    }
+    return type ? *type : String();
+}
+
+static JSValue callTable(JSGlobalObject* globalObject, JSObject* table, ASCIILiteral name, const ArgList& arguments)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue function = table->get(globalObject, Identifier::fromString(vm, name));
+    RETURN_IF_EXCEPTION(scope, {});
+    auto callData = JSC::getCallData(function);
+    if (callData.type == CallData::Type::None) {
+        throwTypeError(globalObject, scope, makeString("table."_s, name, " is not a function"_s));
+        return {};
+    }
+    RELEASE_AND_RETURN(scope, JSC::call(globalObject, function, callData, table, arguments));
+}
+
+static String keyOfResolveAnswer(JSGlobalObject* globalObject, uint64_t tableId, JSValue answer)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    if (JSObject* object = answer.getObject()) {
+        JSValue key = object->get(globalObject, Identifier::fromString(vm, "key"_s));
+        RETURN_IF_EXCEPTION(scope, {});
+        if (key.isString())
+            RELEASE_AND_RETURN(scope, key.toWTFString(globalObject));
+        JSValue boundModule = object->get(globalObject, Identifier::fromString(vm, "boundModule"_s));
+        RETURN_IF_EXCEPTION(scope, {});
+        if (boundModule.isTrue())
+            return boundModuleKey(tableId);
+    }
+    throwTypeError(globalObject, scope, "table.resolve must return { key: string }, { boundModule: true } or null"_s);
+    return {};
+}
+
+// The source provider of the code that called import(): the first frame below it that is neither native nor one of
+// JavaScriptCore's private builtins, as CallFrame::callerSourceOrigin reads it.
+static JSC::SourceProvider* callerSourceProvider(VM& vm)
+{
+    JSC::SourceProvider* provider = nullptr;
+    StackVisitor::visit(vm.topCallFrame, vm, [&](StackVisitor& visitor) -> WTF::IterationStatus {
+        switch (visitor->codeType()) {
+        case StackVisitor::Frame::CodeType::Native:
+            return WTF::IterationStatus::Continue;
+        case StackVisitor::Frame::CodeType::Function:
+            if (static_cast<FunctionExecutable*>(visitor->codeBlock()->ownerExecutable())->isPrivateBuiltinFunction())
+                return WTF::IterationStatus::Continue;
+            [[fallthrough]];
+        case StackVisitor::Frame::CodeType::Eval:
+        case StackVisitor::Frame::CodeType::Module:
+        case StackVisitor::Frame::CodeType::Global:
+            provider = visitor->codeBlock()->source().provider();
+            return WTF::IterationStatus::Done;
+        case StackVisitor::Frame::CodeType::Wasm:
+            return WTF::IterationStatus::Done;
+        }
+        return WTF::IterationStatus::Done;
+    });
+    return provider;
+}
+
+// What a fetch of a keyed module carries past a pending answer of the user's `onLoad` hook.
+struct KeyedFetch {
+    String key;
+    String plainPath;
+    String referrer;
+    String type;
+    uint64_t tableId;
+};
+
+static ASCIILiteral loaderName(BunLoaderType loader)
+{
+    switch (loader) {
+    case BunLoaderTypeJSX:
+        return "jsx"_s;
+    case BunLoaderTypeTS:
+        return "ts"_s;
+    case BunLoaderTypeTSX:
+        return "tsx"_s;
+    default:
+        return "js"_s;
+    }
+}
+
+// Keeps what BunLoader__transpileKeyed's second pass found in the key's text (`linked`, NUL, `written`, NUL, ...) with
+// the key's table, for resolveKeyedImport, and forgets what the key's previous text's imports were answered.
+static void keepWrittenSpecifiers(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, BunString& found)
+{
+    String pairs = found.transferToWTFString();
+    auto* table = globalObject->m_loadTables.tableOfId(fetch.tableId);
+    if (!table)
+        return;
+    table->staticAnswers.remove(fetch.key);
+    table->writtenSpecifiers.remove(fetch.key);
+    if (pairs.isEmpty())
+        return;
+    auto parts = pairs.split('\0');
+    HashMap<String, Vector<String>> written;
+    for (size_t i = 0; i + 1 < parts.size(); i += 2) {
+        auto& forms = written.add(parts[i], Vector<String>()).iterator->value;
+        if (!forms.contains(parts[i + 1]))
+            forms.append(parts[i + 1]);
+    }
+    table->writtenSpecifiers.set(fetch.key, WTF::move(written));
+}
+
+// The module source of what Bun's transpiler made of a keyed text, as fetchESMSourceCode makes it.
+static JSValue sourceCodeOf(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, ErrorableResolvedSource& res)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    if (!res.success) {
+        Zig::throwException(scope, res.result.err, globalObject);
+        return {};
+    }
+    auto& source = res.result.value;
+    if (source.isCommonJSModule) {
+        auto created = Bun::createCommonJSModule(globalObject, nullptr, jsString(vm, fetch.key), source);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (!created.has_value())
+            return {};
+        RELEASE_AND_RETURN(scope, JSSourceCode::create(vm, WTF::move(created.value())));
+    }
+    switch (source.tag) {
+    case SyntheticModuleType::JSONForObjectLoader: {
+        String json = source.source_code.toWTFString(BunString::NonNull);
+        JSValue value = JSONParseWithException(globalObject, json);
+        RETURN_IF_EXCEPTION(scope, {});
+        RELEASE_AND_RETURN(scope, Zig::createJSValueModuleSourceCode(globalObject, value, String(fetch.key)));
+    }
+    case SyntheticModuleType::ExportsObject:
+    case SyntheticModuleType::ExportDefaultObject: {
+        JSValue value = JSValue::decode(source.jsvalue_for_export);
+        if (!value) {
+            throwException(globalObject, scope, createSyntaxError(globalObject, "Failed to parse Object"_s));
+            return {};
+        }
+        if (source.tag == SyntheticModuleType::ExportsObject)
+            RELEASE_AND_RETURN(scope, Zig::createJSValueModuleSourceCode(globalObject, value, String(fetch.key)));
+        RELEASE_AND_RETURN(scope, Zig::createJSValueExportDefaultObjectSourceCode(globalObject, value, String(fetch.key)));
+    }
+    default:
+        RELEASE_AND_RETURN(scope, JSSourceCode::create(vm, SourceCode(Zig::SourceProvider::create(globalObject, source))));
+    }
+}
+
+// A null answer of `table.load`: Bun reads the key's plain path. A JavaScript-family text goes to `table.compiled`
+// before Bun compiles it under the key; any other file Bun loads as its own import of the key loads it.
+static JSValue loadPlainPath(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, JSObject* table, unsigned text)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    BunString key = Bun::toString(fetch.key);
+    BunString referrer = Bun::toString(fetch.referrer);
+    BunString type = Bun::toString(fetch.type);
+    const BunString* typeAttribute = fetch.type.isNull() ? nullptr : &type;
+
+    BunLoaderType loader = BunLoaderTypeNone;
+    BunString read = Zig::BunStringEmpty;
+    ErrorableResolvedSource readError;
+    int32_t outcome = BunLoader__readKeyedFile(globalObject, &key, typeAttribute, &loader, &read, &readError);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (outcome == readFailed) {
+        Zig::throwException(scope, readError.result.err, globalObject);
+        return {};
+    }
+    if (outcome != readJavaScript) {
+        ErrorableResolvedSource res;
+        Bun__transpileFile(globalObject->bunVM(), globalObject, &key, &referrer, typeAttribute, &res, false, false, BunLoaderTypeNone);
+        RETURN_IF_EXCEPTION(scope, {});
+        RELEASE_AND_RETURN(scope, sourceCodeOf(globalObject, fetch, res));
+    }
+
+    String source = read.transferToWTFString();
+    MarkedArgumentBuffer arguments;
+    arguments.append(jsString(vm, fetch.key));
+    arguments.append(jsNumber(text));
+    arguments.append(jsString(vm, source));
+    arguments.append(jsString(vm, String("import"_s)));
+    arguments.append(jsString(vm, String(loaderName(loader))));
+    ASSERT(!arguments.hasOverflowed());
+    callTable(globalObject, table, "compiled"_s, arguments);
+    RETURN_IF_EXCEPTION(scope, {});
+
+    EncodedSlice slice = Zig::toEncodedSlice(source.impl());
+    ErrorableResolvedSource res;
+    BunString written = Zig::BunStringEmpty;
+    BunLoader__transpileKeyed(globalObject, &key, &referrer, &slice, loader, &res, &written);
+    keepWrittenSpecifiers(globalObject, fetch, written);
+    RETURN_IF_EXCEPTION(scope, {});
+    RELEASE_AND_RETURN(scope, sourceCodeOf(globalObject, fetch, res));
+}
+
+// Loads the keyed module given the settled decision of the user's `file` hooks (empty or undefined: none matched).
+static JSValue loadUnderKey(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, JSValue decision)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    BunString plainPath = Bun::toString(fetch.plainPath);
+
+    JSValue user = jsNull();
+    if (decision && !decision.isUndefinedOrNull()) {
+        // A decision Bun refuses fails the load with Bun's own error, before the table is asked.
+        OnLoadResult checked = handleOnLoadResultNotPromise(globalObject, decision, &plainPath, false);
+        if (checked.type == OnLoadResultTypeError) {
+            throwException(globalObject, scope, checked.value.error);
+            return {};
+        }
+        user = decision;
+    }
+
+    auto* table = globalObject->m_loadTables.tableOfId(fetch.tableId);
+    if (!table) {
+        throwException(globalObject, scope, createError(globalObject, makeString("The load of "_s, fetch.key, " was dropped while the onLoad hook of its file was pending"_s)));
+        return {};
+    }
+    unsigned text = table->nextText(fetch.key);
+    // `load` may drop the table, so nothing below reads it but through this object.
+    JSObject* tableObject = table->object.get();
+
+    MarkedArgumentBuffer arguments;
+    arguments.append(jsString(vm, fetch.key));
+    arguments.append(user);
+    arguments.append(jsNumber(text));
+    ASSERT(!arguments.hasOverflowed());
+    JSValue answer = callTable(globalObject, tableObject, "load"_s, arguments);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (answer.isUndefinedOrNull())
+        RELEASE_AND_RETURN(scope, loadPlainPath(globalObject, fetch, tableObject, text));
+
+    OnLoadResult result = handleOnLoadResultNotPromise(globalObject, answer, &plainPath, false);
+    switch (result.type) {
+    case OnLoadResultTypeCode: {
+        BunString key = Bun::toString(fetch.key);
+        BunString referrer = Bun::toString(fetch.referrer);
+        ErrorableResolvedSource res;
+        BunString written = Zig::BunStringEmpty;
+        BunLoader__transpileKeyed(globalObject, &key, &referrer, &result.value.sourceText.string, result.value.sourceText.loader, &res, &written);
+        keepWrittenSpecifiers(globalObject, fetch, written);
+        RETURN_IF_EXCEPTION(scope, {});
+        RELEASE_AND_RETURN(scope, sourceCodeOf(globalObject, fetch, res));
+    }
+    case OnLoadResultTypeObject:
+        RELEASE_AND_RETURN(scope, Zig::createObjectModuleSourceCode(globalObject, result.value.object.getObject(), String(fetch.key)));
+    default:
+        throwException(globalObject, scope, result.value.error);
+        return {};
+    }
+}
+
+} // namespace KeyedLoad
+
+using namespace KeyedLoad;
+
+LoadTables::LoadTables() = default;
+LoadTables::~LoadTables() = default;
+
+LoadTables::Table* LoadTables::tableOfKey(const String& key) const
+{
+    size_t query = key.find('?');
+    if (query == notFound)
+        return nullptr;
+    return m_byQuery.get(key.substring(query + 1));
+}
+
+LoadTables::Table* LoadTables::tableOfId(uint64_t id) const
+{
+    for (const auto& table : m_tables) {
+        if (table->id == id)
+            return table.get();
+    }
+    return nullptr;
+}
+
+LoadTables::Table* LoadTables::tableOfBoundModuleKey(const String& key) const
+{
+    if (!key.startsWith(boundModulePrefix))
+        return nullptr;
+    auto id = parseInteger<uint64_t>(StringView(key).substring(boundModulePrefix.length()));
+    return id ? tableOfId(*id) : nullptr;
+}
+
+uint64_t LoadTables::add(VM& vm, JSCell* owner, JSObject* object, Vector<String>&& queries)
+{
+    auto table = makeUnique<Table>();
+    table->id = ++m_lastId;
+    table->object.set(vm, owner, object);
+    table->queries = WTF::move(queries);
+    for (const auto& query : table->queries)
+        m_byQuery.set(query, table.get());
+    uint64_t id = table->id;
+    Locker locker { m_lock };
+    m_tables.append(WTF::move(table));
+    return id;
+}
+
+void LoadTables::drop(uint64_t id)
+{
+    for (size_t i = 0; i < m_tables.size(); ++i) {
+        if (m_tables[i]->id != id)
+            continue;
+        for (const auto& query : m_tables[i]->queries)
+            m_byQuery.remove(query);
+        Locker locker { m_lock };
+        m_tables.removeAt(i);
+        return;
+    }
+}
+
+void LoadTables::setPendingImport(const String& referrer, const String& type)
+{
+    m_pendingImport = PendingImport { referrer, type };
+}
+
+std::optional<String> LoadTables::takePendingImport(const String& referrer)
+{
+    auto pending = std::exchange(m_pendingImport, std::nullopt);
+    if (!pending || pending->referrer != referrer)
+        return std::nullopt;
+    return pending->type;
+}
+
+template<typename Visitor>
+void LoadTables::visit(Visitor& visitor)
+{
+    Locker locker { m_lock };
+    for (auto& table : m_tables)
+        visitor.append(table->object);
+}
+
+template void LoadTables::visit(AbstractSlotVisitor&);
+template void LoadTables::visit(SlotVisitor&);
+
+std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JSModuleLoader* loader, JSValue specifierValue, JSValue referrerValue)
+{
+    if (!referrerValue.isString())
+        return std::nullopt;
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto& tables = globalObject->m_loadTables;
+    String referrer = referrerValue.toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, std::nullopt);
+    auto dynamicImportType = tables.takePendingImport(referrer);
+    auto* table = tables.tableOfKey(referrer);
+    if (!table || moduleGraphOfLoader(globalObject, loader))
+        return std::nullopt;
+    uint64_t tableId = table->id;
+    JSObject* tableObject = table->object.get();
+
+    String specifier = specifierValue.toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, std::nullopt);
+    std::optional<String> type = dynamicImportType ? dynamicImportType : staticImportType(vm, loader, referrer, specifier);
+    if (!type)
+        return std::nullopt;
+
+    // The table is asked about each specifier the text wrote for this request, which Bun's linker may have renamed.
+    Vector<String> written { specifier };
+    if (auto perKey = table->writtenSpecifiers.find(referrer); perKey != table->writtenSpecifiers.end()) {
+        if (auto forms = perKey->value.find(specifier); forms != perKey->value.end())
+            written = forms->value;
+    }
+
+    // As Bun's own resolution reads it: a file URL as its path, and a build.module() or mock.module() name first.
+    String resolving = specifier;
+    if (specifier.startsWith("file://"_s)) {
+        URL url { specifier };
+        if (url.isValid() && !url.isEmpty())
+            resolving = url.fileSystemPath();
+    }
+    if (globalObject->onLoadPlugins.hasVirtualModules()) {
+        if (auto virtualModule = globalObject->onLoadPlugins.resolveVirtualModule(resolving, referrer))
+            return Identifier::fromString(vm, *virtualModule);
+    }
+
+    BunString resolvingZ = Bun::toString(resolving);
+    BunString referrerZ = Bun::toString(referrer);
+    int32_t hook = 0;
+    String user;
+    if (Bun__hasPlugins(globalObject)) {
+        BunString answer = Zig::BunStringEmpty;
+        hook = BunLoader__runOnResolve(globalObject, &resolvingZ, &referrerZ, &answer);
+        RETURN_IF_EXCEPTION(scope, std::nullopt);
+        if (hook == fileAnswer || hook == otherNamespaceAnswer)
+            user = answer.transferToWTFString();
+    }
+
+    if (hook != otherNamespaceAnswer) {
+        String answerOf = makeString(*type, '\0', specifier, '\0', user);
+        std::optional<String> key;
+        // The user's hooks may have dropped the table, so it is found again by its id.
+        if (!dynamicImportType) {
+            if (auto* live = tables.tableOfId(tableId)) {
+                if (auto perKey = live->staticAnswers.find(referrer); perKey != live->staticAnswers.end()) {
+                    if (auto known = perKey->value.find(answerOf); known != perKey->value.end())
+                        key = known->value;
+                }
+            }
+        }
+        if (!key) {
+            String answered;
+            for (size_t i = 0; i < written.size(); ++i) {
+                MarkedArgumentBuffer arguments;
+                arguments.append(jsString(vm, written[i]));
+                arguments.append(jsString(vm, plainPathOf(referrer)));
+                arguments.append(type->isNull() ? jsNull() : jsString(vm, *type));
+                arguments.append(user.isNull() ? jsNull() : jsString(vm, user));
+                ASSERT(!arguments.hasOverflowed());
+                JSValue answer = callTable(globalObject, tableObject, "resolve"_s, arguments);
+                RETURN_IF_EXCEPTION(scope, std::nullopt);
+                String answerKey;
+                if (!answer.isUndefinedOrNull()) {
+                    answerKey = keyOfResolveAnswer(globalObject, tableId, answer);
+                    RETURN_IF_EXCEPTION(scope, std::nullopt);
+                }
+                // The written specifiers reach one module request, so they must reach one module.
+                if (i && answerKey != answered) {
+                    throwTypeError(globalObject, scope, makeString("table.resolve must answer \""_s, written[0], "\" and \""_s, written[i], "\" alike: Bun links both as \""_s, specifier, "\""_s));
+                    return std::nullopt;
+                }
+                answered = WTF::move(answerKey);
+            }
+            if (!dynamicImportType) {
+                if (auto* live = tables.tableOfId(tableId))
+                    live->staticAnswers.add(referrer, HashMap<String, String>()).iterator->value.set(answerOf, answered);
+            }
+            key = WTF::move(answered);
+        }
+        if (!key->isNull())
+            return Identifier::fromString(vm, *key);
+    }
+
+    // Bun's own resolution, from what the hooks answered; they ran once.
+    BunString userZ = Bun::toString(user);
+    BunString queryZ = Zig::BunStringEmpty;
+    ErrorableString res;
+    BunLoader__resolveAfterOnResolve(&res, globalObject, &resolvingZ, &referrerZ, &queryZ, user.isNull() ? nullptr : &userZ);
+    RETURN_IF_EXCEPTION(scope, std::nullopt);
+    if (!res.success) {
+        Zig::throwException(scope, res.result.err, globalObject);
+        return std::nullopt;
+    }
+    auto resolved = res.result.value.transferToWTFString();
+    auto query = queryZ.transferToWTFString();
+    return Identifier::fromString(vm, query.isEmpty() ? resolved : makeString(resolved, query));
+}
+
+KeyedDynamicImport::KeyedDynamicImport(Zig::GlobalObject* globalObject, JSModuleLoader* loader, String& referrer, const ScriptFetchParameters* parameters)
+{
+    auto& tables = globalObject->m_loadTables;
+    if (!tables.hasTables() || !tables.tableOfKey(referrer) || moduleGraphOfLoader(globalObject, loader))
+        return;
+    auto* provider = callerSourceProvider(globalObject->vm());
+    if (provider && provider->sourceURL() == referrer) {
+        tables.setPendingImport(referrer, importTypeOf(parameters));
+        m_tables = &tables;
+        return;
+    }
+    referrer = plainPathOf(referrer);
+}
+
+KeyedDynamicImport::~KeyedDynamicImport()
+{
+    if (m_tables)
+        m_tables->clearPendingImport();
+}
+
+JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, BunString* referrer, BunString* typeAttribute)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto& tables = globalObject->m_loadTables;
+    String key = specifier->toWTFString();
+
+    if (auto* table = tables.tableOfBoundModuleKey(key)) {
+        JSValue boundModule = table->object->get(globalObject, Identifier::fromString(vm, "boundModule"_s));
+        RETURN_IF_EXCEPTION(scope, {});
+        JSObject* exports = boundModule.getObject();
+        if (!exports) {
+            throwTypeError(globalObject, scope, "table.boundModule must be an object"_s);
+            return {};
+        }
+        RELEASE_AND_RETURN(scope, Zig::createObjectModuleSourceCode(globalObject, exports, WTF::move(key)));
+    }
+
+    auto* table = tables.tableOfKey(key);
+    if (!table)
+        return {};
+    KeyedFetch fetch {
+        key,
+        plainPathOf(key),
+        referrer->toWTFString(),
+        typeAttribute ? typeAttribute->toWTFString() : String(),
+        table->id,
+    };
+
+    BunString plainPath = Bun::toString(fetch.plainPath);
+    JSValue decision = JSValue::decode(Bun__runVirtualModule(globalObject, &plainPath));
+    RETURN_IF_EXCEPTION(scope, {});
+    if (auto* promise = decision ? dynamicDowncast<JSPromise>(decision) : nullptr) {
+        // A pending or rejected answer of the user's hook is awaited, as Bun's own import awaits it.
+        auto* continuation = JSNativeStdFunction::create(vm, globalObject, 1, String(), [fetch = WTF::move(fetch)](JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame) -> EncodedJSValue {
+            return JSValue::encode(loadUnderKey(defaultGlobalObject(lexicalGlobalObject), fetch, callFrame->argument(0)));
+        });
+        JSObject* loaded = promise->then(globalObject, continuation, jsUndefined());
+        RETURN_IF_EXCEPTION(scope, {});
+        if (auto* loadedPromise = dynamicDowncast<JSPromise>(loaded))
+            return loadedPromise;
+        RELEASE_AND_RETURN(scope, JSPromise::resolvedPromise(globalObject, loaded));
+    }
+    RELEASE_AND_RETURN(scope, loadUnderKey(globalObject, fetch, decision));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsBunLoader_registerLoad, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSObject* table = callFrame->argument(0).getObject();
+    if (!table)
+        return throwVMTypeError(globalObject, scope, "registerLoad expects a load table"_s);
+    JSValue queriesValue = table->get(globalObject, Identifier::fromString(vm, "queries"_s));
+    RETURN_IF_EXCEPTION(scope, {});
+    if (!isJSArray(queriesValue))
+        return throwVMTypeError(globalObject, scope, "table.queries must be an array of strings"_s);
+    JSArray* queriesArray = asArray(queriesValue);
+    Vector<String> queries;
+    for (unsigned i = 0; i < queriesArray->length(); ++i) {
+        JSValue query = queriesArray->getIndex(globalObject, i);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (!query.isString())
+            return throwVMTypeError(globalObject, scope, "table.queries must be an array of strings"_s);
+        queries.append(query.toWTFString(globalObject));
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    if (queries.isEmpty())
+        return throwVMTypeError(globalObject, scope, "table.queries must hold at least one query"_s);
+    auto& tables = globalObject->m_loadTables;
+    for (const auto& query : queries) {
+        if (tables.holds(query))
+            return throwVMTypeError(globalObject, scope, makeString("A live load of this realm already holds the query \""_s, query, "\""_s));
+    }
+    uint64_t id = tables.add(vm, globalObject, table, WTF::move(queries));
+    return JSValue::encode(jsNumber(static_cast<double>(id)));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsBunLoader_dropLoad, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+{
+    JSValue id = callFrame->argument(0);
+    if (id.isNumber())
+        defaultGlobalObject(lexicalGlobalObject)->m_loadTables.drop(static_cast<uint64_t>(id.asNumber()));
+    return JSValue::encode(jsUndefined());
+}
+
+} // namespace Bun

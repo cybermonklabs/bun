@@ -66,6 +66,7 @@ struct node_module;
 #include "InternalModuleRegistry.h"
 #include "headers-handwritten.h"
 #include "BunMarkdownTagStrings.h"
+#include "BunLoaderKeyedLoad.h"
 #include "BunGlobalScope.h"
 #include "RejectedPromiseQueue.h"
 #include <js_native_api.h>
@@ -507,6 +508,8 @@ public:
     V(public, LazyPropertyOfGlobalObject<JSFunction>, m_moduleResolveFilenameFunction)                       \
     /* The user-assigned Module._resolveFilename value; require() throws if it is not callable. */           \
     V(public, WriteBarrier<JSC::Unknown>, m_moduleResolveFilenameOverride)                                   \
+    /* The loads that registerLoad of bun:loader registered in this realm. */                                \
+    V(public, Bun::LoadTables, m_loadTables)                                                                 \
     V(public, LazyPropertyOfGlobalObject<JSCell>, m_moduleRunMainFunction)                                   \
     V(public, LazyPropertyOfGlobalObject<JSFunction>, m_modulePrototypeUnderscoreCompileFunction)            \
     V(public, LazyPropertyOfGlobalObject<JSFunction>, m_commonJSRequireESMFromHijackedExtensionFunction)     \
