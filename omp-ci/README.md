@@ -82,17 +82,24 @@ The job passes when every listed file and test meets this rule (`compare.ts` app
   its build-side failures against its base-side failures gives p < 0.01; five build-side failures against none on the
   base side gives p = 1/252. When the build side failed more often without reaching that, it gets twenty more reruns
   on each side and is judged on all twenty-five the same way. Otherwise it is listed as flaky with both counts.
-- A file that fails on both sides gates nothing by itself. Its tests are compared by JUnit name, and a test that passes
+- A file that fails on both sides gates nothing by itself. Its tests are compared by position, and a test that passes
   at the base and fails (or is missing) on the build is judged by the rerun rule above.
+- A test's position is its describe path, then the line it was declared on, then its name with every run of digits
+  masked. Tests of one describe path declared on one line whose masked names are equal (`test.each`, a loop, a name
+  that holds a random port) are judged as one group: it passes when every member passes and fails when any fails.
+- If the two sides' test lists for a file differ in length, in a masked name or in a group's size, or a rerun's list
+  differs from the first run's, the file gives no result. That is a failed setup: it fails the job and is listed apart
+  from refusals, never as a pass or as flaky. Capability tests are exempt, since official Bun cannot load them.
 - A file that fails on the base side alone is recorded and not rerun.
 - A side that lacks an outcome for a file it was given fails the job, as does an entry that names no file the runner
   runs. A file that `test/expectations.txt` takes out of the run on that platform is recorded as skipped on both sides.
 
-Before the comparison, a self-check step plants three files under `tree/test/js/omp-ci-self-check/`, runs them through
+Before the comparison, a self-check step plants five files under `tree/test/js/omp-ci-self-check/`, runs them through
 the same comparison, and removes them. They act only while `OMP_CI_SELF_CHECK`, which only the self-check sets, names
 a directory. One fails on every build-side run and must be refused (5/5 against 0/5). One fails only on its first
-build-side run and must be listed as flaky. One is not a test file, so it gets no outcome, and must be refused. The job
-fails unless each gets exactly that verdict.
+build-side run and must be listed as flaky. One is not a test file, so it gets no outcome, and must be refused. One
+names its test after the side it runs on, and one registers an extra test on the build side only; each must give no
+result. The job fails unless each gets exactly that verdict.
 
 ### Attempts and the record
 

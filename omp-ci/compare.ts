@@ -3,13 +3,13 @@
  * The test jobs' comparison, by the rule omp-ci/README.md states. It runs a list of Bun's own tests through the tree's
  * scripts/runner.node.ts, first with official Bun 1.4.5 (the base side), then with the build (the build side), on the
  * same runner and checkout; reruns what passes at the base and fails on the build; and judges every listed file, and
- * every test of a file that fails on both sides.
+ * every test of a file that fails on both sides, matching tests by their position in the file's test list.
  *
  *   node compare.ts run --tree <dir> --base <bun> --build <bun> --list <file> --out <dir> [--earlier <dir>]
  *   node compare.ts self-check --tree <dir> --base <bun> --build <bun> --out <dir>
  *
  * `run` exits 0 when the job passes. `--earlier` holds the verdicts of this job's earlier attempts in the run: a file
- * one of them refused stays refused. `self-check` plants three files under <tree>/test, judges them the same way,
+ * one of them refused stays refused. `self-check` plants five files under <tree>/test, judges them the same way,
  * removes them, and exits 0 when each got the verdict it was planted for.
  *
  * <out> keeps everything the runner wrote: each call's --results-json file, JUnit directory and log, and verdict.json
@@ -51,12 +51,32 @@ interface Outcome {
 
 type TestStatus = "pass" | "fail" | "skip";
 
+/** One `<testcase>` of a file's JUnit. `scope` is its describe path; `line` the line Bun says it was declared on. */
+interface TestCase {
+  scope: string;
+  name: string;
+  line: number;
+  status: TestStatus;
+}
+
+/**
+ * Tests matched as one unit: a single test, or the tests of one describe path declared on one line whose names are
+ * equal once digits are masked (`test.each`, a loop, a name with a random port), which nothing tells apart from run to
+ * run. `scope` and `name` are masked.
+ */
+interface TestGroup {
+  scope: string;
+  name: string;
+  line: number;
+  members: TestCase[];
+}
+
 /** One call of the runner. `outcomes` is null when it wrote no --results-json. */
 interface Call {
   side: Side;
   label: string;
   outcomes: Map<string, Outcome> | null;
-  tests: Map<string, Map<string, TestStatus>>;
+  tests: Map<string, TestGroup[]>;
   problems: string[];
 }
 
@@ -77,7 +97,15 @@ interface Counts {
   p: number;
 }
 
-type Verdict = "pass" | "cap-pass" | "base-only-fail" | "both-fail" | "skipped" | "flaky" | "refused";
+type Verdict =
+  | "pass"
+  | "cap-pass"
+  | "base-only-fail"
+  | "both-fail"
+  | "skipped"
+  | "flaky"
+  | "refused"
+  | "no-result";
 
 interface TestVerdict {
   test: string;
@@ -98,12 +126,17 @@ interface FileVerdict {
   tests: TestVerdict[];
 }
 
-/** A file, or one test of a file that fails on both sides, that passed at the base and failed on the build. */
+/**
+ * A file, or one test group of a file that fails on both sides, that passed at the base and failed on the build. A
+ * group is its position in the file's list of test groups (see readJunit).
+ */
 interface Candidate {
   file: string;
-  test?: string;
+  test?: number;
+  testName?: string;
   fails: Record<Side, boolean[]>;
   missing?: string;
+  noResult?: string;
   verdict?: Verdict;
   reason?: string;
   counts?: Counts;
@@ -113,6 +146,7 @@ interface Judgement {
   entries: string[];
   files: FileVerdict[];
   refused: { file: string; test?: string; reason: string }[];
+  noResult: { file: string; reason: string }[];
   problems: string[];
 }
 
@@ -216,25 +250,33 @@ function attribute(attributes: string, name: string): string | undefined {
   );
 }
 
-function addTestCases(into: Map<string, TestStatus>, xml: string): void {
-  for (const match of xml.matchAll(/<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g)) {
-    const name = attribute(match[1]!, "name") ?? "";
-    const classname = attribute(match[1]!, "classname");
-    const id = classname ? `${classname} > ${name}` : name;
+function testCases(xml: string): TestCase[] {
+  return [...xml.matchAll(/<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g)].map(match => {
     const body = match[2] ?? "";
-    const status: TestStatus = /<(failure|error)\b/.test(body) ? "fail" : /<skipped\b/.test(body) ? "skip" : "pass";
-    if (into.get(id) !== "fail") into.set(id, status);
-  }
+    return {
+      scope: attribute(match[1]!, "classname") ?? "",
+      name: attribute(match[1]!, "name") ?? "",
+      line: Number(attribute(match[1]!, "line") ?? 0),
+      status: /<(failure|error)\b/.test(body) ? "fail" : /<skipped\b/.test(body) ? "skip" : "pass",
+    };
+  });
 }
 
+/** A name with every run of digits masked: a test name can hold a port, a path or a time that changes between runs. */
+const masked = (text: string) => text.replace(/\d+/g, "#");
+
 /**
- * Test names and results per file from one call's JUnit directory: `test-<sha1 of test/<file>>.xml` for each file
- * `bun test` ran (runner.node.ts:2184-2194), and one suite per file in non-bun-test-results.xml for the rest
- * (:1408-1430).
+ * Each file's tests from one call's JUnit directory, as groups (see TestGroup): `test-<sha1 of test/<file>>.xml` for
+ * each file `bun test` ran (runner.node.ts:2184-2194), and one suite per file in non-bun-test-results.xml, one test
+ * each, for the rest (:1408-1430). A group's position in the list is its identity: its describe path, then the line
+ * Bun says its tests were declared on, then its masked name. Bun writes a test case when the test finishes
+ * (src/runtime/cli/test_command.rs:1257-1362, called per finished test from src/runtime/test_runner/Execution.rs:503-556),
+ * so the tests of a `test.concurrent` group are written in an order that changes from run to run; the line
+ * (test_command.rs:719-721) does not.
  */
-function readJunit(dir: string, files: string[]): Map<string, Map<string, TestStatus>> {
+function readJunit(dir: string, files: string[]): Map<string, TestGroup[]> {
   const byHash = new Map(files.map(file => [createHash("sha1").update(`test/${file}`).digest("base64url"), file]));
-  const tests = new Map<string, Map<string, TestStatus>>();
+  const tests = new Map<string, TestCase[]>();
   const walk = (path: string): string[] =>
     readdirSync(path, { withFileTypes: true }).flatMap(entry =>
       entry.isDirectory() ? walk(join(path, entry.name)) : entry.name.endsWith(".xml") ? [join(path, entry.name)] : [],
@@ -249,13 +291,58 @@ function readJunit(dir: string, files: string[]): Map<string, Map<string, TestSt
           ])
         : [[byHash.get(/^test-(.+)\.xml$/.exec(basename(path))?.[1] ?? ""), xml]];
     for (const [file, cases] of suites) {
-      if (!file) continue;
-      let into = tests.get(file);
-      if (!into) tests.set(file, (into = new Map()));
-      addTestCases(into, cases);
+      if (file) tests.set(file, [...(tests.get(file) ?? []), ...testCases(cases)]);
     }
   }
-  return tests;
+  const groups = new Map<string, TestGroup[]>();
+  for (const [file, list] of tests) {
+    const byKey = new Map<string, TestGroup>();
+    for (const test of list) {
+      const scope = masked(test.scope);
+      const name = masked(test.name);
+      const key = `${scope}\0${test.line}\0${name}`;
+      const group = byKey.get(key) ?? byKey.set(key, { scope, name, line: test.line, members: [] }).get(key)!;
+      group.members.push(test);
+    }
+    groups.set(
+      file,
+      [...byKey.values()].sort((a, b) => a.scope.localeCompare(b.scope) || a.line - b.line || a.name.localeCompare(b.name)),
+    );
+  }
+  return groups;
+}
+
+function testName(test: TestCase): string {
+  return test.scope ? `${test.scope} > ${test.name}` : test.name;
+}
+
+function groupName(group: TestGroup | undefined): string {
+  if (!group) return "(none)";
+  if (group.members.length === 1) return testName(group.members[0]!);
+  return `${group.scope ? `${group.scope} > ` : ""}${group.name} (${group.members.length} tests on line ${group.line})`;
+}
+
+/** A group passes in a run when every member passes there. */
+const groupPassed = (group: TestGroup | undefined) => !!group && group.members.every(test => test.status === "pass");
+
+/** A group fails in a run when any member fails there, and when it is missing. */
+const groupFailed = (group: TestGroup | undefined) => !group || group.members.some(test => test.status === "fail");
+
+/**
+ * Why two lists of one file's test groups cannot be matched by position, or undefined when they can: they must be as
+ * long as each other, and each group must have the same describe path, line and masked name, and as many members.
+ */
+function listMismatch(one: TestGroup[], other: TestGroup[], oneLabel: string, otherLabel: string): string | undefined {
+  const key = (group: TestGroup | undefined) =>
+    group && `${group.scope}\0${group.line}\0${group.name}\0${group.members.length}`;
+  const at = Array.from({ length: Math.max(one.length, other.length) }, (_, i) => i).find(
+    i => !one[i] || key(one[i]) !== key(other[i]),
+  );
+  if (at === undefined) return undefined;
+  return (
+    `the ${oneLabel} lists ${one.length} and the ${otherLabel} ${other.length} tests (a group of tied tests counting ` +
+    `once); number ${at + 1} is "${groupName(one[at])}" and "${groupName(other[at])}"`
+  );
 }
 
 /** A results-json `testPath` as a path relative to `test/`, or undefined for the runner's `bun install` steps. */
@@ -345,13 +432,19 @@ function describe(outcome: Outcome | undefined, skipped: boolean): string {
   return skipped ? "skipped by test/expectations.txt" : "no outcome";
 }
 
-/** A test counts as failed on a side unless it passed or was skipped there: one that went missing failed. */
-const failed = (status: TestStatus | undefined) => status !== "pass" && status !== "skip";
-
-/** Reruns the candidates `rounds` times on each side, numbering the calls on from `done`. */
-async function rerun(context: Context, candidates: Candidate[], rounds: number, done: number): Promise<void> {
+/**
+ * Reruns the candidates `rounds` times on each side, numbering the calls on from `done`. A rerun's test list of a
+ * file must match the first run's on that side, or the file gives no result.
+ */
+async function rerun(
+  context: Context,
+  first: Record<Side, Call>,
+  candidates: Candidate[],
+  rounds: number,
+  done: number,
+): Promise<void> {
   for (let round = done + 1; round <= done + rounds; round++) {
-    const live = candidates.filter(candidate => !candidate.missing);
+    const live = candidates.filter(candidate => !candidate.missing && !candidate.noResult);
     if (!live.length) return;
     const files = [...new Set(live.map(candidate => candidate.file))];
     for (const side of sides) {
@@ -362,9 +455,14 @@ async function rerun(context: Context, candidates: Candidate[], rounds: number, 
           candidate.missing ??= `no outcome in ${call.label}`;
           continue;
         }
-        candidate.fails[side].push(
-          candidate.test ? failed(call.tests.get(candidate.file)?.get(candidate.test)) : !outcome.ok,
-        );
+        const list = call.tests.get(candidate.file);
+        const firstList = first[side].tests.get(candidate.file);
+        const mismatch = list && firstList && listMismatch(firstList, list, `first ${side} run`, call.label);
+        if (mismatch) {
+          candidate.noResult ??= mismatch;
+          continue;
+        }
+        candidate.fails[side].push(candidate.test === undefined ? !outcome.ok : groupFailed(list?.[candidate.test]));
       }
     }
   }
@@ -381,7 +479,7 @@ function count(candidate: Candidate, runs: number): Counts {
  * Fisher exact test of the build side's failures against the base side's gives p < 0.01; when the build side failed
  * more often without that, twenty more reruns on each side and the same test on all twenty-five; otherwise flaky.
  */
-async function decide(context: Context, candidates: Candidate[]): Promise<void> {
+async function decide(context: Context, first: Record<Side, Call>, candidates: Candidate[]): Promise<void> {
   const settle = (candidate: Candidate, runs: number) => {
     const counts = count(candidate, runs);
     candidate.counts = counts;
@@ -399,21 +497,23 @@ async function decide(context: Context, candidates: Candidate[]): Promise<void> 
     }
     return false;
   };
-  const missing = (candidate: Candidate) => {
-    candidate.verdict = "refused";
-    candidate.reason = candidate.missing!;
+  /** Settles a candidate whose reruns stopped, and says whether they did. */
+  const stopped = (candidate: Candidate) => {
+    if (candidate.noResult) {
+      candidate.verdict = "no-result";
+      candidate.reason = candidate.noResult;
+    } else if (candidate.missing) {
+      candidate.verdict = "refused";
+      candidate.reason = candidate.missing;
+    }
+    return candidate.noResult !== undefined || candidate.missing !== undefined;
   };
-  await rerun(context, candidates, freshReruns, 0);
-  const undecided: Candidate[] = [];
-  for (const candidate of candidates) {
-    if (candidate.missing) missing(candidate);
-    else if (settle(candidate, freshReruns)) undecided.push(candidate);
-  }
+  await rerun(context, first, candidates, freshReruns, 0);
+  const undecided = candidates.filter(candidate => !stopped(candidate) && settle(candidate, freshReruns));
   if (!undecided.length) return;
-  await rerun(context, undecided, moreReruns, freshReruns);
+  await rerun(context, first, undecided, moreReruns, freshReruns);
   for (const candidate of undecided) {
-    if (candidate.missing) missing(candidate);
-    else settle(candidate, freshReruns + moreReruns);
+    if (!stopped(candidate)) settle(candidate, freshReruns + moreReruns);
   }
 }
 
@@ -451,8 +551,17 @@ async function judge(context: Context, entries: string[]): Promise<Judgement> {
       tests: [],
     };
     files.push(verdict);
+    const lists = { base: first.base.tests.get(file), build: first.build.tests.get(file) };
+    // A capability test is judged on the build alone, and official Bun cannot load it, so its lists differ by design.
+    const mismatch =
+      kind === "listed" && lists.base && lists.build
+        ? listMismatch(lists.base, lists.build, "base side", "build side")
+        : undefined;
     const lacking = sides.find(side => !outcome[side] && !skipped[side]);
-    if (skipped.base && skipped.build) {
+    if (mismatch) {
+      verdict.verdict = "no-result";
+      verdict.reason = mismatch;
+    } else if (skipped.base && skipped.build) {
       verdict.verdict = "skipped";
       verdict.reason = "test/expectations.txt takes it out of the run on this platform";
     } else if (lacking || skipped.base || skipped.build) {
@@ -470,11 +579,17 @@ async function judge(context: Context, entries: string[]): Promise<Judgement> {
       verdict.reason = "fails on the base side alone; recorded, not rerun";
     } else {
       verdict.verdict = "both-fail";
-      verdict.reason = "fails on both sides; its tests are compared by JUnit name";
-      const buildTests = first.build.tests.get(file);
-      for (const [test, status] of first.base.tests.get(file) ?? []) {
-        if (status === "pass" && failed(buildTests?.get(test))) candidates.push({ file, test, fails: { base: [], build: [] } });
-      }
+      verdict.reason = "fails on both sides; its tests are compared by position";
+      lists.base?.forEach((group, at) => {
+        const built = lists.build?.[at];
+        if (!groupPassed(group) || !groupFailed(built)) return;
+        const members = (of: TestGroup | undefined) => (of?.members ?? []).map(test => test.name).join(", ");
+        const testName =
+          group.members.length === 1
+            ? `${at + 1}: ${groupName(group)}`
+            : `${at + 1}: ${groupName(group)}; base: ${members(group)}; build: ${members(built)}`;
+        candidates.push({ file, test: at, testName, fails: { base: [], build: [] } });
+      });
     }
   }
   for (const entry of empty) {
@@ -490,16 +605,22 @@ async function judge(context: Context, entries: string[]): Promise<Judgement> {
     });
   }
 
-  await decide(context, candidates);
+  await decide(context, first, candidates);
   for (const candidate of candidates) {
     const verdict = files.find(file => file.file === candidate.file)!;
-    if (candidate.test === undefined) {
+    if (candidate.verdict === "no-result") {
+      verdict.verdict = "no-result";
+      verdict.reason = candidate.reason!;
+      verdict.tests = [];
+    } else if (verdict.verdict === "no-result") {
+      continue;
+    } else if (candidate.test === undefined) {
       verdict.verdict = candidate.verdict!;
       verdict.reason = candidate.reason!;
       if (candidate.counts) verdict.counts = candidate.counts;
     } else {
       verdict.tests.push({
-        test: candidate.test,
+        test: candidate.testName!,
         verdict: candidate.verdict!,
         reason: candidate.reason!,
         ...(candidate.counts ? { counts: candidate.counts } : {}),
@@ -508,13 +629,15 @@ async function judge(context: Context, entries: string[]): Promise<Judgement> {
   }
 
   const refused: Judgement["refused"] = [];
+  const noResult: Judgement["noResult"] = [];
   for (const file of files) {
+    if (file.verdict === "no-result") noResult.push({ file: file.file, reason: file.reason });
     if (file.verdict === "refused") refused.push({ file: file.file, reason: file.reason });
     for (const test of file.tests) {
       if (test.verdict === "refused") refused.push({ file: file.file, test: test.test, reason: test.reason });
     }
   }
-  return { entries, files, refused, problems: context.calls.flatMap(call => call.problems) };
+  return { entries, files, refused, noResult, problems: context.calls.flatMap(call => call.problems) };
 }
 
 // ─── Records ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -553,8 +676,15 @@ function markdown(title: string, record: Evidence, judgement: Judgement, extra: 
   lines.push(`Files: ${[...tally].map(([verdict, n]) => `${n} ${verdict}`).join(", ") || "none"}.`, "");
   if (judgement.problems.length) lines.push("**Problems:**", ...judgement.problems.map(problem => `- ${problem}`), "");
   lines.push(...extra);
+  if (judgement.noResult.length) {
+    lines.push(
+      "**No result, a failed setup: the two sides' test lists of these files do not match by position:**",
+      ...judgement.noResult.map(item => `- \`${item.file}\`: ${item.reason}`),
+      "",
+    );
+  }
   const rows = judgement.files.flatMap(file => [
-    ...(file.verdict === "pass" || file.verdict === "cap-pass"
+    ...(file.verdict === "pass" || file.verdict === "cap-pass" || file.verdict === "no-result"
       ? []
       : [`| \`${file.file}\` | | ${file.verdict} | ${cell(file.base)} | ${cell(file.build)} | ${cell(file.reason)} |`]),
     ...file.tests.map(
@@ -622,12 +752,32 @@ test("fails on the first build-side run only", () => {
   "no-outcome.ts": `// A listed file that the runner does not take for a test, so that neither side has an outcome for it.
 throw new Error("planted by omp-ci/compare.ts self-check; never run");
 `,
+  "renamed-test.test.ts": `import { expect, test } from "bun:test";
+
+test(\`named after the \${process.env.OMP_CI_SIDE} side\`, () => {
+  expect(process.env.OMP_CI_SELF_CHECK, "a planted file runs only in the self-check").toBeTruthy();
+});
+`,
+  "extra-test.test.ts": `import { expect, test } from "bun:test";
+
+test("registered on both sides", () => {
+  expect(process.env.OMP_CI_SELF_CHECK, "a planted file runs only in the self-check").toBeTruthy();
+});
+
+if (process.env.OMP_CI_SIDE === "build") {
+  test("registered on the build side only", () => {
+    expect(process.env.OMP_CI_SELF_CHECK, "a planted file runs only in the self-check").toBeTruthy();
+  });
+}
+`,
 };
 
 const expected: Record<string, { verdict: Verdict; counts?: Pick<Counts, "runs" | "base" | "build"> }> = {
   [`${planted}/always-fails.test.ts`]: { verdict: "refused", counts: { runs: freshReruns, base: 0, build: freshReruns } },
   [`${planted}/first-run-fails.test.ts`]: { verdict: "flaky", counts: { runs: freshReruns, base: 0, build: 0 } },
   [`${planted}/no-outcome.ts`]: { verdict: "refused" },
+  [`${planted}/renamed-test.test.ts`]: { verdict: "no-result" },
+  [`${planted}/extra-test.test.ts`]: { verdict: "no-result" },
 };
 
 async function main(): Promise<number> {
@@ -689,7 +839,10 @@ async function main(): Promise<number> {
     }
     const extra = mismatches.length
       ? ["**The planted files did not get the verdicts they were planted for:**", ...mismatches, ""]
-      : ["Each planted file got the verdict it was planted for: refused, accepted as flaky, refused.", ""];
+      : [
+          "Each planted file got the verdict it was planted for: refused, accepted as flaky, refused, no result, no result.",
+          "",
+        ];
     write(out, "self-check", { ...record, mode: "self-check", ...judgement, mismatches }, markdown("Self-check", record, judgement, extra));
     return mismatches.length || judgement.problems.length ? 1 : 0;
   }
@@ -723,7 +876,7 @@ async function main(): Promise<number> {
     log: relative(out, join(out, `${call.label}.log`)),
   }));
   write(out, "verdict", { ...record, mode: "run", bun, ...judgement, calls }, markdown("Comparison", record, judgement, extra));
-  return judgement.refused.length || judgement.problems.length ? 1 : 0;
+  return judgement.refused.length || judgement.noResult.length || judgement.problems.length ? 1 : 0;
 }
 
 process.exitCode = await main();
