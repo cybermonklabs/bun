@@ -38,10 +38,12 @@ The job names are the check-run names GitHub shows.
   `GITHUB_SHA=<commit> node scripts/build.ts --profile=release --ci=on --os=<os> --arch=<arch> [--abi=gnu] --canary=off`.
   The variable is set in the shell so that `Bun.revision` is the built commit on any event. Where the job's cgroup v2
   CPU quota (`/sys/fs/cgroup/cpu.max`, rounded up to whole CPUs) is below `nproc`, the command also gets
-  `-j<quota>`, which build.ts passes on to ninja, and otherwise ninja runs its default; `build-info.txt` records which,
-  with the quota and `nproc`, in both modes. The build first configures with `--configure-only`, which checks clang's
-  and rustc's LLVM and the sysroot; it then downloads the prebuilt WebKit that `build.ninja` names, records its URL and
-  SHA-256 (Bun's build does not check it), and hands that file to the build. The zips follow Bun's layout:
+  the `-j` ninja would choose on that many CPUs (2 for one, 3 for two, else the quota + 2, so a 4-CPU quota runs 6
+  jobs as a 4-CPU runner does), which build.ts passes on to ninja; otherwise ninja runs its default. `build-info.txt`
+  records which, with the quota and `nproc`, in both modes. The build first configures with `--configure-only`, which
+  checks clang's and rustc's LLVM and the sysroot; it then downloads the prebuilt WebKit that `build.ninja` names,
+  records its URL and SHA-256 (Bun's build does not check it), and hands that file to the build. The zips follow
+  Bun's layout:
   `bun-<triplet>.zip` holds `bun-<triplet>/bun`, and on Linux the same binary is also `bun-linux-x64-baseline.zip`, as
   Bun's own release names its x64 build. In stub mode the build step is replaced by official Bun 1.4.5, checked by its
   SHA-256 and `Bun.revision`. The job's `timeout-minutes` is 360 and the build step's is 330, the hosted maximum, until

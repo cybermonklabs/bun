@@ -37,8 +37,9 @@ first_line() {
 # default, and parallelism, what build-info.txt records of it. $1 is the cgroup v2 CPU quota as cpu.max holds it,
 # "<quota> <period>" or "max <period>" for none, or empty where there is no cpu.max; $2 is the host's CPU count and $3
 # the command that read it. A job under a CPU quota still sees every CPU of its host, so where the quota, rounded up to
-# whole CPUs, is below that count, the build runs as many jobs as the quota allows; a quota at or above it changes
-# nothing that ninja's default does not already cover.
+# whole CPUs, is below that count, the build runs the jobs ninja would choose on a host with the quota's CPUs (ninja's
+# GuessParallelism: 2 for one CPU, 3 for two, else CPUs + 2), as a hosted runner of that size does; a quota at or above
+# the count leaves ninja's default.
 choose_parallelism() {
   local cpu_max=$1 cpus=$2 counted_by=$3 quota="" period="" quota_cpus=""
   read -r quota period <<<"$cpu_max"
@@ -49,8 +50,12 @@ choose_parallelism() {
     jobs=""
     parallelism="ninja default: no CPU quota; $counted_by reads $cpus"
   elif [ "$quota_cpus" -lt "$cpus" ]; then
-    jobs="-j$quota_cpus"
-    parallelism="$jobs: the CPU quota, cpu.max \"$cpu_max\" rounded up to $quota_cpus CPUs; $counted_by reads $cpus"
+    case $quota_cpus in
+      1) jobs=-j2 ;;
+      2) jobs=-j3 ;;
+      *) jobs="-j$((quota_cpus + 2))" ;;
+    esac
+    parallelism="$jobs: ninja's rule on the CPU quota, cpu.max \"$cpu_max\" rounded up to $quota_cpus CPUs; $counted_by reads $cpus"
   else
     jobs=""
     parallelism="ninja default: the CPU quota, cpu.max \"$cpu_max\" rounded up to $quota_cpus CPUs, is not below what $counted_by reads ($cpus)"
