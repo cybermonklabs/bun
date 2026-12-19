@@ -32,6 +32,8 @@ public:
     bool hasTables() const { return !m_tables.isEmpty(); }
     bool holds(const WTF::String& query) const { return m_byQuery.contains(query); }
     Table* tableOfKey(const WTF::String& key) const;
+    // The object that `registerLoad` registered for the table of `key`, or null.
+    JSC::JSObject* objectOfKey(const WTF::String& key) const;
     Table* tableOfId(uint64_t) const;
     // The table whose own `node:module` record `key` names.
     Table* tableOfBoundModuleKey(const WTF::String& key) const;
@@ -59,6 +61,9 @@ private:
     uint64_t m_lastId { 0 };
     std::optional<PendingImport> m_pendingImport;
 };
+
+// Calls the method `name` of the table object `table` with the table as `this`; a TypeError when it is not a function.
+JSC::JSValue callLoadTable(JSC::JSGlobalObject*, JSC::JSObject* table, ASCIILiteral name, const JSC::ArgList&);
 
 // GlobalObject::moduleLoaderResolve: the key that an import in the own text of a module under a registered key
 // resolves to, or nullopt for Bun's own resolution.

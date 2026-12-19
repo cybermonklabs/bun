@@ -87,6 +87,7 @@
 #include "ErrorStackTrace.h"
 #include "IDLTypes.h"
 #include "ImportMetaObject.h"
+#include "BunLoaderLoadRequire.h"
 #include "JS2Native.h"
 #include "JSAbortAlgorithm.h"
 #include "JSAbortController.h"
@@ -4323,7 +4324,14 @@ JSC::JSObject* GlobalObject::moduleLoaderCreateImportMetaProperties(JSGlobalObje
     RefPtr<JSC::ScriptFetcher>)
 {
     auto* importMeta = Zig::ImportMetaObject::create(globalObject, key);
-    importMeta->setModuleGraph(globalObject->vm(), Bun::moduleGraphOfLoader(globalObject, loader));
+    auto* graph = Bun::moduleGraphOfLoader(globalObject, loader);
+    importMeta->setModuleGraph(globalObject->vm(), graph);
+    auto* zigGlobalObject = uncheckedDowncast<Zig::GlobalObject>(globalObject);
+    if (zigGlobalObject->m_loadTables.hasTables() && !graph) {
+        auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+        Bun::setKeyedImportMetaRequire(zigGlobalObject, importMeta, key);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+    }
     return importMeta;
 }
 

@@ -18,6 +18,6 @@ function registerLoad(table: object): () => void {
 }
 
 export default {
-  capabilities: Object.freeze(["keyed-load"]),
+  capabilities: Object.freeze(["keyed-load", "load-require"]),
   registerLoad,
 };

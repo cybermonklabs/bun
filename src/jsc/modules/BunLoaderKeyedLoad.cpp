@@ -59,6 +59,20 @@ public:
     unsigned nextText(const String& key) { return ++texts.add(key, 0).iterator->value; }
 };
 
+JSValue callLoadTable(JSGlobalObject* globalObject, JSObject* table, ASCIILiteral name, const ArgList& arguments)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue function = table->get(globalObject, Identifier::fromString(vm, name));
+    RETURN_IF_EXCEPTION(scope, {});
+    auto callData = JSC::getCallData(function);
+    if (callData.type == CallData::Type::None) {
+        throwTypeError(globalObject, scope, makeString("table."_s, name, " is not a function"_s));
+        return {};
+    }
+    RELEASE_AND_RETURN(scope, JSC::call(globalObject, function, callData, table, arguments));
+}
+
 namespace KeyedLoad {
 
 // BunLoader__runOnResolve's answers.
@@ -119,20 +133,6 @@ static std::optional<String> staticImportType(VM& vm, JSModuleLoader* loader, co
         type = WTF::move(requestType);
     }
     return type ? *type : String();
-}
-
-static JSValue callTable(JSGlobalObject* globalObject, JSObject* table, ASCIILiteral name, const ArgList& arguments)
-{
-    auto& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue function = table->get(globalObject, Identifier::fromString(vm, name));
-    RETURN_IF_EXCEPTION(scope, {});
-    auto callData = JSC::getCallData(function);
-    if (callData.type == CallData::Type::None) {
-        throwTypeError(globalObject, scope, makeString("table."_s, name, " is not a function"_s));
-        return {};
-    }
-    RELEASE_AND_RETURN(scope, JSC::call(globalObject, function, callData, table, arguments));
 }
 
 static String keyOfResolveAnswer(JSGlobalObject* globalObject, uint64_t tableId, JSValue answer)
@@ -299,7 +299,7 @@ static JSValue loadPlainPath(Zig::GlobalObject* globalObject, const KeyedFetch& 
     arguments.append(jsString(vm, String("import"_s)));
     arguments.append(jsString(vm, String(loaderName(loader))));
     ASSERT(!arguments.hasOverflowed());
-    callTable(globalObject, table, "compiled"_s, arguments);
+    callLoadTable(globalObject, table, "compiled"_s, arguments);
     RETURN_IF_EXCEPTION(scope, {});
 
     EncodedSlice slice = Zig::toEncodedSlice(source.impl());
@@ -343,7 +343,7 @@ static JSValue loadUnderKey(Zig::GlobalObject* globalObject, const KeyedFetch& f
     arguments.append(user);
     arguments.append(jsNumber(text));
     ASSERT(!arguments.hasOverflowed());
-    JSValue answer = callTable(globalObject, tableObject, "load"_s, arguments);
+    JSValue answer = callLoadTable(globalObject, tableObject, "load"_s, arguments);
     RETURN_IF_EXCEPTION(scope, {});
     if (answer.isUndefinedOrNull())
         RELEASE_AND_RETURN(scope, loadPlainPath(globalObject, fetch, tableObject, text));
@@ -381,6 +381,12 @@ LoadTables::Table* LoadTables::tableOfKey(const String& key) const
     if (query == notFound)
         return nullptr;
     return m_byQuery.get(key.substring(query + 1));
+}
+
+JSObject* LoadTables::objectOfKey(const String& key) const
+{
+    auto* table = tableOfKey(key);
+    return table ? table->object.get() : nullptr;
 }
 
 LoadTables::Table* LoadTables::tableOfId(uint64_t id) const
@@ -525,7 +531,7 @@ std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JS
                 arguments.append(type->isNull() ? jsNull() : jsString(vm, *type));
                 arguments.append(user.isNull() ? jsNull() : jsString(vm, user));
                 ASSERT(!arguments.hasOverflowed());
-                JSValue answer = callTable(globalObject, tableObject, "resolve"_s, arguments);
+                JSValue answer = callLoadTable(globalObject, tableObject, "resolve"_s, arguments);
                 RETURN_IF_EXCEPTION(scope, std::nullopt);
                 String answerKey;
                 if (!answer.isUndefinedOrNull()) {

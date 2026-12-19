@@ -6,6 +6,7 @@
  * @example
  * ```ts
  * import { capabilities, registerLoad } from "bun:loader";
+ * import { createRequire } from "node:module";
  *
  * if (capabilities.includes("keyed-load")) {
  *   const drop = registerLoad({
@@ -13,6 +14,7 @@
  *     boundModule: { default: {} },
  *     resolve: () => null,
  *     load: () => null,
+ *     require: key => createRequire(key.slice(0, key.indexOf("?"))),
  *     compiled() {},
  *   });
  *   drop();
@@ -76,6 +78,13 @@ declare module "bun:loader" {
      * text this call settles, counted from 1 per key.
      */
     load(key: string, user: Contents | null, text: number): Contents | null;
+
+    /**
+     * The `require` of the ES module that runs under `key`: its lexical `require` and `import.meta.require`. Bun asks
+     * once per module record whose text uses `require` or `import.meta`, synchronously, before the module's body runs.
+     * Bun throws a TypeError for an answer that is not a function.
+     */
+    require(key: string): NodeJS.Require;
 
     /**
      * After a null `load` answer, the bytes Bun read from the key's plain path, before Bun compiles them under `key`
