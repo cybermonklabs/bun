@@ -33,6 +33,30 @@ first_line() {
   printf '%s\n' "${output%%$'\n'*}"
 }
 
+# Sets jobs, the -j flag that build.ts passes on to ninja (scripts/build.ts:527-536, :175), or empty for ninja's
+# default, and parallelism, what build-info.txt records of it. $1 is the cgroup v2 CPU quota as cpu.max holds it,
+# "<quota> <period>" or "max <period>" for none, or empty where there is no cpu.max; $2 is the host's CPU count and $3
+# the command that read it. A job under a CPU quota still sees every CPU of its host, so where the quota, rounded up to
+# whole CPUs, is below that count, the build runs as many jobs as the quota allows; a quota at or above it changes
+# nothing that ninja's default does not already cover.
+choose_parallelism() {
+  local cpu_max=$1 cpus=$2 counted_by=$3 quota="" period="" quota_cpus=""
+  read -r quota period <<<"$cpu_max"
+  if [ -n "$quota" ] && [ "$quota" != max ]; then
+    quota_cpus=$(((quota + period - 1) / period))
+  fi
+  if [ -z "$quota_cpus" ]; then
+    jobs=""
+    parallelism="ninja default: no CPU quota; $counted_by reads $cpus"
+  elif [ "$quota_cpus" -lt "$cpus" ]; then
+    jobs="-j$quota_cpus"
+    parallelism="$jobs: the CPU quota, cpu.max \"$cpu_max\" rounded up to $quota_cpus CPUs; $counted_by reads $cpus"
+  else
+    jobs=""
+    parallelism="ninja default: the CPU quota, cpu.max \"$cpu_max\" rounded up to $quota_cpus CPUs, is not below what $counted_by reads ($cpus)"
+  fi
+}
+
 [ $# -ge 4 ] || die "usage: build.sh build|stub <tree> <commit> <out> <target flags>..."
 mode=$1
 tree=$(cd "$2" && pwd)
@@ -53,7 +77,14 @@ for flag in "$@"; do
 done
 [ -n "$os" ] && [ -n "$arch" ] || die "the target flags need --os and --arch"
 triplet="bun-$os-$arch"
-command=(node scripts/build.ts --profile=release --ci=on "$@" --canary=off)
+cpu_max=""
+if [ -r /sys/fs/cgroup/cpu.max ]; then cpu_max=$(cat /sys/fs/cgroup/cpu.max); fi
+if [ "$(uname -s)" = Darwin ]; then
+  choose_parallelism "$cpu_max" "$(sysctl -n hw.ncpu)" "sysctl -n hw.ncpu"
+else
+  choose_parallelism "$cpu_max" "$(nproc)" nproc
+fi
+command=(node scripts/build.ts --profile=release --ci=on "$@" --canary=off ${jobs:+"$jobs"})
 build_dir="$tree/build/release"
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
@@ -105,7 +136,7 @@ fi
   echo "commit=$commit"
   echo "triplet=$triplet"
   echo "command=GITHUB_SHA=$commit ${command[*]}"
-  echo "parallelism=$(getconf _NPROCESSORS_ONLN) CPUs; build.ts passes ninja no -j, so ninja runs its default"
+  echo "parallelism=$parallelism"
   echo "version=$("$exe" --version)"
   echo "revision=$("$exe" --revision)"
   echo "bun_revision=$bun_revision"

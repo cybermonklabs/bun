@@ -36,13 +36,16 @@ The job names are the check-run names GitHub shows.
 - `build linux-x64` (`ubuntu-24.04`) and `build darwin-arm64` (`macos-15`) free disk, install the toolchain that
   `tree/` pins (`setup-toolchain.sh`), and build with `build.sh`:
   `GITHUB_SHA=<commit> node scripts/build.ts --profile=release --ci=on --os=<os> --arch=<arch> [--abi=gnu] --canary=off`.
-  The variable is set in the shell so that `Bun.revision` is the built commit on any event. The build first configures
-  with `--configure-only`, which checks clang's and rustc's LLVM and the sysroot; it then downloads the prebuilt
-  WebKit that `build.ninja` names, records its URL and SHA-256 (Bun's build does not check it), and hands that file to
-  the build. The zips follow Bun's layout: `bun-<triplet>.zip` holds `bun-<triplet>/bun`, and on Linux the same binary
-  is also `bun-linux-x64-baseline.zip`, as Bun's own release names its x64 build. In stub mode the build step is
-  replaced by official Bun 1.4.5, checked by its SHA-256 and `Bun.revision`. The job's `timeout-minutes` is 360 and the
-  build step's is 330, the hosted maximum, until the first measured build gives values to bind in `omp-bun.yml`.
+  The variable is set in the shell so that `Bun.revision` is the built commit on any event. Where the job's cgroup v2
+  CPU quota (`/sys/fs/cgroup/cpu.max`, rounded up to whole CPUs) is below `nproc`, the command also gets
+  `-j<quota>`, which build.ts passes on to ninja, and otherwise ninja runs its default; `build-info.txt` records which,
+  with the quota and `nproc`, in both modes. The build first configures with `--configure-only`, which checks clang's
+  and rustc's LLVM and the sysroot; it then downloads the prebuilt WebKit that `build.ninja` names, records its URL and
+  SHA-256 (Bun's build does not check it), and hands that file to the build. The zips follow Bun's layout:
+  `bun-<triplet>.zip` holds `bun-<triplet>/bun`, and on Linux the same binary is also `bun-linux-x64-baseline.zip`, as
+  Bun's own release names its x64 build. In stub mode the build step is replaced by official Bun 1.4.5, checked by its
+  SHA-256 and `Bun.revision`. The job's `timeout-minutes` is 360 and the build step's is 330, the hosted maximum, until
+  the first measured build gives values to bind in `omp-bun.yml`.
 - `test linux-x64` and `test darwin-arm64` compare the build with official Bun 1.4.5 (see below).
 - `publish` runs on the member and stub branches after every build and test job succeeded. It uploads the zips,
   `SHASUMS256.txt` and a body that names the commit, the run, each SHA-256, each build's `bun --version` and
@@ -106,7 +109,7 @@ The job passes when every listed file and test meets this rule (`compare.ts` app
 - A side that lacks an outcome for a file it was given fails the job, as does an entry that names no file the runner
   runs. A file that `test/expectations.txt` takes out of the run on that platform is recorded as skipped on both sides.
 
-Before the comparison, a self-check step plants sixteen files, `p1-…` to `p16-…`, under
+Before the comparison, a self-check step plants eighteen files, `p1-…` to `p18-…`, under
 `tree/test/js/omp-ci-self-check/`, runs them through the same comparison, and removes them. They act only while
 `OMP_CI_SELF_CHECK`, which only the self-check sets, names a directory, where a plant counts its runs on each side
 (the run that picked it is run 1). The job fails unless each gets exactly its verdict and its reruns on each side:
@@ -129,6 +132,8 @@ Before the comparison, a self-check step plants sixteen files, `p1-…` to `p16-
 | P14 | has a `beforeAll` that fails on the build side only | no result | 0 |
 | P15 | has a `beforeAll` that fails on the base side only, and a test that fails on the build side | no result | 0 |
 | P16 | fails on both sides, and its one-line group has one more member on the build side | no result | 0 |
+| P17 | writes no JUnit on the base side, and on the build side writes JUnit with one failing test | no result | 0 |
+| P18 | as P7, but the build side's reruns register one extra test before the one that fails | no result | 1 |
 
 ### Attempts and the record
 

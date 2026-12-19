@@ -9,7 +9,7 @@
  *   node compare.ts self-check --tree <dir> --base <bun> --build <bun> --out <dir>
  *
  * `run` exits 0 when the job passes. `--earlier` holds the verdicts of this job's earlier attempts in the run: a file
- * one of them refused stays refused. `self-check` plants sixteen files under <tree>/test, judges them the same way,
+ * one of them refused stays refused. `self-check` plants eighteen files under <tree>/test, judges them the same way,
  * removes them, and exits 0 when each got the verdict and the reruns it was planted for.
  *
  * <out> keeps everything the runner wrote: each call's --results-json file, JUnit directory and log, and verdict.json
@@ -1192,6 +1192,58 @@ for (let i = 0; i < (process.env.OMP_CI_SIDE === "build" ? 3 : 2); i++) test(\`c
 `,
     verdict: "no-result",
     reruns: 0,
+  },
+  {
+    id: "P17",
+    name: "p17-no-junit-on-base.test.ts",
+    text: `import { expect, test } from "bun:test";
+
+// Killed before Bun writes the file's JUnit, on every base-side run.
+if (process.env.OMP_CI_SELF_CHECK && process.env.OMP_CI_SIDE === "base") process.kill(process.pid, "SIGKILL");
+
+test("fails on the build side", () => {
+  expect(process.env.OMP_CI_SELF_CHECK, "a planted file runs only in the self-check").toBeTruthy();
+  expect(process.env.OMP_CI_SIDE).not.toBe("build");
+});
+`,
+    verdict: "no-result",
+    reruns: 0,
+  },
+  {
+    id: "P18",
+    name: "p18-no-junit-then-extra-test.test.ts",
+    text: `import { expect, test } from "bun:test";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const state = process.env.OMP_CI_SELF_CHECK;
+const side = process.env.OMP_CI_SIDE;
+if (state) {
+  const counter = join(state, \`p18.\${side}\`);
+  const run = (existsSync(counter) ? Number(readFileSync(counter, "utf8")) : 0) + 1;
+  writeFileSync(counter, String(run));
+  // Killed before Bun writes the file's JUnit, as the runner's per-file timeout kills a file.
+  if (side === "build" && run === 1) process.kill(process.pid, "SIGKILL");
+}
+
+test("fails on both sides", () => {
+  expect(state, "a planted file runs only in the self-check").toBeTruthy();
+  expect("planted").toBe("failing on both sides");
+});
+
+if (side === "build") {
+  test("registered on the build side's reruns only", () => {
+    expect(state, "a planted file runs only in the self-check").toBeTruthy();
+  });
+}
+
+test("passes at the base and fails on every build-side rerun", () => {
+  expect(state, "a planted file runs only in the self-check").toBeTruthy();
+  expect(side).not.toBe("build");
+});
+`,
+    verdict: "no-result",
+    reruns: 1,
   },
 ];
 
