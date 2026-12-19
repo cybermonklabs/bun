@@ -78,18 +78,26 @@ The job passes when every listed file and test meets this rule (`compare.ts` app
   alone and must pass there.
 - Any other file must pass on the build wherever it passes on the base side.
 - A file that passes on the base side and fails on the build side gets five fresh reruns on each side; the pair of runs
-  that picked it does not count. It counts against the build, and fails the job, when a one-sided Fisher exact test of
-  its build-side failures against its base-side failures gives p < 0.01; five build-side failures against none on the
-  base side gives p = 1/252. When the build side failed more often without reaching that, it gets twenty more reruns
-  on each side and is judged on all twenty-five the same way. Otherwise it is listed as flaky with both counts.
+  that picked it does not count, and reruns are counted per side after it. It counts against the build, and fails the
+  job, when a one-sided Fisher exact test of its build-side failures against its base-side failures gives p < 0.01;
+  five build-side failures against none on the base side gives p = 1/252. When the build side failed more often without
+  reaching that, it gets twenty more reruns on each side and is judged on all twenty-five the same way. After those, a
+  test whose base side never failed and whose p is at least 0.01 and below 0.05 (5 or 6 of 25 against none) is
+  borderline: it fails the job and is listed apart with its counts for the Bun member's reviewer, not as refused, so a
+  later head's run judges it again. Otherwise it is listed as flaky with both counts.
 - A file that fails on both sides gates nothing by itself. Its tests are compared by position, and a test that passes
   at the base and fails (or is missing) on the build is judged by the rerun rule above.
 - A test's position is its describe path, then the line it was declared on, then its name with every run of digits
   masked. Tests of one describe path declared on one line whose masked names are equal (`test.each`, a loop, a name
   that holds a random port) are judged as one group: it passes when every member passes and fails when any fails.
 - If the two sides' test lists for a file differ in length, in a masked name or in a group's size, or a rerun's list
-  differs from the first run's, the file gives no result. That is a failed setup: it fails the job and is listed apart
+  differs from that side's list, the file gives no result. That is a failed setup: it fails the job and is listed apart
   from refusals, never as a pass or as flaky. Capability tests are exempt, since official Bun cannot load them.
+- A side's test list of a file is its first JUnit list: the first run's, or, when the runner wrote none for the file
+  (as when its per-file timeout kills it), the first rerun's that has one. A file with no build-side list gets the five
+  fresh reruns and is then refused if only the base side has a list, recorded as failing on both sides if neither ever
+  has one, and otherwise judged as above, per file if it passes at the base; a file with no base-side list gives no
+  result when a test fails in the build side's list, and is judged per file otherwise.
 - A failing `beforeAll` or `afterAll` hook gives no result when it fails on the build side only. When it fails on both
   sides, the file is recorded as failing on both and decides nothing. A hook that fails on the base side alone leaves
   the file a base-side failure when the build passes, and gives no result when the build fails, since that failure has
@@ -98,15 +106,29 @@ The job passes when every listed file and test meets this rule (`compare.ts` app
 - A side that lacks an outcome for a file it was given fails the job, as does an entry that names no file the runner
   runs. A file that `test/expectations.txt` takes out of the run on that platform is recorded as skipped on both sides.
 
-Before the comparison, a self-check step plants eight files under `tree/test/js/omp-ci-self-check/`, runs them through
-the same comparison, and removes them. They act only while `OMP_CI_SELF_CHECK`, which only the self-check sets, names
-a directory. One fails on every build-side run and must be refused (5/5 against 0/5). One fails only on its first
-build-side run and must be listed as flaky. One is not a test file, so it gets no outcome, and must be refused. One
-names its test after the side it runs on, and one registers an extra test on the build side only; each must give no
-result. One fails on both sides and has a group of three tests whose middle one fails on every build-side run; the
-group must be refused (5/5 against 0/5). One has a `beforeAll` that fails on the build side only, and one has a
-`beforeAll` that fails on the base side only and a test that fails on the build side; each must give no result. The
-job fails unless each gets exactly that verdict.
+Before the comparison, a self-check step plants sixteen files, `p1-…` to `p16-…`, under
+`tree/test/js/omp-ci-self-check/`, runs them through the same comparison, and removes them. They act only while
+`OMP_CI_SELF_CHECK`, which only the self-check sets, names a directory, where a plant counts its runs on each side
+(the run that picked it is run 1). The job fails unless each gets exactly its verdict and its reruns on each side:
+
+| Plant | Planted | Verdict | Reruns per side |
+| --- | --- | --- | --- |
+| P1 | fails on every build-side run | refused, 5/5 against 0/5 | 5 |
+| P2 | fails on the first build-side run only | flaky | 5 |
+| P3 | fails on the first two build-side runs | flaky, 1/5 then 1/25 | 25 |
+| P4 | fails on every odd build-side run | refused, 2/5 then 12/25 | 25 |
+| P5 | fails on both sides, and one test fails on every build-side run | that test refused at its position, 5/5 | 5 |
+| P6 | fails on build-side runs 1, 2, 8, 13, 18 and 23 | borderline, 5/25 against 0/25, p ≈ 0.025 | 25 |
+| P7 | fails on both sides, writes no JUnit on its first build-side run, then has a test that passes at the base and fails on every build-side rerun | that test refused at its position, 5/5 | 5 |
+| P8 | passes at the base, and writes no JUnit on any build-side run | refused, 5/5 | 5 |
+| P9 | writes no JUnit on either side | failing on both sides, deciding nothing | 5 |
+| P10 | is not a test file, so it gets no outcome | refused | 0 |
+| P11 | names its test after the side it runs on | no result | 0 |
+| P12 | registers an extra test on the build side only | no result | 0 |
+| P13 | fails on both sides, and the middle one of three tests on one line fails on every build-side run | the group refused, 5/5 | 5 |
+| P14 | has a `beforeAll` that fails on the build side only | no result | 0 |
+| P15 | has a `beforeAll` that fails on the base side only, and a test that fails on the build side | no result | 0 |
+| P16 | fails on both sides, and its one-line group has one more member on the build side | no result | 0 |
 
 ### Attempts and the record
 

@@ -9,8 +9,8 @@
  *   node compare.ts self-check --tree <dir> --base <bun> --build <bun> --out <dir>
  *
  * `run` exits 0 when the job passes. `--earlier` holds the verdicts of this job's earlier attempts in the run: a file
- * one of them refused stays refused. `self-check` plants eight files under <tree>/test, judges them the same way,
- * removes them, and exits 0 when each got the verdict it was planted for.
+ * one of them refused stays refused. `self-check` plants sixteen files under <tree>/test, judges them the same way,
+ * removes them, and exits 0 when each got the verdict and the reruns it was planted for.
  *
  * <out> keeps everything the runner wrote: each call's --results-json file, JUnit directory and log, and verdict.json
  * and verdict.md, which say what was judged and why. Runs on the Node.js that runs the runner (24.2 or newer: it
@@ -40,6 +40,8 @@ const capDirectory = "js/bun/loader/";
 const freshReruns = 5;
 const moreReruns = 20;
 const significance = 0.01;
+/** After all twenty-five reruns, a test whose base side never failed and whose p is below this fails the job. */
+const borderlineTop = 0.05;
 
 type Side = "base" | "build";
 const sides: readonly Side[] = ["base", "build"];
@@ -96,6 +98,8 @@ interface Context {
   tests: string[];
   skipped: Record<Side, (file: string) => boolean>;
   calls: { label: string; side: Side; problems: string[] }[];
+  /** Each file's reruns on each side, after the run that picked it. */
+  reruns: Map<string, Record<Side, number>>;
 }
 
 interface Counts {
@@ -113,6 +117,7 @@ type Verdict =
   | "skipped"
   | "flaky"
   | "refused"
+  | "borderline"
   | "no-result";
 
 interface TestVerdict {
@@ -132,17 +137,24 @@ interface FileVerdict {
   reason: string;
   counts?: Counts;
   tests: TestVerdict[];
+  /** The runner calls on each side that reran the file, after the run that picked it. */
+  reruns: Record<Side, number>;
 }
 
 /**
  * A file, or one test group of a file that fails on both sides, that passed at the base and failed on the build. A
- * group is its position in the file's list of test groups (see readJunit).
+ * group is its position in the file's list of test groups (see readJunit). `lists` is set for a file whose build side
+ * wrote no JUnit in the run that picked it: it keeps each rerun's list of the file on each side until the five fresh
+ * reruns show whether the build side writes one. `perTest` marks such a file that fails on both sides, whose tests are
+ * then judged at their positions.
  */
 interface Candidate {
   file: string;
   test?: number;
   testName?: string;
   fails: Record<Side, boolean[]>;
+  lists?: Record<Side, (TestGroup[] | undefined)[]>;
+  perTest?: boolean;
   missing?: string;
   noResult?: string;
   verdict?: Verdict;
@@ -154,6 +166,7 @@ interface Judgement {
   entries: string[];
   files: FileVerdict[];
   refused: { file: string; test?: string; reason: string }[];
+  borderline: { file: string; test?: string; reason: string; counts: Counts }[];
   noResult: { file: string; reason: string }[];
   problems: string[];
 }
@@ -357,11 +370,24 @@ function groupName(group: TestGroup | undefined): string {
   return `${group.scope ? `${group.scope} > ` : ""}${group.name} (${group.members.length} tests on line ${group.line})`;
 }
 
+/** A candidate test group's name: its position, and for a group of tied tests each side's members. */
+function candidateName(at: number, group: TestGroup, built: TestGroup | undefined): string {
+  if (group.members.length === 1) return `${at + 1}: ${groupName(group)}`;
+  const members = (of: TestGroup | undefined) => (of?.members ?? []).map(test => test.name).join(", ");
+  return `${at + 1}: ${groupName(group)}; base: ${members(group)}; build: ${members(built)}`;
+}
+
 /** A group passes in a run when every member passes there. */
 const groupPassed = (group: TestGroup | undefined) => !!group && group.members.every(test => test.status === "pass");
 
 /** A group fails in a run when any member fails there, and when it is missing. */
 const groupFailed = (group: TestGroup | undefined) => !group || group.members.some(test => test.status === "fail");
+
+/** The names of the tests that fail in any of these lists of one file's test groups. */
+function failingTests(lists: (TestGroup[] | undefined)[]): string[] {
+  const tests = lists.flatMap(list => list ?? []).flatMap(group => group.members);
+  return [...new Set(tests.filter(test => test.status === "fail").map(testName))];
+}
 
 /**
  * Why two lists of one file's test groups cannot be matched by position, or undefined when they can: they must be as
@@ -378,6 +404,12 @@ function listMismatch(one: TestGroup[], other: TestGroup[], oneLabel: string, ot
     `the ${oneLabel} lists ${one.length} and the ${otherLabel} ${other.length} tests (a group of tied tests counting ` +
     `once); number ${at + 1} is "${groupName(one[at])}" and "${groupName(other[at])}"`
   );
+}
+
+/** The list of a file's test groups that a side's later lists must match, and the call that gave it. */
+interface Reference {
+  list: TestGroup[];
+  label: string;
 }
 
 /** A results-json `testPath` as a path relative to `test/`, or undefined for the runner's `bun install` steps. */
@@ -469,12 +501,14 @@ function describe(outcome: Outcome | undefined, skipped: boolean): string {
 }
 
 /**
- * Reruns the candidates `rounds` times on each side, numbering the calls on from `done`. A rerun's test list of a
- * file must match the first run's on that side, or the file gives no result.
+ * Reruns the candidates `rounds` times on each side, numbering the calls on from `done`. A side's reference list of a
+ * file is its first JUnit list: the first run's, or, when that run wrote no JUnit for the file, the first rerun's that
+ * did. A rerun's list must match its side's reference, and a side's first list must match the other side's reference,
+ * or the file gives no result.
  */
 async function rerun(
   context: Context,
-  first: Record<Side, Call>,
+  references: Record<Side, Map<string, Reference>>,
   candidates: Candidate[],
   rounds: number,
   done: number,
@@ -485,6 +519,11 @@ async function rerun(
     const files = [...new Set(live.map(candidate => candidate.file))];
     for (const side of sides) {
       const call = await runCall(context, side, `${side}-rerun-${round}`, files);
+      for (const file of files) {
+        const reruns = context.reruns.get(file) ?? { base: 0, build: 0 };
+        reruns[side]++;
+        context.reruns.set(file, reruns);
+      }
       for (const candidate of live) {
         const outcome = call.outcomes?.get(candidate.file);
         if (!outcome) {
@@ -492,13 +531,16 @@ async function rerun(
           continue;
         }
         const list = call.tests.get(candidate.file);
-        const firstList = first[side].tests.get(candidate.file);
-        const mismatch = list && firstList && listMismatch(firstList, list, `first ${side} run`, call.label);
+        const own = references[side].get(candidate.file);
+        const reference = own ?? references[side === "base" ? "build" : "base"].get(candidate.file);
+        const mismatch = list && reference && listMismatch(reference.list, list, reference.label, call.label);
         if (mismatch) {
           candidate.noResult ??= mismatch;
           continue;
         }
+        if (list && !own) references[side].set(candidate.file, { list, label: call.label });
         candidate.fails[side].push(candidate.test === undefined ? !outcome.ok : groupFailed(list?.[candidate.test]));
+        candidate.lists?.[side].push(list);
       }
     }
   }
@@ -510,26 +552,62 @@ function count(candidate: Candidate, runs: number): Counts {
   return { runs, base, build, p: fisher(build, base, runs) };
 }
 
+function tally(counts: Counts): string {
+  const { runs } = counts;
+  return `${counts.build}/${runs} build-side failures, ${counts.base}/${runs} base-side, p = ${counts.p.toPrecision(3)}`;
+}
+
+/**
+ * The verdict of a file that fails on both sides and that the base side wrote no JUnit for, from the build side's
+ * lists of it: a test failing there has no base result to compare with, so the file gives no result; with no failing
+ * test, the file is judged per file, failing on both sides, and decides nothing.
+ */
+function withoutBaseJunit(build: (TestGroup[] | undefined)[]): { verdict: Verdict; reason: string } {
+  const failing = failingTests(build);
+  return failing.length
+    ? {
+        verdict: "no-result",
+        reason:
+          "the base side wrote no JUnit for it, so the build side's failing tests have no base result to compare with " +
+          `(${failing.join(", ")})`,
+      }
+    : {
+        verdict: "both-fail",
+        reason: "fails on both sides; the base side wrote no JUnit for it and no test fails on the build side, so it is judged per file and decides nothing",
+      };
+}
+
 /**
  * Five fresh reruns on each side, the pair of runs that picked the candidate left out; refused when a one-sided
  * Fisher exact test of the build side's failures against the base side's gives p < 0.01; when the build side failed
- * more often without that, twenty more reruns on each side and the same test on all twenty-five; otherwise flaky.
+ * more often without that, twenty more reruns on each side and the same test on all twenty-five, after which a test
+ * whose base side never failed and whose p is below 0.05 is borderline, failing the job; otherwise flaky.
+ *
+ * A file whose build side wrote no JUnit in the run that picked it, as when the runner's per-file timeout kills it, is
+ * judged after its five fresh reruns by the reference lists the reruns gave (see rerun). With none on the build side it
+ * is refused when the base side has one, and fails on both sides, deciding nothing, when neither has. A file that
+ * passed at the base is otherwise judged per file by its outcomes, as above. One that fails on both sides is judged
+ * per test at its positions when both sides have a list, and by withoutBaseJunit when only the build side has one.
  */
 async function decide(context: Context, first: Record<Side, Call>, candidates: Candidate[]): Promise<void> {
   const settle = (candidate: Candidate, runs: number) => {
     const counts = count(candidate, runs);
     candidate.counts = counts;
-    const tally = `${counts.build}/${runs} build-side failures, ${counts.base}/${runs} base-side, p = ${counts.p.toPrecision(3)}`;
     const earlier = candidate.reason ? `${candidate.reason}; then ` : "";
     if (counts.p < significance) {
       candidate.verdict = "refused";
-      candidate.reason = `passed at the base and failed on the build; ${earlier}${tally}`;
+      candidate.reason = `passed at the base and failed on the build; ${earlier}${tally(counts)}`;
     } else if (counts.build > counts.base && runs === freshReruns) {
-      candidate.reason = `undecided at ${tally}`;
+      candidate.reason = `undecided at ${tally(counts)}`;
       return true;
+    } else if (runs === freshReruns + moreReruns && counts.base === 0 && counts.p < borderlineTop) {
+      candidate.verdict = "borderline";
+      candidate.reason =
+        `passed at the base and failed on the build; ${earlier}${tally(counts)}: no base-side failure and ` +
+        `${significance} <= p < ${borderlineTop}, so it fails the job, its counts going to the Bun member's reviewer`;
     } else {
       candidate.verdict = "flaky";
-      candidate.reason = `${earlier}${tally}`;
+      candidate.reason = `${earlier}${tally(counts)}`;
     }
     return false;
   };
@@ -544,10 +622,54 @@ async function decide(context: Context, first: Record<Side, Call>, candidates: C
     }
     return candidate.noResult !== undefined || candidate.missing !== undefined;
   };
-  await rerun(context, first, candidates, freshReruns, 0);
-  const undecided = candidates.filter(candidate => !stopped(candidate) && settle(candidate, freshReruns));
+  const references: Record<Side, Map<string, Reference>> = { base: new Map(), build: new Map() };
+  for (const side of sides) {
+    for (const { file } of candidates) {
+      const list = first[side].tests.get(file);
+      if (list) references[side].set(file, { list, label: `first ${side} run` });
+    }
+  }
+  await rerun(context, references, candidates, freshReruns, 0);
+  for (const candidate of candidates.filter(candidate => candidate.lists && !stopped(candidate))) {
+    const lists = candidate.lists!;
+    const base = references.base.get(candidate.file);
+    const build = references.build.get(candidate.file);
+    if (!build && base) {
+      candidate.verdict = "refused";
+      candidate.reason = "fails on the build side, which wrote no JUnit for it in any run, while the base side did";
+      if (!candidate.perTest) {
+        candidate.counts = count(candidate, freshReruns);
+        candidate.reason += `; ${tally(candidate.counts)}`;
+      }
+    } else if (!build && candidate.perTest) {
+      candidate.verdict = "both-fail";
+      candidate.reason = "fails on both sides, and neither side wrote JUnit for it in any run; it decides nothing";
+    } else if (build && candidate.perTest && !base) {
+      Object.assign(candidate, withoutBaseJunit(lists.build));
+    } else if (build && candidate.perTest && base) {
+      candidate.verdict = "both-fail";
+      candidate.reason =
+        `fails on both sides, and the build side wrote no JUnit for it before ${build.label}; its tests are ` +
+        "compared by position";
+      base.list.forEach((group, at) => {
+        if (!groupPassed(group)) return;
+        candidates.push({
+          file: candidate.file,
+          test: at,
+          testName: candidateName(at, group, build.list[at]),
+          fails: {
+            base: lists.base.map(list => groupFailed(list?.[at])),
+            build: lists.build.map(list => groupFailed(list?.[at])),
+          },
+        });
+      });
+    }
+  }
+  const undecided = candidates.filter(
+    candidate => !stopped(candidate) && !candidate.verdict && settle(candidate, freshReruns),
+  );
   if (!undecided.length) return;
-  await rerun(context, first, undecided, moreReruns, freshReruns);
+  await rerun(context, references, undecided, moreReruns, freshReruns);
   for (const candidate of undecided) {
     if (!stopped(candidate)) settle(candidate, freshReruns + moreReruns);
   }
@@ -585,6 +707,7 @@ async function judge(context: Context, entries: string[]): Promise<Judgement> {
       verdict: "pass",
       reason: "",
       tests: [],
+      reruns: { base: 0, build: 0 },
     };
     files.push(verdict);
     const lists = { base: first.base.tests.get(file), build: first.build.tests.get(file) };
@@ -618,34 +741,33 @@ async function judge(context: Context, entries: string[]): Promise<Judgement> {
     } else if (outcome.base!.ok && outcome.build!.ok) {
       verdict.verdict = "pass";
     } else if (outcome.base!.ok) {
-      candidates.push({ file, fails: { base: [], build: [] } });
+      candidates.push({ file, fails: { base: [], build: [] }, ...(lists.build ? {} : { lists: { base: [], build: [] } }) });
     } else if (outcome.build!.ok) {
       verdict.verdict = "base-only-fail";
       verdict.reason = hooks.base.length
         ? `${hookNames(hooks.base)} fails on the base side alone; recorded, not rerun`
         : "fails on the base side alone; recorded, not rerun";
     } else if (hooks.base.length) {
-      const failing = (lists.build ?? [])
-        .flatMap(group => group.members)
-        .filter(test => test.status === "fail")
-        .map(testName);
+      const failing = failingTests([lists.build]);
       verdict.verdict = "no-result";
       verdict.reason =
         `${hookNames(hooks.base)} fails on the base side, so the build side's failure has no base result to compare ` +
         `with (${failing.length ? `failing on the build: ${failing.join(", ")}` : `build: ${describe(outcome.build, false)}`})`;
+    } else if (!lists.build) {
+      verdict.verdict = "both-fail";
+      verdict.reason = "fails on both sides, and the build side wrote no JUnit for it";
+      candidates.push({ file, fails: { base: [], build: [] }, lists: { base: [], build: [] }, perTest: true });
+    } else if (!lists.base) {
+      Object.assign(verdict, withoutBaseJunit([lists.build]));
     } else {
       verdict.verdict = "both-fail";
       verdict.reason = "fails on both sides; its tests are compared by position";
-      lists.base?.forEach((group, at) => {
-        const built = lists.build?.[at];
-        if (!groupPassed(group) || !groupFailed(built)) return;
-        const members = (of: TestGroup | undefined) => (of?.members ?? []).map(test => test.name).join(", ");
-        const testName =
-          group.members.length === 1
-            ? `${at + 1}: ${groupName(group)}`
-            : `${at + 1}: ${groupName(group)}; base: ${members(group)}; build: ${members(built)}`;
-        candidates.push({ file, test: at, testName, fails: { base: [], build: [] } });
-      });
+      for (const [at, group] of lists.base.entries()) {
+        const built = lists.build[at];
+        if (groupPassed(group) && groupFailed(built)) {
+          candidates.push({ file, test: at, testName: candidateName(at, group, built), fails: { base: [], build: [] } });
+        }
+      }
     }
   }
   for (const entry of empty) {
@@ -658,10 +780,12 @@ async function judge(context: Context, entries: string[]): Promise<Judgement> {
       verdict: "refused",
       reason: "the entry names no file the runner runs, so neither side has an outcome for it",
       tests: [],
+      reruns: { base: 0, build: 0 },
     });
   }
 
   await decide(context, first, candidates);
+  for (const file of files) file.reruns = context.reruns.get(file.file) ?? file.reruns;
   for (const candidate of candidates) {
     const verdict = files.find(file => file.file === candidate.file)!;
     if (candidate.verdict === "no-result") {
@@ -685,15 +809,20 @@ async function judge(context: Context, entries: string[]): Promise<Judgement> {
   }
 
   const refused: Judgement["refused"] = [];
+  const borderline: Judgement["borderline"] = [];
   const noResult: Judgement["noResult"] = [];
   for (const file of files) {
     if (file.verdict === "no-result") noResult.push({ file: file.file, reason: file.reason });
     if (file.verdict === "refused") refused.push({ file: file.file, reason: file.reason });
+    if (file.verdict === "borderline") borderline.push({ file: file.file, reason: file.reason, counts: file.counts! });
     for (const test of file.tests) {
       if (test.verdict === "refused") refused.push({ file: file.file, test: test.test, reason: test.reason });
+      if (test.verdict === "borderline") {
+        borderline.push({ file: file.file, test: test.test, reason: test.reason, counts: test.counts! });
+      }
     }
   }
-  return { entries, files, refused, noResult, problems: context.calls.flatMap(call => call.problems) };
+  return { entries, files, refused, borderline, noResult, problems: context.calls.flatMap(call => call.problems) };
 }
 
 // ─── Records ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -727,15 +856,23 @@ function markdown(title: string, record: Evidence, judgement: Judgement, extra: 
     `${record.workflow} / ${record.checkRun || record.job}, run ${record.runId} attempt ${record.attempt}, head ${record.headSha}`,
     "",
   ];
-  const tally = new Map<Verdict, number>();
-  for (const file of judgement.files) tally.set(file.verdict, (tally.get(file.verdict) ?? 0) + 1);
-  lines.push(`Files: ${[...tally].map(([verdict, n]) => `${n} ${verdict}`).join(", ") || "none"}.`, "");
+  const byVerdict = new Map<Verdict, number>();
+  for (const file of judgement.files) byVerdict.set(file.verdict, (byVerdict.get(file.verdict) ?? 0) + 1);
+  lines.push(`Files: ${[...byVerdict].map(([verdict, n]) => `${n} ${verdict}`).join(", ") || "none"}.`, "");
   if (judgement.problems.length) lines.push("**Problems:**", ...judgement.problems.map(problem => `- ${problem}`), "");
   lines.push(...extra);
   if (judgement.noResult.length) {
     lines.push(
       "**No result, a failed setup: these files cannot be compared, and fail the job:**",
       ...judgement.noResult.map(item => `- \`${item.file}\`: ${item.reason}`),
+      "",
+    );
+  }
+  if (judgement.borderline.length) {
+    lines.push(
+      `**Borderline, failing the job: after twenty-five reruns on each side, no base-side failure and ${significance} <= ` +
+        `p < ${borderlineTop}. For the Bun member's reviewer; a later head's run judges these again:**`,
+      ...judgement.borderline.map(item => `- \`${item.file}\`${item.test ? ` / ${item.test}` : ""}: ${tally(item.counts)}`),
       "",
     );
   }
@@ -782,39 +919,197 @@ function earlierRefusals(dir: string, attempt: number): { attempt: number; file:
 
 const planted = "js/omp-ci-self-check";
 
-/** The self-check's planted files, which act only under OMP_CI_SELF_CHECK, a directory that only the self-check sets. */
-const plants: Record<string, string> = {
-  "always-fails.test.ts": `import { expect, test } from "bun:test";
+type PlantedCounts = Pick<Counts, "runs" | "base" | "build">;
+
+/**
+ * A planted file, which acts only under OMP_CI_SELF_CHECK, a directory that only the self-check sets; the verdict it
+ * must get, with its counts and those of the tests it gets compared on; and the reruns it must get on each side after
+ * the run that picked it.
+ */
+interface Plant {
+  id: string;
+  name: string;
+  text: string;
+  verdict: Verdict;
+  counts?: PlantedCounts;
+  tests?: { verdict: Verdict; counts: PlantedCounts }[];
+  reruns: number;
+}
+
+/**
+ * A planted test that counts its runs on each side in the self-check's directory, the run that picked it being run 1,
+ * and fails on the build-side runs for which `fails`, an expression of `run`, is true.
+ */
+function failsOnBuildRuns(id: string, name: string, fails: string): string {
+  return `import { expect, test } from "bun:test";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+test(${JSON.stringify(name)}, () => {
+  const state = process.env.OMP_CI_SELF_CHECK;
+  expect(state, "a planted file runs only in the self-check").toBeTruthy();
+  const side = process.env.OMP_CI_SIDE;
+  const counter = join(state!, \`${id}.\${side}\`);
+  const run = (existsSync(counter) ? Number(readFileSync(counter, "utf8")) : 0) + 1;
+  writeFileSync(counter, String(run));
+  expect(side === "build" && (${fails})).toBe(false);
+});
+`;
+}
+
+const plants: Plant[] = [
+  {
+    id: "P1",
+    name: "p1-always-fails.test.ts",
+    text: `import { expect, test } from "bun:test";
 
 test("fails on every build-side run", () => {
   expect(process.env.OMP_CI_SELF_CHECK, "a planted file runs only in the self-check").toBeTruthy();
   expect(process.env.OMP_CI_SIDE).not.toBe("build");
 });
 `,
-  "first-run-fails.test.ts": `import { expect, test } from "bun:test";
+    verdict: "refused",
+    counts: { runs: 5, base: 0, build: 5 },
+    reruns: 5,
+  },
+  {
+    id: "P2",
+    name: "p2-first-run-fails.test.ts",
+    text: failsOnBuildRuns("p2", "fails on the first build-side run only", "run === 1"),
+    verdict: "flaky",
+    counts: { runs: 5, base: 0, build: 0 },
+    reruns: 5,
+  },
+  {
+    id: "P3",
+    name: "p3-first-two-runs-fail.test.ts",
+    text: failsOnBuildRuns("p3", "fails on the first two build-side runs", "run <= 2"),
+    verdict: "flaky",
+    counts: { runs: 25, base: 0, build: 1 },
+    reruns: 25,
+  },
+  {
+    id: "P4",
+    name: "p4-odd-runs-fail.test.ts",
+    text: failsOnBuildRuns("p4", "fails on every odd build-side run", "run % 2 === 1"),
+    verdict: "refused",
+    counts: { runs: 25, base: 0, build: 12 },
+    reruns: 25,
+  },
+  {
+    id: "P5",
+    name: "p5-test-regressed.test.ts",
+    text: `import { expect, test } from "bun:test";
+
+test("fails on both sides", () => {
+  expect(process.env.OMP_CI_SELF_CHECK, "a planted file runs only in the self-check").toBeTruthy();
+  expect("planted").toBe("failing on both sides");
+});
+
+test("fails on every build-side run", () => {
+  expect(process.env.OMP_CI_SELF_CHECK, "a planted file runs only in the self-check").toBeTruthy();
+  expect(process.env.OMP_CI_SIDE).not.toBe("build");
+});
+`,
+    verdict: "both-fail",
+    tests: [{ verdict: "refused", counts: { runs: 5, base: 0, build: 5 } }],
+    reruns: 5,
+  },
+  {
+    id: "P6",
+    name: "p6-borderline.test.ts",
+    text: failsOnBuildRuns("p6", "fails on build-side runs 1, 2, 8, 13, 18 and 23", "[1, 2, 8, 13, 18, 23].includes(run)"),
+    verdict: "borderline",
+    counts: { runs: 25, base: 0, build: 5 },
+    reruns: 25,
+  },
+  {
+    id: "P7",
+    name: "p7-no-junit-on-first-build-run.test.ts",
+    text: `import { expect, test } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-test("fails on the first build-side run only", () => {
-  const state = process.env.OMP_CI_SELF_CHECK;
-  expect(state, "a planted file runs only in the self-check").toBeTruthy();
-  const side = process.env.OMP_CI_SIDE;
-  const counter = join(state!, \`first-run-fails.\${side}\`);
+const state = process.env.OMP_CI_SELF_CHECK;
+const side = process.env.OMP_CI_SIDE;
+if (state) {
+  const counter = join(state, \`p7.\${side}\`);
   const run = (existsSync(counter) ? Number(readFileSync(counter, "utf8")) : 0) + 1;
   writeFileSync(counter, String(run));
-  expect(side === "build" && run === 1).toBe(false);
+  // Killed before Bun writes the file's JUnit, as the runner's per-file timeout kills a file.
+  if (side === "build" && run === 1) process.kill(process.pid, "SIGKILL");
+}
+
+test("fails on both sides", () => {
+  expect(state, "a planted file runs only in the self-check").toBeTruthy();
+  expect("planted").toBe("failing on both sides");
+});
+
+test("passes at the base and fails on every build-side rerun", () => {
+  expect(state, "a planted file runs only in the self-check").toBeTruthy();
+  expect(side).not.toBe("build");
 });
 `,
-  "no-outcome.ts": `// A listed file that the runner does not take for a test, so that neither side has an outcome for it.
+    verdict: "both-fail",
+    tests: [{ verdict: "refused", counts: { runs: 5, base: 0, build: 5 } }],
+    reruns: 5,
+  },
+  {
+    id: "P8",
+    name: "p8-no-junit-on-build.test.ts",
+    text: `import { expect, test } from "bun:test";
+
+// Killed before Bun writes the file's JUnit, on every build-side run.
+if (process.env.OMP_CI_SELF_CHECK && process.env.OMP_CI_SIDE === "build") process.kill(process.pid, "SIGKILL");
+
+test("passes at the base", () => {
+  expect(process.env.OMP_CI_SELF_CHECK, "a planted file runs only in the self-check").toBeTruthy();
+});
+`,
+    verdict: "refused",
+    counts: { runs: 5, base: 0, build: 5 },
+    reruns: 5,
+  },
+  {
+    id: "P9",
+    name: "p9-no-junit.test.ts",
+    text: `import { expect, test } from "bun:test";
+
+// Killed before Bun writes the file's JUnit, on every run on both sides.
+if (process.env.OMP_CI_SELF_CHECK) process.kill(process.pid, "SIGKILL");
+
+test("runs only outside the self-check", () => {
+  expect(process.env.OMP_CI_SELF_CHECK, "a planted file runs only in the self-check").toBeTruthy();
+});
+`,
+    verdict: "both-fail",
+    reruns: 5,
+  },
+  {
+    id: "P10",
+    name: "p10-no-outcome.ts",
+    text: `// A listed file that the runner does not take for a test, so that neither side has an outcome for it.
 throw new Error("planted by omp-ci/compare.ts self-check; never run");
 `,
-  "renamed-test.test.ts": `import { expect, test } from "bun:test";
+    verdict: "refused",
+    reruns: 0,
+  },
+  {
+    id: "P11",
+    name: "p11-renamed-test.test.ts",
+    text: `import { expect, test } from "bun:test";
 
 test(\`named after the \${process.env.OMP_CI_SIDE} side\`, () => {
   expect(process.env.OMP_CI_SELF_CHECK, "a planted file runs only in the self-check").toBeTruthy();
 });
 `,
-  "extra-test.test.ts": `import { expect, test } from "bun:test";
+    verdict: "no-result",
+    reruns: 0,
+  },
+  {
+    id: "P12",
+    name: "p12-extra-test.test.ts",
+    text: `import { expect, test } from "bun:test";
 
 test("registered on both sides", () => {
   expect(process.env.OMP_CI_SELF_CHECK, "a planted file runs only in the self-check").toBeTruthy();
@@ -826,7 +1121,13 @@ if (process.env.OMP_CI_SIDE === "build") {
   });
 }
 `,
-  "group-member-regressed.test.ts": `import { expect, test } from "bun:test";
+    verdict: "no-result",
+    reruns: 0,
+  },
+  {
+    id: "P13",
+    name: "p13-group-member-regressed.test.ts",
+    text: `import { expect, test } from "bun:test";
 
 test("fails on both sides", () => {
   expect(process.env.OMP_CI_SELF_CHECK, "a planted file runs only in the self-check").toBeTruthy();
@@ -838,7 +1139,14 @@ for (let i = 0; i < 3; i++) test(\`case \${Math.floor(Math.random() * 1e6)}\`, (
   expect(i === 1 && process.env.OMP_CI_SIDE === "build").toBe(false);
 });
 `,
-  "hook-build-only.test.ts": `import { beforeAll, expect, test } from "bun:test";
+    verdict: "both-fail",
+    tests: [{ verdict: "refused", counts: { runs: 5, base: 0, build: 5 } }],
+    reruns: 5,
+  },
+  {
+    id: "P14",
+    name: "p14-hook-build-only.test.ts",
+    text: `import { beforeAll, expect, test } from "bun:test";
 
 beforeAll(() => {
   if (process.env.OMP_CI_SIDE === "build") throw new Error("planted beforeAll failure on the build side");
@@ -848,7 +1156,13 @@ test("passes when its beforeAll passes", () => {
   expect(process.env.OMP_CI_SELF_CHECK, "a planted file runs only in the self-check").toBeTruthy();
 });
 `,
-  "hook-base-only-build-fails.test.ts": `import { beforeAll, expect, test } from "bun:test";
+    verdict: "no-result",
+    reruns: 0,
+  },
+  {
+    id: "P15",
+    name: "p15-hook-base-only-build-fails.test.ts",
+    text: `import { beforeAll, expect, test } from "bun:test";
 
 beforeAll(() => {
   if (process.env.OMP_CI_SIDE === "base") throw new Error("planted beforeAll failure on the base side");
@@ -859,24 +1173,27 @@ test("fails on the build side", () => {
   expect(process.env.OMP_CI_SIDE).not.toBe("build");
 });
 `,
-};
-
-type PlantedCounts = Pick<Counts, "runs" | "base" | "build">;
-
-/** Each planted file's verdict, and the verdicts of the tests it gets compared on. */
-const expected: Record<string, { verdict: Verdict; counts?: PlantedCounts; tests?: { verdict: Verdict; counts: PlantedCounts }[] }> = {
-  [`${planted}/always-fails.test.ts`]: { verdict: "refused", counts: { runs: freshReruns, base: 0, build: freshReruns } },
-  [`${planted}/first-run-fails.test.ts`]: { verdict: "flaky", counts: { runs: freshReruns, base: 0, build: 0 } },
-  [`${planted}/no-outcome.ts`]: { verdict: "refused" },
-  [`${planted}/renamed-test.test.ts`]: { verdict: "no-result" },
-  [`${planted}/extra-test.test.ts`]: { verdict: "no-result" },
-  [`${planted}/group-member-regressed.test.ts`]: {
-    verdict: "both-fail",
-    tests: [{ verdict: "refused", counts: { runs: freshReruns, base: 0, build: freshReruns } }],
+    verdict: "no-result",
+    reruns: 0,
   },
-  [`${planted}/hook-build-only.test.ts`]: { verdict: "no-result" },
-  [`${planted}/hook-base-only-build-fails.test.ts`]: { verdict: "no-result" },
-};
+  {
+    id: "P16",
+    name: "p16-group-grows-on-build.test.ts",
+    text: `import { expect, test } from "bun:test";
+
+test("fails on both sides", () => {
+  expect(process.env.OMP_CI_SELF_CHECK, "a planted file runs only in the self-check").toBeTruthy();
+  expect("planted").toBe("failing on both sides");
+});
+
+for (let i = 0; i < (process.env.OMP_CI_SIDE === "build" ? 3 : 2); i++) test(\`case \${i}\`, () => {
+  expect(process.env.OMP_CI_SELF_CHECK, "a planted file runs only in the self-check").toBeTruthy();
+});
+`,
+    verdict: "no-result",
+    reruns: 0,
+  },
+];
 
 async function main(): Promise<number> {
   const { positionals, values } = parseArgs({
@@ -908,44 +1225,65 @@ async function main(): Promise<number> {
     tests: [],
     skipped: { base: await expectationsSkip(tree, bun.base), build: await expectationsSkip(tree, bun.build) },
     calls: [],
+    reruns: new Map(),
   };
   const record = evidence();
 
   if (command === "self-check") {
     const dir = join(tree, "test", planted);
     mkdirSync(dir, { recursive: true });
-    for (const [name, text] of Object.entries(plants)) writeFileSync(join(dir, name), text);
+    for (const plant of plants) writeFileSync(join(dir, plant.name), plant.text);
     const state = mkdtempSync(join(tmpdir(), "omp-ci-self-check-"));
     context.env.OMP_CI_SELF_CHECK = state;
     let judgement: Judgement;
     try {
       context.tests = listTests(join(tree, "test"));
-      judgement = await judge(context, Object.keys(expected));
+      judgement = await judge(context, plants.map(plant => `${planted}/${plant.name}`));
     } finally {
       rmSync(dir, { recursive: true, force: true });
       rmSync(state, { recursive: true, force: true });
     }
-    const mismatches: string[] = [];
     const pick = (counts: Counts | undefined) => counts && { runs: counts.runs, base: counts.base, build: counts.build };
-    for (const [file, want] of Object.entries(expected)) {
+    const results = plants.map(plant => {
+      const file = `${planted}/${plant.name}`;
       const got = judgement.files.find(verdict => verdict.file === file);
-      const wanted = JSON.stringify({ verdict: want.verdict, counts: want.counts, tests: want.tests ?? [] });
-      const found = JSON.stringify({
+      const wanted = {
+        verdict: plant.verdict,
+        counts: plant.counts,
+        tests: plant.tests ?? [],
+        reruns: { base: plant.reruns, build: plant.reruns },
+      };
+      const found = {
         verdict: got?.verdict,
         counts: pick(got?.counts),
         tests: (got?.tests ?? []).map(test => ({ verdict: test.verdict, counts: pick(test.counts) })),
-      });
-      if (found !== wanted) mismatches.push(`- \`${file}\`: expected ${wanted}, got ${found}`);
-    }
-    const extra = mismatches.length
-      ? ["**The planted files did not get the verdicts they were planted for:**", ...mismatches, ""]
-      : [
-          "Each planted file got the verdict it was planted for: refused, accepted as flaky, refused, no result, no result, " +
-            "a refused group in a file that fails on both sides, no result, no result.",
-          "",
-        ];
-    write(out, "self-check", { ...record, mode: "self-check", ...judgement, mismatches }, markdown("Self-check", record, judgement, extra));
-    return mismatches.length || judgement.problems.length ? 1 : 0;
+        reruns: got?.reruns,
+      };
+      return { plant: plant.id, file, wanted, found, asPlanted: JSON.stringify(found) === JSON.stringify(wanted) };
+    });
+    const failures = (counts: PlantedCounts | undefined) =>
+      counts ? ` (${counts.build}/${counts.runs} build-side failures, ${counts.base}/${counts.runs} base-side)` : "";
+    const shown = (result: (typeof results)[number]["found"]) =>
+      [
+        `${result.verdict ?? "nothing"}${failures(result.counts)}`,
+        ...result.tests.map(test => `a test ${test.verdict}${failures(test.counts)}`),
+      ].join("; ");
+    const extra = [
+      results.every(result => result.asPlanted)
+        ? "Each planted file got the verdict and the reruns it was planted for."
+        : "**The planted files did not all get the verdicts and the reruns they were planted for.**",
+      "",
+      "| Plant | File | Verdict | Reruns, base | Reruns, build | As planted |",
+      "| --- | --- | --- | --- | --- | --- |",
+      ...results.map(
+        result =>
+          `| ${result.plant} | \`${basename(result.file)}\` | ${shown(result.found)} | ${result.found.reruns?.base ?? ""} | ` +
+          `${result.found.reruns?.build ?? ""} | ${result.asPlanted ? "yes" : `no: expected ${shown(result.wanted)}, ${result.wanted.reruns.base} reruns on each side`} |`,
+      ),
+      "",
+    ];
+    write(out, "self-check", { ...record, mode: "self-check", ...judgement, plants: results }, markdown("Self-check", record, judgement, extra));
+    return results.every(result => result.asPlanted) && !judgement.problems.length ? 0 : 1;
   }
 
   const entries = readFileSync(values.list!, "utf8")
@@ -977,7 +1315,8 @@ async function main(): Promise<number> {
     log: relative(out, join(out, `${call.label}.log`)),
   }));
   write(out, "verdict", { ...record, mode: "run", bun, ...judgement, calls }, markdown("Comparison", record, judgement, extra));
-  return judgement.refused.length || judgement.noResult.length || judgement.problems.length ? 1 : 0;
+  const failed = judgement.refused.length || judgement.borderline.length || judgement.noResult.length;
+  return failed || judgement.problems.length ? 1 : 0;
 }
 
 process.exitCode = await main();
