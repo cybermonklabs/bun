@@ -168,8 +168,9 @@ JSC::Structure* createCommonJSModuleStructure(
 
 bool evaluateCommonJSModuleOnce(JSC::VM&, Zig::GlobalObject*, JSCommonJSModule*, JSC::JSString* dirname, JSC::JSValue filename, JSC::JSValue require = {});
 
-// The text Bun's `_compile` evaluates for `source`: Bun's wrapper around it, or an overriding `Module.wrapper`.
-WTF::String wrapCommonJSForCompile(Zig::GlobalObject*, const WTF::String& source);
+// The text Bun's `_compile` evaluates for `source`: Bun's wrapper around it, or an overriding `Module.wrapper`. With
+// `startLength`, the length of the start it put before `source`.
+WTF::String wrapCommonJSForCompile(Zig::GlobalObject*, const WTF::String& source, unsigned* startLength = nullptr);
 // The transpiler's wrapper line and closing of a required CommonJS text, replaced by an overriding wrapper pair.
 void wrapCommonJSForRequire(ResolvedSource&, const WTF::String& start, const WTF::String& end);
 

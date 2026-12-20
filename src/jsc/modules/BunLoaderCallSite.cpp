@@ -15,8 +15,10 @@
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSModuleLoader.h>
 #include <JavaScriptCore/JSModuleNamespaceObject.h>
+#include <JavaScriptCore/JSNativeStdFunction.h>
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/ModuleRegistryEntry.h>
+#include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/StackVisitor.h>
 #include <JavaScriptCore/UnlinkedCodeBlock.h>
 #include <wtf/text/MakeString.h>
@@ -147,6 +149,49 @@ static JSValue boundModuleDefaultExport(Zig::GlobalObject* globalObject, uint64_
     RELEASE_AND_RETURN(scope, namespaceObject->get(globalObject, vm.propertyNames->defaultKeyword));
 }
 
+// The integer from 1 to INT32_MAX that `value` is, or 0.
+static int32_t positiveInteger(JSValue value)
+{
+    if (!value.isNumber())
+        return 0;
+    double number = value.asNumber();
+    if (!(number >= 1 && number <= std::numeric_limits<int32_t>::max()))
+        return 0;
+    int32_t integer = static_cast<int32_t>(number);
+    return integer == number ? integer : 0;
+}
+
+// The provider of text number `text` of `key` that the realm's live table of the key numbered, while it lives.
+static RefPtr<Zig::SourceProvider> runTextProvider(Zig::GlobalObject* globalObject, const String& key, unsigned text)
+{
+    uint64_t tableId = globalObject->m_loadTables.idOfKey(key);
+    if (!tableId)
+        return nullptr;
+    return Zig::SourceProvider::numberedText(globalObject->m_loadTables.realm(), tableId, key, text);
+}
+
+// A 1-based position of runText's text as a position of the provider's own text: a keyed `_compile`'s wrapper start
+// added back, its line terminators as JavaScriptCore counts them and the length of its last line on the first line.
+static LineColumn providerPosition(const Zig::SourceProvider& provider, LineColumn position)
+{
+    StringView start = provider.source().left(provider.compileWrapperStart());
+    unsigned lines = 0;
+    unsigned lastLineStart = 0;
+    for (unsigned i = 0; i < start.length(); ++i) {
+        char16_t c = start[i];
+        if (c == '\r' && i + 1 < start.length() && start[i + 1] == '\n')
+            ++i;
+        if (c == '\r' || c == '\n' || c == 0x2028 || c == 0x2029) {
+            ++lines;
+            lastLineStart = i + 1;
+        }
+    }
+    if (position.line == 1)
+        position.column += start.length() - lastLineStart;
+    position.line += lines;
+    return position;
+}
+
 } // namespace BuiltinCallSite
 
 using namespace BuiltinCallSite;
@@ -178,6 +223,44 @@ JSValue ownedBuiltinModule(Zig::GlobalObject* globalObject, CallFrame* callFrame
     if (!answer.toBoolean(globalObject) || globalObject->m_loadTables.objectOfId(tableId) != table)
         return {};
     RELEASE_AND_RETURN(scope, boundModuleDefaultExport(globalObject, tableId));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsBunLoader_runText, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue keyValue = callFrame->argument(0);
+    if (!keyValue.isString())
+        return throwVMTypeError(globalObject, scope, "runText expects key to be a string"_s);
+    int32_t text = positiveInteger(callFrame->argument(1));
+    if (!text)
+        return throwVMTypeError(globalObject, scope, "runText expects text to be a positive integer"_s);
+    String key = keyValue.toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    auto provider = runTextProvider(globalObject, key, text);
+    if (!provider)
+        return JSValue::encode(jsNull());
+    JSObject* result = constructEmptyObject(globalObject);
+    result->putDirect(vm, Identifier::fromString(vm, "text"_s), jsString(vm, provider->runText()));
+    // `position` holds the provider, so its text and map stay while the loader holds the answer.
+    auto* position = JSNativeStdFunction::create(vm, globalObject, 2, "position"_s, [provider = WTF::move(provider)](JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame) -> EncodedJSValue {
+        auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+        auto& vm = globalObject->vm();
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        int32_t line = positiveInteger(callFrame->argument(0));
+        int32_t column = positiveInteger(callFrame->argument(1));
+        if (!line || !column)
+            return throwVMTypeError(globalObject, scope, "position expects line and column to be positive integers"_s);
+        LineColumn inProvider = providerPosition(*provider, { static_cast<unsigned>(line), static_cast<unsigned>(column) });
+        LineColumn mapped = stackTracePosition(globalObject, CallingFrame { provider.get(), nullptr, inProvider, Zig::sourceURL(provider.get()) });
+        JSObject* answer = constructEmptyObject(globalObject);
+        answer->putDirect(vm, Identifier::fromString(vm, "line"_s), jsNumber(mapped.line));
+        answer->putDirect(vm, Identifier::fromString(vm, "column"_s), jsNumber(mapped.column));
+        return JSValue::encode(answer);
+    });
+    result->putDirect(vm, Identifier::fromString(vm, "position"_s), position);
+    return JSValue::encode(result);
 }
 
 }

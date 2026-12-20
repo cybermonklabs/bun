@@ -834,10 +834,15 @@ JSC_DEFINE_CUSTOM_SETTER(setterUnderscoreCompile,
     return true;
 }
 
-String wrapCommonJSForCompile(Zig::GlobalObject* globalObject, const String& source)
+String wrapCommonJSForCompile(Zig::GlobalObject* globalObject, const String& source, unsigned* startLength)
 {
-    if (globalObject->hasOverriddenModuleWrapper) [[unlikely]]
+    if (globalObject->hasOverriddenModuleWrapper) [[unlikely]] {
+        if (startLength)
+            *startLength = globalObject->m_moduleWrapperStart.length();
         return makeString(globalObject->m_moduleWrapperStart, source, globalObject->m_moduleWrapperEnd);
+    }
+    if (startLength)
+        *startLength = commonJSDefaultWrapperStart.length();
     return makeString(commonJSDefaultWrapperStart, source, "\n"_s, commonJSDefaultWrapperEnd);
 }
 

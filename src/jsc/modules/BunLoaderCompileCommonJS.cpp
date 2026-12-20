@@ -104,11 +104,15 @@ EncodedJSValue compileUnderLoad(Zig::GlobalObject* globalObject, JSCommonJSModul
     JSValue require = requireOfKey(globalObject, tableId, key);
     RETURN_IF_EXCEPTION(scope, {});
 
+    unsigned wrapperStart = 0;
+    String wrappedContent = wrapCommonJSForCompile(globalObject, content, &wrapperStart);
+    unsigned wrapperEnd = wrappedContent.length() - wrapperStart - content.length();
     ResolvedSource wrapped {};
-    wrapped.source_code = Bun::toStringRef(wrapCommonJSForCompile(globalObject, content));
+    wrapped.source_code = Bun::toStringRef(wrappedContent);
     wrapped.source_url = Bun::toStringRef(key);
     auto provider = Zig::SourceProvider::create(globalObject, wrapped, SourceProviderSourceType::Program);
     provider->setLoadIdentity(tableId, text);
+    provider->setCompileWrapper(wrapperStart, wrapperEnd);
     record->sourceCode = SourceCode(WTF::move(provider));
     evaluateCommonJSModuleOnce(vm, globalObject, record, jsString(vm, dirnameString), jsString(vm, filenameString), require);
     RETURN_IF_EXCEPTION(scope, {});

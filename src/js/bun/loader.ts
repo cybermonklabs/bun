@@ -50,6 +50,11 @@ const requireWithOwner: (
   loadKey: (resolvedKey: string) => unknown,
   options?: unknown,
 ) => unknown = $newCppFunction("BunLoaderResolveOrigin.cpp", "jsBunLoader_requireWithOwner", 4);
+const runText: (
+  key: string,
+  text: number,
+) => { text: string; position(line: number, column: number): { line: number; column: number } } | null =
+  $newCppFunction("BunLoaderCallSite.cpp", "jsBunLoader_runText", 2);
 
 // The function that drops the table installed as `id` once, and does nothing when called again.
 function dropOnce(drop: (id: number) => void, id: number): () => void {
@@ -88,4 +93,5 @@ export default {
   moduleWrapper,
   nativeOnlyResolveHook,
   requireWithOwner,
+  runText,
 };

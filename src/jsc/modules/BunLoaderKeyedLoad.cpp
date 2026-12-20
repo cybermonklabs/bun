@@ -398,7 +398,11 @@ void transpileKeyedText(Zig::GlobalObject* globalObject, const String& key, uint
     keepWrittenSpecifiers(globalObject, key, tableId, written);
 }
 
-LoadTables::LoadTables() = default;
+LoadTables::LoadTables()
+{
+    static std::atomic<uint64_t> lastRealm { 0 };
+    m_realm = ++lastRealm;
+}
 LoadTables::~LoadTables() = default;
 
 LoadTables::Table* LoadTables::tableOfKey(const String& key) const

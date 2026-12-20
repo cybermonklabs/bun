@@ -1239,3 +1239,262 @@ h.emit({ results: h.which([exports.a, exports.b], { bun: BunModule }), sites });
   });
   expect(capRun.exitCode).toBe(0);
 });
+
+// runText gives, for a numbered text, the text Bun runs and the mapping from its positions to the ones a stack trace
+// shows. A function's span is found where the mapping puts the function's first line, never by a search for the
+// source text, and must equal the native twin's Function.prototype.toString, which reads the same text; each mapped
+// position must equal the native twin's stack trace.
+describe.concurrent("runText: the text Bun runs for a numbered text, and the stack-trace position of each of its positions", () => {
+  // Each function and the call start a line, so the mapping is read at column 1 of a line of the text; `folded` is the
+  // form Bun's transpile prints as `return <call>;`.
+  const FUNCTIONS = (head: string[], typed: boolean, exported: string) =>
+    [
+      ...head,
+      `⟦plain⟧function plain(a${typed ? ": number" : ""})${typed ? ": string" : ""} {`,
+      `  return a + label;`,
+      `}`,
+      `⟦folded⟧function folded()${typed ? ": unknown" : ""} {`,
+      `  const m = process.getBuiltinModule("module");`,
+      `  return m;`,
+      `}`,
+      `⟦call⟧const viaModule = process.getBuiltinModule("module");`,
+      exported,
+      ``,
+    ].join("\n");
+
+  /**
+   * Both children load `file`: by import, the capability child under the key, or as `_compile` content on a module
+   * record, the capability child's from makeModuleRecord, under `wrapperStart` as `Module.wrapper[0]` when given. The
+   * capability child reads text 1 of the key through runText, with a table that owns no site, and records the mapped
+   * position of each line's first column and of each `getBuiltinModule(` call in the text.
+   */
+  async function expectRunText(o: {
+    file: string;
+    template: string;
+    transpiled: boolean;
+    compile?: boolean;
+    wrapperStart?: string;
+    files?: Record<string, string>;
+  }) {
+    const { text, at } = place(o.template);
+    const { call, ...functionSites } = at;
+    const names = Object.keys(functionSites);
+    const file = JSON.stringify(o.file);
+    // The child's `ns`: the module's namespace, or the exports of `record` once its `_compile` ran the content.
+    const load = (key: string, record: string) =>
+      o.compile
+        ? `${o.wrapperStart === undefined ? "" : `BunModule.wrapper[0] = ${JSON.stringify(o.wrapperStart)};\n`}const record = ${record};
+record._compile(h.read(h.at(${file})), h.at(${file}));
+const ns = record.exports;`
+        : `const ns = await import(${key});`;
+    const cap =
+      CAP_HEAD +
+      `const t = h.recordingTable(loader, { owns: false });
+${load(`h.key(${file})`, `loader.makeModuleRecord(h.key(${file}), null)`)}
+const outcome = { result: h.which(ns.viaModule, { bound: t.bound, bun: BunModule }), asks: t.of("builtin") };
+if (typeof loader.runText !== "function") {
+  h.emit({ runText: typeof loader.runText, ...outcome });
+} else {
+  const read = () => {
+    const run = loader.runText(h.key(${file}), 1);
+    const lines = run.text.split("\\n");
+    const calls = lines.flatMap((line, i) => {
+      const at = line.indexOf("getBuiltinModule(");
+      if (at < 0) return [];
+      const column = at + "getBuiltinModule(".length;
+      return [{ line: i + 1, column, mapped: run.position(i + 1, column) }];
+    });
+    return { text: run.text, lineStarts: lines.map((_, i) => run.position(i + 1, 1)), calls };
+  };
+  const first = read();
+  ${
+    o.compile
+      ? `// Another pair, assigned after the compile, which a second read of the same text must not see.
+  BunModule.wrapper[0] = "(function (exports, require, module, __filename, __dirname) {\\n\\n\\n";
+  BunModule.wrapper[1] = "\\n\\n});";
+  const again = read();`
+      : "const again = null;"
+  }
+  h.emit({ runText: "function", ...outcome, ...first, again });
+}
+`;
+    const twin =
+      TWIN_HEAD +
+      `${load(`h.at(${file})`, `Object.assign(new BunModule(h.at(${file})), { filename: h.at(${file}) })`)}
+h.emit({ functions: Object.fromEntries(${JSON.stringify(names)}.map(name => [name, String(ns[name])])), result: h.which(ns.viaModule, { bun: BunModule }), sites });
+`;
+    const result = await pair({ ...o.files, [o.file]: text }, cap, twin);
+    const twinRun = result.twin();
+    const twinRecord = twinRun.record as { functions: Record<string, string>; result: string; sites: Seen[] };
+    expect(twinRecord.result).toBe("bun");
+    expect(twinRecord.sites.map(({ file }) => file)).toEqual([`<dir>/${o.file}`]);
+    expect(twinRecord.functions.folded.includes("const m")).toBe(!o.transpiled);
+    expect(twinRun.exitCode).toBe(0);
+    const [site] = twinRecord.sites;
+    // How many lines the native stack trace puts before the text's own lines: a wrapper start's line breaks.
+    const offset = site.line - call.line;
+    expect(offset).toBe(o.wrapperStart === undefined ? 0 : o.wrapperStart.split("\n").length - 1);
+    const capRun = result.cap();
+    expect(capRun.record.runText).toBe("function");
+    const capRecord = capRun.record as {
+      text: string;
+      lineStarts: (Site | null)[];
+      calls: { line: number; column: number; mapped: Site }[];
+    } & Rec;
+    if (!o.transpiled) expect(capRecord.text).toBe(text);
+    expect(capRecord.again).toEqual(o.compile ? { text: capRecord.text, lineStarts: capRecord.lineStarts, calls: capRecord.calls } : null);
+    const linesAt = (s: Site) =>
+      capRecord.lineStarts.flatMap((p, i) => (p && p.line === s.line + offset && p.column === s.column ? [i + 1] : []));
+    const lines = capRecord.text.split("\n");
+    const startOf = (line: number) => lines.slice(0, line - 1).reduce((sum, text) => sum + text.length + 1, 0);
+    const spans = Object.fromEntries(
+      Object.entries(twinRecord.functions).map(([name, text]) => {
+        const found = linesAt(functionSites[name]);
+        return [name, found.length === 1 ? capRecord.text.slice(startOf(found[0]), startOf(found[0]) + text.length) : found];
+      }),
+    );
+    expect(spans).toEqual(twinRecord.functions);
+    const callLines = linesAt(call);
+    expect(callLines).toHaveLength(1);
+    expect(capRecord.calls.filter(c => c.line === callLines[0]).map(c => c.mapped)).toEqual([{ line: site.line, column: site.column }]);
+    expect({ result: capRecord.result, asks: capRecord.asks }).toEqual({ result: "bun", asks: [asked(o.file, site)] });
+    expect(capRun.exitCode).toBe(0);
+  }
+
+  test("runText of an ES text (.mjs): each function's span is its native toString, and the asked call maps to its native stack position", async () => {
+    await expectRunText({ file: "run.mjs", template: FUNCTIONS([`const label = "mjs";`], false, `export { plain, folded, viaModule };`), transpiled: true });
+  });
+
+  test("runText of a TypeScript text (.ts), whose types the transpile strips: each function's span is its native toString, and the asked call maps to its native stack position", async () => {
+    await expectRunText({
+      file: "run.ts",
+      template: FUNCTIONS([`type Label = string;`, `const label: Label = "ts";`], true, `export { plain, folded, viaModule };`),
+      transpiled: true,
+    });
+  });
+
+  test("runText of a JSX text (.tsx) under a bunfig define and tsconfig JSX factories, run from the fixture directory: each function's span is its native toString, and the asked call maps to its native stack position", async () => {
+    await expectRunText({
+      file: "run.tsx",
+      template: FUNCTIONS(
+        [
+          `const make = (...parts: unknown[]) => parts;`,
+          `const Group = "group";`,
+          `const label = "tsx";`,
+          `⟦view⟧function view(): unknown {`,
+          `  return <><b id="tsx">{PROBE_LABEL}</b></>;`,
+          `}`,
+        ],
+        true,
+        `export { view, plain, folded, viaModule };`,
+      ),
+      transpiled: true,
+      files: {
+        "bunfig.toml": `[define]\nPROBE_LABEL = "'defined'"\n`,
+        "tsconfig.json": JSON.stringify({ compilerOptions: { jsx: "react", jsxFactory: "make", jsxFragmentFactory: "Group" } }),
+      },
+    });
+  });
+
+  test("runText of a _compile content under Bun's own wrapper: the text is the content without the wrapper, also when read again after Module.wrapper is assigned another pair, each function's span is its native toString, and the asked call maps to its native stack position", async () => {
+    await expectRunText({
+      file: "compiled.js",
+      template: FUNCTIONS([`// Bun's _compile puts its wrapper start before this line.`, `const label = "compile";`], false, `module.exports = { plain, folded, viaModule };`),
+      transpiled: false,
+      compile: true,
+    });
+  });
+
+  test("runText of a _compile content under a user Module.wrapper start that holds a line break: the text is the content without that wrapper, also when read again after Module.wrapper is assigned another pair, each function's span is its native toString, and the asked call maps to its native stack position", async () => {
+    await expectRunText({
+      file: "wrapped.js",
+      template: FUNCTIONS([`// The user's wrapper start puts two lines before this one.`, `const label = "wrapped";`], false, `module.exports = { plain, folded, viaModule };`),
+      transpiled: false,
+      compile: true,
+      wrapperStart: "(function (exports, require, module, __filename, __dirname) {\n// user wrapper line 2\n",
+    });
+  });
+
+  test("runText of a // @bun text, which Bun runs untranspiled: the text is the content, each function's span is its native toString, and the asked call maps to its native stack position", async () => {
+    await expectRunText({ file: "pragma.mjs", template: FUNCTIONS([`// @bun`, `const label = "pragma";`], false, `export { plain, folded, viaModule };`), transpiled: false });
+  });
+
+  test("runText of a text no load numbered gives null, and a key that is not a string or a text that is not a positive integer throws a TypeError", async () => {
+    const cap =
+      CAP_HEAD +
+      `h.recordingTable(loader, { owns: false });
+await import(h.key("numbered.mjs"));
+const thrown = f => {
+  try {
+    f();
+    return "no throw";
+  } catch (error) {
+    return error?.name;
+  }
+};
+h.emit(typeof loader.runText !== "function" ? { runText: typeof loader.runText } : {
+  runText: "function",
+  numbered: typeof loader.runText(h.key("numbered.mjs"), 1)?.text,
+  unnumbered: [loader.runText(h.key("numbered.mjs"), 2), loader.runText(h.key("numbered.mjs", "omp-context=9"), 1), loader.runText(h.at("numbered.mjs"), 1), loader.runText(h.key("never.mjs"), 1)],
+  wrongInput: [() => loader.runText(1, 1), () => loader.runText(h.key("numbered.mjs"), 0), () => loader.runText(h.key("numbered.mjs"), 1.5), () => loader.runText(h.key("numbered.mjs"), 1).position(0, 1)].map(thrown),
+});
+`;
+    const twin = TWIN_HEAD + `await import(h.at("numbered.mjs"));\nh.emit({ sites });\n`;
+    const result = await pair({ "numbered.mjs": `export const n = 1;\n`, "never.mjs": `export const n = 2;\n` }, cap, twin);
+    expect(result.twin().record).toEqual({ sites: [] });
+    const capRun = result.cap();
+    expect(capRun.record).toEqual({
+      runText: "function",
+      numbered: "string",
+      unnumbered: [null, null, null, null],
+      wrongInput: ["TypeError", "TypeError", "TypeError", "TypeError"],
+    });
+    expect(capRun.exitCode).toBe(0);
+  });
+
+  // A later `bun test --isolate` realm has a live table of the same id and query as the realm before it, whose texts
+  // can outlive it; runText answers only for the realm it is called in.
+  test("runText in a bun test --isolate realm after one that numbered the same key: null until this realm numbers it, then this realm's text", async () => {
+    const testFile = (version: string) => `import { expect, test } from "bun:test";
+import * as loader from "bun:loader";
+import BunModule from "node:module";
+import { existsSync, writeFileSync } from "node:fs";
+const dir = import.meta.dir;
+const key = dir + "/run.mjs?omp-context=1";
+test("realm ${version}", async () => {
+  loader.registerLoad({
+    queries: ["omp-context=1"],
+    boundModule: { default: {} },
+    resolve: () => null,
+    load: () => null,
+    require: k => BunModule.createRequire(k.slice(0, k.indexOf("?"))),
+    compiled() {},
+    keyOf: () => null,
+    builtin: () => false,
+  });
+  const earlier = existsSync(dir + "/numbered");
+  console.log("EARLIER", earlier);
+  if (earlier) expect(loader.runText(key, 1)).toBeNull();
+  writeFileSync(dir + "/run.mjs", 'export const version = "${version}";\\n');
+  expect((await import(key)).version).toBe("${version}");
+  expect(loader.runText(key, 1).text).toContain('"${version}"');
+  writeFileSync(dir + "/numbered", "");
+});
+`;
+    using dir = tempDir("call-site-isolate", { "first.test.mjs": testFile("first"), "second.test.mjs": testFile("second") });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--isolate", "./first.test.mjs", "./second.test.mjs"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ earlier: stdout.match(/EARLIER (true|false)/g)?.toSorted(), passed: /\b2 pass\b/.test(stderr), stderr: exitCode === 0 ? "" : stderr }).toEqual({
+      earlier: ["EARLIER false", "EARLIER true"],
+      passed: true,
+      stderr: "",
+    });
+    expect(exitCode).toBe(0);
+  });
+});

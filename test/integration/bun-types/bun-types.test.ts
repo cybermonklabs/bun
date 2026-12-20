@@ -622,7 +622,7 @@ describe("@types/bun integration test", () => {
 
   // Runs on debug builds too, same as the Bun.mmap block above.
   describe("bun:loader", () => {
-    test("BunLoaderName, nativeOnlyResolveHook and requireWithOwner check as declared", async () => {
+    test("BunLoaderName, nativeOnlyResolveHook, requireWithOwner and runText check as declared", async () => {
       const checkDir = join(TEMP_DIR, "bun-loader-check");
       const tsconfig = structuredClone(sourceTsconfig);
       tsconfig.include = ["bun-loader.ts"];
@@ -630,7 +630,7 @@ describe("@types/bun integration test", () => {
       await mkdir(checkDir, { recursive: true });
       await makeTree(checkDir, {
         "tsconfig.json": JSON.stringify(tsconfig, null, 2),
-        "bun-loader.ts": `import { capabilities, nativeOnlyResolveHook, requireWithOwner, type BunLoaderName } from "bun:loader";
+        "bun-loader.ts": `import { capabilities, nativeOnlyResolveHook, requireWithOwner, runText, type BunLoaderName } from "bun:loader";
            import type { OnResolveArgs } from "bun";
            import { createRequire } from "node:module";
 
@@ -667,7 +667,25 @@ describe("@types/bun integration test", () => {
            // @ts-expect-error - nativeRequire is a require function
            requireWithOwner("/project/entry.mjs?owner=one", "./dep.mjs", "./dep.mjs", loadKey);
            // @ts-expect-error - loadKey is given the resolved key, a string
-           requireWithOwner("/project/entry.mjs?owner=one", nativeRequire, "./dep.mjs", (resolvedKey: number) => resolvedKey);`,
+           requireWithOwner("/project/entry.mjs?owner=one", nativeRequire, "./dep.mjs", (resolvedKey: number) => resolvedKey);
+
+           const run = runText("/project/entry.mjs?owner=one", 1);
+           if (run === null) {
+             // @ts-expect-error - a text no load numbered gives null
+             run.text;
+           } else {
+             const text: string = run.text;
+             const mapped: { line: number; column: number } = run.position(1, text.length);
+             mapped.line + mapped.column satisfies number;
+             // @ts-expect-error - line and column are numbers
+             run.position("1", 1);
+           }
+           // @ts-expect-error - the answer can be null
+           runText("/project/entry.mjs?owner=one", 1).text;
+           // @ts-expect-error - key is a string
+           runText(1, 1);
+           // @ts-expect-error - text is a number
+           runText("/project/entry.mjs?owner=one", "1");`,
       });
 
       await using proc = Bun.spawn({

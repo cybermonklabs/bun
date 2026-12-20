@@ -13,4 +13,6 @@ namespace Bun {
 // `table.builtin` answers that the load owns the call; the empty value for Bun's own result.
 JSC::JSValue ownedBuiltinModule(Zig::GlobalObject*, JSC::CallFrame*, const WTF::String& id);
 
+JSC_DECLARE_HOST_FUNCTION(jsBunLoader_runText);
+
 }

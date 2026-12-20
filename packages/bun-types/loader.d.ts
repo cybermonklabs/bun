@@ -162,6 +162,18 @@ declare module "bun:loader" {
   export function registerLoad(table: LoadTable): () => void;
 
   /**
+   * call-site, read-only step: for text number
+   * `text` of `key`, the text Bun runs (its transpile output, which its source provider holds, or the content itself
+   * for `_compile` and for a text that opens with `// @bun`) and `position`, which maps a line and column of that text
+   * to the line and column a stack trace shows; null for a text no load numbered. It reads only what Bun holds for
+   * that text and changes nothing Bun runs.
+   */
+  export function runText(
+    key: string,
+    text: number,
+  ): { text: string; position(line: number, column: number): { line: number; column: number } } | null;
+
+  /**
    * The host copy of a host-served package: the key of the record that every importer of the package binds, in the
    * form of {@link Resolved}'s `{ key }`.
    */

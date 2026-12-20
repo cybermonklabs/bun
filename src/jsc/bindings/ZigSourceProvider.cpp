@@ -136,6 +136,7 @@ Ref<SourceProvider> SourceProvider::create(
     };
 
     auto provider = getProvider();
+    provider->m_loadRealm = globalObject->m_loadTables.realm();
 
     if (shouldGenerateCodeCoverage) {
         BunString providerURL = Bun::toString(provider->sourceURL());
@@ -193,6 +194,20 @@ SourceProvider* SourceProvider::withLoadIdentity(JSC::SourceProvider* provider)
     auto& registry = loadIdentifiedProviders();
     Locker locker { registry.lock };
     return registry.providers.contains(provider) ? static_cast<SourceProvider*>(provider) : nullptr;
+}
+
+RefPtr<SourceProvider> SourceProvider::numberedText(uint64_t realm, uint64_t tableId, const String& url, unsigned text)
+{
+    auto& registry = loadIdentifiedProviders();
+    Locker locker { registry.lock };
+    for (const auto* entry : registry.providers) {
+        // Only setLoadIdentity adds to the set, so every entry is one of these. A provider of another realm, which can be
+        // another thread's, is passed over on its numbers before its URL is read.
+        auto* provider = static_cast<SourceProvider*>(const_cast<JSC::SourceProvider*>(entry));
+        if (provider->m_loadRealm == realm && provider->m_loadTableId == tableId && provider->m_loadText == text && provider->sourceURL() == url)
+            return provider;
+    }
+    return nullptr;
 }
 
 bool SourceProvider::mapThroughLoadSourceMap(JSC::LineColumn& position) const

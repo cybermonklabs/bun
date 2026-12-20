@@ -50,6 +50,25 @@ public:
     // JavaScriptCore makes itself, such as those of eval and node:vm code, can carry a key as their URL.
     static SourceProvider* withLoadIdentity(JSC::SourceProvider* provider);
 
+    // The provider that table `tableId` of the realm `realm` (Bun::LoadTables::realm) numbered `text` of `url`, while
+    // it lives; null otherwise.
+    static RefPtr<SourceProvider> numberedText(uint64_t realm, uint64_t tableId, const WTF::String& url, unsigned text);
+
+    // The lengths of the wrapper start and end that a keyed `_compile` put around its content, kept when it wrapped it
+    // because user code can assign `Module.wrapper` again later; 0 for any other text.
+    void setCompileWrapper(unsigned start, unsigned end)
+    {
+        m_compileWrapperStart = start;
+        m_compileWrapperEnd = end;
+    }
+    unsigned compileWrapperStart() const { return m_compileWrapperStart; }
+
+    // What this provider runs, without a keyed `_compile`'s wrapper, sharing its characters.
+    WTF::String runText() const
+    {
+        return WTF::String(m_source.copyRef()).substringSharingImpl(m_compileWrapperStart, m_source->length() - m_compileWrapperStart - m_compileWrapperEnd);
+    }
+
     // Maps a 1-based `position` of this numbered text through the map it kept, as a stack trace mapped its frames while
     // it was its key's current text, where a position no mapping covers stays; false when its key had no map then.
     bool mapThroughLoadSourceMap(JSC::LineColumn& position) const;
@@ -66,6 +85,8 @@ public:
     bool m_alreadyBundled { false };
     uint64_t m_loadTableId { 0 };
     unsigned m_loadText { 0 };
+    // The realm that made this provider, the only one whose tables can number it.
+    uint64_t m_loadRealm { 0 };
 
 private:
     SourceProvider(void* bunVM, ResolvedSource& resolvedSource, Ref<WTF::StringImpl>&& sourceImpl,
@@ -89,6 +110,8 @@ private:
     unsigned m_hash = 0;
     // The source map setLoadIdentity kept (src/runtime/bun_loader.rs), released in the destructor.
     const void* m_loadSourceMap { nullptr };
+    unsigned m_compileWrapperStart { 0 };
+    unsigned m_compileWrapperEnd { 0 };
 };
 
 } // namespace Zig

@@ -32,6 +32,9 @@ public:
     ~LoadTables();
 
     bool hasTables() const { return !m_tables.isEmpty(); }
+    // This realm's number, unique in the process: a table id is unique only in its realm, and a text that an earlier
+    // realm numbered, such as one `bun test --isolate` replaced, can outlive it.
+    uint64_t realm() const { return m_realm; }
     bool holds(const WTF::String& query) const { return m_byQuery.contains(query); }
     Table* tableOfKey(const WTF::String& key) const;
     // The object that `registerLoad` registered for the table of `key`, or null.
@@ -78,6 +81,7 @@ private:
     WTF::Vector<std::unique_ptr<Table>> m_tables;
     WTF::HashMap<WTF::String, Table*> m_byQuery;
     uint64_t m_lastId { 0 };
+    uint64_t m_realm { 0 };
     std::optional<PendingImport> m_pendingImport;
     PlainTable m_plainTable;
     bool m_routedResolve { false };
