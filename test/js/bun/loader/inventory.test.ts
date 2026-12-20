@@ -103,6 +103,7 @@ const rows: Record<string, readonly Case[]> = {
       ["tsx hook decision", "compileCommonJS"],
       ["file's own CommonJS body", "decision's CommonJS text"],
       ["written back", "no loader"],
+      ["both decision and loader", "neither"],
     ].map(terms => ["requireUnderKey", ...terms]),
   ],
   "compile-commonjs": [

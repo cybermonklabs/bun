@@ -148,7 +148,11 @@ declare module "bun:loader" {
    * text is one ES record of what Bun printed, whatever its kind, as Bun's `require` serves a hook's text, so a
    * CommonJS body in it never runs. A file's own CommonJS body is refused before it runs. Any other loader's result is
    * what Bun's `require` gives. Each JavaScript-family text it compiles goes to `table.compiled` with `by` `"require"`
-   * first.
+   * first. A step with both `decision` and `loader`, or neither, throws a TypeError, also for a key whose ES record
+   * exists.
    */
-  export function requireUnderKey(key: string, step: { decision: Contents } | { loader: BunLoaderName }): unknown;
+  export function requireUnderKey(
+    key: string,
+    step: { decision: Contents; loader?: never } | { loader: BunLoaderName; decision?: never },
+  ): unknown;
 }

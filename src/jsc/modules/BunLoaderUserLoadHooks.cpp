@@ -263,28 +263,31 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalG
     if (!tableId)
         return throwVMTypeError(globalObject, scope, makeString("No live load of this realm holds the query of "_s, key));
 
+    // The two keys give different results, so a step holds exactly one. It is read before the registry check, so a
+    // bad step is refused for a key that already has a record too.
+    JSValue decision = step->get(globalObject, Identifier::fromString(vm, "decision"_s));
+    RETURN_IF_EXCEPTION(scope, {});
+    JSValue loaderValue = step->get(globalObject, Identifier::fromString(vm, "loader"_s));
+    RETURN_IF_EXCEPTION(scope, {});
+    bool hasDecision = !decision.isUndefined();
+    BunLoaderType loader = BunLoaderTypeNone;
+    if (!hasDecision && loaderValue.isString()) {
+        String name = loaderValue.toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        BunString nameZ = Bun::toString(name);
+        loader = BunLoader__loaderNamed(&nameZ);
+    }
+    if (hasDecision ? !loaderValue.isUndefined() : loader == BunLoaderTypeNone)
+        return throwVMTypeError(globalObject, scope, "requireUnderKey expects a { decision } or { loader } step"_s);
+
     // An ES record of the key that the module loader already fetched serves the require, as Bun's own require
     // returns at its registry check (fetchCommonJSModule).
     auto* entry = globalObject->moduleLoader()->registryEntry(Identifier::fromString(vm, key));
     if (entry && entry->status() >= ModuleRegistryEntry::Status::Fetched)
         RELEASE_AND_RETURN(scope, JSValue::encode(requireKeyedRecord(globalObject, key)));
 
-    JSValue decision = step->get(globalObject, Identifier::fromString(vm, "decision"_s));
-    RETURN_IF_EXCEPTION(scope, {});
-    if (!decision.isUndefined())
+    if (hasDecision)
         RELEASE_AND_RETURN(scope, JSValue::encode(serveDecision(globalObject, key, tableId, decision)));
-
-    JSValue loaderValue = step->get(globalObject, Identifier::fromString(vm, "loader"_s));
-    RETURN_IF_EXCEPTION(scope, {});
-    BunLoaderType loader = BunLoaderTypeNone;
-    if (loaderValue.isString()) {
-        String name = loaderValue.toWTFString(globalObject);
-        RETURN_IF_EXCEPTION(scope, {});
-        BunString nameZ = Bun::toString(name);
-        loader = BunLoader__loaderNamed(&nameZ);
-    }
-    if (loader == BunLoaderTypeNone)
-        return throwVMTypeError(globalObject, scope, "requireUnderKey expects a { decision } or { loader } step"_s);
     RELEASE_AND_RETURN(scope, JSValue::encode(serveLoader(globalObject, key, tableId, loader)));
 }
 

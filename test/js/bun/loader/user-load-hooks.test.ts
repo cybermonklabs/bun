@@ -1165,6 +1165,41 @@ h.emit({ required: await observe(() => h.nodeRequire(h.at("el.js"))) });
     expect(result.cap.required).toEqual(result.twin.required);
   });
 
+  test("requireUnderKey refuses a step with both decision and loader, and one with neither, also before an ES record the key already has serves the require", async () => {
+    const es = `globalThis.__evals = (globalThis.__evals ?? 0) + 1;\nexport const value = "es";\n`;
+    const fresh = `globalThis.__freshEvals = (globalThis.__freshEvals ?? 0) + 1;\nexport const value = "fresh";\n`;
+    const cap =
+      CAP +
+      String.raw`
+const t = h.recordingTable(loader);
+const ns = await import(h.key("es.mjs"));
+const compiledBefore = t.of("compiled").length;
+const decision = { contents: ${JSON.stringify(fresh)}, loader: "js" };
+const steps = [{ decision, loader: "js" }, {}, { handler: () => {} }, { loader: "no-such-loader" }];
+const refusals = [];
+for (const name of ["es.mjs", "fresh.mjs"]) {
+  for (const step of steps) {
+    const result = await h.attempt(() => loader.requireUnderKey(h.key(name), step));
+    refusals.push(result.error?.name ?? "served");
+  }
+}
+const compiledAfter = t.of("compiled").length;
+const required = loader.requireUnderKey(h.key("es.mjs"), { loader: "js" });
+h.emit({ refusals, compiledBefore, compiledAfter, same: required === ns, evals: globalThis.__evals ?? 0, freshEvals: globalThis.__freshEvals ?? 0 });
+`;
+    const twin =
+      TWIN +
+      String.raw`
+const ns = await import(h.at("es.mjs"));
+h.emit({ same: h.nodeRequire(h.at("es.mjs")) === ns, evals: globalThis.__evals ?? 0 });
+`;
+    const result = await run({ "es.mjs": es, "fresh.mjs": fresh }, cap, twin);
+    expect(result.twin).toEqual({ same: true, evals: 1 });
+    expect(result.cap.refusals).toEqual(Array(8).fill("TypeError"));
+    expect(result.cap.compiledAfter).toBe(result.cap.compiledBefore);
+    expect(result.cap).toMatchObject({ same: true, evals: 1, freshEvals: 0 });
+  });
+
   test("a CommonJS file reached through a user handler that calls Bun's saved original handler with the record's own filename", async () => {
     const { cap, twin } = await run(
       SAVED_ORIGINAL_FILES,
