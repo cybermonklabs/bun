@@ -117,6 +117,46 @@ declare module "bun:loader" {
   export function registerLoad(table: LoadTable): () => void;
 
   /**
+   * The host copy of a host-served package: the key of the record that every importer of the package binds, in the
+   * form of {@link Resolved}'s `{ key }`.
+   */
+  type HostCopy = { key: string };
+
+  /**
+   * A realm's one table for plain paths.
+   */
+  interface PlainTable {
+    /**
+     * Exactly the plain paths Bun asks about; Bun copies them at `setPlainTable`.
+     */
+    readonly paths: ReadonlySet<string>;
+
+    /**
+     * What Bun loads for one of `paths`, by `import` or `require`, given the settled decision of the user's `file`
+     * hooks for it, unchanged (`user`; null when none matched): Bun runs those hooks first, in registration order, and
+     * the first match decides. Bun serves the answer as it serves a hook's decision; null loads the file as Bun's own
+     * load does.
+     */
+    load(path: string, user: Contents | null): Contents | null;
+
+    /**
+     * Where an import goes whose effective referrer is one of `paths`: a static import or an `import()` in the own
+     * text of that path's record, the record's `require`, or a `createRequire` function based on that path; given the
+     * path that the user's `file` `onResolve` hooks returned (`user`; null when none matched). A hook that answers
+     * another namespace decides alone. `type` is the import's `type` attribute. Null is Bun's own resolution from
+     * `referrer`. Code that `eval` or `new Function` made, `import.meta.resolve`, `require.resolve` and a `require`
+     * given `paths`, which resolves from those paths, are not asked.
+     */
+    resolve(specifier: string, referrer: string, type: string | null, user: string | null): HostCopy | null;
+  }
+
+  /**
+   * Installs `table` as the realm's plain table in place of the one before. The returned function drops it, and does
+   * nothing once another table replaced it or once it was called.
+   */
+  export function setPlainTable(table: PlainTable): () => void;
+
+  /**
    * The loaders Bun's `require` can compile a file with.
    */
   type BunLoaderName =

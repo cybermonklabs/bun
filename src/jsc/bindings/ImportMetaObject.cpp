@@ -339,6 +339,14 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
         return {};
     }
 
+    // A native require whose base is a path of the realm's plain table resolves through it (BunLoaderPlainLoad.h).
+    if (!isESM && !isRequireDotResolve && globalObject && globalObject->m_loadTables.plainTable().isInstalled()) {
+        JSValue plain = Bun::resolvePlainRequire(globalObject, moduleName, from, parentModule);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (plain)
+            return JSValue::encode(plain);
+    }
+
     auto result = Bun__resolveSync(lexicalGlobalObject, JSC::JSValue::encode(moduleName), JSValue::encode(from), isESM, isRequireDotResolve);
     RETURN_IF_EXCEPTION(scope, {});
 

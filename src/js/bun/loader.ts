@@ -7,6 +7,12 @@ const registerTable: (table: object) => number = $newCppFunction(
   1,
 );
 const dropTable: (id: number) => void = $newCppFunction("BunLoaderKeyedLoad.cpp", "jsBunLoader_dropLoad", 1);
+const installPlainTable: (table: object) => number = $newCppFunction(
+  "BunLoaderPlainLoad.cpp",
+  "jsBunLoader_setPlainTable",
+  1,
+);
+const dropPlainTable: (id: number) => void = $newCppFunction("BunLoaderPlainLoad.cpp", "jsBunLoader_dropPlainTable", 1);
 const requireStep: (path: string) => object = $newCppFunction(
   "BunLoaderUserLoadHooks.cpp",
   "jsBunLoader_requireStep",
@@ -33,18 +39,34 @@ const moduleWrapper: () => readonly [start: string, end: string] | null = $newCp
   0,
 );
 
-function registerLoad(table: object): () => void {
-  let id = registerTable(table);
+// The function that drops the table installed as `id` once, and does nothing when called again.
+function dropOnce(drop: (id: number) => void, id: number): () => void {
   return () => {
     if (id === 0) return;
-    dropTable(id);
+    drop(id);
     id = 0;
   };
 }
 
+function registerLoad(table: object): () => void {
+  return dropOnce(dropTable, registerTable(table));
+}
+
+function setPlainTable(table: object): () => void {
+  return dropOnce(dropPlainTable, installPlainTable(table));
+}
+
 export default {
-  capabilities: Object.freeze(["keyed-load", "load-require", "user-load-hooks", "compile-commonjs", "module-wrapper"]),
+  capabilities: Object.freeze([
+    "keyed-load",
+    "load-require",
+    "user-load-hooks",
+    "compile-commonjs",
+    "module-wrapper",
+    "plain-load",
+  ]),
   registerLoad,
+  setPlainTable,
   requireStep,
   requireUnderKey,
   compileCommonJS,

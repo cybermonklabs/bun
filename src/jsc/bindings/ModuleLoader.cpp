@@ -675,6 +675,8 @@ JSValue fetchCommonJSModule(
     if (isBunTest) {
         JSC::JSValue virtualModuleResult = Bun::runVirtualModule(globalObject, &specifier, wasModuleMock);
         RETURN_IF_EXCEPTION(scope, {});
+        virtualModuleResult = Bun::plainRequireDecision(globalObject, target, specifierWtfString, virtualModuleResult, wasModuleMock);
+        RETURN_IF_EXCEPTION(scope, {});
         if (virtualModuleResult) {
             JSValue promiseOrCommonJSModule = handleVirtualModuleResult<true>(globalObject, virtualModuleResult, res, &specifier, referrer, wasModuleMock, target);
             RETURN_IF_EXCEPTION(scope, {});
@@ -743,6 +745,8 @@ JSValue fetchCommonJSModule(
     // When "bun test" is NOT enabled, disable users from overriding builtin modules
     if (!isBunTest) {
         JSC::JSValue virtualModuleResult = Bun::runVirtualModule(globalObject, &specifier, wasModuleMock);
+        RETURN_IF_EXCEPTION(scope, {});
+        virtualModuleResult = Bun::plainRequireDecision(globalObject, target, specifierWtfString, virtualModuleResult, wasModuleMock);
         RETURN_IF_EXCEPTION(scope, {});
         if (virtualModuleResult) {
             JSValue promiseOrCommonJSModule = handleVirtualModuleResult<true>(globalObject, virtualModuleResult, res, &specifier, referrer, wasModuleMock, target);
@@ -1017,9 +1021,24 @@ static JSValue fetchESMSourceCode(
         }
     }
 
+    // A plain path that the realm's plain table holds is loaded through it (BunLoaderPlainLoad.h).
+    bool plainLoadsFile = false;
+    if (globalObject->m_loadTables.plainTable().isInstalled() && !graph) {
+        JSValue plain = Bun::fetchPlainSource(globalObject, specifier, referrer, typeAttribute, plainLoadsFile);
+        if (auto* exception = scope.exception()) {
+            (void)scope.tryClearException();
+            RELEASE_AND_RETURN(scope, reject(exception));
+        }
+        if (plain) {
+            if (auto* promise = dynamicDowncast<JSC::JSPromise>(plain))
+                RELEASE_AND_RETURN(scope, promise);
+            RELEASE_AND_RETURN(scope, rejectOrResolve(plain));
+        }
+    }
+
     // When "bun test" is enabled, allow users to override builtin modules
     // This is important for being able to trivially mock things like the filesystem.
-    if (isBunTest) {
+    if (isBunTest && !plainLoadsFile) {
         JSC::JSValue virtualModuleResult = Bun::runVirtualModule(globalObject, specifier, wasModuleMock);
         RETURN_IF_EXCEPTION(scope, {});
         if (virtualModuleResult) {
@@ -1111,7 +1130,7 @@ static JSValue fetchESMSourceCode(
     }
 
     // When "bun test" is NOT enabled, disable users from overriding builtin modules
-    if (!isBunTest) {
+    if (!isBunTest && !plainLoadsFile) {
         JSC::JSValue virtualModuleResult = Bun::runVirtualModule(globalObject, specifier, wasModuleMock);
         RETURN_IF_EXCEPTION(scope, {});
         if (virtualModuleResult) {

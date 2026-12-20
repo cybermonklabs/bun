@@ -2,6 +2,7 @@
 
 #include "root.h"
 #include "headers-handwritten.h"
+#include "BunLoaderPlainLoad.h"
 #include <wtf/HashMap.h>
 #include <wtf/Lock.h>
 #include <wtf/Vector.h>
@@ -10,6 +11,7 @@
 namespace JSC {
 class JSModuleLoader;
 class ScriptFetchParameters;
+class SourceProvider;
 }
 
 namespace Zig {
@@ -18,8 +20,8 @@ class GlobalObject;
 
 namespace Bun {
 
-// The loads that `registerLoad` of `bun:loader` registered in one realm. A load answers for each module whose key is
-// a path followed by `?` and one of its queries.
+// The loads that `registerLoad` of `bun:loader` registered in one realm, and its plain table. A load answers for each
+// module whose key is an absolute path followed by `?` and one of its queries.
 class LoadTables {
     WTF_MAKE_NONCOPYABLE(LoadTables);
 
@@ -53,6 +55,8 @@ public:
     std::optional<WTF::String> takePendingImport(const WTF::String& referrer);
     void clearPendingImport() { m_pendingImport = std::nullopt; }
 
+    PlainTable& plainTable() { return m_plainTable; }
+
     template<typename Visitor> void visit(Visitor&);
 
 private:
@@ -67,6 +71,7 @@ private:
     WTF::HashMap<WTF::String, Table*> m_byQuery;
     uint64_t m_lastId { 0 };
     std::optional<PendingImport> m_pendingImport;
+    PlainTable m_plainTable;
 };
 
 // Calls the method `name` of the table object `table` with the table as `this`; a TypeError when it is not a function.
@@ -78,6 +83,29 @@ WTF::String plainPathOfKey(const WTF::String& key);
 // Whether Bun compiles a text of `loader` as JavaScript (`js`, `jsx`, `ts` or `tsx`), and that loader's name.
 bool isJavaScriptLoader(BunLoaderType);
 ASCIILiteral javaScriptLoaderName(BunLoaderType);
+
+// The type attribute as moduleLoaderFetch hands it to Bun's own fetch.
+WTF::String importTypeOf(const JSC::ScriptFetchParameters*);
+
+// The type attribute of the static import of `specifier` that `referrer`'s record requests. nullopt when the record
+// requests `specifier` with two different types: JSC gives each its own, and which request is resolving is not known.
+std::optional<WTF::String> staticImportType(JSC::VM&, JSC::JSModuleLoader*, const WTF::String& referrer, const WTF::String& specifier);
+
+// The source provider of the code that called import(): the first frame below it that is neither native nor one of
+// JavaScriptCore's private builtins, as CallFrame::callerSourceOrigin reads it.
+JSC::SourceProvider* callerSourceProvider(JSC::VM&);
+
+// `specifier` as Bun's own resolution reads it: a file URL as its path.
+WTF::String resolvingSpecifier(const WTF::String& specifier);
+
+// Runs the user's `file` `onResolve` hooks for `specifier` imported from `importer` as Bun's own resolution runs them
+// and sets `user` to the path that the first matching hook answered (null: none did). True when that path is of
+// another namespace, which decides alone.
+bool runUserResolveHooks(Zig::GlobalObject*, const WTF::String& specifier, const WTF::String& importer, WTF::String& user);
+
+// Bun's own resolution of `specifier` from `importer`, in its `require` or `import` mode, once the user's hooks
+// answered `user` (null: none did): the resolved key with its query, or null with an exception thrown.
+WTF::String resolveAfterUserHooks(Zig::GlobalObject*, const WTF::String& specifier, const WTF::String& importer, const WTF::String& user, bool require);
 
 // `table.compiled(key, text, source, by, loader)`: Bun is about to compile `source`, the text of `key` numbered `text`,
 // with the JavaScript loader `loader`, for an `import` or a `require` (`by`); with no loader for Bun's own `_compile`.

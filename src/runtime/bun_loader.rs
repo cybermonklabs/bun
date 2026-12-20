@@ -1,5 +1,6 @@
 //! The steps of Bun's own resolution and loading that `bun:loader`'s keyed load
-//! (`src/jsc/bindings/BunLoaderKeyedLoad.cpp`) runs around a registered load's table.
+//! (`src/jsc/modules/BunLoaderKeyedLoad.cpp`) and plain table
+//! (`src/jsc/modules/BunLoaderPlainLoad.cpp`) run around a table.
 
 use bun_ast::Loader;
 use bun_bundler::options::ModuleType;
@@ -49,7 +50,8 @@ extern "C" fn BunLoader__runOnResolve(
 }
 
 /// Bun's own resolution of `specifier` from `source` once the `onResolve` hooks
-/// answered `answer` (null when none did), as `Zig__GlobalObject__resolve` gives it.
+/// answered `answer` (null when none did), as `Zig__GlobalObject__resolve` gives it
+/// for an `import`, or as `Bun__resolveSync` gives it for a `require` (`require`).
 #[unsafe(no_mangle)]
 extern "C" fn BunLoader__resolveAfterOnResolve(
     res: &mut ErrorableString,
@@ -58,6 +60,7 @@ extern "C" fn BunLoader__resolveAfterOnResolve(
     source: &bun_core::String,
     query: &mut bun_core::String,
     answer: Option<&bun_core::String>,
+    require: bool,
 ) {
     bun_jsc::mark_binding();
     match VirtualMachine::resolve_after_on_resolve::<true>(
@@ -65,7 +68,11 @@ extern "C" fn BunLoader__resolveAfterOnResolve(
         specifier,
         source,
         Some(query),
-        ResolveMode::Esm,
+        if require {
+            ResolveMode::Require
+        } else {
+            ResolveMode::Esm
+        },
         answer.cloned(),
     ) {
         Ok(Ok(path)) => *res = ErrorableString::ok(path),
