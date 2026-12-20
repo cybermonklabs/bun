@@ -668,6 +668,11 @@ JSValue fetchCommonJSModule(
 
     BunString specifier = Bun::toString(specifierWtfString);
 
+    // A load's own `node:module` record, which an owned require reaches (BunLoaderResolveOrigin.h), is an ES module
+    // that only the module loader serves.
+    if (globalObject->m_loadTables.tableOfBoundModuleKey(specifierWtfString))
+        RELEASE_AND_RETURN(scope, jsNumber(-1));
+
     bool wasModuleMock = false;
 
     // When "bun test" is enabled, allow users to override builtin modules

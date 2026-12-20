@@ -40,6 +40,8 @@ public:
     uint64_t idOfKey(const WTF::String& key) const;
     // The object that `registerLoad` registered for the live table `id`, or null once it was dropped.
     JSC::JSObject* objectOfId(uint64_t id) const;
+    // The queries of the live table `id`; none once it was dropped.
+    WTF::Vector<WTF::String> queriesOfId(uint64_t id) const;
     // The number Bun gives the next text of `key` in the live table `id`, counted from 1 per key; 0 once the table was
     // dropped.
     unsigned nextText(uint64_t id, const WTF::String& key);
@@ -57,6 +59,12 @@ public:
 
     PlainTable& plainTable() { return m_plainTable; }
 
+    // runUserResolveHooks and resolveAfterUserHooks set this for the one hook dispatch of a routed request (an
+    // import in a keyed module's own text, an owned requireWithOwner call, a designated plain path's import or
+    // require); the dispatch takes it, so a resolution that a hook starts is not routed.
+    bool& routedResolve() { return m_routedResolve; }
+    bool takeRoutedResolve() { return std::exchange(m_routedResolve, false); }
+
     template<typename Visitor> void visit(Visitor&);
 
 private:
@@ -72,6 +80,7 @@ private:
     uint64_t m_lastId { 0 };
     std::optional<PendingImport> m_pendingImport;
     PlainTable m_plainTable;
+    bool m_routedResolve { false };
 };
 
 // Calls the method `name` of the table object `table` with the table as `this`; a TypeError when it is not a function.
@@ -98,14 +107,16 @@ JSC::SourceProvider* callerSourceProvider(JSC::VM&);
 // `specifier` as Bun's own resolution reads it: a file URL as its path.
 WTF::String resolvingSpecifier(const WTF::String& specifier);
 
-// Runs the user's `file` `onResolve` hooks for `specifier` imported from `importer` as Bun's own resolution runs them
-// and sets `user` to the path that the first matching hook answered (null: none did). True when that path is of
-// another namespace, which decides alone.
+// Runs the user's `file` `onResolve` hooks for `specifier` imported from `importer` as Bun's own resolution runs them,
+// apart from registrations of nativeOnlyResolveHook wrappers, and sets `user` to the path that the first matching hook
+// answered (null: none did). True when that path is of another namespace, which decides alone.
 bool runUserResolveHooks(Zig::GlobalObject*, const WTF::String& specifier, const WTF::String& importer, WTF::String& user);
 
 // Bun's own resolution of `specifier` from `importer`, in its `require` or `import` mode, once the user's hooks
-// answered `user` (null: none did): the resolved key with its query, or null with an exception thrown.
-WTF::String resolveAfterUserHooks(Zig::GlobalObject*, const WTF::String& specifier, const WTF::String& importer, const WTF::String& user, bool require);
+// answered `user` (null: none did), searching `paths` in place of the importer's own when there are any: the resolved
+// key with its query, or null with an exception thrown. A second offer of a changed name to the hooks skips the same
+// registrations as runUserResolveHooks.
+WTF::String resolveAfterUserHooks(Zig::GlobalObject*, const WTF::String& specifier, const WTF::String& importer, const WTF::String& user, bool require, std::span<const BunString> paths = {});
 
 // `table.compiled(key, text, source, by, loader)`: Bun is about to compile `source`, the text of `key` numbered `text`,
 // with the JavaScript loader `loader`, for an `import` or a `require` (`by`); with no loader for Bun's own `_compile`.
@@ -140,6 +151,8 @@ JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunStrin
 namespace KeyedLoad {
 // The module key of the load `tableId`'s own `node:module` record, which every `{ boundModule: true }` answer binds.
 WTF::String boundModuleKey(uint64_t tableId);
+// The key that `answer`, a non-null answer of the load `tableId`'s `table.resolve`, names; a TypeError for any other.
+WTF::String keyOfResolveAnswer(JSC::JSGlobalObject*, uint64_t tableId, JSC::JSValue answer);
 }
 
 JSC_DECLARE_HOST_FUNCTION(jsBunLoader_registerLoad);

@@ -621,6 +621,72 @@ describe("@types/bun integration test", () => {
   });
 
   // Runs on debug builds too, same as the Bun.mmap block above.
+  describe("bun:loader", () => {
+    test("BunLoaderName, nativeOnlyResolveHook and requireWithOwner check as declared", async () => {
+      const checkDir = join(TEMP_DIR, "bun-loader-check");
+      const tsconfig = structuredClone(sourceTsconfig);
+      tsconfig.include = ["bun-loader.ts"];
+      tsconfig.compilerOptions.typeRoots = [join(BASE_FIXTURE_DIR, "node_modules", "@types")];
+      await mkdir(checkDir, { recursive: true });
+      await makeTree(checkDir, {
+        "tsconfig.json": JSON.stringify(tsconfig, null, 2),
+        "bun-loader.ts": `import { capabilities, nativeOnlyResolveHook, requireWithOwner, type BunLoaderName } from "bun:loader";
+           import type { OnResolveArgs } from "bun";
+           import { createRequire } from "node:module";
+
+           const names: BunLoaderName[] = ["js", "jsx", "ts", "tsx", "css", "html", "json", "jsonc", "json5", "toml", "yaml", "md", "xml", "text", "file", "napi", "wasm", "base64", "dataurl", "bunsh", "sqlite", "sqlite_embedded"];
+           // @ts-expect-error - a misspelled loader name is not a BunLoaderName
+           const misspelled: BunLoaderName = "jsonn";
+           const advertised: boolean = capabilities.includes("resolve-origin");
+
+           const callback = Object.assign(function (this: { root: string }, path: string, depth: number) {
+             return { path: this.root + path, depth };
+           }, { extra: 1 });
+           const hook = nativeOnlyResolveHook(callback);
+           const receiver: ThisParameterType<typeof hook> = { root: "/" };
+           const args: Parameters<typeof hook> = ["dep.mjs", 1];
+           const result: ReturnType<typeof hook> = hook.call(receiver, ...args);
+           result.depth satisfies number;
+           // @ts-expect-error - the wrapper takes the callback's argument types
+           hook.call(receiver, "dep.mjs", "1");
+           // @ts-expect-error - the wrapper promises none of the callback's own properties
+           hook.extra;
+           Bun.plugin({
+             name: "bun-loader-check",
+             setup(build) {
+               build.onResolve({ filter: /dep/ }, nativeOnlyResolveHook((resolving: OnResolveArgs) => ({ path: resolving.importer + resolving.path })));
+             },
+           });
+
+           const nativeRequire: NodeJS.Require = createRequire("/project/entry.mjs");
+           const loadKey = (resolvedKey: string): number => resolvedKey.length;
+           const owned: unknown = requireWithOwner("/project/entry.mjs?owner=one", nativeRequire, "./dep.mjs", loadKey);
+           requireWithOwner("/project/entry.mjs?owner=one", nativeRequire, "./dep.mjs", loadKey, { paths: ["/project"] });
+           // @ts-expect-error - ownerKey is a string
+           requireWithOwner(1, nativeRequire, "./dep.mjs", loadKey);
+           // @ts-expect-error - nativeRequire is a require function
+           requireWithOwner("/project/entry.mjs?owner=one", "./dep.mjs", "./dep.mjs", loadKey);
+           // @ts-expect-error - loadKey is given the resolved key, a string
+           requireWithOwner("/project/entry.mjs?owner=one", nativeRequire, "./dep.mjs", (resolvedKey: number) => resolvedKey);`,
+      });
+
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), join(BASE_FIXTURE_DIR, "node_modules", "typescript", "bin", "tsc"), "-p", "."],
+        env: bunEnv,
+        cwd: checkDir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+      expect(stderr.trim()).toBe("");
+      expect(stdout.trim()).toBe("");
+      expect(exitCode).toBe(0);
+    });
+  });
+
+  // Runs on debug builds too, same as the Bun.mmap block above.
   describe("TextDecoder", () => {
     test("accepts the encoding labels the runtime supports", async () => {
       const checkDir = join(TEMP_DIR, "text-decoder-encoding-check");

@@ -28,14 +28,18 @@ public:
         // TODO: evaluate if using JSInternalFieldImpl(2) is faster
         Vector<JSC::Strong<JSC::RegExp>> filters = {};
         Vector<JSC::Strong<JSC::JSObject>> callbacks = {};
+        // Per entry: an `onResolve` registration of a `bun:loader` nativeOnlyResolveHook wrapper, which a routed
+        // request skips (BunLoaderResolveOrigin.h).
+        Vector<bool> nativeOnly = {};
         BunPluginTarget target { BunPluginTargetBun };
 
-        void append(JSC::VM& vm, JSC::RegExp* filter, JSC::JSObject* func);
+        void append(JSC::VM& vm, JSC::RegExp* filter, JSC::JSObject* func, bool isNativeOnly = false);
         JSObject* find(JSC::JSGlobalObject* globalObj, String& path);
         void clear()
         {
             filters.clear();
             callbacks.clear();
+            nativeOnly.clear();
         }
     };
 
@@ -60,7 +64,7 @@ public:
             return nullptr;
         }
 
-        void append(JSC::VM& vm, JSC::RegExp* filter, JSC::JSObject* func, String& namespaceString);
+        void append(JSC::VM& vm, JSC::RegExp* filter, JSC::JSObject* func, String& namespaceString, bool isNativeOnly = false);
 
         bool isEmpty() const { return fileNamespace.filters.isEmpty() && groups.isEmpty(); }
 

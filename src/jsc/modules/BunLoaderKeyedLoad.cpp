@@ -24,6 +24,7 @@
 #include <JavaScriptCore/ModuleRegistryEntry.h>
 #include <JavaScriptCore/ScriptFetchParameters.h>
 #include <JavaScriptCore/StackVisitor.h>
+#include <wtf/SetForScope.h>
 #include <wtf/URL.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringToIntegerConversion.h>
@@ -31,7 +32,7 @@
 extern "C" bool Bun__hasPlugins(Zig::GlobalObject*);
 // src/runtime/bun_loader.rs
 extern "C" int32_t BunLoader__runOnResolve(JSC::JSGlobalObject*, const BunString* specifier, const BunString* importer, BunString* answer);
-extern "C" void BunLoader__resolveAfterOnResolve(ErrorableString*, JSC::JSGlobalObject*, const BunString* specifier, const BunString* source, BunString* query, const BunString* answer, bool require);
+extern "C" void BunLoader__resolveAfterOnResolve(ErrorableString*, JSC::JSGlobalObject*, const BunString* specifier, const BunString* source, BunString* query, const BunString* answer, bool require, const BunString* paths, size_t pathsLength);
 extern "C" int32_t BunLoader__readKeyedFile(JSC::JSGlobalObject*, const BunString* key, const BunString* typeAttribute, BunLoaderType* loader, BunString* source, ErrorableResolvedSource*);
 extern "C" void BunLoader__transpileKeyed(JSC::JSGlobalObject*, const BunString* key, const BunString* referrer, const EncodedSlice* source, BunLoaderType loader, bool commonJS, ErrorableResolvedSource*, BunString* written);
 
@@ -191,7 +192,7 @@ String boundModuleKey(uint64_t tableId)
     return makeString(boundModulePrefix, tableId);
 }
 
-static String keyOfResolveAnswer(JSGlobalObject* globalObject, uint64_t tableId, JSValue answer)
+String keyOfResolveAnswer(JSGlobalObject* globalObject, uint64_t tableId, JSValue answer)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -429,6 +430,12 @@ JSObject* LoadTables::objectOfId(uint64_t id) const
     return table ? table->object.get() : nullptr;
 }
 
+Vector<String> LoadTables::queriesOfId(uint64_t id) const
+{
+    auto* table = tableOfId(id);
+    return table ? table->queries : Vector<String>();
+}
+
 unsigned LoadTables::nextText(uint64_t id, const String& key)
 {
     auto* table = tableOfId(id);
@@ -522,6 +529,7 @@ bool runUserResolveHooks(Zig::GlobalObject* globalObject, const String& specifie
     BunString specifierZ = Bun::toString(specifier);
     BunString importerZ = Bun::toString(importer);
     BunString answer = Zig::BunStringEmpty;
+    SetForScope routed { globalObject->m_loadTables.routedResolve(), true };
     int32_t hook = BunLoader__runOnResolve(globalObject, &specifierZ, &importerZ, &answer);
     RETURN_IF_EXCEPTION(scope, false);
     if (hook == fileAnswer || hook == otherNamespaceAnswer)
@@ -529,7 +537,7 @@ bool runUserResolveHooks(Zig::GlobalObject* globalObject, const String& specifie
     return hook == otherNamespaceAnswer;
 }
 
-String resolveAfterUserHooks(Zig::GlobalObject* globalObject, const String& specifier, const String& importer, const String& user, bool require)
+String resolveAfterUserHooks(Zig::GlobalObject* globalObject, const String& specifier, const String& importer, const String& user, bool require, std::span<const BunString> paths)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     BunString specifierZ = Bun::toString(specifier);
@@ -537,7 +545,8 @@ String resolveAfterUserHooks(Zig::GlobalObject* globalObject, const String& spec
     BunString userZ = Bun::toString(user);
     BunString queryZ = Zig::BunStringEmpty;
     ErrorableString res;
-    BunLoader__resolveAfterOnResolve(&res, globalObject, &specifierZ, &importerZ, &queryZ, user.isNull() ? nullptr : &userZ, require);
+    SetForScope routed { globalObject->m_loadTables.routedResolve(), true };
+    BunLoader__resolveAfterOnResolve(&res, globalObject, &specifierZ, &importerZ, &queryZ, user.isNull() ? nullptr : &userZ, require, paths.data(), paths.size());
     RETURN_IF_EXCEPTION(scope, {});
     if (!res.success) {
         Zig::throwException(scope, res.result.err, globalObject);

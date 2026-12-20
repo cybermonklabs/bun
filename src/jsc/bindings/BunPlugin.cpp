@@ -28,6 +28,7 @@
 #include <wtf/text/WTFString.h>
 
 #include "BunClientData.h"
+#include "BunLoaderResolveOrigin.h"
 #include "JSCommonJSModule.h"
 #include "isBuiltinModule.h"
 #include "AsyncContextFrame.h"
@@ -206,7 +207,9 @@ static JSC::EncodedJSValue jsFunctionAppendOnResolvePluginBody(JSC::JSGlobalObje
         return {};
     }
 
-    plugin.append(vm, filter->regExp(), uncheckedDowncast<JSObject>(func), namespaceString);
+    JSObject* callback = uncheckedDowncast<JSObject>(func);
+    JSObject* nativeOnlyCallback = Bun::nativeOnlyResolveCallback(callback);
+    plugin.append(vm, filter->regExp(), nativeOnlyCallback ? nativeOnlyCallback : callback, namespaceString, !!nativeOnlyCallback);
 
     return JSValue::encode(callframe->thisValue().toThis(globalObject, JSC::ECMAMode::strict()));
 }
@@ -346,21 +349,22 @@ static inline JSC::EncodedJSValue setupBunPlugin(JSC::JSGlobalObject* globalObje
     RELEASE_AND_RETURN(throwScope, JSValue::encode(jsUndefined()));
 }
 
-void BunPlugin::Group::append(JSC::VM& vm, JSC::RegExp* filter, JSC::JSObject* func)
+void BunPlugin::Group::append(JSC::VM& vm, JSC::RegExp* filter, JSC::JSObject* func, bool isNativeOnly)
 {
     filters.append(JSC::Strong<JSC::RegExp> { vm, filter });
     callbacks.append(JSC::Strong<JSC::JSObject> { vm, func });
+    nativeOnly.append(isNativeOnly);
 }
 
-void BunPlugin::Base::append(JSC::VM& vm, JSC::RegExp* filter, JSC::JSObject* func, String& namespaceString)
+void BunPlugin::Base::append(JSC::VM& vm, JSC::RegExp* filter, JSC::JSObject* func, String& namespaceString, bool isNativeOnly)
 {
     if (namespaceString.isEmpty() || namespaceString == "file"_s) {
-        this->fileNamespace.append(vm, filter, func);
+        this->fileNamespace.append(vm, filter, func, isNativeOnly);
     } else if (auto found = this->group(namespaceString)) {
-        found->append(vm, filter, func);
+        found->append(vm, filter, func, isNativeOnly);
     } else {
         Group newGroup;
-        newGroup.append(vm, filter, func);
+        newGroup.append(vm, filter, func, isNativeOnly);
         this->groups.append(WTF::move(newGroup));
         this->namespaces.append(namespaceString);
     }
@@ -929,7 +933,10 @@ EncodedJSValue BunPlugin::OnResolve::run(JSC::JSGlobalObject* globalObject, cons
         JSC::throwOutOfMemoryError(globalObject, scope);
         return {};
     }
+    bool routed = defaultGlobalObject(globalObject)->m_loadTables.takeRoutedResolve();
     for (size_t i = 0; i < filters.size(); i++) {
+        if (routed && group.nativeOnly[i])
+            continue;
         auto matchResult = filters[i].get()->match(globalObject, pathString, 0);
         RETURN_IF_EXCEPTION(scope, {});
         if (!matchResult) {

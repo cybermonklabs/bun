@@ -38,6 +38,18 @@ const moduleWrapper: () => readonly [start: string, end: string] | null = $newCp
   "jsBunLoader_moduleWrapper",
   0,
 );
+const nativeOnlyResolveHook: (callback: Function) => Function = $newCppFunction(
+  "BunLoaderResolveOrigin.cpp",
+  "jsBunLoader_nativeOnlyResolveHook",
+  1,
+);
+const requireWithOwner: (
+  ownerKey: string,
+  nativeRequire: Function,
+  specifier: string,
+  loadKey: (resolvedKey: string) => unknown,
+  options?: unknown,
+) => unknown = $newCppFunction("BunLoaderResolveOrigin.cpp", "jsBunLoader_requireWithOwner", 4);
 
 // The function that drops the table installed as `id` once, and does nothing when called again.
 function dropOnce(drop: (id: number) => void, id: number): () => void {
@@ -65,6 +77,7 @@ export default {
     "module-wrapper",
     "plain-load",
     "call-site",
+    "resolve-origin",
   ]),
   registerLoad,
   setPlainTable,
@@ -73,4 +86,6 @@ export default {
   compileCommonJS,
   makeModuleRecord,
   moduleWrapper,
+  nativeOnlyResolveHook,
+  requireWithOwner,
 };

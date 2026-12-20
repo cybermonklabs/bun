@@ -17,12 +17,17 @@ extern "C" JSC::EncodedJSValue Bun__resolveSyncWithStrings(JSC::JSGlobalObject* 
 
 namespace Bun {
 class JSModuleGraph;
+struct OwnedRequire;
 }
 
 namespace Zig {
 
 using namespace JSC;
 using namespace WebCore;
+
+// `$resolveSync`, the resolution of Bun's own `require` and `require.resolve`; `owner` is the request of a
+// `bun:loader` requireWithOwner call whose owner's table resolves it, and null for any other.
+JSC::EncodedJSValue resolveSyncPrivate(JSC::JSGlobalObject*, JSC::JSValue moduleName, JSC::JSValue from, bool isESM, bool isRequireDotResolve, JSC::JSValue userPathList, JSC::JSValue parentModule, JSC::JSValue resolveFilenameOptions, Bun::OwnedRequire* owner);
 
 class ImportMetaObject final : public JSC::JSDestructibleObject {
 public:

@@ -35,7 +35,41 @@ declare module "bun:loader" {
     | "module-wrapper"
     | "plain-load"
     | "call-site"
+    | "resolve-origin"
   )[];
+
+  /**
+   * A distinct wrapper of `callback`, reusable, that a call forwards to `callback` with the same receiver and
+   * arguments, giving its result or throw. An `onResolve` registration of the wrapper registers `callback` itself,
+   * marked: Bun skips that registration for an import in the own text of a module under a registered key, a
+   * {@link requireWithOwner} request of a live owner, and an import or `require` from one of the plain table's
+   * `paths`, and runs it as any other for every other request. A registration of `callback` itself is never marked.
+   * Throws a TypeError for a value that is not a function.
+   */
+  export function nativeOnlyResolveHook<This, Args extends unknown[], Result>(
+    callback: (this: This, ...args: Args) => Result,
+  ): (this: This, ...args: Args) => Result;
+
+  /**
+   * The `require` of `specifier` that `nativeRequire` makes, owned by the load whose table holds the query of
+   * `ownerKey`. `nativeRequire` must be a `require` function of this realm that Bun made: a module's own `require` or
+   * one that `createRequire` made, with no bound argument; its module's `filename` is the base, read once. Bun runs
+   * the user's `onResolve` hooks apart from {@link nativeOnlyResolveHook} registrations, then the owner's
+   * `table.resolve`, then its own resolution in its `require` mode, once. A key of a file in a load is given to
+   * `loadKey`, whose result, `undefined` included, is the result, before Bun's require map holds anything for it; any
+   * other result continues as Bun's own `require` continues with it, with `options` and the number of arguments of
+   * the call. With no live table holding the query of `ownerKey`, or while user code replaced
+   * `Module.prototype.require`, it is the plain call of `nativeRequire` with `specifier` and the arguments after
+   * `loadKey`. Throws a TypeError, before any other read, for an `ownerKey` that is not a string, a `nativeRequire`
+   * that is no such function, or a `loadKey` that is not a function.
+   */
+  export function requireWithOwner(
+    ownerKey: string,
+    nativeRequire: NodeJS.Require,
+    specifier: string,
+    loadKey: (resolvedKey: string) => unknown,
+    options?: unknown,
+  ): unknown;
 
   type Loader = "js" | "jsx" | "ts" | "tsx";
 

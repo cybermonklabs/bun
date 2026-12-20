@@ -55,9 +55,13 @@ extern "C" fn BunLoader__runOnResolve(
 
 /// Bun's own resolution of `specifier` from `source` once the `onResolve` hooks
 /// answered `answer` (null when none did), as `Zig__GlobalObject__resolve` gives it
-/// for an `import`, or as `Bun__resolveSync` gives it for a `require` (`require`).
+/// for an `import`, or as `Bun__resolveSync` gives it for a `require` (`require`);
+/// with `paths`, as `Bun__resolveSyncWithPaths` searches them.
+///
+/// # Safety
+/// `paths` must be null or point to `paths_len` initialized strings that outlive the call.
 #[unsafe(no_mangle)]
-extern "C" fn BunLoader__resolveAfterOnResolve(
+unsafe extern "C" fn BunLoader__resolveAfterOnResolve(
     res: &mut ErrorableString,
     global: &JSGlobalObject,
     specifier: &bun_core::String,
@@ -65,8 +69,24 @@ extern "C" fn BunLoader__resolveAfterOnResolve(
     query: &mut bun_core::String,
     answer: Option<&bun_core::String>,
     require: bool,
+    paths: *const bun_core::String,
+    paths_len: usize,
 ) {
     bun_jsc::mark_binding();
+    let custom_paths = paths_len != 0;
+    if custom_paths {
+        // SAFETY: the caller's `paths` holds `paths_len` strings for the duration of this call.
+        let paths = unsafe { core::slice::from_raw_parts(paths, paths_len) };
+        let vm = global.bun_vm().as_mut();
+        debug_assert!(vm.transpiler.resolver.custom_dir_paths.is_none());
+        // SAFETY: `paths` outlives the resolution below, and the slot is cleared before this returns.
+        vm.transpiler.resolver.custom_dir_paths = Some(unsafe { bun_ptr::detach_lifetime(paths) });
+    }
+    scopeguard::defer! {
+        if custom_paths {
+            global.bun_vm().as_mut().transpiler.resolver.custom_dir_paths = None;
+        }
+    }
     match VirtualMachine::resolve_after_on_resolve::<true>(
         global,
         specifier,

@@ -298,6 +298,14 @@ declare function $requireCommonJS(
   userOptions: unknown,
 ): JSCommonJSModule | -1;
 declare function $requireESM(path: string, requirer?: JSCommonJSModule): any;
+declare function $requireResolved(
+  this: JSCommonJSModule,
+  id: string,
+  originalId: string,
+  parentFilename: unknown,
+  argumentCount: number,
+  options: unknown,
+): unknown;
 declare function $requireNativeModule(id: string): any;
 declare const $requireMap: Map<string, JSCommonJSModule>;
 declare const $internalModuleRegistry: InternalFieldObject<any[]>;

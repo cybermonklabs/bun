@@ -1,5 +1,5 @@
 // The BUN-CAP inventory: every case of the BUN-CAP table is a test of its capability's file, no test of
-// those files is skipped, and `bun:loader`'s `capabilities` names exactly the seven capabilities, each
+// those files is skipped, and `bun:loader`'s `capabilities` names exactly the eight capabilities, each
 // with its own file here.
 //
 // A case is held when one test's full name (its describe path, then its name) holds every term of the
@@ -225,6 +225,54 @@ const rows: Record<string, readonly Case[]> = {
     ...crossed(["tail-calls it", "does not"], ["host code", "another load"]).map(terms => ["replacement", ...terms]),
     ["_extensions handler", "transformed content"],
   ],
+  "resolve-origin": [
+    ...crossed(["host source", "member source"], ["static import", "re-export", "own-source import()", "injected JSX runtime"]),
+    ...["null", "file", "namespace"].map(answer => ["user answer", answer]),
+    ...["host-first", "keyed-first"].map(order => ["same physical host file", order]),
+    ...["static import", "import()", "require", "createRequire"].map(reach => ["designated non-host plain routing", reach]),
+    ["source serving", "unlisted host", "keyed record"],
+    ...["normal", "borrowed", "foreign base"].flatMap(reach => [
+      ["effective base separate", reach],
+      ["bound createRequire", reach],
+    ]),
+    ["arbitrary exact table.require function", "ordinary native require"],
+    ["missing-file errors", "native effective base"],
+    ...["Module.prototype.require replacement", "Module._resolveFilename replacement", "Module._load"].map(reach => [
+      "never infer an owner",
+      reach,
+    ]),
+    ...["require.resolve", "import.meta.resolve", "Bun.resolveSync"].map(api => ["resolve-only", api]),
+    ...["eval", "new Function"].map(kind => ["generated import from", kind]),
+    ["nested native require", "another owned request"],
+    ...["throw", "rejected promise", "pending promise"].map(kind => [kind, "leaves the next request native"]),
+    ["direct calls preserve receiver", "return and thrown object"],
+    ["one wrapper is reused", "clearAll", "without marking its original"],
+    ...["require first", "import first"].map(order => ["bound-module synthetic record", order]),
+    ["one resolution continues", "native file"],
+    ["namespace query"],
+    ["table namespace query"],
+    ...["actual exports", "undefined exports"].map(kind => ["graph handoff", kind]),
+    ["graph cycles", "consumer cache", "native placeholder"],
+    ...["Require", "Esm"].map(mode => [`after-hook fallback preserves ${mode} conditions`, "changed-bare-name second offer"]),
+    ...[
+      "cold",
+      "cached",
+      "invalid paths",
+      "throwing type",
+      "omitted",
+      "builtin",
+      "null",
+      "boolean",
+      "number",
+      "string",
+      "paths redirect",
+    ].map(kind => ["native options cache and fetch ordering", kind]),
+    ...["drop", "replace query"].map(change => ["in-flight request survives table", change]),
+    ...crossed(
+      ["keyed own-source import()", "owned require"],
+      ["dot followed by a digit", "trailing dot", "directory-only dot", "colon arm", "absolute dotted path", "byte above 127"],
+    ),
+  ],
 };
 
 function words(text: string): string[] {
@@ -305,7 +353,7 @@ for (const [capability, cases] of Object.entries(rows)) {
   });
 }
 
-test.concurrent("capabilities names exactly the seven capabilities, each with its own test file", async () => {
+test.concurrent("capabilities names exactly the eight capabilities, each with its own test file", async () => {
   await using proc = Bun.spawn({
     cmd: [bunExe(), "-e", `console.log(JSON.stringify(require("bun:loader").capabilities));`],
     env: bunEnv,

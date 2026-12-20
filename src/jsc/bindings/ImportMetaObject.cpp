@@ -3,6 +3,7 @@
 #include "headers.h"
 
 #include "ImportMetaObject.h"
+#include "BunLoaderResolveOrigin.h"
 #include "ZigGlobalObject.h"
 #include "ExtendedDOMClientIsoSubspaces.h"
 #include "ExtendedDOMIsoSubspaces.h"
@@ -201,17 +202,14 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSync(JSC::JSGlobalObje
 
 extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
 {
+    return resolveSyncPrivate(lexicalGlobalObject, callFrame->argument(0), callFrame->argument(1), callFrame->argument(2).isTrue(), callFrame->argument(3).isTrue(), callFrame->argument(4), callFrame->argument(5), callFrame->argument(6), nullptr);
+}
+
+JSC::EncodedJSValue resolveSyncPrivate(JSC::JSGlobalObject* lexicalGlobalObject, JSValue moduleName, JSValue from, bool isESM, bool isRequireDotResolve, JSValue userPathList, JSValue parentModule, JSValue resolveFilenameOptions, Bun::OwnedRequire* owner)
+{
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* globalObject = dynamicDowncast<Zig::GlobalObject>(lexicalGlobalObject);
-
-    JSC::JSValue moduleName = callFrame->argument(0);
-    JSValue from = callFrame->argument(1);
-    bool isESM = callFrame->argument(2).isTrue();
-    bool isRequireDotResolve = callFrame->argument(3).isTrue();
-    JSValue userPathList = callFrame->argument(4);
-    JSValue parentModule = callFrame->argument(5);
-    JSValue resolveFilenameOptions = callFrame->argument(6);
 
     // require() / require.resolve() from a disposed Bun.ModuleGraph's module throws.
     if (auto* requirer = dynamicDowncast<Bun::JSCommonJSModule>(parentModule)) {
@@ -310,6 +308,16 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
                     }
                 }
 
+                if (owner) {
+                    JSValue owned = Bun::resolveOwnedRequire(globalObject, *owner, moduleName, from, paths.span());
+                    if (scope.exception()) [[unlikely]]
+                        goto cleanup;
+                    if (owned) {
+                        result = JSValue::encode(owned);
+                        goto cleanup;
+                    }
+                }
+
                 result = Bun__resolveSyncWithPaths(lexicalGlobalObject, JSC::JSValue::encode(moduleName), JSValue::encode(from), isESM, isRequireDotResolve, paths.begin(), paths.size());
                 if (scope.exception()) [[unlikely]]
                     goto cleanup;
@@ -337,6 +345,15 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
         Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, isRequireDotResolve ? "request"_s : "id"_s, "string"_s, moduleName);
         scope.release();
         return {};
+    }
+
+    // A requireWithOwner call of a live owner resolves through the owner's table (BunLoaderResolveOrigin.h), before
+    // the plain table, whatever its base.
+    if (owner) {
+        JSValue owned = Bun::resolveOwnedRequire(globalObject, *owner, moduleName, from, {});
+        RETURN_IF_EXCEPTION(scope, {});
+        if (owned)
+            return JSValue::encode(owned);
     }
 
     // A native require whose base is a path of the realm's plain table resolves through it (BunLoaderPlainLoad.h).

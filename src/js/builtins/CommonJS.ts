@@ -25,6 +25,20 @@ export function overridableRequire(this: JSCommonJSModule, originalId: string, o
   // `filename` can be a user getter, so read it once, before the module is added to the require map.
   const parentFilename = this?.filename;
   const id = $resolveSync(originalId, parentFilename, false, false, options ? options.paths : undefined, this, options);
+  return $requireResolved.$call(this, id, originalId, parentFilename, $argumentCount(), $argument(1));
+}
+
+// What `require` does with the id it resolved; `bun:loader`'s requireWithOwner runs it for an id its owner's table
+// resolved. `argumentCount` and `options` are those of the `require` call.
+$visibility = "Private";
+export function requireResolved(
+  this: JSCommonJSModule,
+  id: string,
+  originalId: string,
+  parentFilename: string,
+  argumentCount: number,
+  options: unknown,
+) {
   // The global require cache, or the one of the Bun.ModuleGraph this module belongs to.
   const requireMap: RequireMap = this?.$requireMap || $requireMap;
   if (id.startsWith("node:")) {
@@ -102,17 +116,17 @@ export function overridableRequire(this: JSCommonJSModule, originalId: string, o
         mod,
         parentFilename,
         // did they pass a { type } object?
-        $argumentCount(),
+        argumentCount,
         // the object containing a "type" attribute, if they passed one
         // maybe this will be "paths" in the future too.
-        $argument(1),
+        options,
       );
     } catch (E) {
       $assert(requireMap.$get(id) === undefined, "Module " + JSON.stringify(id) + " should no longer be in the map");
       throw E;
     }
   } else {
-    out = $requireCommonJS(id, mod, parentFilename, $argumentCount(), $argument(1));
+    out = $requireCommonJS(id, mod, parentFilename, argumentCount, options);
   }
 
   // -1 means we need to lookup the module from the ESM registry.
