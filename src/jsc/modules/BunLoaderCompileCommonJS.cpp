@@ -228,7 +228,9 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_compileCommonJS, (JSGlobalObject * lexicalG
     BunLoaderType loader = BunLoaderTypeNone;
     if (loaderValue.isUndefinedOrNull()) {
         // The loader map's pick for the plain path, never the extension registry.
-        BunString path = Bun::toString(plainPathOfKey(key));
+        // Bun::toString takes no reference, so the String must outlive the call that reads it.
+        String plainPath = plainPathOfKey(key);
+        BunString path = Bun::toString(plainPath);
         loader = Bun__getDefaultLoader(globalObject, &path);
     } else if (loaderValue.isString()) {
         String name = loaderValue.toWTFString(globalObject);
