@@ -1081,27 +1081,88 @@ globalThis.__tableOptions = {
     expect(cap.compiled).toEqual([{ fn: "compiled", key: cap.key, text: 1, source: contents, reach: ["require", "tsx"] }]);
   });
 
-  test("requireUnderKey for a CommonJS result, which it refuses", async () => {
+  // What a require gave, as JSON cannot carry it whole: a namespace prints as {} whatever its keys. globalThis.__evals
+  // counts the bodies that the require ran.
+  const OBSERVE_REQUIRE = String.raw`
+const observe = async fn => {
+  const before = globalThis.__evals ?? 0;
+  const result = await h.attempt(() => {
+    const value = fn();
+    return { tag: Object.prototype.toString.call(value), keys: Reflect.ownKeys(value).map(String), esModule: value.__esModule ?? null, exports: h.view(value) };
+  });
+  return { ...result, evals: (globalThis.__evals ?? 0) - before };
+};
+`;
+
+  test("requireUnderKey refuses a file's own CommonJS body before it runs, and serves a decision's CommonJS text as Bun's require serves a hook's, without running it", async () => {
     const body = `globalThis.__evals = (globalThis.__evals ?? 0) + 1;\nmodule.exports = { value: "cjs" };\n`;
     const cap =
       CAP +
+      OBSERVE_REQUIRE +
       String.raw`
 const t = h.recordingTable(loader);
-const decision = { contents: ${JSON.stringify(body)}, loader: "js" };
-const fromDecision = await h.attempt(() => loader.requireUnderKey(h.key("decided.js"), { decision }));
 const fromLoader = await h.attempt(() => loader.requireUnderKey(h.key("body.js"), loader.requireStep(h.at("body.js"))));
-h.emit({ fromDecision: "error" in fromDecision, fromLoader: "error" in fromLoader, evals: globalThis.__evals ?? 0 });
+const evals = globalThis.__evals ?? 0;
+const decision = { contents: ${JSON.stringify(body)}, loader: "js" };
+h.emit({ fromLoader: "error" in fromLoader, evals, fromDecision: await observe(() => loader.requireUnderKey(h.key("decided.js"), { decision })) });
 `;
     const twin =
       TWIN +
+      OBSERVE_REQUIRE +
       String.raw`
+Bun.plugin({
+  name: "user",
+  setup(build) {
+    build.onLoad({ filter: /decided\.js$/ }, () => ({ contents: ${JSON.stringify(body)}, loader: "js" }));
+  },
+});
 const fromLoader = await h.attempt(() => h.nodeRequire(h.at("body.js")));
-h.emit({ fromLoader, evals: globalThis.__evals ?? 0 });
+const evals = globalThis.__evals ?? 0;
+h.emit({ fromLoader, evals, fromDecision: await observe(() => h.nodeRequire(h.at("decided.js"))) });
 `;
     const result = await run({ "body.js": body, "decided.js": TARGET }, cap, twin);
-    // Bun's own require serves the body; requireUnderKey refuses it before it runs.
-    expect(result.twin).toEqual({ fromLoader: { value: { value: "cjs" } }, evals: 1 });
-    expect(result.cap).toEqual({ fromDecision: true, fromLoader: true, evals: 0 });
+    const { fromDecision: capDecision, ...capFile } = result.cap;
+    const { fromDecision: twinDecision, ...twinFile } = result.twin;
+    // Bun's own require runs a file's CommonJS body; requireUnderKey refuses it before it runs.
+    expect(twinFile).toEqual({ fromLoader: { value: { value: "cjs" } }, evals: 1 });
+    expect(capFile).toEqual({ fromLoader: true, evals: 0 });
+    // Bun's require serves a hook's text as one ES record of what Bun printed, and never runs a CommonJS body in it.
+    expect(twinDecision).toHaveProperty("value");
+    expect(twinDecision).toMatchObject({ evals: 0 });
+    expect(capDecision).toEqual(twinDecision);
+  });
+
+  test("requireUnderKey for a hook decision with no loader of a JSX .js CommonJS body, reached by require after Bun's own .js handler is written back, serves what Bun's require gives", async () => {
+    const body = `${CLASSIC}const h = (tag, props, ...children) => ({ tag, children });\nmodule.exports = <b>el</b>;\n`;
+    const setup = String.raw`
+Module._extensions[".js"] = Module._extensions[".js"];
+Bun.plugin({
+  name: "user",
+  setup(build) {
+    build.onLoad({ filter: /el\.js$/ }, () => ({ contents: ${JSON.stringify(body)} }));
+  },
+});
+`;
+    const cap =
+      CAP +
+      OBSERVE_REQUIRE +
+      setup +
+      String.raw`
+const t = h.recordingTable(loader);
+const step = loader.requireStep(h.at("el.js"));
+h.emit({ step: h.view(step), required: await observe(() => loader.requireUnderKey(h.key("el.js"), step)) });
+`;
+    const twin =
+      TWIN +
+      OBSERVE_REQUIRE +
+      setup +
+      String.raw`
+h.emit({ required: await observe(() => h.nodeRequire(h.at("el.js"))) });
+`;
+    const result = await run({ "el.js": `module.exports = "file";\n` }, cap, twin);
+    expect(result.cap.step).toEqual({ decision: { contents: body } });
+    expect(result.twin.required).toMatchObject({ value: { keys: ["Symbol(Symbol.toStringTag)"] } });
+    expect(result.cap.required).toEqual(result.twin.required);
   });
 
   test("a CommonJS file reached through a user handler that calls Bun's saved original handler with the record's own filename", async () => {

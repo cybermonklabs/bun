@@ -86,10 +86,10 @@ static JSValue requireKeyedRecord(Zig::GlobalObject* globalObject, const String&
     RELEASE_AND_RETURN(scope, holder->get(globalObject, WebCore::clientData(vm)->builtinNames().exportsPublicName()));
 }
 
-// What Bun's require gives for a text that it transpiled under the key. A CommonJS body is refused: the load compiles
-// each one itself. A hook's text becomes one ES provider of what Bun printed, whatever its kind
-// (handleVirtualModuleResult); a file's data becomes its exports (fetchCommonJSModuleNonBuiltin). An ES module is
-// served from the key's ES record.
+// What Bun's require gives for a text that it transpiled under the key. A hook's text becomes one ES provider of what
+// Bun printed, whatever its kind, so a CommonJS body in it never runs (handleVirtualModuleResult). A file's own
+// CommonJS body is refused: the load compiles each one itself. A file's data becomes its exports
+// (fetchCommonJSModuleNonBuiltin). An ES module is served from the key's ES record.
 static JSValue serveTranspiled(Zig::GlobalObject* globalObject, const String& key, ErrorableResolvedSource& res, bool hookText)
 {
     auto& vm = globalObject->vm();
@@ -99,11 +99,11 @@ static JSValue serveTranspiled(Zig::GlobalObject* globalObject, const String& ke
         return {};
     }
     auto& source = res.result.value;
-    if (source.isCommonJSModule) {
-        throwTypeError(globalObject, scope, makeString("requireUnderKey does not run "_s, key, ": Bun compiles it as a CommonJS module"_s));
-        return {};
-    }
     if (!hookText) {
+        if (source.isCommonJSModule) {
+            throwTypeError(globalObject, scope, makeString("requireUnderKey does not run "_s, key, ": Bun compiles it as a CommonJS module"_s));
+            return {};
+        }
         switch (source.tag) {
         case SyntheticModuleType::JSONForObjectLoader: {
             String json = source.source_code.toWTFString(BunString::NonNull);

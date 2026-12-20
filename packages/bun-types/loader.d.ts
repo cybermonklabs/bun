@@ -144,9 +144,11 @@ declare module "bun:loader" {
   /**
    * Bun's own `require` of the key's plain path, served under `key` from the step that `requireStep` gave, running no
    * hook. An ES module is the key's ES record, and the result is its `module.exports ?? namespace`, with `__esModule`
-   * set, as Bun's `require` gives it; an ES record of the key that already exists serves the require. A CommonJS body
-   * is refused before it runs. Any other loader's result is what Bun's `require` gives. Each JavaScript-family text it
-   * compiles goes to `table.compiled` with `by` `"require"` first.
+   * set, as Bun's `require` gives it; an ES record of the key that already exists serves the require. A decision's
+   * text is one ES record of what Bun printed, whatever its kind, as Bun's `require` serves a hook's text, so a
+   * CommonJS body in it never runs. A file's own CommonJS body is refused before it runs. Any other loader's result is
+   * what Bun's `require` gives. Each JavaScript-family text it compiles goes to `table.compiled` with `by` `"require"`
+   * first.
    */
   export function requireUnderKey(key: string, step: { decision: Contents } | { loader: BunLoaderName }): unknown;
 }
