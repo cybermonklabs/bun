@@ -223,6 +223,12 @@ const rows: Record<string, readonly Case[]> = {
     ["inlined", "keyed text B"],
     ["inlined", "host code"],
     ...crossed(["tail-calls it", "does not"], ["host code", "another load"]).map(terms => ["replacement", ...terms]),
+    ["value that is not a function", "binding that holds Bun's function"],
+    ["bound copy of Bun's function", "listed call"],
+    ["bound replacement", "P's own call"],
+    ["Proxy installed over P", "saved-binding limit"],
+    ["accessor installed", "getter returns"],
+    ["saved-binding limit", "original put back", "property deleted"],
     ["_extensions handler", "transformed content"],
   ],
   "resolve-origin": [

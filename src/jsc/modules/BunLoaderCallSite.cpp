@@ -11,6 +11,7 @@
 
 #include <JavaScriptCore/AbstractModuleRecord.h>
 #include <JavaScriptCore/CodeBlock.h>
+#include <JavaScriptCore/JSBoundFunction.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSModuleLoader.h>
 #include <JavaScriptCore/JSModuleNamespaceObject.h>
@@ -91,15 +92,27 @@ static LineColumn stackTracePosition(Zig::GlobalObject* globalObject, const Call
 // the replacement's own frame can be the calling frame. Any other frame is taken as the caller of a replacement that
 // tail-called Bun's function, whose frame JavaScriptCore deleted, and that call is Bun's own; a call through a
 // reference to Bun's function saved before the replacement leaves the same stack and is answered the same way.
+// Replaced means an own property of process that is an accessor or a function other than Bun's. A bound function is
+// taken as its target, so a bound copy of Bun's function replaces nothing, and under a bound replacement its target's
+// frame is the replacement's own. Bun runs neither an accessor's getter nor a Proxy's handler, so under an accessor no
+// frame is the replacement's own, and a Proxy is the replacement in place of its target.
 static bool callsThroughReplacement(Zig::GlobalObject* globalObject, CallFrame* callFrame, const CallingFrame& frame)
 {
     if (!globalObject->hasProcessObject())
         return false;
     auto& vm = globalObject->vm();
     JSValue installed = globalObject->processObject()->getDirect(vm, Identifier::fromString(vm, "getBuiltinModule"_s));
-    if (!installed || installed == JSValue(callFrame->jsCallee()))
+    if (!installed)
         return false;
-    return !installed.isCell() || installed.asCell() != frame.callee;
+    // An accessor's GetterSetter is not callable, so it is told apart before the callability test.
+    if (installed.isGetterSetter())
+        return true;
+    if (!installed.isCallable())
+        return false;
+    JSObject* replacement = asObject(installed);
+    while (auto* bound = dynamicDowncast<JSBoundFunction>(replacement))
+        replacement = bound->targetFunction();
+    return replacement != callFrame->jsCallee() && replacement != frame.callee;
 }
 
 // The default export of the load's own `node:module` record, the one every `{ boundModule: true }` answer binds. A

@@ -1027,6 +1027,174 @@ h.emit({ runs });
   });
 });
 
+// What counts as replacing process.getBuiltinModule: an own property of process that is an accessor,
+// or a function other than Bun's. A value that is not a function replaces nothing. A bound function
+// counts as its target, so a bound copy of Bun's function is Bun's function and a bound replacement's
+// target is the installed function. Under an accessor no function is installed, because Bun does not
+// run the getter; a Proxy is installed and its target is not, because Bun does not run its handler.
+describe.concurrent("what counts as replacing process.getBuiltinModule, and the installed function whose own call alone is answered for its site while it is replaced", () => {
+  // Load E's file: a listed call, and a call through Bun's function saved when the file runs, before
+  // any replacement; each outside tail position.
+  const CALLS = place(
+    [
+      `const saved = process.getBuiltinModule;`,
+      `export function listed() {`,
+      `  const m = process.⟦listed⟧getBuiltinModule("module");`,
+      `  globalThis.__lastModule = m;`,
+      `  return m;`,
+      `}`,
+      `export function viaSaved() {`,
+      `  const m = ⟦saved⟧saved("module");`,
+      `  globalThis.__lastModule = m;`,
+      `  return m;`,
+      `}`,
+      ``,
+    ].join("\n"),
+  );
+  // Load R's replacement P: its own call of Bun's function, saved before P is installed, outside tail
+  // position.
+  const REPLACEMENT = place(
+    [
+      `const saved = process.getBuiltinModule;`,
+      `export function P(id) {`,
+      `  const m = ⟦own⟧saved(id);`,
+      `  globalThis.__lastModule = m;`,
+      `  return m;`,
+      `}`,
+      ``,
+    ].join("\n"),
+  );
+  // What a run puts on process, the same text in both children; `original` is the value
+  // process.getBuiltinModule holds when the child starts, in the twin its watcher.
+  const INSTALLS = `{
+  "a number": () => { process.getBuiltinModule = 42; },
+  "a plain object": () => { process.getBuiltinModule = {}; },
+  "a bound copy of Bun's function": () => { process.getBuiltinModule = original.bind(process); },
+  "a bound copy of that bound copy": () => { process.getBuiltinModule = original.bind(process).bind(null); },
+  "P bound": () => { process.getBuiltinModule = P.bind(process); },
+  "a Proxy over P": () => { process.getBuiltinModule = new Proxy(P, {}); },
+  "an accessor whose getter returns Bun's function": () => {
+    Object.defineProperty(process, "getBuiltinModule", { configurable: true, enumerable: true, get: () => original });
+  },
+  "a function": () => { process.getBuiltinModule = function replacement(id) { return original.call(process, id); }; },
+  "the original put back": () => {},
+  "the property deleted": () => { delete process.getBuiltinModule; },
+}`;
+  const site = {
+    listed: siteIn("calls.mjs", CALLS.at.listed),
+    viaSaved: siteIn("calls.mjs", CALLS.at.saved),
+    own: siteIn("replacement.mjs", REPLACEMENT.at.own),
+  };
+  const ask = {
+    listed: asked("calls.mjs", CALLS.at.listed),
+    viaSaved: asked("calls.mjs", CALLS.at.saved),
+    own: asked("replacement.mjs", REPLACEMENT.at.own, R_QUERY),
+  };
+  const ownsE = [owned("calls.mjs", CALLS.at.listed), owned("calls.mjs", CALLS.at.saved)];
+  const ownsR = [owned("replacement.mjs", REPLACEMENT.at.own, R_QUERY)];
+
+  type Expected = { install: string; call: "listed" | "viaSaved"; result: string; asksE: unknown[]; asksR: unknown[]; site: Seen };
+
+  /**
+   * Both children import E's file and R's replacement, the capability child under the loads' keys,
+   * and for each run make its install, call one function of E's file and put process's own
+   * getBuiltinModule back. The twin gets Bun's own module from the frame below each call; the
+   * capability child gets `result`, with the asks each load's table records.
+   */
+  async function expectRuns(expected: Expected[]) {
+    const runs = JSON.stringify(expected.map(({ install, call }) => [install, call]));
+    const cap =
+      CAP_HEAD +
+      `const E = h.recordingTable(loader, { owns: ${JSON.stringify(ownsE)} });
+const R = h.recordingTable(loader, { owns: ${JSON.stringify(ownsR)}, query: ${JSON.stringify(R_QUERY)} });
+const named = { "E's bound": E.bound, "R's bound": R.bound, bun: BunModule };
+const calls = await import(h.key("calls.mjs"));
+const { P } = await import(h.key("replacement.mjs", ${JSON.stringify(R_QUERY)}));
+const original = process.getBuiltinModule;
+const descriptor = Object.getOwnPropertyDescriptor(process, "getBuiltinModule");
+const installs = ${INSTALLS};
+const runs = [];
+for (const [install, call] of ${runs}) {
+  installs[install]();
+  const e = E.of("builtin").length;
+  const r = R.of("builtin").length;
+  const result = h.which(calls[call](), named);
+  Object.defineProperty(process, "getBuiltinModule", descriptor);
+  runs.push({ install, call, result, asksE: E.of("builtin").slice(e), asksR: R.of("builtin").slice(r) });
+}
+h.emit({ runs });
+`;
+    const twin =
+      TWIN_HEAD +
+      `const calls = await import(h.at("calls.mjs"));
+const { P } = await import(h.at("replacement.mjs"));
+const original = process.getBuiltinModule;
+const descriptor = Object.getOwnPropertyDescriptor(process, "getBuiltinModule");
+const installs = ${INSTALLS};
+const runs = [];
+for (const [install, call] of ${runs}) {
+  installs[install]();
+  sites.splice(0);
+  const result = h.which(calls[call](), { bun: BunModule });
+  Object.defineProperty(process, "getBuiltinModule", descriptor);
+  runs.push({ install, call, result, sites: sites.splice(0) });
+}
+h.emit({ runs });
+`;
+    const result = await pair({ "calls.mjs": CALLS.text, "replacement.mjs": REPLACEMENT.text }, cap, twin);
+    const twinRun = result.twin();
+    expect(twinRun.record.runs).toEqual(expected.map(({ install, call, site }) => ({ install, call, result: "bun", sites: [site] })));
+    expect(twinRun.exitCode).toBe(0);
+    const capRun = result.cap();
+    expect(capRun.record.runs).toEqual(expected.map(({ install, call, result, asksE, asksR }) => ({ install, call, result, asksE, asksR })));
+    expect(capRun.exitCode).toBe(0);
+  }
+
+  test("a value that is not a function as process's own getBuiltinModule (a number, a plain object) replaces nothing: a call through a binding that holds Bun's function gets its load's module", async () => {
+    await expectRuns(
+      ["a number", "a plain object"].map(install => ({
+        install,
+        call: "viaSaved" as const,
+        result: "E's bound",
+        asksE: [ask.viaSaved],
+        asksR: [],
+        site: site.viaSaved,
+      })),
+    );
+  });
+
+  test("a bound copy of Bun's function, or a bound copy of that bound copy, replaces nothing: a listed call and a call through a binding that holds Bun's function get their load's module", async () => {
+    await expectRuns(
+      ["a bound copy of Bun's function", "a bound copy of that bound copy"].flatMap(install => [
+        { install, call: "listed" as const, result: "E's bound", asksE: [ask.listed], asksR: [], site: site.listed },
+        { install, call: "viaSaved" as const, result: "E's bound", asksE: [ask.viaSaved], asksR: [], site: site.viaSaved },
+      ]),
+    );
+  });
+
+  test("a bound replacement counts as its target: with P, a graph file of another load, installed as P.bind(process), P's own call of its saved binding outside tail position gets that load's module", async () => {
+    await expectRuns([{ install: "P bound", call: "listed", result: "R's bound", asksE: [], asksR: [ask.own], site: site.own }]);
+  });
+
+  test("a Proxy installed over P counts as the installed function and P does not: P's call of its saved binding is under the saved-binding limit, gets Bun's own module and asks no table", async () => {
+    await expectRuns([{ install: "a Proxy over P", call: "listed", result: "bun", asksE: [], asksR: [], site: site.own }]);
+  });
+
+  test("an accessor installed counts as replaced with no function installed: a graph file's listed call through the Bun function its getter returns gets Bun's own module and asks no table", async () => {
+    await expectRuns([
+      { install: "an accessor whose getter returns Bun's function", call: "listed", result: "bun", asksE: [], asksR: [], site: site.listed },
+    ]);
+  });
+
+  test("the saved-binding limit: a binding saved before a replacement, called at an owned site while the replacement is installed, gets Bun's own module and asks no table; with the original put back, or the property deleted, the same binding gets its load's module", async () => {
+    await expectRuns([
+      { install: "a function", call: "viaSaved", result: "bun", asksE: [], asksR: [], site: site.viaSaved },
+      { install: "the original put back", call: "viaSaved", result: "E's bound", asksE: [ask.viaSaved], asksR: [], site: site.viaSaved },
+      { install: "the property deleted", call: "viaSaved", result: "E's bound", asksE: [ask.viaSaved], asksR: [], site: site.viaSaved },
+    ]);
+  });
+});
+
 test.concurrent("a user `_extensions` handler that passes transformed content holding owned calls to Bun's own _compile on a keyed record: each call gets the answer for its site in the content", async () => {
   // Content Bun runs untranspiled: the markers sit at each call's `(`.
   const content = place(
