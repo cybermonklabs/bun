@@ -186,7 +186,7 @@ static constexpr int32_t readFailed = -1;
 
 static constexpr ASCIILiteral boundModulePrefix = "bun:loader/bound-module/"_s;
 
-static String boundModuleKey(uint64_t tableId)
+String boundModuleKey(uint64_t tableId)
 {
     return makeString(boundModulePrefix, tableId);
 }

@@ -64,6 +64,7 @@ export default {
     "compile-commonjs",
     "module-wrapper",
     "plain-load",
+    "call-site",
   ]),
   registerLoad,
   setPlainTable,

@@ -41,12 +41,18 @@ public:
     unsigned hash() const override;
     StringView source() const override;
 
-    // The load and text number `bun:loader` gave this text of its key (the source URL); 0 for any other text.
-    void setLoadIdentity(uint64_t tableId, unsigned text)
-    {
-        m_loadTableId = text ? tableId : 0;
-        m_loadText = text;
-    }
+    // The load and text number `bun:loader` gave this text of its key (the source URL); 0 for any other text. A numbered
+    // text keeps the source map its key has now: compiling the key's file again replaces the key's map while closures of
+    // this text still run.
+    void setLoadIdentity(uint64_t tableId, unsigned text);
+
+    // `provider` when setLoadIdentity numbered it, else null. A JSC::SourceProvider carries no type, and providers
+    // JavaScriptCore makes itself, such as those of eval and node:vm code, can carry a key as their URL.
+    static SourceProvider* withLoadIdentity(JSC::SourceProvider* provider);
+
+    // Maps a 1-based `position` of this numbered text through the map it kept, as a stack trace mapped its frames while
+    // it was its key's current text, where a position no mapping covers stays; false when its key had no map then.
+    bool mapThroughLoadSourceMap(JSC::LineColumn& position) const;
 
     RefPtr<JSC::CachedBytecode> cachedBytecode() const final
     {
@@ -81,6 +87,8 @@ private:
     RefPtr<JSC::CachedBytecode> m_cachedBytecode;
     Ref<WTF::StringImpl> m_source;
     unsigned m_hash = 0;
+    // The source map setLoadIdentity kept (src/runtime/bun_loader.rs), released in the destructor.
+    const void* m_loadSourceMap { nullptr };
 };
 
 } // namespace Zig

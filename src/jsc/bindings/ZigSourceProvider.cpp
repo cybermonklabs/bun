@@ -10,6 +10,9 @@
 #include "wtf/Assertions.h"
 
 #include <JavaScriptCore/Completion.h>
+#include <wtf/HashSet.h>
+#include <wtf/Lock.h>
+#include <wtf/NeverDestroyed.h>
 #include <wtf/Scope.h>
 #include <wtf/text/StringHash.h>
 #include <sys/stat.h>
@@ -57,6 +60,10 @@ void addCodeCoverageSourceID(JSC::VM& vm, JSC::SourceProvider& provider)
 extern "C" bool BunTest__shouldGenerateCodeCoverage(const BunString* sourceURL);
 extern "C" void Bun__addSourceProviderSourceMap(void* bun_vm, SourceProvider* opaque_source_provider, const BunString* specifier);
 extern "C" void Bun__removeSourceProviderSourceMap(void* bun_vm, SourceProvider* opaque_source_provider, const BunString* specifier);
+// src/runtime/bun_loader.rs
+extern "C" const void* BunLoader__retainSourceMap(void* bun_vm, const BunString* url);
+extern "C" void BunLoader__releaseSourceMap(const void* map);
+extern "C" bool BunLoader__remapPosition(const void* map, int32_t* line, int32_t* column);
 
 Ref<SourceProvider> SourceProvider::create(
     Zig::GlobalObject* globalObject,
@@ -145,6 +152,62 @@ Ref<SourceProvider> SourceProvider::create(
     return provider;
 }
 
+namespace {
+
+// The providers setLoadIdentity numbered, by address. A provider is destroyed on whichever thread drops its last
+// reference, so every access takes the lock.
+struct LoadIdentifiedProviders {
+    WTF::Lock lock;
+    WTF::HashSet<const JSC::SourceProvider*> providers;
+};
+
+LoadIdentifiedProviders& loadIdentifiedProviders()
+{
+    static WTF::NeverDestroyed<LoadIdentifiedProviders> registry;
+    return registry.get();
+}
+
+}
+
+void SourceProvider::setLoadIdentity(uint64_t tableId, unsigned text)
+{
+    bool wasNumbered = m_loadTableId;
+    m_loadTableId = text ? tableId : 0;
+    m_loadText = text;
+    if (!m_loadTableId && !wasNumbered)
+        return;
+    if (m_loadTableId && !m_loadSourceMap) {
+        BunString url = Bun::toString(sourceURL());
+        m_loadSourceMap = BunLoader__retainSourceMap(m_bunVM, &url);
+    }
+    auto& registry = loadIdentifiedProviders();
+    Locker locker { registry.lock };
+    if (m_loadTableId)
+        registry.providers.add(this);
+    else
+        registry.providers.remove(this);
+}
+
+SourceProvider* SourceProvider::withLoadIdentity(JSC::SourceProvider* provider)
+{
+    auto& registry = loadIdentifiedProviders();
+    Locker locker { registry.lock };
+    return registry.providers.contains(provider) ? static_cast<SourceProvider*>(provider) : nullptr;
+}
+
+bool SourceProvider::mapThroughLoadSourceMap(JSC::LineColumn& position) const
+{
+    if (!m_loadSourceMap)
+        return false;
+    int32_t line = WTF::OrdinalNumber::fromOneBasedInt(position.line).zeroBasedInt();
+    int32_t column = WTF::OrdinalNumber::fromOneBasedInt(position.column).zeroBasedInt();
+    if (BunLoader__remapPosition(m_loadSourceMap, &line, &column)) {
+        position.line = WTF::OrdinalNumber::fromZeroBasedInt(line).oneBasedInt();
+        position.column = WTF::OrdinalNumber::fromZeroBasedInt(column).oneBasedInt();
+    }
+    return true;
+}
+
 StringView SourceProvider::source() const
 {
     return StringView(m_source.get());
@@ -152,6 +215,13 @@ StringView SourceProvider::source() const
 
 SourceProvider::~SourceProvider()
 {
+    if (m_loadTableId) {
+        auto& registry = loadIdentifiedProviders();
+        Locker locker { registry.lock };
+        registry.providers.remove(this);
+    }
+    if (m_loadSourceMap)
+        BunLoader__releaseSourceMap(m_loadSourceMap);
     if (m_alreadyBundled) {
         BunString str = Bun::toString(sourceURL());
         Bun__removeSourceProviderSourceMap(m_bunVM, this, &str);

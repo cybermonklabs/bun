@@ -2,12 +2,16 @@
 //! (`src/jsc/modules/BunLoaderKeyedLoad.cpp`) and plain table
 //! (`src/jsc/modules/BunLoaderPlainLoad.cpp`) run around a table.
 
+use core::ffi::c_void;
+use std::sync::Arc;
+
 use bun_ast::Loader;
 use bun_bundler::options::ModuleType;
 use bun_jsc::virtual_machine::{ResolveMode, VirtualMachine};
 use bun_jsc::{ErrorableResolvedSource, ErrorableString, JSGlobalObject, JSValue, SysErrorJsc};
 use bun_options_types::LoaderExt as _;
 use bun_options_types::schema::api;
+use bun_sourcemap::ParsedSourceMap;
 
 use crate::jsc_hooks::{
     RequireLoader, get_loader_and_virtual_source, module_type_of, require_loader, transpile_virtual_source,
@@ -305,4 +309,58 @@ pub(crate) fn note_written_specifiers<'a>(
             out.push((Box::from(after), before.clone()));
         }
     }
+}
+
+/// The source map Bun's stack traces read for `url` now, retained for a text of `url` that
+/// `bun:loader` numbers (`Zig::SourceProvider::setLoadIdentity`), or null when there is none.
+/// Compiling the key's file again replaces the map of `url` while closures of the older text
+/// still run, and `call-site` maps their frames through the older text's own map.
+///
+/// # Safety
+/// `vm` must be the live per-thread VM.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn BunLoader__retainSourceMap(
+    vm: *mut VirtualMachine,
+    url: &bun_core::String,
+) -> *const c_void {
+    let url = url.to_utf8();
+    // SAFETY: per fn contract.
+    match unsafe { (*vm).source_mappings.get(url.slice()) } {
+        Some(map) => Arc::into_raw(map).cast::<c_void>(),
+        None => core::ptr::null(),
+    }
+}
+
+/// Releases a map that [`BunLoader__retainSourceMap`] retained.
+///
+/// # Safety
+/// `map` must come from [`BunLoader__retainSourceMap`] and be released once.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn BunLoader__releaseSourceMap(map: *const c_void) {
+    // SAFETY: per fn contract, `map` holds the strong reference that `Arc::into_raw` kept.
+    drop(unsafe { Arc::from_raw(map.cast::<ParsedSourceMap>()) });
+}
+
+/// Maps the zero-based generated position `line`:`column` through `map` in place, as a stack
+/// trace maps a frame (`SavedSourceMap::resolve_mapping`); false, leaving both unchanged, when no
+/// mapping covers it.
+///
+/// # Safety
+/// `map` must be a map that [`BunLoader__retainSourceMap`] retained and that is not yet released.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn BunLoader__remapPosition(
+    map: *const c_void,
+    line: &mut i32,
+    column: &mut i32,
+) -> bool {
+    // SAFETY: per fn contract.
+    let map = unsafe { &*map.cast::<ParsedSourceMap>() };
+    let generated_line = bun_core::Ordinal::from_zero_based(*line);
+    let generated_column = bun_core::Ordinal::from_zero_based(*column);
+    let Some(mapping) = map.find_mapping(generated_line, generated_column) else {
+        return false;
+    };
+    *line = mapping.original.lines.zero_based();
+    *column = mapping.original.columns.zero_based();
+    true
 }

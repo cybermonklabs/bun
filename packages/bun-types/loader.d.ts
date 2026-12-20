@@ -17,6 +17,7 @@
  *     require: key => createRequire(key.slice(0, key.indexOf("?"))),
  *     compiled() {},
  *     keyOf: () => null,
+ *     builtin: () => false,
  *   });
  *   drop();
  * }
@@ -107,6 +108,16 @@ declare module "bun:loader" {
      * its filename argument differs from the bound record's own path.
      */
     keyOf(path: string): string | null;
+
+    /**
+     * Whether this load owns the `process.getBuiltinModule` call at `line`:`column` of text number `text` of `key`.
+     * Bun asks, synchronously, about a call of `module` or `node:module` whose calling frame, the first one below the
+     * call that is not builtin code, runs that text; `line` and `column` are the ones a stack trace shows for that
+     * frame. While user code has replaced `process.getBuiltinModule`, only the replacement's own frame is asked about.
+     * For a true answer the call gives the default export of the record made from `boundModule`; otherwise, and for
+     * every other call, Bun's own result.
+     */
+    builtin(key: string, text: number, line: number, column: number): boolean;
   }
 
   /**

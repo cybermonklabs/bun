@@ -137,6 +137,11 @@ private:
 // empty value when `specifier` is neither. A pending answer of the user's `onLoad` hook gives a promise of the source.
 JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute);
 
+namespace KeyedLoad {
+// The module key of the load `tableId`'s own `node:module` record, which every `{ boundModule: true }` answer binds.
+WTF::String boundModuleKey(uint64_t tableId);
+}
+
 JSC_DECLARE_HOST_FUNCTION(jsBunLoader_registerLoad);
 JSC_DECLARE_HOST_FUNCTION(jsBunLoader_dropLoad);
 

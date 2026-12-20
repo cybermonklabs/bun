@@ -16,6 +16,7 @@
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/NumberPrototype.h>
 #include "JSCommonJSModule.h"
+#include "BunLoaderCallSite.h"
 #include "ErrorCode+List.h"
 #include "JavaScriptCore/ArgList.h"
 #include "JavaScriptCore/CallData.h"
@@ -4984,6 +4985,12 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionLoadBuiltinModule, (JSGlobalObject * gl
 
     String idWtfStr = id.toWTFString(zigGlobalObject);
     RETURN_IF_EXCEPTION(scope, {});
+    if (zigGlobalObject->m_loadTables.hasTables()) {
+        JSValue owned = Bun::ownedBuiltinModule(zigGlobalObject, callFrame, idWtfStr);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (owned)
+            return JSValue::encode(owned);
+    }
     BunString idStr = Bun::toString(idWtfStr);
 
     JSValue fetchResult = Bun::resolveAndFetchBuiltinModule(zigGlobalObject, &idStr);
