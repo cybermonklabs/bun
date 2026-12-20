@@ -897,6 +897,51 @@ test.concurrent(
   },
 );
 
+test.concurrent(
+  "a plugin namespace's key whose path carries a live table's query is Bun's own record: no table is asked about it",
+  async () => {
+    // m.mjs has no query of its own; the namespace's key `plain-other:shared?omp-context=1` ends in the live query.
+    const plugin = `
+      Bun.plugin({
+        name: "other namespace",
+        setup(build) {
+          build.onResolve({ filter: /.*/, namespace: "plain-other" }, args => ({ path: args.path, namespace: "plain-other" }));
+          build.onLoad({ filter: /.*/, namespace: "plain-other" }, () => ({
+            contents: 'globalThis.otherEvaluations = (globalThis.otherEvaluations ?? 0) + 1;\\nexport const value = "other namespace";\\n',
+            loader: "js",
+          }));
+        },
+      });
+    `;
+    const load = `
+      const { ns } = await import(import.meta.dir + "/m.mjs");
+      const direct = await import("plain-other:shared?${Q}");
+      const record = { value: ns.value, same: ns === direct, evaluations: globalThis.otherEvaluations };
+    `;
+    const result = await pair({
+      "m.mjs": `import * as ns from "plain-other:shared?${Q}";\nexport { ns };\n`,
+      "twin.mjs": `
+        import { report } from "./observe.mjs";
+        ${plugin}
+        ${load}
+        report(record);
+      `,
+      "cap.mjs": `${capPrelude}
+        import { calls, makeTable, report } from "./observe.mjs";
+        ${plugin}
+        registerLoad(makeTable());
+        ${load}
+        report({ ...record, calls });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ value: "other namespace", same: true, evaluations: 1 });
+    const cap = result.cap();
+    expect(cap.record).toEqual({ ...twin.record, calls: [] });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
 describe.concurrent("what load answers", () => {
   const thrower = (what: string) =>
     `export const v = "${what}";\nexport function boom() {\n  throw new Error("from the ${what} text");\n}\n`;

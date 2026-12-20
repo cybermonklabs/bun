@@ -59,6 +59,7 @@ const rows: Record<string, readonly Case[]> = {
     ["compiled callback", "null-load", "compileCommonJS"],
     ["table.keyOf", "graph path's key"],
     ["table.keyOf", "outside the graph"],
+    ["plugin namespace", "live table's query", "Bun's own record"],
   ],
   "load-require": [
     ["free require"],

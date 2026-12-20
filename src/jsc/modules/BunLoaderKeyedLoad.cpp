@@ -7,6 +7,7 @@
 #include "ModuleGraph.h"
 #include "ModuleLoader.h"
 #include "ObjectModule.h"
+#include "PathInlines.h"
 #include "ZigGlobalObject.h"
 #include "ZigSourceProvider.h"
 
@@ -405,6 +406,9 @@ LoadTables::~LoadTables() = default;
 
 LoadTables::Table* LoadTables::tableOfKey(const String& key) const
 {
+    // A key such as `namespace:path?query`, which a plugin namespace serves, is Bun's own.
+    if (!isAbsolutePath(key))
+        return nullptr;
     size_t query = key.find('?');
     if (query == notFound)
         return nullptr;
