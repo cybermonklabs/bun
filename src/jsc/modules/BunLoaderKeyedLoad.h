@@ -34,6 +34,13 @@ public:
     Table* tableOfKey(const WTF::String& key) const;
     // The object that `registerLoad` registered for the table of `key`, or null.
     JSC::JSObject* objectOfKey(const WTF::String& key) const;
+    // The id of the live table of `key`, or 0 when no live table holds its query.
+    uint64_t idOfKey(const WTF::String& key) const;
+    // The object that `registerLoad` registered for the live table `id`, or null once it was dropped.
+    JSC::JSObject* objectOfId(uint64_t id) const;
+    // The number Bun gives the next text of `key` in the live table `id`, counted from 1 per key; 0 once the table was
+    // dropped.
+    unsigned nextText(uint64_t id, const WTF::String& key);
     Table* tableOfId(uint64_t) const;
     // The table whose own `node:module` record `key` names.
     Table* tableOfBoundModuleKey(const WTF::String& key) const;
@@ -64,6 +71,21 @@ private:
 
 // Calls the method `name` of the table object `table` with the table as `this`; a TypeError when it is not a function.
 JSC::JSValue callLoadTable(JSC::JSGlobalObject*, JSC::JSObject* table, ASCIILiteral name, const JSC::ArgList&);
+
+// The key without its query: the plain path that Bun reads and that the user's hooks are asked about.
+WTF::String plainPathOfKey(const WTF::String& key);
+
+// Whether Bun compiles a text of `loader` as JavaScript (`js`, `jsx`, `ts` or `tsx`), and that loader's name.
+bool isJavaScriptLoader(BunLoaderType);
+ASCIILiteral javaScriptLoaderName(BunLoaderType);
+
+// `table.compiled(key, text, source, by, loader)`: Bun is about to compile `source`, the text of `key` numbered `text`,
+// with the JavaScript loader `loader`, for an `import` or a `require` (`by`).
+void callCompiled(JSC::JSGlobalObject*, JSC::JSObject* table, const WTF::String& key, unsigned text, JSC::JSValue source, ASCIILiteral by, BunLoaderType);
+
+// Bun's transpile of `source`, a text of `key` in the load `tableId`, with `loader`, under the key. What the text's
+// imports wrote is kept with the table for resolveKeyedImport.
+void transpileKeyedText(Zig::GlobalObject*, const WTF::String& key, uint64_t tableId, const WTF::String& referrer, const EncodedSlice& source, BunLoaderType, ErrorableResolvedSource&);
 
 // GlobalObject::moduleLoaderResolve: the key that an import in the own text of a module under a registered key
 // resolves to, or nullopt for Bun's own resolution.

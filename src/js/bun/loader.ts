@@ -7,6 +7,16 @@ const registerTable: (table: object) => number = $newCppFunction(
   1,
 );
 const dropTable: (id: number) => void = $newCppFunction("BunLoaderKeyedLoad.cpp", "jsBunLoader_dropLoad", 1);
+const requireStep: (path: string) => object = $newCppFunction(
+  "BunLoaderUserLoadHooks.cpp",
+  "jsBunLoader_requireStep",
+  1,
+);
+const requireUnderKey: (key: string, step: object) => unknown = $newCppFunction(
+  "BunLoaderUserLoadHooks.cpp",
+  "jsBunLoader_requireUnderKey",
+  2,
+);
 
 function registerLoad(table: object): () => void {
   let id = registerTable(table);
@@ -18,6 +28,8 @@ function registerLoad(table: object): () => void {
 }
 
 export default {
-  capabilities: Object.freeze(["keyed-load", "load-require"]),
+  capabilities: Object.freeze(["keyed-load", "load-require", "user-load-hooks"]),
   registerLoad,
+  requireStep,
+  requireUnderKey,
 };

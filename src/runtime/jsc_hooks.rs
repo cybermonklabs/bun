@@ -4155,6 +4155,51 @@ pub(crate) fn module_type_of(lr: &LoaderResult<'_>) -> ModuleType {
     ModuleType::Unknown
 }
 
+/// What Bun's `require` of a file compiles it with: a loader, or the function that user code assigned to
+/// `Module._extensions`, which Bun calls in its place.
+pub(crate) enum RequireLoader<'a> {
+    Loader(Loader),
+    Handler(&'a bun_jsc::Strong),
+}
+
+/// The pick of Bun's `require` of `specifier` once the user's `onLoad` hooks did not decide, given `lr`, whose
+/// `loader` the loader map, a type attribute or `?raw` gave. The extension registry is read twice: read (a), once a
+/// built-in extension has an entry, comes before `lr.loader`; read (b), once the main module has been transpiled and
+/// while no built-in extension has an entry, comes only for a path with an extension that has no `lr.loader`.
+pub(crate) fn require_loader<'a>(
+    vm: &'a VirtualMachine,
+    specifier: &[u8],
+    lr: &LoaderResult<'_>,
+) -> RequireLoader<'a> {
+    fn registered<'a>(vm: &'a VirtualMachine, path: &[u8]) -> Option<RequireLoader<'a>> {
+        use bun_jsc::node_module_module::{CustomLoader, find_longest_registered_extension};
+        find_longest_registered_extension(vm, path).map(|entry| match entry {
+            CustomLoader::Loader(loader) => RequireLoader::Loader(*loader),
+            CustomLoader::Custom(handler) => RequireLoader::Handler(handler),
+        })
+    }
+    if vm.has_mutated_built_in_extensions > 0 {
+        if let Some(step) = registered(vm, specifier) {
+            return step;
+        }
+    }
+    if let Some(loader) = lr.loader {
+        return RequireLoader::Loader(loader);
+    }
+    // Before the main module is transpiled, a path with no loader may be the main module itself, and an extensionless
+    // file is JavaScript.
+    if !(vm.has_loaded || vm.is_in_preload) || lr.path.name().ext.is_empty() {
+        return RequireLoader::Loader(Loader::Tsx);
+    }
+    if vm.commonjs_custom_extensions.len() > 0 && vm.has_mutated_built_in_extensions == 0 {
+        if let Some(step) = registered(vm, lr.path.text) {
+            return step;
+        }
+    }
+    // For Node.js compatibility, requiring a file with an unknown extension is treated as a JS file.
+    RequireLoader::Loader(Loader::Ts)
+}
+
 thread_local! {
     /// Per-thread shared `BufferPrinter`. Lazy-init in [`Bun__transpileFile`];
     /// never freed (process-lifetime singleton —
@@ -4301,25 +4346,17 @@ pub(crate) unsafe extern "C" fn Bun__transpileFile(
         // Note: `@branchHint(.unlikely)` dropped (no stable Rust equiv).
         debug_assert!(!is_commonjs_require);
         lr.loader = Some(loader_type);
-    } else if is_commonjs_require
+    } else if is_commonjs_require {
         // SAFETY: per fn contract.
-        && unsafe { &*jsc_vm }.has_mutated_built_in_extensions > 0
-    {
-        use bun_jsc::node_module_module::{CustomLoader, find_longest_registered_extension};
-        if let Some(entry) =
-            // SAFETY: per fn contract.
-            find_longest_registered_extension(unsafe { &*jsc_vm }, _specifier.slice())
-        {
-            match entry {
-                CustomLoader::Loader(loader) => lr.loader = Some(*loader),
-                CustomLoader::Custom(strong) => {
-                    *ret = ErrorableResolvedSource::ok(ResolvedSource {
-                        cjs_custom_extension_index: strong.get(),
-                        tag: ResolvedSourceTag::CommonJsCustomExtension,
-                        ..Default::default()
-                    });
-                    return ptr::null_mut();
-                }
+        match require_loader(unsafe { &*jsc_vm }, _specifier.slice(), &lr) {
+            RequireLoader::Loader(loader) => lr.loader = Some(loader),
+            RequireLoader::Handler(handler) => {
+                *ret = ErrorableResolvedSource::ok(ResolvedSource {
+                    cjs_custom_extension_index: handler.get(),
+                    tag: ResolvedSourceTag::CommonJsCustomExtension,
+                    ..Default::default()
+                });
+                return ptr::null_mut();
             }
         }
     }
@@ -4388,9 +4425,7 @@ pub(crate) unsafe extern "C" fn Bun__transpileFile(
     }
 
     // ── Synchronous-loader fallback ────────────────────────────────────────
-    // Note: hoisted out of `unwrap_or_else` into a
-    // labelled block so the `CustomLoader::Custom` arm can write `*ret` and
-    // `return null` — a closure cannot perform a non-local return.
+    // A `require` has its loader from `require_loader` by now.
     let synchronous_loader: Loader = 'loader: {
         if let Some(l) = lr.loader {
             break 'loader l;
@@ -4402,38 +4437,6 @@ pub(crate) unsafe extern "C" fn Bun__transpileFile(
             // Extensionless files in this context are treated as the JS loader.
             if lr.path.name().ext.is_empty() {
                 break 'loader Loader::Tsx;
-            }
-            // Unknown extensions are to be treated as file loader.
-            if is_commonjs_require {
-                use bun_jsc::node_module_module::{
-                    CustomLoader, find_longest_registered_extension,
-                };
-                // SAFETY: per fn contract — `jsc_vm` is the live per-thread VM.
-                if unsafe {
-                    (*jsc_vm).commonjs_custom_extensions.len() > 0
-                        && (*jsc_vm).has_mutated_built_in_extensions == 0
-                } {
-                    if let Some(entry) = find_longest_registered_extension(
-                        // SAFETY: per fn contract.
-                        unsafe { &*jsc_vm },
-                        lr.path.text,
-                    ) {
-                        match entry {
-                            CustomLoader::Loader(loader) => break 'loader *loader,
-                            CustomLoader::Custom(strong) => {
-                                *ret = ErrorableResolvedSource::ok(ResolvedSource {
-                                    cjs_custom_extension_index: strong.get(),
-                                    tag: ResolvedSourceTag::CommonJsCustomExtension,
-                                    ..Default::default()
-                                });
-                                return ptr::null_mut();
-                            }
-                        }
-                    }
-                }
-                // For Node.js compatibility, requiring a file with an unknown
-                // extension is treated as a JS file.
-                break 'loader Loader::Ts;
             }
             // For ESM, Bun treats unknown extensions as the file loader.
             Loader::File

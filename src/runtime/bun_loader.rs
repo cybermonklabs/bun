@@ -4,11 +4,13 @@
 use bun_ast::Loader;
 use bun_bundler::options::ModuleType;
 use bun_jsc::virtual_machine::{ResolveMode, VirtualMachine};
-use bun_jsc::{ErrorableResolvedSource, ErrorableString, JSGlobalObject, SysErrorJsc};
+use bun_jsc::{ErrorableResolvedSource, ErrorableString, JSGlobalObject, JSValue, SysErrorJsc};
 use bun_options_types::LoaderExt as _;
 use bun_options_types::schema::api;
 
-use crate::jsc_hooks::{get_loader_and_virtual_source, module_type_of, transpile_virtual_source};
+use crate::jsc_hooks::{
+    RequireLoader, get_loader_and_virtual_source, module_type_of, require_loader, transpile_virtual_source,
+};
 
 /// No `onResolve` hook answered.
 const NO_ANSWER: i32 = 0;
@@ -124,16 +126,97 @@ extern "C" fn BunLoader__readKeyedFile(
     if !picked.is_java_script_like() {
         return OTHER_LOADER;
     }
-    match bun_sys::File::read_from(bun_core::Fd::cwd(), lr.path.text) {
+    if !read_file(global, lr.path.text, source, ret) {
+        return READ_FAILED;
+    }
+    *loader = picked.to_api();
+    READ_JS
+}
+
+fn read_file(
+    global: &JSGlobalObject,
+    path: &[u8],
+    source: &mut bun_core::String,
+    ret: &mut ErrorableResolvedSource,
+) -> bool {
+    match bun_sys::File::read_from(bun_core::Fd::cwd(), path) {
         Ok(bytes) => {
             *source = bun_core::String::clone_utf8(&bytes);
-            *loader = picked.to_api();
-            READ_JS
+            true
         }
         Err(err) => {
             *ret = ErrorableResolvedSource::err(SysErrorJsc::to_js(&err, global));
-            READ_FAILED
+            false
         }
+    }
+}
+
+/// `requireUnderKey`'s read of the plain path of a key whose text it compiles as JavaScript.
+#[unsafe(no_mangle)]
+extern "C" fn BunLoader__readFile(
+    global: &JSGlobalObject,
+    path: &bun_core::String,
+    source: &mut bun_core::String,
+    ret: &mut ErrorableResolvedSource,
+) -> bool {
+    bun_jsc::mark_binding();
+    read_file(global, path.to_utf8().slice(), source, ret)
+}
+
+/// `requireStep` answers with the loader Bun's own `require` compiles the file with.
+const STEP_LOADER: i32 = 0;
+/// `requireStep` answers with the handler Bun's own `require` calls in place of a loader.
+const STEP_HANDLER: i32 = 1;
+
+/// What Bun's own `require` of `path` does once the user's `onLoad` hooks did not decide: calls the handler that
+/// user code assigned to `Module._extensions`, written into `handler`, or compiles the file with the loader named in
+/// `loader`.
+#[unsafe(no_mangle)]
+extern "C" fn BunLoader__requireStep(
+    global: &JSGlobalObject,
+    path: &bun_core::String,
+    handler: &mut JSValue,
+    loader: &mut bun_core::String,
+) -> i32 {
+    bun_jsc::mark_binding();
+    let jsc_vm: *mut VirtualMachine = global.bun_vm_ptr();
+    let path_utf8 = path.to_utf8();
+    let mut virtual_source: Option<bun_ast::Source> = None;
+    let mut blob: Option<crate::webcore::Blob> = None;
+    // SAFETY: `jsc_vm` is the live per-thread VM.
+    let Ok(lr) = (unsafe {
+        get_loader_and_virtual_source(path_utf8.slice(), jsc_vm, &mut virtual_source, &mut blob, None)
+    }) else {
+        let error = global
+            .err(bun_jsc::ErrCode::ERR_MODULE_NOT_FOUND, format_args!("Blob not found"))
+            .to_js();
+        let _ = global.throw_value(error);
+        return THREW;
+    };
+    // SAFETY: `jsc_vm` is the live per-thread VM.
+    match require_loader(unsafe { &*jsc_vm }, path_utf8.slice(), &lr) {
+        RequireLoader::Loader(picked) => {
+            *loader = bun_core::String::static_(<&'static str>::from(picked));
+            STEP_LOADER
+        }
+        RequireLoader::Handler(assigned) => {
+            *handler = assigned.get();
+            STEP_HANDLER
+        }
+    }
+}
+
+/// The loader that `requireStep` names `name`, as `Bun__transpileFile` takes a loader it is to use, or `_none`.
+#[unsafe(no_mangle)]
+extern "C" fn BunLoader__loaderNamed(name: &bun_core::String) -> u8 {
+    let name = name.to_utf8();
+    match name.slice() {
+        b"jsonc" => api::Loader::jsonc as u8,
+        b"bunsh" => api::Loader::bunsh as u8,
+        b"sqlite_embedded" => api::Loader::sqlite_embedded as u8,
+        bytes => Loader::from_string(bytes)
+            .filter(|loader| <&'static str>::from(*loader).as_bytes() == bytes)
+            .map_or(api::Loader::_none as u8, |loader| loader.to_api() as u8),
     }
 }
 

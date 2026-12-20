@@ -74,8 +74,9 @@ declare module "bun:loader" {
 
     /**
      * What Bun loads for `key`, given the settled decision of the user's `file` hooks for the key's plain path,
-     * unchanged (`user`; null when none matched). Null reads the key's plain path. `text` is the number Bun gives the
-     * text this call settles, counted from 1 per key.
+     * unchanged (`user`; null when none matched): Bun runs those hooks once, in registration order, and the first
+     * match decides. Null reads the key's plain path. `text` is the number Bun gives the text this call settles,
+     * counted from 1 per key.
      */
     load(key: string, user: Contents | null, text: number): Contents | null;
 
@@ -87,10 +88,12 @@ declare module "bun:loader" {
     require(key: string): NodeJS.Require;
 
     /**
-     * After a null `load` answer, the bytes Bun read from the key's plain path, before Bun compiles them under `key`
-     * with `loader`, numbered `text` as `load` numbered them.
+     * Bun is about to compile `source` under `key` with `loader`, numbered `text` as `load` numbers texts: for an
+     * `import`, the bytes Bun read from the key's plain path after a null `load` answer, numbered as `load` numbered
+     * them; for a `require`, each JavaScript-family text that `requireUnderKey` compiles, a hook decision's included,
+     * as the key's next text.
      */
-    compiled(key: string, text: number, source: string, by: "import", loader: Loader): void;
+    compiled(key: string, text: number, source: string, by: "import" | "require", loader: Loader): void;
   }
 
   /**
@@ -99,4 +102,51 @@ declare module "bun:loader" {
    * all its queries, and does nothing when called again.
    */
   export function registerLoad(table: LoadTable): () => void;
+
+  /**
+   * The loaders Bun's `require` can compile a file with.
+   */
+  type BunLoaderName =
+    | Loader
+    | "json"
+    | "jsonc"
+    | "toml"
+    | "yaml"
+    | "json5"
+    | "md"
+    | "xml"
+    | "text"
+    | "file"
+    | "napi"
+    | "wasm"
+    | "css"
+    | "html"
+    | "base64"
+    | "dataurl"
+    | "bunsh"
+    | "sqlite"
+    | "sqlite_embedded";
+
+  /**
+   * What Bun's own `require` of the plain path `path` does next, from Bun's own state: the settled decision of the
+   * user's `file` `onLoad` hooks, which run here, once (a pending answer throws Bun's own error, as does an answer Bun
+   * refuses); else the function that user code assigned to `Module._extensions`, which Bun's `require` would call;
+   * else the loader Bun's `require` would compile the file with, from its extension registry, its loader map
+   * (bunfig `[loader]`, `--loader`) and the path's default.
+   */
+  export function requireStep(
+    path: string,
+  ):
+    | { decision: Contents }
+    | { handler: (module: NodeJS.Module, filename: string) => unknown }
+    | { loader: BunLoaderName };
+
+  /**
+   * Bun's own `require` of the key's plain path, served under `key` from the step that `requireStep` gave, running no
+   * hook. An ES module is the key's ES record, and the result is its `module.exports ?? namespace`, with `__esModule`
+   * set, as Bun's `require` gives it; an ES record of the key that already exists serves the require. A CommonJS body
+   * is refused before it runs. Any other loader's result is what Bun's `require` gives. Each JavaScript-family text it
+   * compiles goes to `table.compiled` with `by` `"require"` first.
+   */
+  export function requireUnderKey(key: string, step: { decision: Contents } | { loader: BunLoaderName }): unknown;
 }

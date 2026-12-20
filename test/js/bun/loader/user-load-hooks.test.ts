@@ -1,0 +1,1342 @@
+// user-load-hooks: Bun runs the user's `file` onLoad hooks for a keyed module and hands their settled
+// decision to `table.load`; `requireStep` and `requireUnderKey` give a load's `require` the step Bun's
+// own `require` takes next and serve it under the key.
+//
+// Each case runs two children over the same files in one directory: `cap.mjs`, which uses `bun:loader`,
+// and `twin.mjs`, its native twin, which loads the same files with Bun's own `require` or `import` and no
+// table. Each child prints one JSON record; the test compares the two records.
+import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+
+const HELPER = String.raw`
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+
+export const QUERY = "omp-context=1";
+export const at = name => join(import.meta.dir, name);
+export const key = name => at(name) + "?" + QUERY;
+export const read = path => readFileSync(path, "utf8");
+export const nodeRequire = createRequire(at("h.mjs"));
+
+export function emit(record) {
+  process.stdout.write("\n" + JSON.stringify(record) + "\n");
+}
+
+// Messages are compared without the load's query, since a keyed text's messages carry its key.
+export function failure(error) {
+  return { name: error?.name ?? typeof error, message: String(error?.message ?? error).replaceAll("?" + QUERY, "") };
+}
+
+export async function attempt(fn) {
+  try {
+    return { value: await fn() };
+  } catch (error) {
+    return { error: failure(error) };
+  }
+}
+
+export function frames(stack, file) {
+  const out = [];
+  for (const line of String(stack).split("\n")) {
+    const match = /^\s*at (?:(.*?) \()?(\S+?):(\d+):(\d+)\)?$/.exec(line);
+    if (!match) continue;
+    const [url, query = null] = match[2].split("?");
+    if (url === file) out.push({ name: match[1] ?? null, line: +match[3], column: +match[4], query });
+  }
+  return out;
+}
+
+export function positions(stack, file) {
+  return frames(stack, file).map(({ name, line, column }) => ({ name, line, column }));
+}
+
+// A JSON view of a value: functions as their text, and a "stack" string as the positions of file's frames.
+export function view(value, file) {
+  return JSON.parse(
+    JSON.stringify(value === undefined ? null : value, (k, v) => {
+      if (typeof v === "function") return "function " + String(v);
+      if (typeof v === "string" && file && k === "stack") return positions(v, file);
+      if (typeof v === "bigint" || typeof v === "symbol") return String(v);
+      return v === undefined ? null : v;
+    }),
+  );
+}
+
+// A pending onLoad answer: one that is still unsettled when the hook returns and after the microtasks drain.
+export function later(value) {
+  const { promise, resolve } = Promise.withResolvers();
+  setImmediate(() => resolve(value));
+  return promise;
+}
+
+// A load table that records every call it receives. load passes the user's decision on unchanged, as
+// the loader does; builtin answers false (Bun's own result) unless the case says otherwise.
+export function recordingTable(loader, options = {}) {
+  const calls = [];
+  const requires = new Map();
+  const bound = options.bound ?? { bound: true };
+  const table = {
+    queries: [QUERY],
+    boundModule: options.boundModule ?? { default: bound },
+    resolve(specifier, referrer, type, user) {
+      calls.push({ fn: "resolve", specifier, referrer, type, user });
+      return options.resolve ? options.resolve(specifier, referrer, type, user) : null;
+    },
+    load(k, user, text) {
+      calls.push({ fn: "load", key: k, user: view(user), text });
+      return options.load ? options.load(k, user, text) : user;
+    },
+    require(k) {
+      calls.push({ fn: "require", key: k });
+      let fn = requires.get(k);
+      if (!fn) {
+        const real = createRequire(k.slice(0, k.indexOf("?")));
+        fn = function require(id) {
+          calls.push({ fn: "require-call", key: k, id });
+          return real(id);
+        };
+        fn.resolve = real.resolve;
+        fn.cache = real.cache;
+        requires.set(k, fn);
+      }
+      return fn;
+    },
+    compiled(k, text, source, ...reach) {
+      calls.push({ fn: "compiled", key: k, text, source, reach });
+      if (options.compiled) options.compiled(k, text, source, ...reach);
+    },
+    keyOf(path) {
+      calls.push({ fn: "keyOf", path });
+      return options.keyOf ? options.keyOf(path) : null;
+    },
+    builtin(k, text, line, column) {
+      calls.push({ fn: "builtin", key: k, text, line, column });
+      return options.builtin ? options.builtin(k, text, line, column) : false;
+    },
+  };
+  loader.registerLoad(table);
+  const requireKeyOf = fn => [...requires].filter(([, f]) => f === fn).map(([k]) => k);
+  return { requireKeyOf, of: fn => calls.filter(call => call.fn === fn) };
+}
+
+// The twin's record of where each process.getBuiltinModule call of file is, as a stack trace maps it.
+export function watchBuiltinCalls(file) {
+  const sites = [];
+  const original = process.getBuiltinModule;
+  process.getBuiltinModule = function getBuiltinModule(id) {
+    const site = frames(new Error().stack, file)[0];
+    sites.push(site ? { line: site.line, column: site.column } : null);
+    return original.call(process, id);
+  };
+  return sites;
+}
+`;
+
+const CAP = String.raw`import * as loader from "bun:loader";
+import Module from "node:module";
+import * as h from "./h.mjs";
+`;
+
+const TWIN = String.raw`import Module from "node:module";
+import * as h from "./h.mjs";
+`;
+
+type Side = "cap" | "twin";
+type ChildRecord = Record<string, unknown>;
+
+async function child(dir: string, entry: string, args: string[]): Promise<ChildRecord> {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), ...args, entry],
+    cwd: dir,
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const record = stdout.trim().split("\n").at(-1) ?? "";
+  if (exitCode !== 0 || !record.startsWith("{")) {
+    throw new Error(`${entry} exited with code ${exitCode} and wrote no record:\n${stderr}${stdout}`);
+  }
+  return JSON.parse(record);
+}
+
+// Runs the twin and the capability child over the same files; a failure of the twin is reported first.
+async function run(files: Record<string, string>, cap: string, twin: string, args: string[] = []) {
+  using dir = tempDir("bun-loader-user-load-hooks", { ...files, "h.mjs": HELPER, "cap.mjs": cap, "twin.mjs": twin });
+  const [t, c] = await Promise.allSettled([child(String(dir), "twin.mjs", args), child(String(dir), "cap.mjs", args)]);
+  if (t.status === "rejected") throw t.reason;
+  if (c.status === "rejected") throw c.reason;
+  return { twin: t.value, cap: c.value };
+}
+
+const TARGET = `export const value = "file";\n`;
+const CLASSIC = `/** @jsxRuntime classic */\n/** @jsx h */\n`;
+const JSX_CJS = `${CLASSIC}const h = (t, p, ...c) => ({ t, c });\nmodule.exports = <b>el</b>;\n`;
+
+// One `file` hook that matches target.js and answers `answer`, then an import of target.js: under the
+// load's key in cap.mjs, and of its plain path in twin.mjs.
+function hookAnswer(side: Side, answer: unknown, pending = false) {
+  const prefix = side === "cap" ? CAP : TWIN;
+  const hook = String.raw`
+const answer = ${JSON.stringify(answer)};
+const hookCalls = [];
+Bun.plugin({
+  name: "user",
+  setup(build) {
+    build.onLoad({ filter: /target\.js$/ }, args => {
+      hookCalls.push({ path: args.path });
+      return ${pending ? "h.later(answer)" : "answer"};
+    });
+  },
+});
+`;
+  if (side === "twin") {
+    return (
+      prefix +
+      hook +
+      String.raw`
+const result = await h.attempt(async () => h.view(await import(h.at("target.js"))));
+h.emit({ file: h.at("target.js"), hookCalls, result });
+`
+    );
+  }
+  return (
+    prefix +
+    hook +
+    String.raw`
+const t = h.recordingTable(loader);
+const result = await h.attempt(async () => h.view(await import(h.key("target.js"))));
+h.emit({ file: h.at("target.js"), key: h.key("target.js"), hookCalls, result, load: t.of("load") });
+`
+  );
+}
+
+const ANSWERS: [string, Record<string, unknown>][] = [
+  ["contents with each loader: js", { contents: `export const value = "js";\nexport function f(a) { return a + 1; }\n`, loader: "js" }],
+  ["contents with each loader: jsx", { contents: `${CLASSIC}const h = (t, p, ...c) => ({ t, c });\nexport const value = <b>jsx</b>;\n`, loader: "jsx" }],
+  ["contents with each loader: ts", { contents: `const typed: string = "ts";\nexport const value = typed;\n`, loader: "ts" }],
+  ["contents with each loader: tsx", { contents: `${CLASSIC}const h = (t: string, p: unknown, ...c: unknown[]) => ({ t, c });\nexport const value = <b>tsx</b>;\n`, loader: "tsx" }],
+  ["an object answer with exports", { exports: { value: "object", default: "the default" }, loader: "object" }],
+  ["json answers", { contents: `{ "value": "json", "list": [1, 2] }`, loader: "json" }],
+  ["toml answers", { contents: `value = "toml"\n[table]\nkey = 1\n`, loader: "toml" }],
+  ["yaml answers", { contents: `value: yaml\nlist: [1, 2]\n`, loader: "yaml" }],
+  ["md answers", { contents: `# Title\n\nbody text\n`, loader: "md" }],
+  ["xml answers", { contents: `<root><value>xml</value></root>`, loader: "xml" }],
+];
+
+// Files for a user handler that calls Bun's saved original handler. The load's require calls the handler
+// requireStep gives with a record from makeModuleRecord, as Bun's require calls it with its own record.
+const BODY_JS =
+  `globalThis.__evals = (globalThis.__evals ?? 0) + 1;\n` +
+  `const dep = require("./dep.cjs");\n` +
+  `function where() {\n  return new Error("here").stack;\n}\n` +
+  `module.exports = { dep, id: module.id, sameRequire: module.require === require, req: require, stack: where() };\n`;
+const OTHER_JS =
+  `globalThis.__otherEvals = (globalThis.__otherEvals ?? 0) + 1;\n` +
+  `function where() {\n  return new Error("other").stack;\n}\n` +
+  `module.exports = { other: true, req: require, stack: where() };\n`;
+const OUTSIDE_MJS =
+  `globalThis.__outsideEvals = (globalThis.__outsideEvals ?? 0) + 1;\n` +
+  `export const outside = true;\n` +
+  `export default "outside";\n`;
+const SAVED_ORIGINAL_FILES = {
+  "body.js": BODY_JS,
+  "other.js": OTHER_JS,
+  "outside.mjs": OUTSIDE_MJS,
+  "dep.cjs": `module.exports = "dep";\n`,
+};
+
+// A user .js handler that calls Bun's saved original with `target` ("self" for the record's own
+// filename), reached through requireStep in cap.mjs and through Bun's own require in twin.mjs.
+function savedOriginal(side: Side, target: string, frameFile: string) {
+  const common = String.raw`
+const target = ${JSON.stringify(target)};
+const frameFile = h.at(${JSON.stringify(frameFile)});
+const own = Module._extensions[".js"];
+const seen = [];
+function handler(module, filename) {
+  seen.push({ thisIsModule: this === module, filename });
+  return own(module, target === "self" ? filename : h.at(target));
+}
+Module._extensions[".js"] = handler;
+const evals = () => ({ body: globalThis.__evals ?? 0, other: globalThis.__otherEvals ?? 0, outside: globalThis.__outsideEvals ?? 0 });
+const exportsView = exports =>
+  h.view(exports && typeof exports === "object" && "req" in exports ? { ...exports, req: null } : exports, frameFile);
+`;
+  if (side === "twin") {
+    return (
+      TWIN +
+      common +
+      String.raw`
+const exports = h.nodeRequire(h.at("body.js"));
+const outsideNs = target.endsWith(".mjs") ? await import(h.at(target)) : null;
+h.emit({
+  file: h.at("body.js"),
+  seen,
+  exports: exportsView(exports),
+  sameOutsideRecord: outsideNs ? outsideNs === exports || outsideNs === exports?.["module.exports"] : null,
+  evals: evals(),
+});
+`
+    );
+  }
+  return (
+    CAP +
+    common +
+    String.raw`
+const t = h.recordingTable(loader, { keyOf: path => (path === h.at("other.js") ? h.key("other.js") : null) });
+const step = loader.requireStep(h.at("body.js"));
+const record = loader.makeModuleRecord(h.key("body.js"), null);
+step.handler.call(record, record, h.at("body.js"));
+const exports = record.exports;
+const outsideNs = target.endsWith(".mjs") ? await import(h.at(target)) : null;
+const queries = h.frames(exports?.stack, frameFile).map(f => f.query);
+h.emit({
+  bodyKey: h.key("body.js"),
+  otherKey: h.key("other.js"),
+  targetFile: h.at(target === "self" ? "body.js" : target),
+  handlerIsStep: step.handler === handler,
+  seen,
+  id: record.id,
+  filename: record.filename,
+  exports: exportsView(exports),
+  keyedFrames: queries.filter(q => q === h.QUERY).length,
+  unkeyedFrames: queries.filter(q => q !== h.QUERY).length,
+  requireIs: exports?.req ? t.requireKeyOf(exports.req) : null,
+  sameOutsideRecord: outsideNs ? outsideNs === exports || outsideNs === exports?.["module.exports"] : null,
+  evals: evals(),
+  plainInBunsMap: h.at("body.js") in h.nodeRequire.cache,
+  compiled: t.of("compiled").map(({ source, ...call }) => ({ ...call, sourceIsFile: source === h.read(call.key.split("?")[0]) })),
+  keyOf: t.of("keyOf"),
+  load: t.of("load").length,
+});
+`
+  );
+}
+
+// A hook that decides `name`'s load (none when `decision` is null), requireStep for its plain path, then
+// requireUnderKey under its key; twin.mjs requires the plain path. With `importAfter`, each side then
+// imports the module under the key or the plain path, to see whether the record is the one require made.
+function underKey(side: Side, name: string, decision: unknown, options: { setup?: string; importAfter?: boolean } = {}) {
+  const hook =
+    decision === null
+      ? ""
+      : String.raw`
+Bun.plugin({
+  name: "user",
+  setup(build) {
+    build.onLoad({ filter: /${name.replaceAll(".", "\\.")}$/ }, args => {
+      hookCalls.push(args.path);
+      return ${JSON.stringify(decision)};
+    });
+  },
+});
+`;
+  const common = String.raw`
+const hookCalls = [];
+const name = ${JSON.stringify(name)};
+const importAfter = ${options.importAfter === true};
+${options.setup ?? ""}
+${hook}
+const shape = value => ({
+  esModule: value?.__esModule ?? null,
+  keys: value && typeof value === "object" ? Object.keys(value).sort() : null,
+});
+`;
+  if (side === "twin") {
+    return (
+      TWIN +
+      common +
+      String.raw`
+const result = await h.attempt(() => h.nodeRequire(h.at(name)));
+const value = result.value;
+const hooksAfterRequire = hookCalls.length;
+const sameAsImport = importAfter ? value === (await import(h.at(name))) : null;
+h.emit({
+  file: h.at(name),
+  result: result.error ? result : { value: h.view(value, h.at(name)) },
+  ...shape(value),
+  hookCalls: hookCalls.slice(0, hooksAfterRequire),
+  hooksAfterImport: hookCalls.length,
+  sameAsImport,
+  evals: globalThis.__evals ?? 0,
+  siteLine: globalThis.__sites?.[0]?.line ?? null,
+  siteColumn: globalThis.__sites?.[0]?.column ?? null,
+});
+`
+    );
+  }
+  return (
+    CAP +
+    common +
+    String.raw`
+const t = h.recordingTable(loader, globalThis.__tableOptions ?? {});
+const step = loader.requireStep(h.at(name));
+const result = await h.attempt(() => loader.requireUnderKey(h.key(name), step));
+const value = result.value;
+const hooksAfterRequire = hookCalls.length;
+const loadsAfterRequire = t.of("load").length;
+const sameAsImport = importAfter ? value === (await import(h.key(name))) : null;
+h.emit({
+  file: h.at(name),
+  key: h.key(name),
+  step: h.view(step),
+  result: result.error ? result : { value: h.view(value, h.at(name)) },
+  ...shape(value),
+  hookCalls: hookCalls.slice(0, hooksAfterRequire),
+  hooksAfterImport: hookCalls.length,
+  sameAsImport,
+  evals: globalThis.__evals ?? 0,
+  compiled: t.of("compiled"),
+  builtin: t.of("builtin"),
+  load: loadsAfterRequire,
+  probe: globalThis.__probe ?? null,
+});
+`
+  );
+}
+
+function expectServedAsNatively(cap: ChildRecord, twin: ChildRecord) {
+  expect(twin.result).toHaveProperty("value");
+  expect(cap.result).toEqual(twin.result);
+  expect(cap.esModule).toBe(twin.esModule);
+  expect(cap.keys).toEqual(twin.keys);
+  expect(cap.hookCalls).toEqual(twin.hookCalls);
+  expect(cap.evals).toBe(twin.evals);
+  expect(cap.load).toBe(0);
+}
+
+const ES_BODY = (typed: boolean) =>
+  `globalThis.__evals = (globalThis.__evals ?? 0) + 1;\n` +
+  `export const value${typed ? ": string" : ""} = "es";\n` +
+  `export default function printed(a${typed ? ": number" : ""}) { return a + 1; }\n` +
+  `export const stack = new Error("here").stack;\n`;
+
+describe.concurrent("user-load-hooks", () => {
+  for (const [label, answer] of ANSWERS) {
+    test(`a user file hook whose filter matches a keyed module's plain path, returning ${label}`, async () => {
+      const { cap, twin } = await run({ "target.js": TARGET }, hookAnswer("cap", answer), hookAnswer("twin", answer));
+      expect(cap.hookCalls).toEqual([{ path: cap.file }]);
+      expect(cap.hookCalls).toEqual(twin.hookCalls);
+      expect(cap.result).toEqual(twin.result);
+      expect(cap.load).toEqual([{ fn: "load", key: cap.key, user: answer, text: 1 }]);
+    });
+  }
+
+  test("a pending answer by import: table.load gets the settled answer", async () => {
+    const answer = { contents: `export const value = "settled";\n`, loader: "js" };
+    const files = { "target.js": TARGET };
+    const { cap, twin } = await run(files, hookAnswer("cap", answer, true), hookAnswer("twin", answer, true));
+    expect(twin.result).toHaveProperty("value");
+    expect(cap.result).toEqual(twin.result);
+    expect(cap.hookCalls).toEqual(twin.hookCalls);
+    expect(cap.load).toEqual([{ fn: "load", key: cap.key, user: answer, text: 1 }]);
+  });
+
+  test("a pending answer by require: requireStep throws Bun's own error", async () => {
+    const hook = String.raw`
+const hookCalls = [];
+Bun.plugin({
+  name: "user",
+  setup(build) {
+    build.onLoad({ filter: /target\.js$/ }, args => {
+      hookCalls.push(args.path);
+      return h.later({ contents: "module.exports = 1;", loader: "js" });
+    });
+  },
+});
+`;
+    const cap =
+      CAP +
+      hook +
+      String.raw`
+const t = h.recordingTable(loader);
+const result = await h.attempt(() => h.view(loader.requireStep(h.at("target.js"))));
+h.emit({ hookCalls, result, load: t.of("load") });
+`;
+    const twin =
+      TWIN +
+      hook +
+      String.raw`
+const result = await h.attempt(() => h.view(h.nodeRequire(h.at("target.js"))));
+h.emit({ hookCalls, result });
+`;
+    const result = await run({ "target.js": TARGET }, cap, twin);
+    expect(result.twin.result).toHaveProperty("error");
+    expect(result.cap.result).toEqual(result.twin.result);
+    expect(result.cap.hookCalls).toEqual(result.twin.hookCalls);
+    expect(result.cap.load).toEqual([]);
+  });
+
+  test("a CommonJS file reached by import, with the hook calls counted: the hooks run once per record", async () => {
+    const body = `globalThis.__evals = (globalThis.__evals ?? 0) + 1;\nmodule.exports = { value: "cjs" };\n`;
+    const hook = String.raw`
+let hookCalls = 0;
+Bun.plugin({
+  name: "user",
+  setup(build) {
+    build.onLoad({ filter: /body\.cjs$/ }, () => {
+      hookCalls++;
+      return { contents: ${JSON.stringify(body)}, loader: "js" };
+    });
+  },
+});
+`;
+    const cap =
+      CAP +
+      hook +
+      String.raw`
+const t = h.recordingTable(loader);
+const first = await h.attempt(async () => h.view(await import(h.key("body.cjs"))));
+const again = await h.attempt(async () => h.view(await import(h.key("body.cjs"))));
+h.emit({ hookCalls, evals: globalThis.__evals ?? 0, first, again, load: t.of("load").length });
+`;
+    const twin =
+      TWIN +
+      hook +
+      String.raw`
+const first = await h.attempt(async () => h.view(await import(h.at("body.cjs"))));
+const again = await h.attempt(async () => h.view(await import(h.at("body.cjs"))));
+h.emit({ hookCalls, evals: globalThis.__evals ?? 0, first, again });
+`;
+    const result = await run({ "body.cjs": body }, cap, twin);
+    expect(result.twin.hookCalls).toBe(1);
+    expect(result.cap.hookCalls).toBe(result.twin.hookCalls);
+    expect(result.cap.evals).toBe(result.twin.evals);
+    expect(result.cap.first).toEqual(result.twin.first);
+    expect(result.cap.again).toEqual(result.twin.again);
+    expect(result.cap.load).toBe(1);
+  });
+
+  test("two matching hooks: the first match decides", async () => {
+    const first = { contents: `export const value = "first";\n`, loader: "js" };
+    const hook = String.raw`
+const hookCalls = [];
+Bun.plugin({
+  name: "user",
+  setup(build) {
+    build.onLoad({ filter: /target\.js$/ }, args => {
+      hookCalls.push("first:" + args.path);
+      return ${JSON.stringify(first)};
+    });
+    build.onLoad({ filter: /\.js$/ }, args => {
+      hookCalls.push("second:" + args.path);
+      return { contents: "export const value = 'second';", loader: "js" };
+    });
+  },
+});
+`;
+    const cap =
+      CAP +
+      hook +
+      String.raw`
+const t = h.recordingTable(loader);
+const result = await h.attempt(async () => h.view(await import(h.key("target.js"))));
+h.emit({ hookCalls, result, key: h.key("target.js"), load: t.of("load") });
+`;
+    const twin =
+      TWIN +
+      hook +
+      String.raw`
+const result = await h.attempt(async () => h.view(await import(h.at("target.js"))));
+h.emit({ hookCalls, result });
+`;
+    const result = await run({ "target.js": TARGET }, cap, twin);
+    expect(result.twin.hookCalls).toHaveLength(1);
+    expect(result.cap.hookCalls).toEqual(result.twin.hookCalls);
+    expect(result.cap.result).toEqual(result.twin.result);
+    expect(result.cap.load).toEqual([{ fn: "load", key: result.cap.key, user: first, text: 1 }]);
+  });
+
+  // Each reach loads its own file, so that a failed load of one leaves nothing behind for the other.
+  test.each([
+    ["a hook that throws", `throw new Error("the hook failed");`],
+    ["one that returns what Bun refuses: contents that are not text", `return { contents: 42 };`],
+    ["one that returns what Bun refuses: a value that is not an object", `return 42;`],
+  ])("%s gives the native error at that load, by import and by require", async (_, hookBody) => {
+    const hook = String.raw`
+const hookCalls = [];
+Bun.plugin({
+  name: "user",
+  setup(build) {
+    build.onLoad({ filter: /(imported|required)\.js$/ }, args => {
+      hookCalls.push(args.path);
+      ${hookBody}
+    });
+  },
+});
+`;
+    const cap =
+      CAP +
+      hook +
+      String.raw`
+const t = h.recordingTable(loader);
+const byImport = await h.attempt(async () => h.view(await import(h.key("imported.js"))));
+const byRequire = await h.attempt(() => h.view(loader.requireStep(h.at("required.js"))));
+h.emit({ hookCalls, byImport, byRequire, load: t.of("load") });
+`;
+    const twin =
+      TWIN +
+      hook +
+      String.raw`
+const byImport = await h.attempt(async () => h.view(await import(h.at("imported.js"))));
+const byRequire = await h.attempt(() => h.view(h.nodeRequire(h.at("required.js"))));
+h.emit({ hookCalls, byImport, byRequire });
+`;
+    const result = await run({ "imported.js": TARGET, "required.js": TARGET }, cap, twin);
+    expect(result.twin.byImport).toHaveProperty("error");
+    expect(result.twin.byRequire).toHaveProperty("error");
+    expect(result.cap.byImport).toEqual(result.twin.byImport);
+    expect(result.cap.byRequire).toEqual(result.twin.byRequire);
+    expect(result.cap.hookCalls).toEqual(result.twin.hookCalls);
+    expect(result.cap.load).toEqual([]);
+  });
+
+  test("blob and data hooks with catch-all filters do not run for a file load", async () => {
+    const hook = String.raw`
+const hookCalls = [];
+Bun.plugin({
+  name: "user",
+  setup(build) {
+    for (const namespace of ["blob", "data"]) {
+      build.onLoad({ filter: /.*/, namespace }, args => {
+        hookCalls.push(namespace + ":" + args.path);
+        return { contents: "export const value = 'from " + namespace + "';", loader: "js" };
+      });
+    }
+  },
+});
+`;
+    const cap =
+      CAP +
+      hook +
+      String.raw`
+const t = h.recordingTable(loader);
+const imported = await h.attempt(async () => h.view(await import(h.key("target.js"))));
+const step = await h.attempt(() => h.view(loader.requireStep(h.at("plain.js"))));
+h.emit({ hookCalls, imported, step, key: h.key("target.js"), load: t.of("load") });
+`;
+    const twin =
+      TWIN +
+      hook +
+      String.raw`
+const imported = await h.attempt(async () => h.view(await import(h.at("target.js"))));
+const required = await h.attempt(() => h.view(h.nodeRequire(h.at("plain.js"))));
+h.emit({ hookCalls, imported, required });
+`;
+    const files = { "target.js": TARGET, "plain.js": `module.exports = { value: "plain" };\n` };
+    const result = await run(files, cap, twin);
+    expect(result.twin.hookCalls).toEqual([]);
+    expect(result.twin.required).toEqual({ value: { value: "plain" } });
+    expect(result.cap.hookCalls).toEqual([]);
+    expect(result.cap.imported).toEqual(result.twin.imported);
+    expect(result.cap.step).toEqual({ value: { loader: "jsx" } });
+    expect(result.cap.load).toEqual([{ fn: "load", key: result.cap.key, user: null, text: 1 }]);
+  });
+
+  test("requireStep for a CommonJS file with a matching hook returns the hook's decision, and no handler is called", async () => {
+    const decision = { contents: `module.exports = { value: "hook" };\n`, loader: "js" };
+    const setup = String.raw`
+const decision = ${JSON.stringify(decision)};
+const hookCalls = [];
+let handlerCalls = 0;
+Module._extensions[".js"] = function handler(module, filename) {
+  handlerCalls++;
+  module.exports = "handler";
+};
+Bun.plugin({
+  name: "user",
+  setup(build) {
+    build.onLoad({ filter: /plain\.js$/ }, args => {
+      hookCalls.push(args.path);
+      return decision;
+    });
+  },
+});
+`;
+    const cap =
+      CAP +
+      setup +
+      String.raw`
+const step = await h.attempt(() => h.view(loader.requireStep(h.at("plain.js"))));
+h.emit({ file: h.at("plain.js"), step, hookCalls, handlerCalls });
+`;
+    const twin =
+      TWIN +
+      setup +
+      String.raw`
+const result = await h.attempt(() => h.view(h.nodeRequire(h.at("plain.js"))));
+h.emit({ file: h.at("plain.js"), result, hookCalls, handlerCalls });
+`;
+    const result = await run({ "plain.js": `module.exports = { value: "file" };\n` }, cap, twin);
+    expect(result.twin.handlerCalls).toBe(0);
+    expect(result.cap.step).toEqual({ value: { decision } });
+    expect(result.cap.hookCalls).toEqual([result.cap.file]);
+    expect(result.cap.hookCalls).toEqual(result.twin.hookCalls);
+    expect(result.cap.handlerCalls).toBe(0);
+  });
+
+  test("requireStep with a handler user code assigned to Module._extensions['.js'] returns that handler", async () => {
+    const setup = String.raw`
+const calls = [];
+function handler(module, filename) {
+  calls.push({ filename, thisIsModule: this === module });
+  module.exports = "handler";
+}
+Module._extensions[".js"] = handler;
+`;
+    const cap =
+      CAP +
+      setup +
+      String.raw`
+const step = loader.requireStep(h.at("plain.js"));
+h.emit({ keys: Object.keys(step), isHandler: step.handler === handler, calls });
+`;
+    const twin =
+      TWIN +
+      setup +
+      String.raw`
+const result = h.nodeRequire(h.at("plain.js"));
+h.emit({ result, calls: calls.map(call => ({ ...call, filename: call.filename === h.at("plain.js") })) });
+`;
+    const result = await run({ "plain.js": `module.exports = "file";\n` }, cap, twin);
+    expect(result.twin).toEqual({ result: "handler", calls: [{ filename: true, thisIsModule: true }] });
+    expect(result.cap).toEqual({ keys: ["handler"], isHandler: true, calls: [] });
+  });
+
+  // Read (b) of Bun's registry: for an extension that Bun's loader map does not know, while no built-in
+  // extension has an entry, once the main module has been transpiled; so both while the main module
+  // runs and after it has finished.
+  test("requireStep with a handler user code assigned for an extension Bun's loader map does not know", async () => {
+    const setup = String.raw`
+const calls = [];
+function handler(module, filename) {
+  calls.push(filename.slice(-8));
+  module.exports = "coffee";
+}
+Module._extensions[".coffee"] = handler;
+`;
+    const cap =
+      CAP +
+      setup +
+      String.raw`
+const stepView = step => ({ keys: Object.keys(step), isHandler: step.handler === handler, loader: step.loader ?? null });
+const during = stepView(loader.requireStep(h.at("a.coffee")));
+setImmediate(() => {
+  const after = stepView(loader.requireStep(h.at("b.coffee")));
+  h.emit({ during, after, calls });
+});
+`;
+    const twin =
+      TWIN +
+      setup +
+      String.raw`
+await h.attempt(() => h.nodeRequire(h.at("a.coffee")));
+setImmediate(async () => {
+  await h.attempt(() => h.nodeRequire(h.at("b.coffee")));
+  h.emit({ during: calls.includes("a.coffee"), after: calls.includes("b.coffee") });
+});
+`;
+    const files = { "a.coffee": `module.exports = "a";\n`, "b.coffee": `module.exports = "b";\n` };
+    const result = await run(files, cap, twin);
+    const handlerStep = { keys: ["handler"], isHandler: true, loader: null };
+    expect(result.twin).toEqual({ during: true, after: true });
+    expect(result.cap).toEqual({ during: handlerStep, after: handlerStep, calls: [] });
+  });
+
+  // Read (b) is skipped for a path the loader map gives a loader, here from bunfig, while read (a), which
+  // applies once a built-in extension has an entry, comes before the loader map for every path.
+  test("requireStep follows both registry reads: a handler for an extension a bunfig [loader] entry maps is the step only once a built-in extension has an entry", async () => {
+    const setup = String.raw`
+const calls = [];
+function handler(module, filename) {
+  calls.push(filename.slice(-8));
+  module.exports = "handler";
+}
+Module._extensions[".coffee"] = handler;
+`;
+    const cap =
+      CAP +
+      setup +
+      String.raw`
+const stepView = step => ({ keys: Object.keys(step), isHandler: step.handler === handler, loader: step.loader ?? null });
+const mapped = stepView(loader.requireStep(h.at("a.coffee")));
+Module._extensions[".js"] = Module._extensions[".js"];
+const builtIn = stepView(loader.requireStep(h.at("b.coffee")));
+h.emit({ mapped, builtIn, calls });
+`;
+    const twin =
+      TWIN +
+      setup +
+      String.raw`
+const mapped = await h.attempt(() => h.nodeRequire(h.at("a.coffee")));
+Module._extensions[".js"] = Module._extensions[".js"];
+const builtIn = await h.attempt(() => h.nodeRequire(h.at("b.coffee")));
+h.emit({ mapped, builtIn, calls });
+`;
+    const files = {
+      "bunfig.toml": `[loader]\n".coffee" = "js"\n`,
+      "a.coffee": `module.exports = "a";\n`,
+      "b.coffee": `module.exports = "b";\n`,
+    };
+    const result = await run(files, cap, twin);
+    expect(result.twin).toEqual({ mapped: { value: "a" }, builtIn: { value: "handler" }, calls: ["b.coffee"] });
+    expect(result.cap).toEqual({
+      mapped: { keys: ["loader"], isHandler: false, loader: "js" },
+      builtIn: { keys: ["handler"], isHandler: true, loader: null },
+      calls: [],
+    });
+  });
+
+  test("requireStep with Bun's own .js handler written back after a wrap (so its registry holds the js loader)", async () => {
+    const setup = String.raw`
+const own = Module._extensions[".js"];
+function wrap(module, filename) {
+  return own(module, filename);
+}
+`;
+    const cap =
+      CAP +
+      setup +
+      String.raw`
+const before = h.view(loader.requireStep(h.at("before.js")));
+Module._extensions[".js"] = wrap;
+const wrapped = loader.requireStep(h.at("after.js")).handler === wrap;
+Module._extensions[".js"] = own;
+const after = h.view(loader.requireStep(h.at("after.js")));
+h.emit({ before, wrapped, after });
+`;
+    const twin =
+      TWIN +
+      setup +
+      String.raw`
+const before = await h.attempt(() => h.view(h.nodeRequire(h.at("before.js"))));
+Module._extensions[".js"] = wrap;
+Module._extensions[".js"] = own;
+const after = await h.attempt(() => h.view(h.nodeRequire(h.at("after.js"))));
+h.emit({ before, after });
+`;
+    const result = await run({ "before.js": JSX_CJS, "after.js": JSX_CJS }, cap, twin);
+    // The JSX body parses with the default `jsx` loader and fails with Bun's own `js` loader.
+    expect(result.twin.before).toHaveProperty("value");
+    expect(result.twin.after).toHaveProperty("error");
+    expect(result.cap).toEqual({ before: { loader: "jsx" }, wrapped: true, after: { loader: "js" } });
+  });
+
+  test("requireStep with Bun's .js handler assigned to .jsx", async () => {
+    const cap =
+      CAP +
+      String.raw`
+const before = h.view(loader.requireStep(h.at("before.jsx")));
+Module._extensions[".jsx"] = Module._extensions[".js"];
+const after = h.view(loader.requireStep(h.at("after.jsx")));
+h.emit({ before, after });
+`;
+    const twin =
+      TWIN +
+      String.raw`
+const before = await h.attempt(() => h.view(h.nodeRequire(h.at("before.jsx"))));
+Module._extensions[".jsx"] = Module._extensions[".js"];
+const after = await h.attempt(() => h.view(h.nodeRequire(h.at("after.jsx"))));
+h.emit({ before, after });
+`;
+    const result = await run({ "before.jsx": JSX_CJS, "after.jsx": JSX_CJS }, cap, twin);
+    expect(result.twin.before).toHaveProperty("value");
+    expect(result.twin.after).toHaveProperty("error");
+    expect(result.cap).toEqual({ before: { loader: "jsx" }, after: { loader: "js" } });
+  });
+
+  test("requireStep with a bunfig [loader] entry mapping .js", async () => {
+    const files = {
+      "bunfig.toml": `[loader]\n".js" = "ts"\n`,
+      "typed.js": `const v: number = 1;\nmodule.exports = { v };\n`,
+    };
+    const result = await run(
+      files,
+      CAP + `h.emit({ step: h.view(loader.requireStep(h.at("typed.js"))) });\n`,
+      TWIN + `h.emit({ result: await h.attempt(() => h.nodeRequire(h.at("typed.js"))) });\n`,
+    );
+    expect(result.twin.result).toEqual({ value: { v: 1 } });
+    expect(result.cap.step).toEqual({ loader: "ts" });
+  });
+
+  test("requireStep with none: the path's default loader", async () => {
+    const files: Record<string, string> = {
+      "plain.js": JSX_CJS,
+      "plain.jsx": JSX_CJS,
+      "plain.cjs": `module.exports = "cjs";\n`,
+      "plain.mjs": `export default "mjs";\n`,
+      "plain.ts": `module.exports = "ts" as string;\n`,
+      "plain.cts": `module.exports = "cts" as string;\n`,
+      "plain.mts": `export default "mts" as string;\n`,
+      "plain.tsx": `${CLASSIC}const h = (t: string, p: unknown, ...c: unknown[]) => ({ t, c });\nmodule.exports = <b>tsx</b>;\n`,
+      "data.json": `{ "value": 1 }`,
+      "data.toml": `value = 1\n`,
+    };
+    const names = JSON.stringify(Object.keys(files));
+    const result = await run(
+      files,
+      CAP + `h.emit(Object.fromEntries(${names}.map(name => [name, h.view(loader.requireStep(h.at(name)))])));\n`,
+      TWIN +
+        String.raw`
+const failed = [];
+for (const name of ${names}) if ("error" in (await h.attempt(() => h.nodeRequire(h.at(name))))) failed.push(name);
+h.emit({ failed });
+`,
+    );
+    expect(result.twin).toEqual({ failed: [] });
+    expect(result.cap).toEqual({
+      "plain.js": { loader: "jsx" },
+      "plain.jsx": { loader: "jsx" },
+      "plain.cjs": { loader: "js" },
+      "plain.mjs": { loader: "js" },
+      "plain.ts": { loader: "ts" },
+      "plain.cts": { loader: "ts" },
+      "plain.mts": { loader: "ts" },
+      "plain.tsx": { loader: "tsx" },
+      "data.json": { loader: "json" },
+      "data.toml": { loader: "toml" },
+    });
+  });
+
+  test.each([
+    ["a toml decision", "config.toml", { contents: `value = "toml"\n[table]\nkey = 1\n`, loader: "toml" }],
+    ["a yaml decision", "config.yaml", { contents: `value: yaml\nlist: [1, 2]\n`, loader: "yaml" }],
+    ["an exports decision", "config.js", { exports: { value: "object", default: "the default" }, loader: "object" }],
+  ])("requireUnderKey for %s returns what Bun's own require returns, with no hook run", async (_, name, decision) => {
+    const files = { [name]: `module.exports = "file";\n` };
+    const { cap, twin } = await run(files, underKey("cap", name, decision), underKey("twin", name, decision));
+    expect(cap.step).toEqual({ decision });
+    expectServedAsNatively(cap, twin);
+    expect(cap.hookCalls).toEqual([cap.file]);
+    expect(cap.compiled).toEqual([]);
+  });
+
+  test("requireUnderKey for a json file with no decision", async () => {
+    const files = { "data.json": `{ "value": "json", "list": [1, 2] }` };
+    const { cap, twin } = await run(files, underKey("cap", "data.json", null), underKey("twin", "data.json", null));
+    expect(cap.step).toEqual({ loader: "json" });
+    expectServedAsNatively(cap, twin);
+    expect(cap.compiled).toEqual([]);
+  });
+
+  test.each([
+    ["an ES .js file", "es.js", ES_BODY(false), "jsx"],
+    ["an ES .ts file", "es.ts", ES_BODY(true), "ts"],
+  ])(
+    "requireUnderKey for %s: module.exports ?? namespace and __esModule as natively, from the key's ES record",
+    async (_, name, body, loaderName) => {
+      const options = { importAfter: true };
+      const { cap, twin } = await run({ [name]: body }, underKey("cap", name, null, options), underKey("twin", name, null, options));
+      expect(cap.step).toEqual({ loader: loaderName });
+      expectServedAsNatively(cap, twin);
+      expect(twin.sameAsImport).toBe(true);
+      expect(cap.sameAsImport).toBe(true);
+      expect(cap.hooksAfterImport).toBe(twin.hooksAfterImport);
+      expect(cap.compiled).toEqual([{ fn: "compiled", key: cap.key, text: 1, source: body, reach: ["require", loaderName] }]);
+    },
+  );
+
+  test("requireUnderKey for an ES decision", async () => {
+    const decision = { contents: ES_BODY(true), loader: "ts" };
+    const files = { "es.js": TARGET };
+    const { cap, twin } = await run(files, underKey("cap", "es.js", decision), underKey("twin", "es.js", decision));
+    expect(cap.step).toEqual({ decision });
+    expectServedAsNatively(cap, twin);
+    expect(cap.hookCalls).toEqual([cap.file]);
+    expect(cap.compiled).toEqual([{ fn: "compiled", key: cap.key, text: 1, source: decision.contents, reach: ["require", "ts"] }]);
+  });
+
+  test.each(["js", "jsx", "ts", "tsx"])(
+    "requireUnderKey gives each JS-family text to compiled with by require and the loader Bun compiles it with: %s",
+    async loaderName => {
+      const typed = loaderName.startsWith("t");
+      const jsx = loaderName.endsWith("x");
+      const factory = typed
+        ? `const h = (t: string, p: unknown, ...c: unknown[]) => ({ t, c });\n`
+        : `const h = (t, p, ...c) => ({ t, c });\n`;
+      const contents =
+        (jsx ? CLASSIC + factory : "") +
+        `export const value${typed ? ": string" : ""} = ${JSON.stringify(loaderName)};\n` +
+        (jsx ? `export const element = <b>{value}</b>;\n` : "");
+      const decision = { contents, loader: loaderName };
+      const files = { "es.js": TARGET };
+      const { cap, twin } = await run(files, underKey("cap", "es.js", decision), underKey("twin", "es.js", decision));
+      expectServedAsNatively(cap, twin);
+      expect(cap.compiled).toEqual([{ fn: "compiled", key: cap.key, text: 1, source: contents, reach: ["require", loaderName] }]);
+    },
+  );
+
+  test("requireUnderKey for an ES file imported and then required with the hook calls counted: the hooks run once more at its first require", async () => {
+    const decision = { contents: ES_BODY(false), loader: "js" };
+    const hook = String.raw`
+let hookCalls = 0;
+Bun.plugin({
+  name: "user",
+  setup(build) {
+    build.onLoad({ filter: /es\.js$/ }, () => {
+      hookCalls++;
+      return ${JSON.stringify(decision)};
+    });
+  },
+});
+`;
+    const cap =
+      CAP +
+      hook +
+      String.raw`
+const t = h.recordingTable(loader);
+const ns = await import(h.key("es.js"));
+const afterImport = hookCalls;
+const step = loader.requireStep(h.at("es.js"));
+const required = loader.requireUnderKey(h.key("es.js"), step);
+h.emit({
+  afterImport,
+  hookCalls,
+  step: h.view(step),
+  same: required === ns,
+  esModule: required.__esModule ?? null,
+  evals: globalThis.__evals ?? 0,
+  load: t.of("load").length,
+});
+`;
+    const twin =
+      TWIN +
+      hook +
+      String.raw`
+const ns = await import(h.at("es.js"));
+const afterImport = hookCalls;
+const required = h.nodeRequire(h.at("es.js"));
+h.emit({ afterImport, hookCalls, same: required === ns, esModule: required.__esModule ?? null, evals: globalThis.__evals ?? 0 });
+`;
+    const result = await run({ "es.js": TARGET }, cap, twin);
+    expect(result.twin.afterImport).toBe(1);
+    expect(result.cap.afterImport).toBe(result.twin.afterImport);
+    expect(result.cap.hookCalls).toBe(result.twin.hookCalls);
+    expect(result.cap.step).toEqual({ decision });
+    expect(result.cap.same).toBe(result.twin.same);
+    expect(result.cap.esModule).toBe(result.twin.esModule);
+    expect(result.cap.evals).toBe(result.twin.evals);
+    expect(result.cap.load).toBe(1);
+  });
+
+  test("requireUnderKey for an ES hook decision reached by require whose owned call gets the load's node:module", async () => {
+    // The owned call's result is a const used twice, since Bun's transpile turns `const m = call; return m;`
+    // into `return call;`, a tail call in strict code.
+    const contents =
+      `const M = process.getBuiltinModule("module");\n` +
+      `export const isBound = M === globalThis.__bound;\n` +
+      `export const isBun = M === globalThis.__bunModule;\n`;
+    const decision = { contents, loader: "js" };
+    const capSetup = String.raw`
+const bound = { bound: true };
+globalThis.__bound = bound;
+globalThis.__bunModule = Module;
+globalThis.__tableOptions = { bound, builtin: () => true };
+`;
+    const twinSetup = String.raw`
+globalThis.__bunModule = Module;
+globalThis.__sites = h.watchBuiltinCalls(h.at("owned.js"));
+`;
+    const files = { "owned.js": TARGET };
+    const { cap, twin } = await run(
+      files,
+      underKey("cap", "owned.js", decision, { setup: capSetup }),
+      underKey("twin", "owned.js", decision, { setup: twinSetup }),
+    );
+    expect(twin.result).toEqual({ value: { isBound: false, isBun: true } });
+    expect(twin.siteLine).toBe(1);
+    expect(twin.siteColumn).toEqual(expect.any(Number));
+    expect(cap.result).toEqual({ value: { isBound: true, isBun: false } });
+    expect(cap.compiled).toEqual([{ fn: "compiled", key: cap.key, text: 1, source: contents, reach: ["require", "js"] }]);
+    expect(cap.builtin).toEqual([{ fn: "builtin", key: cap.key, text: 1, line: twin.siteLine, column: twin.siteColumn }]);
+  });
+
+  test("requireUnderKey for a tsx hook decision whose @jsx list no table has probed: compiled calls compileCommonJS on a key no table holds", async () => {
+    const contents =
+      `${CLASSIC}const h = (t: string, p: unknown, ...c: unknown[]) => ({ t, c });\n` +
+      `export const element = <b>tsx</b>;\n` +
+      `export function where(): string {\n  return new Error("here").stack!;\n}\n` +
+      `export const stack = where();\n`;
+    const decision = { contents, loader: "tsx" };
+    const probe = String.raw`
+globalThis.__tableOptions = {
+  compiled() {
+    const r = loader.compileCommonJS({
+      key: h.at("el.js") + "?omp-probe=1",
+      source: ${JSON.stringify(CLASSIC + "<b />;\n")},
+      loader: "tsx",
+      reach: "require",
+      wrapper: null,
+    });
+    globalThis.__probe = { fn: typeof r.fn, argumentCount: r.argumentCount, text: r.text, classic: String(r.fn).includes("h(") };
+  },
+};
+`;
+    const files = { "el.js": TARGET };
+    const { cap, twin } = await run(files, underKey("cap", "el.js", decision, { setup: probe }), underKey("twin", "el.js", decision));
+    expectServedAsNatively(cap, twin);
+    expect(cap.probe).toEqual({ fn: "function", argumentCount: 5, text: null, classic: true });
+    expect(cap.compiled).toEqual([{ fn: "compiled", key: cap.key, text: 1, source: contents, reach: ["require", "tsx"] }]);
+  });
+
+  test("requireUnderKey for a CommonJS result, which it refuses", async () => {
+    const body = `globalThis.__evals = (globalThis.__evals ?? 0) + 1;\nmodule.exports = { value: "cjs" };\n`;
+    const cap =
+      CAP +
+      String.raw`
+const t = h.recordingTable(loader);
+const decision = { contents: ${JSON.stringify(body)}, loader: "js" };
+const fromDecision = await h.attempt(() => loader.requireUnderKey(h.key("decided.js"), { decision }));
+const fromLoader = await h.attempt(() => loader.requireUnderKey(h.key("body.js"), loader.requireStep(h.at("body.js"))));
+h.emit({ fromDecision: "error" in fromDecision, fromLoader: "error" in fromLoader, evals: globalThis.__evals ?? 0 });
+`;
+    const twin =
+      TWIN +
+      String.raw`
+const fromLoader = await h.attempt(() => h.nodeRequire(h.at("body.js")));
+h.emit({ fromLoader, evals: globalThis.__evals ?? 0 });
+`;
+    const result = await run({ "body.js": body, "decided.js": TARGET }, cap, twin);
+    // Bun's own require serves the body; requireUnderKey refuses it before it runs.
+    expect(result.twin).toEqual({ fromLoader: { value: { value: "cjs" } }, evals: 1 });
+    expect(result.cap).toEqual({ fromDecision: true, fromLoader: true, evals: 0 });
+  });
+
+  test("a CommonJS file reached through a user handler that calls Bun's saved original handler with the record's own filename", async () => {
+    const { cap, twin } = await run(
+      SAVED_ORIGINAL_FILES,
+      savedOriginal("cap", "self", "body.js"),
+      savedOriginal("twin", "self", "body.js"),
+    );
+    expect(twin.seen).toEqual([{ thisIsModule: true, filename: twin.file }]);
+    expect(cap.handlerIsStep).toBe(true);
+    expect(cap.seen).toEqual(twin.seen);
+    expect(cap.id).toBe(twin.file);
+    expect(cap.filename).toBe(twin.file);
+    expect(cap.exports).toEqual(twin.exports);
+    expect(cap.keyedFrames).toBeGreaterThan(0);
+    expect(cap.unkeyedFrames).toBe(0);
+    expect(cap.requireIs).toEqual([cap.bodyKey]);
+    expect(cap.evals).toEqual(twin.evals);
+    expect(cap.plainInBunsMap).toBe(false);
+    expect(cap.compiled).toEqual([{ fn: "compiled", key: cap.bodyKey, text: 1, reach: ["require", "js"], sourceIsFile: true }]);
+    expect(cap.keyOf).toEqual([]);
+    expect(cap.load).toBe(0);
+  });
+
+  test("the saved original called with another filename that is a graph file of the load runs it under its key in the load", async () => {
+    const { cap, twin } = await run(
+      SAVED_ORIGINAL_FILES,
+      savedOriginal("cap", "other.js", "other.js"),
+      savedOriginal("twin", "other.js", "other.js"),
+    );
+    expect(twin.evals).toEqual({ body: 0, other: 1, outside: 0 });
+    expect(cap.seen).toEqual(twin.seen);
+    expect(cap.exports).toEqual(twin.exports);
+    expect(cap.evals).toEqual(twin.evals);
+    expect(cap.keyOf).toEqual([{ fn: "keyOf", path: cap.targetFile }]);
+    expect(cap.keyedFrames).toBeGreaterThan(0);
+    expect(cap.unkeyedFrames).toBe(0);
+    expect(cap.requireIs).toEqual([cap.otherKey]);
+    expect(cap.compiled).toEqual([{ fn: "compiled", key: cap.otherKey, text: 1, reach: ["require", "js"], sourceIsFile: true }]);
+    expect(cap.load).toBe(0);
+  });
+
+  test("the saved original called with another filename outside the graph runs it under its plain path and makes the plain-path ES record", async () => {
+    const { cap, twin } = await run(
+      SAVED_ORIGINAL_FILES,
+      savedOriginal("cap", "outside.mjs", "outside.mjs"),
+      savedOriginal("twin", "outside.mjs", "outside.mjs"),
+    );
+    expect(twin.evals).toEqual({ body: 0, other: 0, outside: 1 });
+    expect(twin.sameOutsideRecord).toBe(true);
+    expect(cap.seen).toEqual(twin.seen);
+    expect(cap.exports).toEqual(twin.exports);
+    expect(cap.evals).toEqual(twin.evals);
+    expect(cap.sameOutsideRecord).toBe(true);
+    expect(cap.keyOf).toEqual([{ fn: "keyOf", path: cap.targetFile }]);
+    expect(cap.compiled).toEqual([]);
+    expect(cap.load).toBe(0);
+  });
+
+  // At a file's first require the load asks requireStep, which runs the user's hooks again, as Bun's own
+  // require runs them before it checks for an existing ES record. With no matching hook the step is the
+  // handler, which neither requireStep nor Bun calls; returning the key's ES record then is the load's
+  // own code, which no capability performs. With a matching hook the step is its decision, which
+  // requireUnderKey serves from the key's ES record.
+  test("a replaced handler for an ES file whose ES record the load already holds at its first require is not called, and the hooks run again", async () => {
+    const body = (name: string) => `globalThis.__evals.${name}++;\nexport const value = ${JSON.stringify(name)};\n`;
+    const decision = { contents: body("hooked"), loader: "js" };
+    const setup = String.raw`
+globalThis.__evals = { es: 0, hooked: 0 };
+let handlerCalls = 0;
+function handler(module, filename) {
+  handlerCalls++;
+  module.exports = "handler";
+}
+Module._extensions[".mjs"] = handler;
+let hookCalls = 0;
+Bun.plugin({
+  name: "user",
+  setup(build) {
+    build.onLoad({ filter: /hooked\.mjs$/ }, () => {
+      hookCalls++;
+      return ${JSON.stringify(decision)};
+    });
+  },
+});
+`;
+    const cap =
+      CAP +
+      setup +
+      String.raw`
+const t = h.recordingTable(loader);
+const ns = await import(h.key("es.mjs"));
+const step = loader.requireStep(h.at("es.mjs"));
+const hooked = await import(h.key("hooked.mjs"));
+const hooksAfterImport = hookCalls;
+const hookedStep = loader.requireStep(h.at("hooked.mjs"));
+const hookedRequired = loader.requireUnderKey(h.key("hooked.mjs"), hookedStep);
+h.emit({
+  isHandler: step.handler === handler,
+  hookedStep: h.view(hookedStep),
+  handlerCalls,
+  hooksAfterImport,
+  hookCalls,
+  hookedValue: h.view(hookedRequired),
+  hookedSame: hookedRequired === hooked,
+  evals: globalThis.__evals,
+});
+`;
+    const twin =
+      TWIN +
+      setup +
+      String.raw`
+const ns = await import(h.at("es.mjs"));
+const required = h.nodeRequire(h.at("es.mjs"));
+const hooked = await import(h.at("hooked.mjs"));
+const hooksAfterImport = hookCalls;
+const hookedRequired = h.nodeRequire(h.at("hooked.mjs"));
+h.emit({
+  handlerCalls,
+  same: required === ns,
+  hooksAfterImport,
+  hookCalls,
+  hookedValue: h.view(hookedRequired),
+  hookedSame: hookedRequired === hooked,
+  evals: globalThis.__evals,
+});
+`;
+    const result = await run({ "es.mjs": body("es"), "hooked.mjs": TARGET }, cap, twin);
+    const { same, ...native } = result.twin;
+    expect(same).toBe(true);
+    expect(native).toMatchObject({ handlerCalls: 0, hooksAfterImport: 1, hookCalls: 2, evals: { es: 1 } });
+    expect(result.cap).toEqual({ ...native, isHandler: true, hookedStep: { decision } });
+  });
+
+  // The default export of the load's bound node:module keeps Bun's own _extensions object and accessors,
+  // so a write through it reaches Bun. That default export is the loader's object; cap.mjs builds it as a
+  // view of Bun's Module that differs only in createRequire.
+  test("a write to Module._extensions[ext], Module.wrapper and Module._resolveFilename through the load's bound node:module from inside a load reaches Bun as natively", async () => {
+    const pair = [
+      "(function (exports, require, module, __filename, __dirname) { globalThis.__log.push('wrapper:' + __filename.slice(-9)); ",
+      "\n})",
+    ];
+    const writer =
+      `import M, { createRequire } from "node:module";\n` +
+      `globalThis.__writer = { boundDefault: M === globalThis.__boundModule, boundCreateRequire: createRequire === globalThis.__boundCreateRequire };\n` +
+      `M._extensions[".txt2"] = globalThis.__handler;\n` +
+      `M.wrapper = globalThis.__pair;\n` +
+      `M._resolveFilename = globalThis.__resolveFilename;\n` +
+      `export {};\n`;
+    const setup = String.raw`
+const log = [];
+globalThis.__log = log;
+globalThis.__handler = function handler(module, filename) {
+  log.push("handler:" + filename.slice(-9));
+  module.exports = "txt2";
+};
+globalThis.__pair = ${JSON.stringify(pair)};
+const ownResolve = Module._resolveFilename;
+globalThis.__resolveFilename = function resolveFilename(request, ...rest) {
+  log.push("resolve:" + request);
+  return request === "virtual-x" ? h.at("plain2.cjs") : ownResolve.call(this, request, ...rest);
+};
+`;
+    const cap =
+      CAP +
+      setup +
+      String.raw`
+const createRequire = function createRequire(path) {
+  return Module.createRequire(path);
+};
+const boundDefault = new Proxy(Module, {
+  get(target, property) {
+    return property === "createRequire" ? createRequire : Reflect.get(target, property);
+  },
+  set(target, property, value) {
+    return Reflect.set(target, property, value);
+  },
+});
+globalThis.__boundModule = boundDefault;
+globalThis.__boundCreateRequire = createRequire;
+const t = h.recordingTable(loader, {
+  boundModule: { default: boundDefault, createRequire },
+  resolve: specifier => (specifier === "node:module" || specifier === "module" ? { boundModule: true } : null),
+});
+await import(h.key("writer.mjs"));
+const step = loader.requireStep(h.at("data.txt2"));
+const wrapper = loader.moduleWrapper();
+const plain = h.nodeRequire(h.at("plain.cjs"));
+const virtual = h.nodeRequire("virtual-x");
+h.emit({
+  plainFile: h.at("plain.cjs"),
+  writer: globalThis.__writer,
+  stepIsHandler: step.handler === globalThis.__handler,
+  wrapper,
+  plain,
+  virtual,
+  log,
+  resolve: t.of("resolve").map(({ specifier }) => specifier),
+});
+`;
+    const twin =
+      TWIN +
+      setup +
+      String.raw`
+await import(h.at("writer.mjs"));
+const data = h.nodeRequire(h.at("data.txt2"));
+const plain = h.nodeRequire(h.at("plain.cjs"));
+const virtual = h.nodeRequire("virtual-x");
+h.emit({ dataFile: h.at("data.txt2"), plainFile: h.at("plain.cjs"), data, plain, virtual, log });
+`;
+    const files = {
+      "writer.mjs": writer,
+      "data.txt2": `raw\n`,
+      "plain.cjs": `module.exports = "plain";\n`,
+      "plain2.cjs": `module.exports = "plain2";\n`,
+    };
+    const result = await run(files, cap, twin);
+    const afterData = [`resolve:${result.twin.plainFile}`, "wrapper:plain.cjs", "resolve:virtual-x", "wrapper:lain2.cjs"];
+    expect(result.twin).toEqual({
+      dataFile: result.twin.dataFile,
+      plainFile: result.twin.plainFile,
+      data: "txt2",
+      plain: "plain",
+      virtual: "plain2",
+      log: [`resolve:${result.twin.dataFile}`, "handler:data.txt2", ...afterData],
+    });
+    expect(result.cap).toEqual({
+      plainFile: result.twin.plainFile,
+      writer: { boundDefault: true, boundCreateRequire: true },
+      stepIsHandler: true,
+      wrapper: pair,
+      plain: "plain",
+      virtual: "plain2",
+      log: afterData,
+      resolve: ["node:module"],
+    });
+  });
+});

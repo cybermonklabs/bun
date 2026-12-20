@@ -73,6 +73,44 @@ JSValue callLoadTable(JSGlobalObject* globalObject, JSObject* table, ASCIILitera
     RELEASE_AND_RETURN(scope, JSC::call(globalObject, function, callData, table, arguments));
 }
 
+String plainPathOfKey(const String& key)
+{
+    size_t query = key.find('?');
+    return query == notFound ? key : key.left(query);
+}
+
+bool isJavaScriptLoader(BunLoaderType loader)
+{
+    return loader == BunLoaderTypeJS || loader == BunLoaderTypeJSX || loader == BunLoaderTypeTS || loader == BunLoaderTypeTSX;
+}
+
+ASCIILiteral javaScriptLoaderName(BunLoaderType loader)
+{
+    switch (loader) {
+    case BunLoaderTypeJSX:
+        return "jsx"_s;
+    case BunLoaderTypeTS:
+        return "ts"_s;
+    case BunLoaderTypeTSX:
+        return "tsx"_s;
+    default:
+        return "js"_s;
+    }
+}
+
+void callCompiled(JSGlobalObject* globalObject, JSObject* table, const String& key, unsigned text, JSValue source, ASCIILiteral by, BunLoaderType loader)
+{
+    auto& vm = globalObject->vm();
+    MarkedArgumentBuffer arguments;
+    arguments.append(jsString(vm, key));
+    arguments.append(jsNumber(text));
+    arguments.append(source);
+    arguments.append(jsString(vm, String(by)));
+    arguments.append(jsString(vm, String(javaScriptLoaderName(loader))));
+    ASSERT(!arguments.hasOverflowed());
+    callLoadTable(globalObject, table, "compiled"_s, arguments);
+}
+
 namespace KeyedLoad {
 
 // BunLoader__runOnResolve's answers.
@@ -83,12 +121,6 @@ static constexpr int32_t readJavaScript = 1;
 static constexpr int32_t readFailed = -1;
 
 static constexpr ASCIILiteral boundModulePrefix = "bun:loader/bound-module/"_s;
-
-static String plainPathOf(const String& key)
-{
-    size_t query = key.find('?');
-    return query == notFound ? key : key.left(query);
-}
 
 static String boundModuleKey(uint64_t tableId)
 {
@@ -188,30 +220,16 @@ struct KeyedFetch {
     uint64_t tableId;
 };
 
-static ASCIILiteral loaderName(BunLoaderType loader)
-{
-    switch (loader) {
-    case BunLoaderTypeJSX:
-        return "jsx"_s;
-    case BunLoaderTypeTS:
-        return "ts"_s;
-    case BunLoaderTypeTSX:
-        return "tsx"_s;
-    default:
-        return "js"_s;
-    }
-}
-
 // Keeps what BunLoader__transpileKeyed's second pass found in the key's text (`linked`, NUL, `written`, NUL, ...) with
 // the key's table, for resolveKeyedImport, and forgets what the key's previous text's imports were answered.
-static void keepWrittenSpecifiers(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, BunString& found)
+static void keepWrittenSpecifiers(Zig::GlobalObject* globalObject, const String& key, uint64_t tableId, BunString& found)
 {
     String pairs = found.transferToWTFString();
-    auto* table = globalObject->m_loadTables.tableOfId(fetch.tableId);
+    auto* table = globalObject->m_loadTables.tableOfId(tableId);
     if (!table)
         return;
-    table->staticAnswers.remove(fetch.key);
-    table->writtenSpecifiers.remove(fetch.key);
+    table->staticAnswers.remove(key);
+    table->writtenSpecifiers.remove(key);
     if (pairs.isEmpty())
         return;
     auto parts = pairs.split('\0');
@@ -221,7 +239,7 @@ static void keepWrittenSpecifiers(Zig::GlobalObject* globalObject, const KeyedFe
         if (!forms.contains(parts[i + 1]))
             forms.append(parts[i + 1]);
     }
-    table->writtenSpecifiers.set(fetch.key, WTF::move(written));
+    table->writtenSpecifiers.set(key, WTF::move(written));
 }
 
 // The module source of what Bun's transpiler made of a keyed text, as fetchESMSourceCode makes it.
@@ -292,21 +310,12 @@ static JSValue loadPlainPath(Zig::GlobalObject* globalObject, const KeyedFetch& 
     }
 
     String source = read.transferToWTFString();
-    MarkedArgumentBuffer arguments;
-    arguments.append(jsString(vm, fetch.key));
-    arguments.append(jsNumber(text));
-    arguments.append(jsString(vm, source));
-    arguments.append(jsString(vm, String("import"_s)));
-    arguments.append(jsString(vm, String(loaderName(loader))));
-    ASSERT(!arguments.hasOverflowed());
-    callLoadTable(globalObject, table, "compiled"_s, arguments);
+    callCompiled(globalObject, table, fetch.key, text, jsString(vm, source), "import"_s, loader);
     RETURN_IF_EXCEPTION(scope, {});
 
     EncodedSlice slice = Zig::toEncodedSlice(source.impl());
     ErrorableResolvedSource res;
-    BunString written = Zig::BunStringEmpty;
-    BunLoader__transpileKeyed(globalObject, &key, &referrer, &slice, loader, &res, &written);
-    keepWrittenSpecifiers(globalObject, fetch, written);
+    transpileKeyedText(globalObject, fetch.key, fetch.tableId, fetch.referrer, slice, loader, res);
     RETURN_IF_EXCEPTION(scope, {});
     RELEASE_AND_RETURN(scope, sourceCodeOf(globalObject, fetch, res));
 }
@@ -322,6 +331,7 @@ static JSValue loadUnderKey(Zig::GlobalObject* globalObject, const KeyedFetch& f
     if (decision && !decision.isUndefinedOrNull()) {
         // A decision Bun refuses fails the load with Bun's own error, before the table is asked.
         OnLoadResult checked = handleOnLoadResultNotPromise(globalObject, decision, &plainPath, false);
+        RETURN_IF_EXCEPTION(scope, {});
         if (checked.type == OnLoadResultTypeError) {
             throwException(globalObject, scope, checked.value.error);
             return {};
@@ -349,16 +359,19 @@ static JSValue loadUnderKey(Zig::GlobalObject* globalObject, const KeyedFetch& f
         RELEASE_AND_RETURN(scope, loadPlainPath(globalObject, fetch, tableObject, text));
 
     OnLoadResult result = handleOnLoadResultNotPromise(globalObject, answer, &plainPath, false);
+    RETURN_IF_EXCEPTION(scope, {});
     switch (result.type) {
     case OnLoadResultTypeCode: {
-        BunString key = Bun::toString(fetch.key);
-        BunString referrer = Bun::toString(fetch.referrer);
         ErrorableResolvedSource res;
-        BunString written = Zig::BunStringEmpty;
-        BunLoader__transpileKeyed(globalObject, &key, &referrer, &result.value.sourceText.string, result.value.sourceText.loader, &res, &written);
-        keepWrittenSpecifiers(globalObject, fetch, written);
+        transpileKeyedText(globalObject, fetch.key, fetch.tableId, fetch.referrer, result.value.sourceText.string, result.value.sourceText.loader, res);
         RETURN_IF_EXCEPTION(scope, {});
-        RELEASE_AND_RETURN(scope, sourceCodeOf(globalObject, fetch, res));
+        if (!res.success) {
+            Zig::throwException(scope, res.result.err, globalObject);
+            return {};
+        }
+        // One provider of what Bun printed, whatever kind of module it is, as Bun makes of a user hook's text
+        // (handleVirtualModuleResult).
+        RELEASE_AND_RETURN(scope, JSSourceCode::create(vm, SourceCode(Zig::SourceProvider::create(globalObject, res.result.value))));
     }
     case OnLoadResultTypeObject:
         RELEASE_AND_RETURN(scope, Zig::createObjectModuleSourceCode(globalObject, result.value.object.getObject(), String(fetch.key)));
@@ -371,6 +384,15 @@ static JSValue loadUnderKey(Zig::GlobalObject* globalObject, const KeyedFetch& f
 } // namespace KeyedLoad
 
 using namespace KeyedLoad;
+
+void transpileKeyedText(Zig::GlobalObject* globalObject, const String& key, uint64_t tableId, const String& referrer, const EncodedSlice& source, BunLoaderType loader, ErrorableResolvedSource& res)
+{
+    BunString keyZ = Bun::toString(key);
+    BunString referrerZ = Bun::toString(referrer);
+    BunString written = Zig::BunStringEmpty;
+    BunLoader__transpileKeyed(globalObject, &keyZ, &referrerZ, &source, loader, &res, &written);
+    keepWrittenSpecifiers(globalObject, key, tableId, written);
+}
 
 LoadTables::LoadTables() = default;
 LoadTables::~LoadTables() = default;
@@ -387,6 +409,24 @@ JSObject* LoadTables::objectOfKey(const String& key) const
 {
     auto* table = tableOfKey(key);
     return table ? table->object.get() : nullptr;
+}
+
+uint64_t LoadTables::idOfKey(const String& key) const
+{
+    auto* table = tableOfKey(key);
+    return table ? table->id : 0;
+}
+
+JSObject* LoadTables::objectOfId(uint64_t id) const
+{
+    auto* table = tableOfId(id);
+    return table ? table->object.get() : nullptr;
+}
+
+unsigned LoadTables::nextText(uint64_t id, const String& key)
+{
+    auto* table = tableOfId(id);
+    return table ? table->nextText(key) : 0;
 }
 
 LoadTables::Table* LoadTables::tableOfId(uint64_t id) const
@@ -527,7 +567,7 @@ std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JS
             for (size_t i = 0; i < written.size(); ++i) {
                 MarkedArgumentBuffer arguments;
                 arguments.append(jsString(vm, written[i]));
-                arguments.append(jsString(vm, plainPathOf(referrer)));
+                arguments.append(jsString(vm, plainPathOfKey(referrer)));
                 arguments.append(type->isNull() ? jsNull() : jsString(vm, *type));
                 arguments.append(user.isNull() ? jsNull() : jsString(vm, user));
                 ASSERT(!arguments.hasOverflowed());
@@ -581,7 +621,7 @@ KeyedDynamicImport::KeyedDynamicImport(Zig::GlobalObject* globalObject, JSModule
         m_tables = &tables;
         return;
     }
-    referrer = plainPathOf(referrer);
+    referrer = plainPathOfKey(referrer);
 }
 
 KeyedDynamicImport::~KeyedDynamicImport()
@@ -613,7 +653,7 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
         return {};
     KeyedFetch fetch {
         key,
-        plainPathOf(key),
+        plainPathOfKey(key),
         referrer->toWTFString(),
         typeAttribute ? typeAttribute->toWTFString() : String(),
         table->id,
