@@ -110,6 +110,21 @@ const files = {
   "c.cjs": `module.exports = { default: "file c" };\n`,
   "data.json": `{ "from": "data.json" }\n`,
   "typed.mjs": `import data from "./data.json" with { type: "json" };\nexport default data;\n`,
+  "mode-record.mjs": [
+    `import * as statically from "cond.pkg";`,
+    `globalThis.modeReach = "require";`,
+    `const required = require("cond.pkg");`,
+    `globalThis.modeReach = "import()";`,
+    `const dynamic = await import("cond.pkg");`,
+    `export { statically, required, dynamic };\n`,
+  ].join("\n"),
+  "node_modules/cond.pkg/package.json": JSON.stringify({
+    name: "cond.pkg",
+    exports: { import: "./import.mjs", require: "./require.cjs", default: "./default.cjs" },
+  }),
+  "node_modules/cond.pkg/import.mjs": `export default { branch: "import" };\n`,
+  "node_modules/cond.pkg/require.cjs": `module.exports = { branch: "require" };\n`,
+  "node_modules/cond.pkg/default.cjs": `module.exports = { branch: "default" };\n`,
 };
 
 /**
@@ -254,6 +269,66 @@ test.concurrent("a table dropped by its returned function is no longer asked", a
     { a: "file a" },
   );
   expect(cap.record).toEqual({ ...twin, asked: [] });
+  expect(cap.exitCode).toBe(0);
+});
+
+test.concurrent("a plain record's import and require reach the plain table each in its own mode", async () => {
+  // Run-time imports, so that the capability child's table is installed before Bun resolves mode-record.mjs's
+  // imports. Each reach names itself in globalThis.modeReach before its request, so the table's log says which reach
+  // asked.
+  const reachAll = [
+    `import { createRequire } from "node:module";`,
+    `const branch = value => (value.default ?? value).branch;`,
+    `const record = import.meta.dir + "/mode-record.mjs";`,
+    `globalThis.modeReach = "static import";`,
+    `const loaded = await import(record);`,
+    `globalThis.modeReach = "createRequire";`,
+    `const created = createRequire(record)("cond.pkg");`,
+    `const reached = {`,
+    `  "static import": branch(loaded.statically),`,
+    `  "import()": branch(loaded.dynamic),`,
+    `  require: branch(loaded.required),`,
+    `  createRequire: branch(created),`,
+    `};`,
+  ].join("\n");
+  const { twin, cap } = await pair(
+    `${reachAll}\nreport(reached);`,
+    [
+      `const pkg = import.meta.dir + "/node_modules/cond.pkg/";`,
+      `const conditions = JSON.parse(await Bun.file(pkg + "package.json").text()).exports;`,
+      `setPlainTable({`,
+      `  paths: new Set([import.meta.dir + "/mode-record.mjs"]),`,
+      `  load: () => null,`,
+      `  resolve(specifier, referrer, type, user, mode) {`,
+      `    const key = pkg + (conditions[mode] ?? conditions.default).slice("./".length);`,
+      `    asked.push({ reach: globalThis.modeReach, specifier, referrer, type, user, mode: mode ?? null, key });`,
+      `    return { key };`,
+      `  },`,
+      `});`,
+      reachAll,
+      `report({ ...reached, asked });`,
+    ].join("\n"),
+    { "static import": "import", "import()": "import", require: "require", createRequire: "require" },
+  );
+  const modes = [
+    { reach: "static import", mode: "import" },
+    { reach: "require", mode: "require" },
+    { reach: "import()", mode: "import" },
+    { reach: "createRequire", mode: "require" },
+  ] as const;
+  const asked = cap.record.asked as readonly Rec[] | undefined;
+  expect(asked?.map(({ reach, mode }) => ({ reach, mode }))).toEqual(modes);
+  const request = { specifier: "cond.pkg", referrer: "<dir>/mode-record.mjs", type: null, user: null };
+  const target = { import: "import.mjs", require: "require.cjs" };
+  expect(cap.record).toEqual({
+    ...twin,
+    asked: modes.map(({ reach, mode }) => ({
+      reach,
+      ...request,
+      mode,
+      key: `<dir>/node_modules/cond.pkg/${target[mode]}`,
+    })),
+  });
   expect(cap.exitCode).toBe(0);
 });
 

@@ -178,6 +178,7 @@ const rows: Record<string, readonly Case[]> = {
     ["type attribute"],
     ["table replaced"],
     ["dropped by its returned function"],
+    ["plain record", "own mode"],
   ],
   "call-site": [
     ...crossed(
@@ -258,6 +259,7 @@ const rows: Record<string, readonly Case[]> = {
     ...["require.resolve", "import.meta.resolve", "Bun.resolveSync"].map(api => ["resolve-only", api]),
     ...["eval", "new Function"].map(kind => ["generated import from", kind]),
     ["nested native require", "another owned request"],
+    ["nested owned require", "keyed import", "own mode"],
     ...["throw", "rejected promise", "pending promise"].map(kind => [kind, "leaves the next request native"]),
     ["direct calls preserve receiver", "return and thrown object"],
     ["one wrapper is reused", "clearAll", "without marking its original"],

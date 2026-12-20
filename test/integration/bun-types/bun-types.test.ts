@@ -622,7 +622,7 @@ describe("@types/bun integration test", () => {
 
   // Runs on debug builds too, same as the Bun.mmap block above.
   describe("bun:loader", () => {
-    test("BunLoaderName, nativeOnlyResolveHook, requireWithOwner and runText check as declared", async () => {
+    test("BunLoaderName, nativeOnlyResolveHook, requireWithOwner, runText and the tables' resolve mode check as declared", async () => {
       const checkDir = join(TEMP_DIR, "bun-loader-check");
       const tsconfig = structuredClone(sourceTsconfig);
       tsconfig.include = ["bun-loader.ts"];
@@ -630,7 +630,7 @@ describe("@types/bun integration test", () => {
       await mkdir(checkDir, { recursive: true });
       await makeTree(checkDir, {
         "tsconfig.json": JSON.stringify(tsconfig, null, 2),
-        "bun-loader.ts": `import { capabilities, nativeOnlyResolveHook, requireWithOwner, runText, type BunLoaderName } from "bun:loader";
+        "bun-loader.ts": `import { capabilities, nativeOnlyResolveHook, requireWithOwner, runText, type BunLoaderName, type LoadTable, type PlainTable } from "bun:loader";
            import type { OnResolveArgs } from "bun";
            import { createRequire } from "node:module";
 
@@ -685,7 +685,38 @@ describe("@types/bun integration test", () => {
            // @ts-expect-error - key is a string
            runText(1, 1);
            // @ts-expect-error - text is a number
-           runText("/project/entry.mjs?owner=one", "1");`,
+           runText("/project/entry.mjs?owner=one", "1");
+
+           const loadTable: LoadTable = {
+             queries: ["owner=one"],
+             boundModule: {},
+             resolve(specifier, referrer, type, user, mode) {
+               if (mode === "require") return { key: referrer + "/" + specifier };
+               mode satisfies "import";
+               // @ts-expect-error - a misspelled mode is neither "require" nor "import"
+               if (mode === "imports") return null;
+               return type === null && user === null ? { boundModule: true } : null;
+             },
+             load: () => null,
+             require: key => createRequire(key),
+             compiled() {},
+             keyOf: () => null,
+             builtin: () => false,
+           };
+           loadTable.resolve("./dep.mjs", "/project/entry.mjs", null, null, "import");
+           // @ts-expect-error - resolve is given the request's mode
+           loadTable.resolve("./dep.mjs", "/project/entry.mjs", null, null);
+           const plainTable: PlainTable = {
+             paths: new Set(["/project/plain.mjs"]),
+             load: () => null,
+             resolve(specifier, referrer, _type, _user, mode) {
+               const conditions = { require: "/require.cjs", import: "/import.mjs" };
+               const narrowed: "require" | "import" = mode;
+               return { key: referrer + specifier + conditions[narrowed] };
+             },
+           };
+           // @ts-expect-error - the mode is "require" or "import"
+           plainTable.resolve("cond.pkg", "/project/plain.mjs", null, null, "default");`,
       });
 
       await using proc = Bun.spawn({

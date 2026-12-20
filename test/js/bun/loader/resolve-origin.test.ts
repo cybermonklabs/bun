@@ -55,10 +55,10 @@ export function table(loader, spec = {}) {
   const object = {
     queries: spec.queries ?? ["owner=one"],
     boundModule: spec.boundModule ?? { default: { bound: true } },
-    resolve(specifier, referrer, type, user) {
+    resolve(specifier, referrer, type, user, mode) {
       routes.push({ table: name, specifier, referrer, type, user });
       events.push("table:" + name + " " + specifier);
-      return spec.resolve?.(specifier, referrer, type, user) ?? null;
+      return spec.resolve?.(specifier, referrer, type, user, mode) ?? null;
     },
     load(_key, user) {
       return user;
@@ -704,6 +704,74 @@ describe.concurrent("request-local origin and table lifetime", () => {
       routes: [route("./inner.mjs", "<dir>/three/entry.mjs", null, "two"), route("./outer.mjs", "<dir>/one/entry.mjs")],
       graph: [{ key: "<dir>/two/inner.mjs?owner=two", nativePlaceholder: false }, { key: "<dir>/one/outer.mjs?owner=one", nativePlaceholder: false }],
       events: [...capHooks.map(entry => entry.hook + " " + entry.path), "table:two ./inner.mjs", "graph <dir>/two/inner.mjs?owner=two", "table:one ./outer.mjs", "graph <dir>/one/outer.mjs?owner=one"],
+    });
+  });
+
+  test("a user hook's nested owned require and a keyed import each resolve conditional exports in their own mode", async () => {
+    const files = {
+      "node_modules/cond.pkg/package.json": JSON.stringify({
+        name: "cond.pkg",
+        exports: { import: "./import.mjs", require: "./require.cjs", default: "./default.cjs" },
+      }),
+      "node_modules/cond.pkg/import.mjs": 'export default { branch: "import" };',
+      "node_modules/cond.pkg/require.cjs": 'module.exports = { branch: "require" };',
+      "node_modules/cond.pkg/default.cjs": 'module.exports = { branch: "default" };',
+      "keyed.mjs": 'import value from "cond.pkg"; export { value };',
+    };
+    // Bun runs a request's hooks before its table, so the hook's two owned requests, and the keyed import that the
+    // second one reaches, each ask the table before the outer request does.
+    const setup = String.raw`
+      const branch = value => (value.default ?? value).branch;
+      let started = false, nested = null, keyed = null;
+      h.install({ SHIM, filter: /^cond\.pkg$/, answer() {
+        if (started) return;
+        started = true;
+        nested = branch(get("cond.pkg"));
+        keyed = get("./keyed.mjs").value.branch;
+      } });
+    `;
+    const { twin, cap } = await pair(files,
+      `const get = specifier => h.native(specifier);
+       ${setup.replace("SHIM", "shim: false")}
+       const outer = branch(get("cond.pkg"));
+       h.emit({ outer, nested, keyed, hooks: h.hooks });`,
+      `const conditions = JSON.parse(await Bun.file(h.at("node_modules/cond.pkg/package.json")).text()).exports;
+       const modes = [];
+       const loadKey = h.esGraph(loader);
+       const get = specifier => h.own(loader, h.key("entry.mjs"), h.native, specifier, loadKey);
+       ${setup.replace("SHIM", "wrap: callback => h.mark(loader, callback)")}
+       h.table(loader, { resolve(specifier, referrer, _type, _user, mode) {
+         const condition = conditions[mode] ?? conditions.default;
+         const key = specifier === "./keyed.mjs" ? h.key("keyed.mjs") : h.at("node_modules/cond.pkg/" + condition);
+         modes.push({ specifier, referrer, mode: mode ?? null, key });
+         return { key };
+       } });
+       const outer = branch(get("cond.pkg"));
+       h.emit({ outer, nested, keyed, hooks: h.hooks, modes, graph: h.graph }, loader);`,
+    );
+    const pkg = "<dir>/node_modules/cond.pkg";
+    const native = {
+      outer: "require",
+      nested: "require",
+      keyed: "import",
+      hooks: [
+        ...users("cond.pkg", "<dir>/entry.mjs"),
+        ...users("cond.pkg", "<dir>/entry.mjs"),
+        ...users("cond.pkg", "<dir>/keyed.mjs"),
+      ],
+    };
+    const modes = [
+      { specifier: "cond.pkg", referrer: "<dir>/entry.mjs", mode: "require", key: `${pkg}/require.cjs` },
+      { specifier: "./keyed.mjs", referrer: "<dir>/entry.mjs", mode: "require", key: `<dir>/keyed.mjs?${QUERY}` },
+      { specifier: "cond.pkg", referrer: "<dir>/keyed.mjs", mode: "import", key: `${pkg}/import.mjs` },
+      { specifier: "cond.pkg", referrer: "<dir>/entry.mjs", mode: "require", key: `${pkg}/require.cjs` },
+    ];
+    const request = ({ specifier, referrer, mode }: RecordValue) => ({ specifier, referrer, mode });
+    expect(cap.result.modes?.map(request)).toEqual(modes.map(request));
+    finish(twin, cap, native, {
+      ...native,
+      modes,
+      graph: [{ key: `<dir>/keyed.mjs?${QUERY}`, nativePlaceholder: false }],
     });
   });
 

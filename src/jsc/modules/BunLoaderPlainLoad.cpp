@@ -152,9 +152,9 @@ static JSValue sourceAfterPendingHook(Zig::GlobalObject* globalObject, const Pla
     RELEASE_AND_RETURN(scope, fetchESMSourceCodeSync(globalObject, nullptr, jsString(vm, fetch.path), &res, &specifier, &referrer, fetch.type.isNull() ? nullptr : &type));
 }
 
-// `table.resolve(specifier, referrer, type, user)`: the key of the host copy, or null for Bun's own resolution. A
-// table that the user's hooks replaced or dropped is not asked.
-static String askResolve(Zig::GlobalObject* globalObject, const String& specifier, const String& referrer, const String& type, const String& user)
+// `table.resolve(specifier, referrer, type, user, mode)`: the key of the host copy, or null for Bun's own
+// resolution. A table that the user's hooks replaced or dropped is not asked.
+static String askResolve(Zig::GlobalObject* globalObject, const String& specifier, const String& referrer, const String& type, const String& user, ASCIILiteral mode)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -166,6 +166,7 @@ static String askResolve(Zig::GlobalObject* globalObject, const String& specifie
     arguments.append(jsString(vm, referrer));
     arguments.append(type.isNull() ? jsNull() : jsString(vm, type));
     arguments.append(user.isNull() ? jsNull() : jsString(vm, user));
+    arguments.append(jsString(vm, String(mode)));
     ASSERT(!arguments.hasOverflowed());
     JSValue answer = callLoadTable(globalObject, table, "resolve"_s, arguments);
     RETURN_IF_EXCEPTION(scope, {});
@@ -262,7 +263,7 @@ std::optional<Identifier> resolvePlainImport(Zig::GlobalObject* globalObject, JS
     bool otherNamespace = runUserResolveHooks(globalObject, resolving, referrer, user);
     RETURN_IF_EXCEPTION(scope, std::nullopt);
     if (!otherNamespace) {
-        String key = PlainLoad::askResolve(globalObject, specifier, referrer, *type, user);
+        String key = PlainLoad::askResolve(globalObject, specifier, referrer, *type, user, "import"_s);
         RETURN_IF_EXCEPTION(scope, std::nullopt);
         if (!key.isNull())
             return Identifier::fromString(vm, key);
@@ -312,7 +313,7 @@ JSValue resolvePlainRequire(Zig::GlobalObject* globalObject, JSValue specifierVa
     bool otherNamespace = runUserResolveHooks(globalObject, resolving, from, user);
     RETURN_IF_EXCEPTION(scope, {});
     if (!otherNamespace) {
-        String key = PlainLoad::askResolve(globalObject, specifier, from, String(), user);
+        String key = PlainLoad::askResolve(globalObject, specifier, from, String(), user, "require"_s);
         RETURN_IF_EXCEPTION(scope, {});
         if (!key.isNull())
             return jsString(vm, key);

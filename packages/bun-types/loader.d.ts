@@ -102,11 +102,19 @@ declare module "bun:loader" {
     readonly boundModule: Record<string, unknown>;
 
     /**
-     * Where an import in the own text of a module under one of `queries` goes, given the path that the user's `file`
-     * `onResolve` hooks returned (`user`; null when none matched). `referrer` is the importing module's plain path and
-     * `type` its `type` import attribute. Null is Bun's own resolution.
+     * Where a request of the load goes: an import in the own text of a module under one of `queries` (`mode`
+     * `"import"`), or a {@link requireWithOwner} request whose owner's query is one of them (`mode` `"require"`); given
+     * the path that the user's `file` `onResolve` hooks returned (`user`; null when none matched). `referrer` is the
+     * importing module's plain path, or the base of the `require`, and `type` the import's `type` attribute (null for a
+     * `require`). Null is Bun's own resolution, in `mode`.
      */
-    resolve(specifier: string, referrer: string, type: string | null, user: string | null): Resolved | null;
+    resolve(
+      specifier: string,
+      referrer: string,
+      type: string | null,
+      user: string | null,
+      mode: "require" | "import",
+    ): Resolved | null;
 
     /**
      * What Bun loads for `key`, given the settled decision of the user's `file` hooks for the key's plain path,
@@ -198,13 +206,20 @@ declare module "bun:loader" {
 
     /**
      * Where an import goes whose effective referrer is one of `paths`: a static import or an `import()` in the own
-     * text of that path's record, the record's `require`, or a `createRequire` function based on that path; given the
-     * path that the user's `file` `onResolve` hooks returned (`user`; null when none matched). A hook that answers
-     * another namespace decides alone. `type` is the import's `type` attribute. Null is Bun's own resolution from
-     * `referrer`. Code that `eval` or `new Function` made, `import.meta.resolve`, `require.resolve` and a `require`
-     * given `paths`, which resolves from those paths, are not asked.
+     * text of that path's record (`mode` `"import"`), the record's `require`, or a `createRequire` function based on
+     * that path (`mode` `"require"`); given the path that the user's `file` `onResolve` hooks returned (`user`; null
+     * when none matched). A hook that answers another namespace decides alone. `type` is the import's `type`
+     * attribute. Null is Bun's own resolution from `referrer`, in `mode`. Code that `eval` or `new Function` made,
+     * `import.meta.resolve`, `require.resolve` and a `require` given `paths`, which resolves from those paths, are not
+     * asked.
      */
-    resolve(specifier: string, referrer: string, type: string | null, user: string | null): HostCopy | null;
+    resolve(
+      specifier: string,
+      referrer: string,
+      type: string | null,
+      user: string | null,
+      mode: "require" | "import",
+    ): HostCopy | null;
   }
 
   /**

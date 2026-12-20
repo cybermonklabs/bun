@@ -621,6 +621,7 @@ std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JS
                 arguments.append(jsString(vm, plainPathOfKey(referrer)));
                 arguments.append(type->isNull() ? jsNull() : jsString(vm, *type));
                 arguments.append(user.isNull() ? jsNull() : jsString(vm, user));
+                arguments.append(jsString(vm, String("import"_s)));
                 ASSERT(!arguments.hasOverflowed());
                 JSValue answer = callLoadTable(globalObject, tableObject, "resolve"_s, arguments);
                 RETURN_IF_EXCEPTION(scope, std::nullopt);
