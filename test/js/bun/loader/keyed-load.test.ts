@@ -1008,6 +1008,217 @@ describe.concurrent("what load answers", () => {
   });
 });
 
+// No import, export, module, exports or require: the module type alone decides whether the text runs as CommonJS,
+// where `arguments` is the wrapper's, or as an ES module.
+const neutral = "globalThis.ran.push(typeof arguments);\n";
+
+/** A child's code that imports each file in turn: what its text pushed and its namespace's names, or what it threw. */
+const importEach = (names: string[], suffix: string) => `
+  const out = {};
+  for (const name of ${JSON.stringify(names)}) {
+    globalThis.ran = [];
+    try {
+      const ns = await import(import.meta.dir + "/" + name + ${JSON.stringify(suffix)});
+      out[name] = { ran: globalThis.ran, names: Object.keys(ns) };
+    } catch (error) {
+      out[name] = { error: thrown(error) };
+    }
+  }
+  report(out);
+`;
+
+describe.concurrent("a key whose load returns null runs its file as Bun's own import does", () => {
+  const packages: [string, string, Record<string, string>][] = [
+    ["untyped", "with no type", {}],
+    ["module", "of type module", { type: "module" }],
+    ["commonjs", "of type commonjs", { type: "commonjs" }],
+  ];
+  const extensions = [".cjs", ".cts", ".js", ".ts"];
+  const typed: Record<string, string> = {};
+  for (const [dir, , type] of packages) {
+    typed[`${dir}/package.json`] = JSON.stringify({ name: dir, ...type });
+    for (const ext of extensions) typed[`${dir}/subject${ext}`] = neutral;
+  }
+  const subjects = Object.keys(typed).filter(name => !name.endsWith("/package.json"));
+  const children = (files: Record<string, string>, names: string[], setup = "") => ({
+    ...files,
+    "twin.mjs": `
+      import { report, thrown } from "./observe.mjs";
+      ${setup}
+      ${importEach(names, "")}
+    `,
+    "cap.mjs": `${capPrelude}
+      import { makeTable, report, thrown } from "./observe.mjs";
+      ${setup}
+      registerLoad(makeTable());
+      ${importEach(names, "?" + Q)}
+    `,
+  });
+
+  const types = once(() => pair(children(typed, subjects)));
+  for (const [dir, label] of packages) {
+    for (const ext of extensions) {
+      test(`null load: a neutral ${ext} in a package ${label} gets the module type of Bun's own import`, async () => {
+        const name = `${dir}/subject${ext}`;
+        const result = await types();
+        const twin = result.twin();
+        expect(twin.record[name]).toMatchObject({ ran: [expect.any(String)] });
+        const cap = result.cap();
+        expect(unkeyed(cap.record[name])).toEqual(twin.record[name]);
+        expect(cap.exitCode).toBe(0);
+      });
+    }
+  }
+
+  // A key's module type is the one Bun's own import gives with no plugin registered, so a loader's own hooks leave it
+  // unchanged. With a plugin registered, Bun's own import gives a .cjs or .cts the type of its extension instead. This
+  // case fails when either side changes.
+  test("null load: with a user Bun.plugin registered, a neutral .cjs and .cts with no package type run as ES modules, where Bun's own import runs them as CommonJS", async () => {
+    const names = ["untyped/subject.cjs", "untyped/subject.cts"];
+    const plugin = `Bun.plugin({ name: "unrelated", setup: build => build.onLoad({ filter: /\\.never$/ }, () => ({ contents: "" })) });`;
+    const result = await pair(children(typed, names, plugin));
+    const commonJS = { ran: ["object"], names: ["default"] };
+    const esModule = { ran: ["undefined"], names: [] };
+    expect(result.twin().record).toEqual({ [names[0]]: commonJS, [names[1]]: commonJS });
+    const cap = result.cap();
+    expect(cap.record).toEqual({ [names[0]]: esModule, [names[1]]: esModule });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  const marked: Record<string, string> = {};
+  for (const ext of [".js", ".ts"]) {
+    marked[`bom/shebang${ext}`] = `\uFEFF#!/usr/bin/env node\n${neutral}`;
+    marked[`bom/throw${ext}`] = `\uFEFFglobalThis.ran.push(typeof arguments); throw new Error("on line one");\n`;
+  }
+  const marks = once(() => pair(children(marked, Object.keys(marked))));
+  for (const ext of [".js", ".ts"]) {
+    test(`null load: a ${ext} that starts with a byte-order mark and a shebang runs as Bun's own import runs it`, async () => {
+      const name = `bom/shebang${ext}`;
+      const result = await marks();
+      const twin = result.twin();
+      expect(twin.record[name]).toMatchObject({ ran: [expect.any(String)] });
+      const cap = result.cap();
+      expect(unkeyed(cap.record[name])).toEqual(twin.record[name]);
+      expect(cap.exitCode).toBe(0);
+    });
+
+    test(`null load: a ${ext} that starts with a byte-order mark throws at the position of Bun's own import`, async () => {
+      const name = `bom/throw${ext}`;
+      const result = await marks();
+      const twin = result.twin();
+      expect(twin.record[name]).toMatchObject({ error: { name: "Error", line: 1, at: `<dir>/${name}` } });
+      const cap = result.cap();
+      expect(unkeyed(cap.record[name])).toEqual(twin.record[name]);
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+
+  test("null load: a file whose read fails throws the error of Bun's own import", async () => {
+    // Bun resolves the file and it is then removed: the read fails for every user, where a file without read
+    // permission is still read by root.
+    const load = (suffix: string) => `
+      const file = import.meta.dir + "/gone.js";
+      Bun.resolveSync(file, import.meta.dir);
+      rmSync(file);
+      let error = null;
+      try {
+        await import(file + ${JSON.stringify(suffix)});
+      } catch (caught) {
+        error = { ...thrown(caught), code: caught?.code ?? null };
+      }
+      report({ error });
+    `;
+    const files = { "observe.mjs": observe, "gone.js": `export const value = "file";\n` };
+    // Each child removes its own copy of the file.
+    using twinDir = tempDir("keyed-load", {
+      ...files,
+      "twin.mjs": `
+        import { rmSync } from "node:fs";
+        import { report, thrown } from "./observe.mjs";
+        ${load("")}
+      `,
+    });
+    using capDir = tempDir("keyed-load", {
+      ...files,
+      "cap.mjs": `${capPrelude}
+        import { rmSync } from "node:fs";
+        import { makeTable, report, thrown } from "./observe.mjs";
+        registerLoad(makeTable());
+        ${load("?" + Q)}
+      `,
+    });
+    const [twin, cap] = await Promise.all([run(String(twinDir), "twin.mjs"), run(String(capDir), "cap.mjs")]);
+    expect(twin.record).toMatchObject({ error: { name: "BuildMessage" } });
+    expect(unkeyed(cap.record)).toEqual(twin.record);
+    expect(cap.exitCode).toBe(0);
+  });
+});
+
+describe.concurrent("a text that load answers for a key runs as a Bun.plugin hook's text runs", () => {
+  // Bun gives a plugin's onLoad text no module type, so its contents decide. Bun serves a text it reads as CommonJS as
+  // one ES record of the CommonJS wrapper, so that text's body does not run there either.
+  const texts: Record<string, string> = {
+    "untyped/neutral.cjs": neutral,
+    "untyped/neutral.cts": neutral,
+    "commonjs/neutral.js": neutral,
+    "untyped/commonjs.cjs": `${neutral}module.exports = { value: "commonjs" };\n`,
+  };
+  const files: Record<string, string> = {
+    "untyped/package.json": JSON.stringify({ name: "untyped" }),
+    "commonjs/package.json": JSON.stringify({ name: "commonjs", type: "commonjs" }),
+  };
+  for (const name of Object.keys(texts)) files[name] = `throw new Error("the file on disk ran");\n`;
+  const answered = once(() =>
+    pair({
+      ...files,
+      "twin.mjs": `
+        import { report, thrown } from "./observe.mjs";
+        const texts = ${JSON.stringify(texts)};
+        Bun.plugin({
+          name: "same text",
+          setup(build) {
+            build.onLoad({ filter: /\\/(untyped|commonjs)\\/[a-z]+\\.c?[jt]s$/ }, args => ({
+              contents: texts[args.path.slice(import.meta.dir.length + 1)],
+              loader: "js",
+            }));
+          },
+        });
+        ${importEach(Object.keys(texts), "")}
+      `,
+      "cap.mjs": `${capPrelude}
+        import { makeTable, plainOf, report, thrown } from "./observe.mjs";
+        const texts = ${JSON.stringify(texts)};
+        registerLoad(makeTable({ load: key => ({ contents: texts[plainOf(key).slice(import.meta.dir.length + 1)], loader: "js" }) }));
+        ${importEach(Object.keys(texts), "?" + Q)}
+      `,
+    }),
+  );
+  for (const [name, label] of [
+    ["untyped/neutral.cjs", "a neutral text for a .cjs key runs"],
+    ["untyped/neutral.cts", "a neutral text for a .cts key runs"],
+    ["commonjs/neutral.js", "a neutral text for a .js key in a package of type commonjs runs"],
+  ]) {
+    test(`load contents: ${label} as a Bun.plugin hook's text runs`, async () => {
+      const result = await answered();
+      const twin = result.twin();
+      expect(twin.record[name]).toMatchObject({ ran: [expect.any(String)] });
+      const cap = result.cap();
+      expect(unkeyed(cap.record[name])).toEqual(twin.record[name]);
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+
+  test("load contents: a CommonJS text for a .cjs key does as a Bun.plugin hook's text does", async () => {
+    const name = "untyped/commonjs.cjs";
+    const result = await answered();
+    const twin = result.twin();
+    expect(twin.record[name]).toHaveProperty("names");
+    const cap = result.cap();
+    expect(unkeyed(cap.record[name])).toEqual(twin.record[name]);
+    expect(cap.exitCode).toBe(0);
+  });
+});
+
 describe.concurrent("thrown positions", () => {
   const importAll = `
     const errors = {};

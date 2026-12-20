@@ -126,9 +126,21 @@ WTF::String resolveAfterUserHooks(Zig::GlobalObject*, const WTF::String& specifi
 // with the JavaScript loader `loader`, for an `import` or a `require` (`by`); with no loader for Bun's own `_compile`.
 void callCompiled(JSC::JSGlobalObject*, JSC::JSObject* table, const WTF::String& key, unsigned text, JSC::JSValue source, ASCIILiteral by, BunLoaderType = BunLoaderTypeNone);
 
-// Bun's transpile of `source`, a text of `key` in the load `tableId`, with `loader`, under the key. What the text's
-// imports wrote is kept with the table for resolveKeyedImport. `commonJS`: the caller compiles the text as CommonJS.
-void transpileKeyedText(Zig::GlobalObject*, const WTF::String& key, uint64_t tableId, const WTF::String& referrer, const EncodedSlice& source, BunLoaderType, ErrorableResolvedSource&, bool commonJS = false);
+// What gives the module type of a key's text that transpileKeyedText compiles (BunLoader__transpileKeyed).
+enum class KeyedModuleType : int32_t {
+    // The key's plain path, as Bun's own require takes it: its extension, else for .js and .ts its package.json.
+    Path = 0,
+    // The plain path's package.json alone, as Bun's own import with no plugin registered takes it.
+    Package = 1,
+    // As Path, and CommonJS where that gives none: the caller compiles the text as CommonJS.
+    CommonJS = 2,
+    // None, so the contents decide, as Bun's own import and require give a plugin's onLoad text.
+    Text = 3,
+};
+
+// Bun's transpile of `source`, a text of `key` in the load `tableId`, with `loader`, under the key, with the module
+// type that `moduleType` names. What the text's imports wrote is kept with the table for resolveKeyedImport.
+void transpileKeyedText(Zig::GlobalObject*, const WTF::String& key, uint64_t tableId, const WTF::String& referrer, const EncodedSlice& source, BunLoaderType, ErrorableResolvedSource&, KeyedModuleType moduleType = KeyedModuleType::Path);
 
 // GlobalObject::moduleLoaderResolve: the key that an import in the own text of a module under a registered key
 // resolves to, or nullopt for Bun's own resolution.

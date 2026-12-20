@@ -4124,7 +4124,8 @@ pub(crate) unsafe fn get_loader_and_virtual_source<'a>(
     })
 }
 
-/// The module type Bun gives the file of `lr`: from its `.cjs`/`.mjs`/`.cts`/`.mts`
+/// The module type Bun's transpile on this thread gives the file of `lr`, as `Bun__transpileFile` takes it for a
+/// `require` and for an `import` it does not hand to the concurrent transpiler: from its `.cjs`/`.mjs`/`.cts`/`.mts`
 /// extension, else for `.js`/`.ts` from its `package.json`, else the contents decide.
 pub(crate) fn module_type_of(lr: &LoaderResult<'_>) -> ModuleType {
     let ext = lr.path.name().ext;
@@ -4145,14 +4146,19 @@ pub(crate) fn module_type_of(lr: &LoaderResult<'_>) -> ModuleType {
     }
     // regex /\.[jt]s$/
     if ext.len() == b".ts".len() && (ext == b".js" || ext == b".ts") {
-        // Use the package.json module type if it exists.
-        return lr
-            .package_json
-            .map(|pkg| pkg.module_type)
-            .unwrap_or(ModuleType::Unknown);
+        return package_module_type(lr);
     }
     // For JSX/TSX and other extensions, let the file contents decide.
     ModuleType::Unknown
+}
+
+/// The module type the `package.json` of the file of `lr` gives, whatever the file's extension: all that Bun's own
+/// `import` takes on the concurrent transpiler (`RuntimeTranspilerStore::transpile`), where it goes while no plugin
+/// is registered.
+pub(crate) fn package_module_type(lr: &LoaderResult<'_>) -> ModuleType {
+    lr.package_json
+        .map(|pkg| pkg.module_type)
+        .unwrap_or(ModuleType::Unknown)
 }
 
 /// What Bun's `require` of a file compiles it with: a loader, or the function that user code assigned to
@@ -4638,24 +4644,12 @@ pub(crate) fn transpile_virtual_source(
     // `jsc_vm` is the live per-thread VM (BackRef invariant).
     let _reset_arena = ArenaResetGuard::new(jsc_vm);
 
-    // Lazy-init the per-thread shared printer (same path as `Bun__transpileFile`).
-    let printer_ptr: *mut bun_js_printer::BufferPrinter = TRANSPILE_PRINTER.with(|cell| {
-        let mut p = cell.get();
-        if p.is_null() {
-            let writer = bun_js_printer::BufferWriter::init();
-            let bp = Box::new(bun_js_printer::BufferPrinter::init(writer));
-            p = bun_core::heap::into_raw(bp);
-            cell.set(p);
-        }
-        p
-    });
-
     // ── `ModuleLoader.transpileSourceCode(...)` ─────────────────────────────
     let mut extra = TranspileExtra {
         path,
         loader,
         module_type,
-        source_code_printer: printer_ptr,
+        source_code_printer: transpile_printer(),
         promise_ptr: ptr::null_mut(), // null forbids async resolution
         written_specifiers,
     };
@@ -4682,6 +4676,69 @@ pub(crate) fn transpile_virtual_source(
                 *ret = ErrorableResolvedSource::err(value);
             }
             false
+        }
+    }
+}
+
+/// The per-thread shared printer, made at its first use (the one `Bun__transpileFile` prints with).
+fn transpile_printer() -> *mut bun_js_printer::BufferPrinter {
+    TRANSPILE_PRINTER.with(|cell| {
+        let mut p = cell.get();
+        if p.is_null() {
+            let writer = bun_js_printer::BufferWriter::init();
+            let bp = Box::new(bun_js_printer::BufferPrinter::init(writer));
+            p = bun_core::heap::into_raw(bp);
+            cell.set(p);
+        }
+        p
+    })
+}
+
+/// Bun's own read of the file at `path` that it is to transpile as JavaScript: the text its transpile parses, with a
+/// byte-order mark taken off and UTF-16 made UTF-8, or `None` with `ret` holding the error that Bun's own `import`
+/// or `require` of the file throws when the read fails.
+pub(crate) fn read_source(
+    global: &JSGlobalObject,
+    path: &[u8],
+    ret: &mut ErrorableResolvedSource,
+) -> Option<bun_core::String> {
+    let jsc_vm: *mut VirtualMachine = global.bun_vm_ptr();
+    let specifier = bun_core::String::borrow_utf8(path);
+    let mut log = bun_ast::Log::init();
+    // SAFETY: as in `transpile_virtual_source`: `extra` is consumed by
+    // `transpile_source_code_inner` before `path` goes away.
+    let file: Fs::Path<'static> = unsafe { Fs::Path::init(path).into_static() };
+    // `jsc_vm` is the live per-thread VM (BackRef invariant).
+    let _reset_arena = ArenaResetGuard::new(jsc_vm);
+    let mut extra = TranspileExtra {
+        path: file,
+        // Bun reads the file the same way for each JavaScript-family loader.
+        loader: Loader::Js,
+        module_type: ModuleType::Unknown,
+        source_code_printer: transpile_printer(),
+        promise_ptr: ptr::null_mut(),
+        written_specifiers: ptr::null_mut(),
+    };
+    let args = TranspileArgs {
+        specifier: path,
+        referrer: b"",
+        input_specifier: &specifier,
+        log: &raw mut log,
+        virtual_source: None,
+        global_object: global,
+        // The transpile stops once it has read the file and returns the text.
+        flags: FetchFlags::PrintSource,
+        extra: &raw mut extra,
+    };
+    match transpile_source_code_inner(jsc_vm, &args) {
+        Ok(resolved) => Some(resolved.source_code),
+        Err(err) => {
+            if let Some(value) =
+                transpile_error_value(global, &specifier, &bun_core::String::EMPTY, &mut log, err)
+            {
+                *ret = ErrorableResolvedSource::err(value);
+            }
+            None
         }
     }
 }

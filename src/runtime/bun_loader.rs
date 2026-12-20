@@ -8,13 +8,14 @@ use std::sync::Arc;
 use bun_ast::Loader;
 use bun_bundler::options::ModuleType;
 use bun_jsc::virtual_machine::{ResolveMode, VirtualMachine};
-use bun_jsc::{ErrorableResolvedSource, ErrorableString, JSGlobalObject, JSValue, SysErrorJsc};
+use bun_jsc::{ErrorableResolvedSource, ErrorableString, JSGlobalObject, JSValue};
 use bun_options_types::LoaderExt as _;
 use bun_options_types::schema::api;
 use bun_sourcemap::ParsedSourceMap;
 
 use crate::jsc_hooks::{
-    RequireLoader, get_loader_and_virtual_source, module_type_of, require_loader, transpile_virtual_source,
+    RequireLoader, get_loader_and_virtual_source, module_type_of, package_module_type, read_source, require_loader,
+    transpile_virtual_source,
 };
 
 /// No `onResolve` hook answered.
@@ -113,7 +114,7 @@ const OTHER_LOADER: i32 = 0;
 const READ_FAILED: i32 = -1;
 
 /// The loader Bun's own `import` of `key` with `type_attribute` uses, and, when it is a
-/// JavaScript-family loader, the bytes Bun reads from the key's plain path.
+/// JavaScript-family loader, the text Bun's own read of the key's plain path gives.
 #[unsafe(no_mangle)]
 extern "C" fn BunLoader__readKeyedFile(
     global: &JSGlobalObject,
@@ -157,29 +158,12 @@ extern "C" fn BunLoader__readKeyedFile(
     if !picked.is_java_script_like() {
         return OTHER_LOADER;
     }
-    if !read_file(global, lr.path.text, source, ret) {
+    let Some(text) = read_source(global, lr.path.text, ret) else {
         return READ_FAILED;
-    }
+    };
+    *source = text;
     *loader = picked.to_api();
     READ_JS
-}
-
-fn read_file(
-    global: &JSGlobalObject,
-    path: &[u8],
-    source: &mut bun_core::String,
-    ret: &mut ErrorableResolvedSource,
-) -> bool {
-    match bun_sys::File::read_from(bun_core::Fd::cwd(), path) {
-        Ok(bytes) => {
-            *source = bun_core::String::clone_utf8(&bytes);
-            true
-        }
-        Err(err) => {
-            *ret = ErrorableResolvedSource::err(SysErrorJsc::to_js(&err, global));
-            false
-        }
-    }
 }
 
 /// `requireUnderKey`'s read of the plain path of a key whose text it compiles as JavaScript.
@@ -191,7 +175,11 @@ extern "C" fn BunLoader__readFile(
     ret: &mut ErrorableResolvedSource,
 ) -> bool {
     bun_jsc::mark_binding();
-    read_file(global, path.to_utf8().slice(), source, ret)
+    let Some(text) = read_source(global, path.to_utf8().slice(), ret) else {
+        return false;
+    };
+    *source = text;
+    true
 }
 
 /// `requireStep` answers with the loader Bun's own `require` compiles the file with.
@@ -251,10 +239,20 @@ extern "C" fn BunLoader__loaderNamed(name: &bun_core::String) -> u8 {
     }
 }
 
-/// Transpiles `source_code` with `loader` as the text of `key`, under the key, with
-/// the module type Bun gives the key's plain path; with `common_js`, a path that gives
-/// none parses as CommonJS. `written` receives what [`note_written_specifiers`] found,
-/// as `linked`, NUL, `written`, NUL, ... (empty when the linker renamed nothing).
+/// The module type of the plain path's `package.json` alone ([`package_module_type`]): Bun's own `import` with no
+/// plugin registered gives the file that. With a plugin registered, Bun's own `import` takes [`module_type_of`]
+/// instead; a key's type does not follow it there, so the loader's own hooks leave the type unchanged.
+const PACKAGE_MODULE_TYPE: i32 = 1;
+/// The module type Bun gives the key's plain path ([`module_type_of`]), and CommonJS where that gives none.
+const COMMON_JS_MODULE_TYPE: i32 = 2;
+/// No module type, so the contents decide: what Bun gives a plugin's `onLoad` text, for an `import` and a `require`
+/// alike (`Bun__transpileVirtualModule`).
+const TEXT_MODULE_TYPE: i32 = 3;
+
+/// Transpiles `source_code` with `loader` as the text of `key`, under the key, with the module type that
+/// `module_type_from` names: [`PACKAGE_MODULE_TYPE`], [`COMMON_JS_MODULE_TYPE`], [`TEXT_MODULE_TYPE`], or else (0)
+/// the one Bun gives the key's plain path ([`module_type_of`]), as Bun's own `require` does. `written` receives what
+/// [`note_written_specifiers`] found, as `linked`, NUL, `written`, NUL, ... (empty when the linker renamed nothing).
 #[unsafe(no_mangle)]
 extern "C" fn BunLoader__transpileKeyed(
     global: &JSGlobalObject,
@@ -262,7 +260,7 @@ extern "C" fn BunLoader__transpileKeyed(
     referrer: &bun_core::String,
     source_code: &bun_core::EncodedSlice,
     loader: api::Loader,
-    common_js: bool,
+    module_type_from: i32,
     ret: &mut ErrorableResolvedSource,
     written: &mut bun_core::String,
 ) {
@@ -271,14 +269,19 @@ extern "C" fn BunLoader__transpileKeyed(
     let key_utf8 = key.to_utf8();
     let mut virtual_source: Option<bun_ast::Source> = None;
     let mut blob: Option<crate::webcore::Blob> = None;
-    // SAFETY: `jsc_vm` is the live per-thread VM.
-    let mut module_type = match unsafe {
-        get_loader_and_virtual_source(key_utf8.slice(), jsc_vm, &mut virtual_source, &mut blob, None)
-    } {
-        Ok(lr) => module_type_of(&lr),
-        Err(_) => ModuleType::Unknown,
+    let mut module_type = if module_type_from == TEXT_MODULE_TYPE {
+        ModuleType::Unknown
+    } else {
+        // SAFETY: `jsc_vm` is the live per-thread VM.
+        match unsafe {
+            get_loader_and_virtual_source(key_utf8.slice(), jsc_vm, &mut virtual_source, &mut blob, None)
+        } {
+            Ok(lr) if module_type_from == PACKAGE_MODULE_TYPE => package_module_type(&lr),
+            Ok(lr) => module_type_of(&lr),
+            Err(_) => ModuleType::Unknown,
+        }
     };
-    if common_js && module_type == ModuleType::Unknown {
+    if module_type_from == COMMON_JS_MODULE_TYPE && module_type == ModuleType::Unknown {
         // `compileCommonJS` is given CommonJS text; a JSX probe has no `module` or `exports` that would say so.
         module_type = ModuleType::Cjs;
     }

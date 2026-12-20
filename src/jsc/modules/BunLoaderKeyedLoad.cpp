@@ -34,7 +34,7 @@ extern "C" bool Bun__hasPlugins(Zig::GlobalObject*);
 extern "C" int32_t BunLoader__runOnResolve(JSC::JSGlobalObject*, const BunString* specifier, const BunString* importer, BunString* answer);
 extern "C" void BunLoader__resolveAfterOnResolve(ErrorableString*, JSC::JSGlobalObject*, const BunString* specifier, const BunString* source, BunString* query, const BunString* answer, bool require, const BunString* paths, size_t pathsLength);
 extern "C" int32_t BunLoader__readKeyedFile(JSC::JSGlobalObject*, const BunString* key, const BunString* typeAttribute, BunLoaderType* loader, BunString* source, ErrorableResolvedSource*);
-extern "C" void BunLoader__transpileKeyed(JSC::JSGlobalObject*, const BunString* key, const BunString* referrer, const EncodedSlice* source, BunLoaderType loader, bool commonJS, ErrorableResolvedSource*, BunString* written);
+extern "C" void BunLoader__transpileKeyed(JSC::JSGlobalObject*, const BunString* key, const BunString* referrer, const EncodedSlice* source, BunLoaderType loader, int32_t moduleType, ErrorableResolvedSource*, BunString* written);
 
 namespace Bun {
 
@@ -317,7 +317,7 @@ static JSValue loadPlainPath(Zig::GlobalObject* globalObject, const KeyedFetch& 
 
     EncodedSlice slice = Zig::toEncodedSlice(source.impl());
     ErrorableResolvedSource res;
-    transpileKeyedText(globalObject, fetch.key, fetch.tableId, fetch.referrer, slice, loader, res);
+    transpileKeyedText(globalObject, fetch.key, fetch.tableId, fetch.referrer, slice, loader, res, KeyedModuleType::Package);
     RETURN_IF_EXCEPTION(scope, {});
     RELEASE_AND_RETURN(scope, sourceCodeOf(globalObject, fetch, res, text));
 }
@@ -365,7 +365,7 @@ static JSValue loadUnderKey(Zig::GlobalObject* globalObject, const KeyedFetch& f
     switch (result.type) {
     case OnLoadResultTypeCode: {
         ErrorableResolvedSource res;
-        transpileKeyedText(globalObject, fetch.key, fetch.tableId, fetch.referrer, result.value.sourceText.string, result.value.sourceText.loader, res);
+        transpileKeyedText(globalObject, fetch.key, fetch.tableId, fetch.referrer, result.value.sourceText.string, result.value.sourceText.loader, res, KeyedModuleType::Text);
         RETURN_IF_EXCEPTION(scope, {});
         if (!res.success) {
             Zig::throwException(scope, res.result.err, globalObject);
@@ -389,12 +389,12 @@ static JSValue loadUnderKey(Zig::GlobalObject* globalObject, const KeyedFetch& f
 
 using namespace KeyedLoad;
 
-void transpileKeyedText(Zig::GlobalObject* globalObject, const String& key, uint64_t tableId, const String& referrer, const EncodedSlice& source, BunLoaderType loader, ErrorableResolvedSource& res, bool commonJS)
+void transpileKeyedText(Zig::GlobalObject* globalObject, const String& key, uint64_t tableId, const String& referrer, const EncodedSlice& source, BunLoaderType loader, ErrorableResolvedSource& res, KeyedModuleType moduleType)
 {
     BunString keyZ = Bun::toString(key);
     BunString referrerZ = Bun::toString(referrer);
     BunString written = Zig::BunStringEmpty;
-    BunLoader__transpileKeyed(globalObject, &keyZ, &referrerZ, &source, loader, commonJS, &res, &written);
+    BunLoader__transpileKeyed(globalObject, &keyZ, &referrerZ, &source, loader, static_cast<int32_t>(moduleType), &res, &written);
     keepWrittenSpecifiers(globalObject, key, tableId, written);
 }
 

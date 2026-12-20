@@ -167,7 +167,7 @@ static JSValue serveDecision(Zig::GlobalObject* globalObject, const String& key,
             RETURN_IF_EXCEPTION(scope, {});
         }
         ErrorableResolvedSource res;
-        transpileKeyedText(globalObject, key, tableId, String(), result.value.sourceText.string, loader, res);
+        transpileKeyedText(globalObject, key, tableId, String(), result.value.sourceText.string, loader, res, KeyedModuleType::Text);
         RETURN_IF_EXCEPTION(scope, {});
         RELEASE_AND_RETURN(scope, serveTranspiled(globalObject, key, res, true, tableId, text));
     }

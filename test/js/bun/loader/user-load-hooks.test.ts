@@ -968,6 +968,95 @@ h.emit({ failed });
     },
   );
 
+  test.each([
+    ["a .js", "marked.js"],
+    ["a .ts", "marked.ts"],
+  ])("requireUnderKey for %s that starts with a byte-order mark and a shebang serves what Bun's own require serves", async (_, name) => {
+    const files = { [name]: `\uFEFF#!/usr/bin/env node\nexport const value = "marked";\n` };
+    const { cap, twin } = await run(files, underKey("cap", name, null), underKey("twin", name, null));
+    expectServedAsNatively(cap, twin);
+  });
+
+  test.each([
+    ["a .js", "marked.js"],
+    ["a .ts", "marked.ts"],
+  ])("requireUnderKey for %s that starts with a byte-order mark gives the stack positions of Bun's own require", async (_, name) => {
+    const files = { [name]: `\uFEFFexport const stack = new Error("here").stack;\n` };
+    const { cap, twin } = await run(files, underKey("cap", name, null), underKey("twin", name, null));
+    expect(twin.result).toHaveProperty("value.stack.0.line", 1);
+    expectServedAsNatively(cap, twin);
+  });
+
+  test("requireUnderKey for a file whose read fails throws the error of Bun's own require", async () => {
+    // Bun resolves the file and it is then removed: the read fails for every user, where a file without read
+    // permission is still read by root. Each side removes a file of its own, named "<file>" in what it records.
+    const capScript =
+      CAP +
+      String.raw`import { rmSync } from "node:fs";
+const t = h.recordingTable(loader);
+const file = h.at("cap-gone.js");
+const step = loader.requireStep(file);
+rmSync(file);
+const result = await h.attempt(() => loader.requireUnderKey(file + "?" + h.QUERY, step));
+h.emit({ result: JSON.parse(JSON.stringify(result).replaceAll(file, "<file>")), compiled: t.of("compiled") });
+`;
+    const twinScript =
+      TWIN +
+      String.raw`import { rmSync } from "node:fs";
+const file = h.at("twin-gone.js");
+h.nodeRequire.resolve(file);
+rmSync(file);
+const result = await h.attempt(() => h.nodeRequire(file));
+h.emit({ result: JSON.parse(JSON.stringify(result).replaceAll(file, "<file>")) });
+`;
+    const { cap, twin } = await run({ "cap-gone.js": TARGET, "twin-gone.js": TARGET }, capScript, twinScript);
+    expect(twin.result).toMatchObject({ error: { name: "BuildMessage" } });
+    expect(cap.result).toEqual(twin.result);
+    expect(cap.compiled).toEqual([]);
+  });
+
+  // A neutral text: no import, export, module, exports or require, so whether its body runs shows its module type.
+  const NEUTRAL = { contents: `globalThis.__evals = (globalThis.__evals ?? 0) + 1;\n`, loader: "js" };
+  const ON_DISK = { "plain.cjs": `throw new Error("the file on disk ran");\n` };
+
+  test("a user file hook answering a neutral text for a .cjs file: the key runs it as Bun's own import does", async () => {
+    const hook = String.raw`
+Bun.plugin({
+  name: "user",
+  setup(build) {
+    build.onLoad({ filter: /plain\.cjs$/ }, () => (${JSON.stringify(NEUTRAL)}));
+  },
+});
+`;
+    const cap =
+      CAP +
+      hook +
+      String.raw`
+const t = h.recordingTable(loader);
+const result = await h.attempt(async () => h.view(await import(h.key("plain.cjs"))));
+h.emit({ result, evals: globalThis.__evals ?? 0, load: t.of("load").length });
+`;
+    const twin =
+      TWIN +
+      hook +
+      String.raw`
+const result = await h.attempt(async () => h.view(await import(h.at("plain.cjs"))));
+h.emit({ result, evals: globalThis.__evals ?? 0 });
+`;
+    const result = await run(ON_DISK, cap, twin);
+    expect(result.twin.evals).toBe(1);
+    expect(result.cap.result).toEqual(result.twin.result);
+    expect(result.cap.evals).toBe(result.twin.evals);
+    expect(result.cap.load).toBe(1);
+  });
+
+  test("requireUnderKey for a hook decision of a neutral text for a .cjs file serves what Bun's own require serves", async () => {
+    const { cap, twin } = await run(ON_DISK, underKey("cap", "plain.cjs", NEUTRAL), underKey("twin", "plain.cjs", NEUTRAL));
+    expect(cap.step).toEqual({ decision: NEUTRAL });
+    expect(twin.evals).toBe(1);
+    expectServedAsNatively(cap, twin);
+  });
+
   test("requireUnderKey for an ES file imported and then required with the hook calls counted: the hooks run once more at its first require", async () => {
     const decision = { contents: ES_BODY(false), loader: "js" };
     const hook = String.raw`

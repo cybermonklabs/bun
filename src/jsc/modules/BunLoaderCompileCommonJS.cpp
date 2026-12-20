@@ -267,7 +267,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_compileCommonJS, (JSGlobalObject * lexicalG
 
     uint64_t tableId = globalObject->m_loadTables.idOfKey(key);
     ErrorableResolvedSource res;
-    transpileKeyedText(globalObject, key, tableId, String(), Zig::toEncodedSlice(source.impl()), loader, res, true);
+    transpileKeyedText(globalObject, key, tableId, String(), Zig::toEncodedSlice(source.impl()), loader, res, KeyedModuleType::CommonJS);
     RETURN_IF_EXCEPTION(scope, {});
     if (!res.success) {
         Zig::throwException(scope, res.result.err, globalObject);
