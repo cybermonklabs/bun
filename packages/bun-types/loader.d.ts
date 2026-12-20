@@ -16,6 +16,7 @@
  *     load: () => null,
  *     require: key => createRequire(key.slice(0, key.indexOf("?"))),
  *     compiled() {},
+ *     keyOf: () => null,
  *   });
  *   drop();
  * }
@@ -81,19 +82,31 @@ declare module "bun:loader" {
     load(key: string, user: Contents | null, text: number): Contents | null;
 
     /**
-     * The `require` of the ES module that runs under `key`: its lexical `require` and `import.meta.require`. Bun asks
-     * once per module record whose text uses `require` or `import.meta`, synchronously, before the module's body runs.
-     * Bun throws a TypeError for an answer that is not a function.
+     * The `require` of the module that runs under `key`: an ES module's lexical `require` and `import.meta.require`,
+     * asked once per module record whose text uses either, and a keyed CommonJS body's `require` and `module.require`,
+     * asked at each evaluation. Bun asks synchronously, before the body runs, and throws a TypeError for an answer
+     * that is not a function.
      */
     require(key: string): NodeJS.Require;
 
     /**
-     * Bun is about to compile `source` under `key` with `loader`, numbered `text` as `load` numbers texts: for an
-     * `import`, the bytes Bun read from the key's plain path after a null `load` answer, numbered as `load` numbered
-     * them; for a `require`, each JavaScript-family text that `requireUnderKey` compiles, a hook decision's included,
-     * as the key's next text.
+     * Bun is about to compile `source` under `key`, numbered `text` as `load` numbers texts. An `import` reports the
+     * bytes read after a null `load` answer, under that load's number. A `require` reports each JavaScript-family
+     * text from `requireUnderKey` or a saved builtin extension handler, with its loader and next text number.
+     * Bun's own `_compile` reports its untranspiled content with `"compile"` and no loader.
      */
-    compiled(key: string, text: number, source: string, by: "import" | "require", loader: Loader): void;
+    compiled(
+      key: string,
+      text: number,
+      source: string,
+      ...reach: [by: "compile"] | [by: "import" | "require", loader: Loader]
+    ): void;
+
+    /**
+     * The key of a plain path in this load's graph, or null outside it. A saved builtin extension handler asks when
+     * its filename argument differs from the bound record's own path.
+     */
+    keyOf(path: string): string | null;
   }
 
   /**
@@ -155,4 +168,30 @@ declare module "bun:loader" {
     key: string,
     step: { decision: Contents; loader?: never } | { loader: BunLoaderName; decision?: never },
   ): unknown;
+
+  /**
+   * Bun's own compile of one CommonJS file, under `key`, with Bun's retained transpiler settings and the text's own
+   * pragmas. No hook, extension handler or `_compile` replacement runs, no module record or cache entry is made, and
+   * the module body does not run; a custom wrapper's outer program runs, as Bun's loading runs it to obtain `fn`.
+   * A null loader is the loader map's pick for the key's plain path, never the extension registry. `reach` wraps the
+   * text as Bun's `require` or `import` does, with `wrapper` in place of an overridden `Module.wrapper`; null or Bun's
+   * own pair keeps Bun's wrapper. A parse or transform failure throws Bun's own error, and text that Bun compiles as
+   * an ES module throws a TypeError. `text` is the key's next text number, kept with the compiled source, or null for
+   * a key whose query no live table holds.
+   */
+  export function compileCommonJS(request: {
+    key: string;
+    source: string;
+    loader: Loader | null;
+    reach: "require" | "import";
+    wrapper: readonly [start: string, end: string] | null;
+  }): { fn: (...args: unknown[]) => unknown; argumentCount: 5 | 6; text: number | null };
+
+  /**
+   * Bun's own module record for the key's plain path, with Bun's own `id`, `filename` and `parent`, bound to the live
+   * load that holds the key's query; it throws for a key that no live load holds. Bun's own `_compile` and
+   * `Module._extensions` handlers called on the record run under the key: `table.compiled` first, then
+   * `table.require(key)` as the body's `require`. Once the load is dropped, the record is Bun's own.
+   */
+  export function makeModuleRecord(key: string, parent: NodeJS.Module | null): NodeJS.Module;
 }

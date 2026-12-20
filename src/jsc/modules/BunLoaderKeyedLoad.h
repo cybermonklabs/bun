@@ -80,12 +80,12 @@ bool isJavaScriptLoader(BunLoaderType);
 ASCIILiteral javaScriptLoaderName(BunLoaderType);
 
 // `table.compiled(key, text, source, by, loader)`: Bun is about to compile `source`, the text of `key` numbered `text`,
-// with the JavaScript loader `loader`, for an `import` or a `require` (`by`).
-void callCompiled(JSC::JSGlobalObject*, JSC::JSObject* table, const WTF::String& key, unsigned text, JSC::JSValue source, ASCIILiteral by, BunLoaderType);
+// with the JavaScript loader `loader`, for an `import` or a `require` (`by`); with no loader for Bun's own `_compile`.
+void callCompiled(JSC::JSGlobalObject*, JSC::JSObject* table, const WTF::String& key, unsigned text, JSC::JSValue source, ASCIILiteral by, BunLoaderType = BunLoaderTypeNone);
 
 // Bun's transpile of `source`, a text of `key` in the load `tableId`, with `loader`, under the key. What the text's
-// imports wrote is kept with the table for resolveKeyedImport.
-void transpileKeyedText(Zig::GlobalObject*, const WTF::String& key, uint64_t tableId, const WTF::String& referrer, const EncodedSlice& source, BunLoaderType, ErrorableResolvedSource&);
+// imports wrote is kept with the table for resolveKeyedImport. `commonJS`: the caller compiles the text as CommonJS.
+void transpileKeyedText(Zig::GlobalObject*, const WTF::String& key, uint64_t tableId, const WTF::String& referrer, const EncodedSlice& source, BunLoaderType, ErrorableResolvedSource&, bool commonJS = false);
 
 // GlobalObject::moduleLoaderResolve: the key that an import in the own text of a module under a registered key
 // resolves to, or nullopt for Bun's own resolution.

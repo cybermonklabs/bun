@@ -3,6 +3,8 @@
 #include "BunProcess.h"
 #include "ModuleLoader.h"
 #include "JSCommonJSModule.h"
+#include "BunLoaderCompileCommonJS.h"
+#include <wtf/Scope.h>
 
 namespace Bun {
 using namespace JSC;
@@ -227,6 +229,19 @@ JSC::EncodedJSValue builtinLoader(JSC::JSGlobalObject* globalObject, JSC::CallFr
     JSC::JSValue specifier = callFrame->argument(1);
     WTF::String specifierWtfString = specifier.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
+    uint64_t loadTableId = mod->m_loadTableId;
+    if (loadTableId) {
+        BoundBuiltinLoad bound = builtinLoaderUnderLoad(global, mod, specifier, specifierWtfString, loaderType);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (bound == BoundBuiltinLoad::Served)
+            return JSValue::encode(jsUndefined());
+        // A file outside the record's load is no text of it, so Bun's own `_compile` runs it as for any record.
+        if (bound == BoundBuiltinLoad::OutsideLoad)
+            mod->m_loadTableId = 0;
+    }
+    auto restoreLoad = WTF::makeScopeExit([&] {
+        mod->m_loadTableId = loadTableId;
+    });
     BunString specifierBunString = Bun::toString(specifierWtfString);
     BunString empty = BunStringEmpty;
     JSC::VM& vm = globalObject->vm();

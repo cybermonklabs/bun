@@ -39,7 +39,7 @@ static JSObject* stepOf(JSGlobalObject* globalObject, ASCIILiteral name, JSValue
     return step;
 }
 
-static void tellCompiled(Zig::GlobalObject* globalObject, const String& key, uint64_t tableId, JSValue source, BunLoaderType loader)
+static unsigned tellCompiled(Zig::GlobalObject* globalObject, const String& key, uint64_t tableId, JSValue source, BunLoaderType loader)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -47,16 +47,17 @@ static void tellCompiled(Zig::GlobalObject* globalObject, const String& key, uin
     JSObject* table = tables.objectOfId(tableId);
     if (!table) {
         throwException(globalObject, scope, createError(globalObject, makeString("The load of "_s, key, " was dropped during its require"_s)));
-        return;
+        return 0;
     }
     unsigned text = tables.nextText(tableId, key);
     scope.release();
     callCompiled(globalObject, table, key, text, source, "require"_s, loader);
+    return text;
 }
 
 // Hands `source` to the module loader as the key's, as Bun's require hands it an ES module's source
 // (fetchCommonJSModuleNonBuiltin): the loader's reactions run through its private queue, not the user's microtasks.
-static void provideKeyedSource(Zig::GlobalObject* globalObject, const String& key, JSSourceCode* source)
+void provideKeyedSource(Zig::GlobalObject* globalObject, const String& key, JSSourceCode* source)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -72,11 +73,12 @@ static void provideKeyedSource(Zig::GlobalObject* globalObject, const String& ke
 
 // The key's ES record as Bun's own require of an ES module gives it: `module.exports ?? namespace`, with `__esModule`
 // set, which CommonJS.ts requireESMFromHijackedExtension writes to `exports` of its `this`.
-static JSValue requireKeyedRecord(Zig::GlobalObject* globalObject, const String& key)
+JSValue requireKeyedRecord(Zig::GlobalObject* globalObject, const String& key, JSObject* holder)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSObject* holder = constructEmptyObject(globalObject);
+    if (!holder)
+        holder = constructEmptyObject(globalObject);
     JSFunction* requireESM = globalObject->requireESMFromHijackedExtension();
     MarkedArgumentBuffer arguments;
     arguments.append(jsString(vm, key));
@@ -90,7 +92,7 @@ static JSValue requireKeyedRecord(Zig::GlobalObject* globalObject, const String&
 // Bun printed, whatever its kind, so a CommonJS body in it never runs (handleVirtualModuleResult). A file's own
 // CommonJS body is refused: the load compiles each one itself. A file's data becomes its exports
 // (fetchCommonJSModuleNonBuiltin). An ES module is served from the key's ES record.
-static JSValue serveTranspiled(Zig::GlobalObject* globalObject, const String& key, ErrorableResolvedSource& res, bool hookText)
+static JSValue serveTranspiled(Zig::GlobalObject* globalObject, const String& key, ErrorableResolvedSource& res, bool hookText, uint64_t tableId, unsigned text)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -122,7 +124,9 @@ static JSValue serveTranspiled(Zig::GlobalObject* globalObject, const String& ke
             break;
         }
     }
-    provideKeyedSource(globalObject, key, JSSourceCode::create(vm, SourceCode(Zig::SourceProvider::create(globalObject, source))));
+    auto provider = Zig::SourceProvider::create(globalObject, source);
+    provider->setLoadIdentity(tableId, text);
+    provideKeyedSource(globalObject, key, JSSourceCode::create(vm, SourceCode(WTF::move(provider))));
     RETURN_IF_EXCEPTION(scope, {});
     RELEASE_AND_RETURN(scope, requireKeyedRecord(globalObject, key));
 }
@@ -155,16 +159,17 @@ static JSValue serveDecision(Zig::GlobalObject* globalObject, const String& key,
     }
     case OnLoadResultTypeCode: {
         BunLoaderType loader = result.value.sourceText.loader;
+        unsigned text = 0;
         if (isJavaScriptLoader(loader)) {
             JSValue contents = result.value.sourceText.value;
             JSValue source = contents.isString() ? contents : jsString(vm, Zig::toStringCopy(result.value.sourceText.string));
-            tellCompiled(globalObject, key, tableId, source, loader);
+            text = tellCompiled(globalObject, key, tableId, source, loader);
             RETURN_IF_EXCEPTION(scope, {});
         }
         ErrorableResolvedSource res;
         transpileKeyedText(globalObject, key, tableId, String(), result.value.sourceText.string, loader, res);
         RETURN_IF_EXCEPTION(scope, {});
-        RELEASE_AND_RETURN(scope, serveTranspiled(globalObject, key, res, true));
+        RELEASE_AND_RETURN(scope, serveTranspiled(globalObject, key, res, true, tableId, text));
     }
     default:
         throwException(globalObject, scope, result.value.error);
@@ -182,7 +187,7 @@ static JSValue serveLoader(Zig::GlobalObject* globalObject, const String& key, u
         BunString referrer = Zig::BunStringEmpty;
         Bun__transpileFile(globalObject->bunVM(), globalObject, &keyZ, &referrer, nullptr, &res, false, false, loader);
         RETURN_IF_EXCEPTION(scope, {});
-        RELEASE_AND_RETURN(scope, serveTranspiled(globalObject, key, res, false));
+        RELEASE_AND_RETURN(scope, serveTranspiled(globalObject, key, res, false, tableId, 0));
     }
 
     String plainPathString = plainPathOfKey(key);
@@ -194,11 +199,11 @@ static JSValue serveLoader(Zig::GlobalObject* globalObject, const String& key, u
         return {};
     }
     String source = read.transferToWTFString();
-    tellCompiled(globalObject, key, tableId, jsString(vm, source), loader);
+    unsigned text = tellCompiled(globalObject, key, tableId, jsString(vm, source), loader);
     RETURN_IF_EXCEPTION(scope, {});
     transpileKeyedText(globalObject, key, tableId, String(), Zig::toEncodedSlice(source.impl()), loader, res);
     RETURN_IF_EXCEPTION(scope, {});
-    RELEASE_AND_RETURN(scope, serveTranspiled(globalObject, key, res, false));
+    RELEASE_AND_RETURN(scope, serveTranspiled(globalObject, key, res, false, tableId, text));
 }
 
 } // namespace UserLoadHooks

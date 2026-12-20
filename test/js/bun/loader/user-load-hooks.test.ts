@@ -1065,7 +1065,7 @@ globalThis.__tableOptions = {
   compiled() {
     const r = loader.compileCommonJS({
       key: h.at("el.js") + "?omp-probe=1",
-      source: ${JSON.stringify(CLASSIC + "<b />;\n")},
+      source: ${JSON.stringify(CLASSIC + "module.exports = <b />;\n")},
       loader: "tsx",
       reach: "require",
       wrapper: null,

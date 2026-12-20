@@ -41,6 +41,13 @@ public:
     unsigned hash() const override;
     StringView source() const override;
 
+    // The load and text number `bun:loader` gave this text of its key (the source URL); 0 for any other text.
+    void setLoadIdentity(uint64_t tableId, unsigned text)
+    {
+        m_loadTableId = text ? tableId : 0;
+        m_loadText = text;
+    }
+
     RefPtr<JSC::CachedBytecode> cachedBytecode() const final
     {
         return m_cachedBytecode.copyRef();
@@ -51,6 +58,8 @@ public:
     bun_ModuleInfoDeserialized* m_moduleInfo { nullptr };
     uint32_t m_tag { 0 };
     bool m_alreadyBundled { false };
+    uint64_t m_loadTableId { 0 };
+    unsigned m_loadText { 0 };
 
 private:
     SourceProvider(void* bunVM, ResolvedSource& resolvedSource, Ref<WTF::StringImpl>&& sourceImpl,

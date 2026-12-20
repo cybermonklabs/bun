@@ -221,9 +221,9 @@ extern "C" fn BunLoader__loaderNamed(name: &bun_core::String) -> u8 {
 }
 
 /// Transpiles `source_code` with `loader` as the text of `key`, under the key, with
-/// the module type Bun gives the key's plain path. `written` receives what
-/// [`note_written_specifiers`] found, as `linked`, NUL, `written`, NUL, ... (empty when
-/// the linker renamed nothing).
+/// the module type Bun gives the key's plain path; with `common_js`, a path that gives
+/// none parses as CommonJS. `written` receives what [`note_written_specifiers`] found,
+/// as `linked`, NUL, `written`, NUL, ... (empty when the linker renamed nothing).
 #[unsafe(no_mangle)]
 extern "C" fn BunLoader__transpileKeyed(
     global: &JSGlobalObject,
@@ -231,6 +231,7 @@ extern "C" fn BunLoader__transpileKeyed(
     referrer: &bun_core::String,
     source_code: &bun_core::EncodedSlice,
     loader: api::Loader,
+    common_js: bool,
     ret: &mut ErrorableResolvedSource,
     written: &mut bun_core::String,
 ) {
@@ -240,12 +241,16 @@ extern "C" fn BunLoader__transpileKeyed(
     let mut virtual_source: Option<bun_ast::Source> = None;
     let mut blob: Option<crate::webcore::Blob> = None;
     // SAFETY: `jsc_vm` is the live per-thread VM.
-    let module_type = match unsafe {
+    let mut module_type = match unsafe {
         get_loader_and_virtual_source(key_utf8.slice(), jsc_vm, &mut virtual_source, &mut blob, None)
     } {
         Ok(lr) => module_type_of(&lr),
         Err(_) => ModuleType::Unknown,
     };
+    if common_js && module_type == ModuleType::Unknown {
+        // `compileCommonJS` is given CommonJS text; a JSX probe has no `module` or `exports` that would say so.
+        module_type = ModuleType::Cjs;
+    }
     let mut pairs: Vec<(Box<[u8]>, Box<[u8]>)> = Vec::new();
     transpile_virtual_source(
         global,

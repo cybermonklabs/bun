@@ -81,6 +81,10 @@ public:
     // required it, did): its require cache, its loader for require(esm), and the scope its
     // wrapper closes over are the graph's. Null: the global object's.
     JSC::WriteBarrier<JSModuleGraph> m_moduleGraph;
+    // `bun:loader` makeModuleRecord's binding: Bun's own `_compile` and builtin handlers run this record under
+    // `m_loadKey` while the table `m_loadTableId` is registered.
+    uint64_t m_loadTableId { 0 };
+    WTF::String m_loadKey;
 
     bool ignoreESModuleAnnotation { false };
     JSC::SourceCode sourceCode = JSC::SourceCode();
@@ -162,6 +166,13 @@ public:
 JSC::Structure* createCommonJSModuleStructure(
     Zig::GlobalObject* globalObject);
 
+bool evaluateCommonJSModuleOnce(JSC::VM&, Zig::GlobalObject*, JSCommonJSModule*, JSC::JSString* dirname, JSC::JSValue filename, JSC::JSValue require = {});
+
+// The text Bun's `_compile` evaluates for `source`: Bun's wrapper around it, or an overriding `Module.wrapper`.
+WTF::String wrapCommonJSForCompile(Zig::GlobalObject*, const WTF::String& source);
+// The transpiler's wrapper line and closing of a required CommonJS text, replaced by an overriding wrapper pair.
+void wrapCommonJSForRequire(ResolvedSource&, const WTF::String& start, const WTF::String& end);
+
 // A `require.cache` object over `requireMap`: the global one, or a Bun.ModuleGraph's
 // together with one of the graph's modules (whose loader's ES modules it also lists).
 JSC::JSValue createRequireCacheObject(JSC::JSGlobalObject*, JSC::JSMap* requireMap, JSCommonJSModule* owner = nullptr);
@@ -173,7 +184,10 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     JSModuleGraph* graph,
     JSC::JSString* specifierValue,
     ResolvedSource& source,
-    bool isBuiltIn);
+    bool isBuiltIn,
+    // A text of a `bun:loader` load: its provider carries the text number, and no `--isolate` global may reuse it.
+    uint64_t loadTableId = 0,
+    unsigned loadText = 0);
 
 std::optional<JSC::SourceCode> createCommonJSModule(
     Zig::GlobalObject* globalObject,

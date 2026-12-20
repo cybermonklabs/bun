@@ -83,6 +83,7 @@
 #include "wtf/URL.h"
 #include "wtf/text/StringImpl.h"
 #include "JSCommonJSExtensions.h"
+#include "BunLoaderCompileCommonJS.h"
 
 #include "ErrorCode.h"
 #include "WebCoreJSBuiltins.h"
@@ -166,7 +167,7 @@ private:
     const unsigned m_overlayShape;
 };
 
-static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObject, JSCommonJSModule* moduleObject, JSString* dirname, JSValue filename)
+bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObject, JSCommonJSModule* moduleObject, JSString* dirname, JSValue filename, JSValue keyedRequire)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
     SourceCode code = WTF::move(moduleObject->sourceCode);
@@ -193,8 +194,14 @@ static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObj
     }
 
     JSFunction* resolveFunction = nullptr;
-    JSFunction* requireFunction = nullptr;
+    JSObject* requireFunction = nullptr;
     const auto initializeModuleObject = [&]() {
+        if (keyedRequire) {
+            requireFunction = keyedRequire.getObject();
+            moduleObject->putDirect(vm, WebCore::clientData(vm)->builtinNames().requirePublicName(), requireFunction, 0);
+            moduleObject->hasEvaluated = true;
+            return;
+        }
         SourceCode resolveSourceCode = makeSource("resolve"_s, SourceOrigin(), SourceTaintedOrigin::Untainted);
         resolveFunction = JSC::JSBoundFunction::create(vm,
             globalObject,
@@ -212,7 +219,7 @@ static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObj
         RETURN_IF_EXCEPTION(scope, );
         requireFunction->putDirect(vm, vm.propertyNames->resolve, resolveFunction, 0);
         RETURN_IF_EXCEPTION(scope, );
-        putModuleGraphRequireMain(vm, requireFunction, moduleObject);
+        putModuleGraphRequireMain(vm, uncheckedDowncast<JSFunction>(requireFunction), moduleObject);
         moduleObject->putDirect(vm, WebCore::clientData(vm)->builtinNames().requirePublicName(), requireFunction, 0);
         RETURN_IF_EXCEPTION(scope, );
         moduleObject->hasEvaluated = true;
@@ -827,6 +834,24 @@ JSC_DEFINE_CUSTOM_SETTER(setterUnderscoreCompile,
     return true;
 }
 
+String wrapCommonJSForCompile(Zig::GlobalObject* globalObject, const String& source)
+{
+    if (globalObject->hasOverriddenModuleWrapper) [[unlikely]]
+        return makeString(globalObject->m_moduleWrapperStart, source, globalObject->m_moduleWrapperEnd);
+    return makeString(commonJSDefaultWrapperStart, source, "\n"_s, commonJSDefaultWrapperEnd);
+}
+
+void wrapCommonJSForRequire(ResolvedSource& source, const String& start, const String& end)
+{
+    auto string = source.source_code.transferToWTFString();
+    auto trimStart = string.find('\n');
+    if (trimStart != WTF::notFound)
+        string = makeString(start, string.substring(trimStart, string.length() - trimStart - 4), end);
+    source.source_code = Bun::toStringRef(string);
+    // The wrapper is a JavaScript value.
+    source.is_static = false;
+}
+
 JSC_DEFINE_HOST_FUNCTION(functionJSCommonJSModule_compile, (JSGlobalObject * globalObject, CallFrame* callframe))
 {
     auto* moduleObject = dynamicDowncast<JSCommonJSModule>(callframe->thisValue());
@@ -844,16 +869,11 @@ JSC_DEFINE_HOST_FUNCTION(functionJSCommonJSModule_compile, (JSGlobalObject * glo
     String filenameString = filenameValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(throwScope, {});
 
-    String wrappedString;
     auto* zigGlobalObject = uncheckedDowncast<Zig::GlobalObject>(globalObject);
-    if (zigGlobalObject->hasOverriddenModuleWrapper) [[unlikely]] {
-        wrappedString = makeString(
-            zigGlobalObject->m_moduleWrapperStart,
-            sourceString,
-            zigGlobalObject->m_moduleWrapperEnd);
-    } else {
-        wrappedString = makeString(commonJSDefaultWrapperStart, sourceString, "\n"_s, commonJSDefaultWrapperEnd);
-    }
+    if (loadTableOfRecord(zigGlobalObject, moduleObject))
+        RELEASE_AND_RETURN(throwScope, compileUnderLoad(zigGlobalObject, moduleObject, sourceString, filenameValue, filenameString));
+
+    String wrappedString = wrapCommonJSForCompile(zigGlobalObject, sourceString);
 
     moduleObject->sourceCode = makeSource(
         WTF::move(wrappedString),
@@ -874,7 +894,6 @@ JSC_DEFINE_HOST_FUNCTION(functionJSCommonJSModule_compile, (JSGlobalObject * glo
     String dirnameString = dirnameValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(throwScope, {});
 
-    WTF::NakedPtr<JSC::Exception> exception;
     evaluateCommonJSModuleOnce(
         vm,
         uncheckedDowncast<Zig::GlobalObject>(globalObject),
@@ -1496,17 +1515,7 @@ void JSCommonJSModule::evaluate(
     auto& vm = JSC::getVM(globalObject);
 
     if (globalObject->hasOverriddenModuleWrapper) [[unlikely]] {
-        auto string = source.source_code.transferToWTFString();
-        auto trimStart = string.find('\n');
-        if (trimStart != WTF::notFound) {
-            string = makeString(
-                globalObject->m_moduleWrapperStart,
-                string.substring(trimStart, string.length() - trimStart - 4),
-                globalObject->m_moduleWrapperEnd);
-        }
-        source.source_code = Bun::toStringRef(string);
-        // The wrapper is a JavaScript value.
-        source.is_static = false;
+        wrapCommonJSForRequire(source, globalObject->m_moduleWrapperStart, globalObject->m_moduleWrapperEnd);
     }
 
     auto sourceProvider = Zig::SourceProvider::create(globalObject, source, JSC::SourceProviderSourceType::Program, isBuiltIn);
@@ -1580,7 +1589,9 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     JSModuleGraph* graph,
     JSString* requireMapKey,
     ResolvedSource& source,
-    bool isBuiltIn)
+    bool isBuiltIn,
+    uint64_t loadTableId,
+    unsigned loadText)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1623,7 +1634,8 @@ std::optional<JSC::SourceCode> createCommonJSModule(
         }
 
         auto sourceProvider = Zig::SourceProvider::create(globalObject, source, JSC::SourceProviderSourceType::Program, isBuiltIn);
-        if (!isBuiltIn && !globalObject->hasOverriddenModuleWrapper && Bun::IsolatedModuleCache::canUse(vm, globalObject->bunVM())) {
+        sourceProvider->setLoadIdentity(loadTableId, loadText);
+        if (!loadTableId && !isBuiltIn && !globalObject->hasOverriddenModuleWrapper && Bun::IsolatedModuleCache::canUse(vm, globalObject->bunVM())) {
             Bun::IsolatedModuleCache::insert(vm, sourceURL, sourceProvider.get());
         }
         sourceOrigin = sourceProvider->sourceOrigin();

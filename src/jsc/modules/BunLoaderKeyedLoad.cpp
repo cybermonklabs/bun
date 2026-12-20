@@ -32,7 +32,7 @@ extern "C" bool Bun__hasPlugins(Zig::GlobalObject*);
 extern "C" int32_t BunLoader__runOnResolve(JSC::JSGlobalObject*, const BunString* specifier, const BunString* importer, BunString* answer);
 extern "C" void BunLoader__resolveAfterOnResolve(ErrorableString*, JSC::JSGlobalObject*, const BunString* specifier, const BunString* source, BunString* query, const BunString* answer);
 extern "C" int32_t BunLoader__readKeyedFile(JSC::JSGlobalObject*, const BunString* key, const BunString* typeAttribute, BunLoaderType* loader, BunString* source, ErrorableResolvedSource*);
-extern "C" void BunLoader__transpileKeyed(JSC::JSGlobalObject*, const BunString* key, const BunString* referrer, const EncodedSlice* source, BunLoaderType loader, ErrorableResolvedSource*, BunString* written);
+extern "C" void BunLoader__transpileKeyed(JSC::JSGlobalObject*, const BunString* key, const BunString* referrer, const EncodedSlice* source, BunLoaderType loader, bool commonJS, ErrorableResolvedSource*, BunString* written);
 
 namespace Bun {
 
@@ -106,7 +106,8 @@ void callCompiled(JSGlobalObject* globalObject, JSObject* table, const String& k
     arguments.append(jsNumber(text));
     arguments.append(source);
     arguments.append(jsString(vm, String(by)));
-    arguments.append(jsString(vm, String(javaScriptLoaderName(loader))));
+    if (loader != BunLoaderTypeNone)
+        arguments.append(jsString(vm, String(javaScriptLoaderName(loader))));
     ASSERT(!arguments.hasOverflowed());
     callLoadTable(globalObject, table, "compiled"_s, arguments);
 }
@@ -243,7 +244,7 @@ static void keepWrittenSpecifiers(Zig::GlobalObject* globalObject, const String&
 }
 
 // The module source of what Bun's transpiler made of a keyed text, as fetchESMSourceCode makes it.
-static JSValue sourceCodeOf(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, ErrorableResolvedSource& res)
+static JSValue sourceCodeOf(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, ErrorableResolvedSource& res, unsigned text)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -253,7 +254,7 @@ static JSValue sourceCodeOf(Zig::GlobalObject* globalObject, const KeyedFetch& f
     }
     auto& source = res.result.value;
     if (source.isCommonJSModule) {
-        auto created = Bun::createCommonJSModule(globalObject, nullptr, jsString(vm, fetch.key), source);
+        auto created = Bun::createCommonJSModule(globalObject, nullptr, jsString(vm, fetch.key), source, false, fetch.tableId, text);
         RETURN_IF_EXCEPTION(scope, {});
         if (!created.has_value())
             return {};
@@ -277,8 +278,11 @@ static JSValue sourceCodeOf(Zig::GlobalObject* globalObject, const KeyedFetch& f
             RELEASE_AND_RETURN(scope, Zig::createJSValueModuleSourceCode(globalObject, value, String(fetch.key)));
         RELEASE_AND_RETURN(scope, Zig::createJSValueExportDefaultObjectSourceCode(globalObject, value, String(fetch.key)));
     }
-    default:
-        RELEASE_AND_RETURN(scope, JSSourceCode::create(vm, SourceCode(Zig::SourceProvider::create(globalObject, source))));
+    default: {
+        auto provider = Zig::SourceProvider::create(globalObject, source);
+        provider->setLoadIdentity(fetch.tableId, text);
+        RELEASE_AND_RETURN(scope, JSSourceCode::create(vm, SourceCode(WTF::move(provider))));
+    }
     }
 }
 
@@ -306,7 +310,7 @@ static JSValue loadPlainPath(Zig::GlobalObject* globalObject, const KeyedFetch& 
         ErrorableResolvedSource res;
         Bun__transpileFile(globalObject->bunVM(), globalObject, &key, &referrer, typeAttribute, &res, false, false, BunLoaderTypeNone);
         RETURN_IF_EXCEPTION(scope, {});
-        RELEASE_AND_RETURN(scope, sourceCodeOf(globalObject, fetch, res));
+        RELEASE_AND_RETURN(scope, sourceCodeOf(globalObject, fetch, res, text));
     }
 
     String source = read.transferToWTFString();
@@ -317,7 +321,7 @@ static JSValue loadPlainPath(Zig::GlobalObject* globalObject, const KeyedFetch& 
     ErrorableResolvedSource res;
     transpileKeyedText(globalObject, fetch.key, fetch.tableId, fetch.referrer, slice, loader, res);
     RETURN_IF_EXCEPTION(scope, {});
-    RELEASE_AND_RETURN(scope, sourceCodeOf(globalObject, fetch, res));
+    RELEASE_AND_RETURN(scope, sourceCodeOf(globalObject, fetch, res, text));
 }
 
 // Loads the keyed module given the settled decision of the user's `file` hooks (empty or undefined: none matched).
@@ -371,7 +375,9 @@ static JSValue loadUnderKey(Zig::GlobalObject* globalObject, const KeyedFetch& f
         }
         // One provider of what Bun printed, whatever kind of module it is, as Bun makes of a user hook's text
         // (handleVirtualModuleResult).
-        RELEASE_AND_RETURN(scope, JSSourceCode::create(vm, SourceCode(Zig::SourceProvider::create(globalObject, res.result.value))));
+        auto provider = Zig::SourceProvider::create(globalObject, res.result.value);
+        provider->setLoadIdentity(fetch.tableId, text);
+        RELEASE_AND_RETURN(scope, JSSourceCode::create(vm, SourceCode(WTF::move(provider))));
     }
     case OnLoadResultTypeObject:
         RELEASE_AND_RETURN(scope, Zig::createObjectModuleSourceCode(globalObject, result.value.object.getObject(), String(fetch.key)));
@@ -385,12 +391,12 @@ static JSValue loadUnderKey(Zig::GlobalObject* globalObject, const KeyedFetch& f
 
 using namespace KeyedLoad;
 
-void transpileKeyedText(Zig::GlobalObject* globalObject, const String& key, uint64_t tableId, const String& referrer, const EncodedSlice& source, BunLoaderType loader, ErrorableResolvedSource& res)
+void transpileKeyedText(Zig::GlobalObject* globalObject, const String& key, uint64_t tableId, const String& referrer, const EncodedSlice& source, BunLoaderType loader, ErrorableResolvedSource& res, bool commonJS)
 {
     BunString keyZ = Bun::toString(key);
     BunString referrerZ = Bun::toString(referrer);
     BunString written = Zig::BunStringEmpty;
-    BunLoader__transpileKeyed(globalObject, &keyZ, &referrerZ, &source, loader, &res, &written);
+    BunLoader__transpileKeyed(globalObject, &keyZ, &referrerZ, &source, loader, commonJS, &res, &written);
     keepWrittenSpecifiers(globalObject, key, tableId, written);
 }
 

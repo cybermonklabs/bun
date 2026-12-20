@@ -135,7 +135,7 @@ const rows: Record<string, readonly Case[]> = {
     ["erased type"],
     ["printer reflows"],
     ["owned", "ES file"],
-    ["written back", "no loader"],
+    ["written back", "requireStep's loader"],
     ...[
       [".js", "without JSX"],
       [".js", "with JSX"],

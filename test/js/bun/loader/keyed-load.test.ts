@@ -1306,7 +1306,7 @@ describe.concurrent("compileCommonJS called from inside the table's callbacks", 
       const comments = (source.match(/\/\*[^]*?\*\//g) ?? []).filter(comment => comment.includes("@jsx"));
       const result = compileCommonJS({
         key: import.meta.dir + "/probe.tsx?omp-probe=1",
-        source: comments.join("\n") + "\n<div />;\n",
+        source: comments.join("\n") + "\nmodule.exports = <div />;\n",
         loader: "tsx",
         reach: "import",
         wrapper: null,

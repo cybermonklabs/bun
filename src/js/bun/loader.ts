@@ -17,6 +17,16 @@ const requireUnderKey: (key: string, step: object) => unknown = $newCppFunction(
   "jsBunLoader_requireUnderKey",
   2,
 );
+const compileCommonJS: (request: object) => object = $newCppFunction(
+  "BunLoaderCompileCommonJS.cpp",
+  "jsBunLoader_compileCommonJS",
+  1,
+);
+const makeModuleRecord: (key: string, parent: object | null) => object = $newCppFunction(
+  "BunLoaderCompileCommonJS.cpp",
+  "jsBunLoader_makeModuleRecord",
+  2,
+);
 
 function registerLoad(table: object): () => void {
   let id = registerTable(table);
@@ -28,8 +38,10 @@ function registerLoad(table: object): () => void {
 }
 
 export default {
-  capabilities: Object.freeze(["keyed-load", "load-require", "user-load-hooks"]),
+  capabilities: Object.freeze(["keyed-load", "load-require", "user-load-hooks", "compile-commonjs"]),
   registerLoad,
   requireStep,
   requireUnderKey,
+  compileCommonJS,
+  makeModuleRecord,
 };
