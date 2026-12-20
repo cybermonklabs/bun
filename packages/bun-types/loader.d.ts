@@ -194,4 +194,10 @@ declare module "bun:loader" {
    * `table.require(key)` as the body's `require`. Once the load is dropped, the record is Bun's own.
    */
   export function makeModuleRecord(key: string, parent: NodeJS.Module | null): NodeJS.Module;
+
+  /**
+   * The strings user code assigned to `Module.wrapper`, which Bun's CommonJS loading compiles around each module, or
+   * null while no assignment has overridden Bun's own pair.
+   */
+  export function moduleWrapper(): readonly [start: string, end: string] | null;
 }

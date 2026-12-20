@@ -27,6 +27,11 @@ const makeModuleRecord: (key: string, parent: object | null) => object = $newCpp
   "jsBunLoader_makeModuleRecord",
   2,
 );
+const moduleWrapper: () => readonly [start: string, end: string] | null = $newCppFunction(
+  "BunLoaderModuleWrapper.cpp",
+  "jsBunLoader_moduleWrapper",
+  0,
+);
 
 function registerLoad(table: object): () => void {
   let id = registerTable(table);
@@ -38,10 +43,11 @@ function registerLoad(table: object): () => void {
 }
 
 export default {
-  capabilities: Object.freeze(["keyed-load", "load-require", "user-load-hooks", "compile-commonjs"]),
+  capabilities: Object.freeze(["keyed-load", "load-require", "user-load-hooks", "compile-commonjs", "module-wrapper"]),
   registerLoad,
   requireStep,
   requireUnderKey,
   compileCommonJS,
   makeModuleRecord,
+  moduleWrapper,
 };
