@@ -1,5 +1,5 @@
 // The BUN-CAP inventory: every case of the BUN-CAP table is a test of its capability's file, no test of
-// those files is skipped, and `bun:loader`'s `capabilities` names exactly the ten capabilities, each
+// those files is skipped, and `bun:loader`'s `capabilities` names exactly the eleven capabilities, each
 // with its own file here.
 //
 // A case is held when one test's full name (its describe path, then its name) holds every term of the
@@ -344,6 +344,32 @@ const rows: Record<string, readonly Case[]> = {
     ["onLoad and onResolve hooks", "real path"],
     ["uncaught error", "source"],
   ],
+  "mixed-form": [
+    ...["typed import first", "untyped import first", "untyped export … from beside a typed import"].map(form => [
+      "with and without a type attribute",
+      form,
+      "load's record",
+      "file's own text",
+    ]),
+    ["with and without a type attribute", "same file reached through a symlink"],
+    ...["host copy", "{ boundModule: true }"].map(answer => [
+      "with and without a type attribute",
+      answer,
+      "Bun's own resolution",
+    ]),
+    ["with and without a type attribute", "only resolve answers"],
+    ["with and without a type attribute", "only resolve answers", "{ boundModule: true }", "fails as before"],
+    ["with and without a type attribute", "after the file changed"],
+    ["with and without a type attribute", "changed bare name"],
+    ["with and without a type attribute", "onResolve hook that throws"],
+    ["with and without a type attribute", "resolve throwing"],
+    ["with and without a type attribute", "changed bare name", "throws when it is offered that name"],
+    ["with and without a type attribute", "changed bare name", "{ path: 1 }", "which Bun refuses"],
+    ["with and without a type attribute", "answers another namespace", "resolve is not asked"],
+    ["with and without a type attribute", "{ key: 42 }", "which Bun refuses"],
+    ["source file", "imports as text and another as text and untyped", "one text module in the load"],
+    ["JSON file's key for every type", "imports it as json", "imports it as text and json", "one object"],
+  ],
 };
 
 function words(text: string): string[] {
@@ -424,7 +450,7 @@ for (const [capability, cases] of Object.entries(rows)) {
   });
 }
 
-test.concurrent("capabilities names exactly the ten capabilities, each with its own test file", async () => {
+test.concurrent("capabilities names exactly the eleven capabilities, each with its own test file", async () => {
   await using proc = Bun.spawn({
     cmd: [bunExe(), "-e", `console.log(JSON.stringify(require("bun:loader").capabilities));`],
     env: bunEnv,

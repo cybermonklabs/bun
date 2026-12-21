@@ -1,0 +1,508 @@
+// mixed-form: a module under a load's key that imports one specifier in two or more forms, with and without a type
+// attribute or with two types, gets one module for every request of it. JavaScriptCore does not tell Bun which request
+// it resolves, so the load's `resolve` is asked once, with no type. Its answer serves when it is a key of the file that
+// Bun's own resolution of the specifier finds, symlinks resolved, or a key of a file when that resolution fails; Bun's
+// own resolution serves otherwise. A request of a key with a type attribute gets the file's own asset, as Bun's own
+// import of the key's plain path with that type gives it, and `load` is not asked about it. Each case runs a native
+// twin (the same files loaded by Bun's own `import`, no table registered) and the capability child, each in its own
+// process, and compares what they print.
+import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+
+const Q = "omp-context=1";
+
+// Shared by both children: records every call a table receives and prints one JSON line with the temporary directory
+// replaced by "<dir>".
+const observe = String.raw`
+import { createRequire } from "node:module";
+const dir = import.meta.dir;
+export const calls = [];
+export const plainOf = key => key.split("?")[0];
+export function rel(value) {
+  return JSON.parse(JSON.stringify(value ?? null, (_, v) => (typeof v === "string" ? v.replaceAll(dir, "<dir>") : v)));
+}
+export function report(record) {
+  console.log(JSON.stringify(rel(record)));
+}
+export function contents(answer) {
+  if (answer == null) return null;
+  if (answer.loader === "object") return { exports: Object.keys(answer.exports), loader: "object" };
+  const text = typeof answer.contents === "string" ? answer.contents : new TextDecoder().decode(answer.contents);
+  return { contents: text, loader: answer.loader ?? null };
+}
+export async function capture(fn) {
+  try {
+    await fn();
+    return null;
+  } catch (error) {
+    return { name: error?.name ?? null, message: error?.message ?? String(error) };
+  }
+}
+export function callsOf(fn) {
+  return calls.filter(call => call.fn === fn).map(({ fn: _fn, ...rest }) => rest);
+}
+export function makeTable(spec = {}) {
+  const note = call => calls.push(call);
+  return {
+    queries: spec.queries ?? ["omp-context=1"],
+    boundModule: { default: { bound: true } },
+    resolve(specifier, referrer, type, user) {
+      note({ fn: "resolve", specifier, referrer, type, user });
+      return spec.resolve ? spec.resolve(specifier, referrer, type, user) : null;
+    },
+    load(key, user, text) {
+      note({ fn: "load", key, user: contents(user), text });
+      return null;
+    },
+    require: key => createRequire(plainOf(key)),
+    compiled() {},
+    builtin: () => false,
+    keyOf: () => null,
+  };
+}
+`;
+
+/** One JSON line a child printed; each test checks the fields it reads with the assertion that reads them. */
+type Rec = { readonly [key: string]: unknown };
+type Run = { record: Rec; stderr: string; exitCode: number | null };
+
+async function run(cwd: string, file: string): Promise<Run> {
+  await using proc = Bun.spawn({ cmd: [bunExe(), file], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const records = stdout
+    .split("\n")
+    .filter(line => line.startsWith("{"))
+    .map((line): Rec => JSON.parse(line));
+  if (records.length === 0) throw new Error(`${file} wrote no record (exit code ${exitCode}):\n${stderr}`);
+  return { record: records[records.length - 1], stderr, exitCode };
+}
+
+/** Runs twin.mjs and cap.mjs at once; each getter throws what its child threw. */
+async function pair(files: Record<string, string>) {
+  using dir = tempDir("mixed-form", { "observe.mjs": observe, ...files });
+  const [t, c] = await Promise.allSettled([run(String(dir), "twin.mjs"), run(String(dir), "cap.mjs")]);
+  const settled = (result: PromiseSettledResult<Run>) => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  };
+  return { twin: () => settled(t), cap: () => settled(c) };
+}
+
+const capPrelude = `import { registerLoad } from "bun:loader";\n`;
+
+test.concurrent(
+  "a source file that one module under the key imports as text and another as text and untyped gets one text module in the load, as Bun's own import gives one",
+  async () => {
+    const source = `export const url: string = import.meta.url;\n`;
+    const result = await pair({
+      "g.ts": source,
+      "single.mjs": `import * as text from "./g.ts" with { type: "text" };\nexport { text };\n`,
+      "mixed.mjs": `import * as text from "./g.ts" with { type: "text" };\nimport { url } from "./g.ts";\nexport { text, url };\n`,
+      "twin.mjs": `
+        import { report } from "./observe.mjs";
+        const single = await import(import.meta.dir + "/single.mjs");
+        const mixed = await import(import.meta.dir + "/mixed.mjs");
+        report({ text: mixed.text.default, url: mixed.url, sameText: single.text === mixed.text });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        const dir = import.meta.dir;
+        registerLoad(makeTable({ resolve: specifier => (specifier === "./g.ts" ? { key: dir + "/g.ts?omp-context=1" } : null) }));
+        const single = await import(dir + "/single.mjs?omp-context=1");
+        const mixed = await import(dir + "/mixed.mjs?omp-context=1");
+        report({
+          text: mixed.text.default,
+          url: mixed.url,
+          sameText: single.text === mixed.text,
+          resolves: callsOf("resolve"),
+          loads: callsOf("load").map(call => call.key),
+        });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ text: source, url: "file://<dir>/g.ts", sameText: true });
+    const cap = result.cap();
+    expect(cap.record).toEqual({
+      ...twin.record,
+      url: `file://<dir>/g.ts?${Q}`,
+      resolves: [
+        { specifier: "./g.ts", referrer: "<dir>/single.mjs", type: "text", user: null },
+        { specifier: "./g.ts", referrer: "<dir>/mixed.mjs", type: null, user: null },
+      ],
+      loads: [`<dir>/single.mjs?${Q}`, `<dir>/mixed.mjs?${Q}`, `<dir>/g.ts?${Q}`],
+    });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+test.concurrent(
+  "with a table whose resolve answers a JSON file's key for every type, a module under the key that imports it as json and another that imports it as text and json get one object",
+  async () => {
+    const result = await pair({
+      "data.json": `{ "from": "data.json" }\n`,
+      "single.mjs": `import j from "./data.json" with { type: "json" };\nexport { j };\n`,
+      "two.mjs": `import t from "./data.json" with { type: "text" };\nimport j from "./data.json" with { type: "json" };\nexport { t, j };\n`,
+      "twin.mjs": `
+        import { report } from "./observe.mjs";
+        const single = await import(import.meta.dir + "/single.mjs");
+        const two = await import(import.meta.dir + "/two.mjs");
+        report({ j: two.j, t: two.t, sameObject: single.j === two.j });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        const dir = import.meta.dir;
+        registerLoad(makeTable({ resolve: specifier => (specifier === "./data.json" ? { key: dir + "/data.json?omp-context=1" } : null) }));
+        const single = await import(dir + "/single.mjs?omp-context=1");
+        const two = await import(dir + "/two.mjs?omp-context=1");
+        report({ j: two.j, t: two.t, sameObject: single.j === two.j, resolves: callsOf("resolve"), loads: callsOf("load").map(call => call.key) });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ j: { from: "data.json" }, t: '{ "from": "data.json" }\n', sameObject: true });
+    const cap = result.cap();
+    expect(cap.record).toEqual({
+      ...twin.record,
+      resolves: [
+        { specifier: "./data.json", referrer: "<dir>/single.mjs", type: "json", user: null },
+        { specifier: "./data.json", referrer: "<dir>/two.mjs", type: null, user: null },
+      ],
+      loads: [`<dir>/single.mjs?${Q}`, `<dir>/two.mjs?${Q}`],
+    });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+const G = `export const url = import.meta.url;\n`;
+const mixedForms = {
+  "typed import first": `import text from "./g.js" with { type: "text" };\nimport { url } from "./g.js";\nexport { text, url };\n`,
+  "untyped import first": `import { url } from "./g.js";\nimport text from "./g.js" with { type: "text" };\nexport { text, url };\n`,
+  // Bun's printer drops the attributes of `export … from`, as for Bun's own import.
+  "untyped export … from beside a typed import": `import text from "./g.js" with { type: "text" };\nexport { url } from "./g.js";\nexport { text };\n`,
+};
+
+/**
+ * The twin imports m.mjs; the capability child registers a table with `resolve` and imports m.mjs under the key. Each
+ * prints m.mjs's `text` and `url`, what the import threw and `fields`, and the capability child also every `resolve`
+ * call and the key of every `load` call. `setup` runs first in both children, `capSetup` in the capability child.
+ */
+type MixedOptions = { files?: Record<string, string>; setup?: string; capSetup?: string; fields?: string };
+
+function mixedPair(module: string, resolve: string, options: MixedOptions = {}) {
+  const { files = {}, setup = "", capSetup = "", fields = "" } = options;
+  return pair({
+    "g.js": G,
+    ...files,
+    "m.mjs": module,
+    "twin.mjs": `
+      import { capture, report } from "./observe.mjs";
+      ${setup}
+      let ns;
+      const error = await capture(async () => (ns = await import(import.meta.dir + "/m.mjs")));
+      report({ text: ns?.text ?? null, url: ns?.url ?? null, error${fields} });
+    `,
+    "cap.mjs": `${capPrelude}
+      import { callsOf, capture, makeTable, report } from "./observe.mjs";
+      const dir = import.meta.dir;
+      ${setup}
+      ${capSetup}
+      registerLoad(makeTable({ resolve: ${resolve} }));
+      let ns;
+      const error = await capture(async () => (ns = await import(dir + "/m.mjs?omp-context=1")));
+      report({ text: ns?.text ?? null, url: ns?.url ?? null, error${fields}, resolves: callsOf("resolve"), loads: callsOf("load").map(call => call.key) });
+    `,
+  });
+}
+
+describe.concurrent("a specifier that a module under the key requests with and without a type attribute", () => {
+  const asked = (specifier: string, user: string | null = null) => [
+    { specifier, referrer: "<dir>/m.mjs", type: null, user },
+  ];
+  const keyOfG = `specifier => (specifier === "./g.js" ? { key: dir + "/g.js?omp-context=1" } : null)`;
+  const native = { text: G, url: "file://<dir>/g.js", error: null };
+
+  for (const [form, module] of Object.entries(mixedForms)) {
+    test(`${form}: the untyped request gets the load's record and the typed request the file's own text, as Bun's own import gives it`, async () => {
+      const result = await mixedPair(module, keyOfG);
+      expect(result.twin().record).toEqual(native);
+      const cap = result.cap();
+      expect(cap.record).toEqual({
+        ...native,
+        url: `file://<dir>/g.js?${Q}`,
+        resolves: asked("./g.js"),
+        loads: [`<dir>/m.mjs?${Q}`, `<dir>/g.js?${Q}`],
+      });
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+
+  test("a key of the same file reached through a symlink counts as that file", async () => {
+    const result = await mixedPair(
+      mixedForms["typed import first"],
+      `specifier => (specifier === "./g.js" ? { key: dir + "/link.js?omp-context=1" } : null)`,
+      { capSetup: `import { symlinkSync } from "node:fs";\nsymlinkSync(dir + "/g.js", dir + "/link.js");` },
+    );
+    expect(result.twin().record).toEqual(native);
+    const cap = result.cap();
+    expect(cap.record).toEqual({
+      ...native,
+      url: `file://<dir>/link.js?${Q}`,
+      resolves: asked("./g.js"),
+      loads: [`<dir>/m.mjs?${Q}`, `<dir>/link.js?${Q}`],
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  for (const [answer, resolve] of [
+    ["a host copy of the file", `specifier => (specifier === "./g.js" ? { key: dir + "/host/g.js" } : null)`],
+    ["{ boundModule: true }", `specifier => (specifier === "./g.js" ? { boundModule: true } : null)`],
+  ] as const) {
+    test(`resolve answering ${answer}: every request gets Bun's own resolution, since the typed request would get another file's asset`, async () => {
+      const result = await mixedPair(mixedForms["typed import first"], resolve, {
+        files: { "host/g.js": `export const url = "host copy";\n` },
+      });
+      expect(result.twin().record).toEqual(native);
+      const cap = result.cap();
+      expect(cap.record).toEqual({ ...native, resolves: asked("./g.js"), loads: [`<dir>/m.mjs?${Q}`] });
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+
+  const onlyTable = `import text from "virt-pkg" with { type: "text" };\nimport { url } from "virt-pkg";\nexport { text, url };\n`;
+  // A node_modules directory turns auto-install off, so Bun's own resolution of virt-pkg fails without the network.
+  const onlyTableFiles = { "virt.js": G, "node_modules/.keep": "" };
+
+  test("a bare specifier that only resolve answers: every request gets its answer, where Bun's own import fails", async () => {
+    const result = await mixedPair(
+      onlyTable,
+      `specifier => (specifier === "virt-pkg" ? { key: dir + "/virt.js?omp-context=1" } : null)`,
+      { files: onlyTableFiles },
+    );
+    expect(result.twin().record).toMatchObject({ text: null, url: null, error: { name: "ResolveMessage" } });
+    const cap = result.cap();
+    expect(cap.record).toEqual({
+      text: G,
+      url: `file://<dir>/virt.js?${Q}`,
+      error: null,
+      resolves: asked("virt-pkg"),
+      loads: [`<dir>/m.mjs?${Q}`, `<dir>/virt.js?${Q}`],
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("a bare specifier that only resolve answers, with { boundModule: true }: every request gets Bun's own resolution, which fails as before", async () => {
+    const result = await mixedPair(
+      onlyTable,
+      `specifier => (specifier === "virt-pkg" ? { boundModule: true } : null)`,
+      { files: onlyTableFiles },
+    );
+    const failed = { text: null, url: null, error: { name: "ResolveMessage" } };
+    expect(result.twin().record).toMatchObject(failed);
+    const cap = result.cap();
+    expect(cap.record).toMatchObject({ ...failed, resolves: asked("virt-pkg"), loads: [`<dir>/m.mjs?${Q}`] });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("a load after the file changed gets the new file for both requests", async () => {
+    const edited = `export const url = "edited " + import.meta.url;\n`;
+    const result = await pair({
+      "g.js": G,
+      "m.mjs": mixedForms["typed import first"],
+      "twin.mjs": `
+        import { report } from "./observe.mjs";
+        const { text, url } = await import(import.meta.dir + "/m.mjs");
+        report({ text, url });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { writeFileSync } from "node:fs";
+        import { makeTable, report } from "./observe.mjs";
+        const dir = import.meta.dir;
+        async function load(query) {
+          const drop = registerLoad(makeTable({ queries: [query], resolve: specifier => (specifier === "./g.js" ? { key: dir + "/g.js?" + query } : null) }));
+          const { text, url } = await import(dir + "/m.mjs?" + query);
+          drop();
+          return { text, url };
+        }
+        const first = await load("omp-context=1");
+        writeFileSync(dir + "/g.js", ${JSON.stringify(edited)});
+        const second = await load("omp-context=2");
+        report({ first, second });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ text: G, url: "file://<dir>/g.js" });
+    const cap = result.cap();
+    expect(cap.record).toEqual({
+      first: { text: G, url: `file://<dir>/g.js?${Q}` },
+      second: { text: edited, url: "edited file://<dir>/g.js?omp-context=2" },
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  const aliased = `import text from "alias.pkg" with { type: "text" };\nimport { url } from "alias.pkg";\nexport { text, url };\n`;
+  const keyOfRealPkg = `specifier => (specifier === "alias.pkg" ? { key: dir + "/node_modules/real.pkg/index.js?omp-context=1" } : null)`;
+  const realPkg = {
+    "node_modules/real.pkg/package.json": JSON.stringify({ name: "real.pkg", type: "module", main: "index.js" }),
+    "node_modules/real.pkg/index.js": G,
+  };
+  // A user onResolve hook that answers alias.pkg with the bare name real.pkg, which Bun offers to the hooks again,
+  // where `onReal` runs.
+  const aliasHook = (onReal: string) => `
+    const hookCalls = [];
+    Bun.plugin({
+      name: "alias",
+      setup(build) {
+        build.onResolve({ filter: /^(alias|real)\\.pkg$/ }, args => {
+          hookCalls.push(args.path);
+          if (args.path === "alias.pkg") return { path: "real.pkg" };
+          ${onReal}
+        });
+      },
+    });
+  `;
+
+  test("a user onResolve hook that answers a changed bare name: resolve gets that name, and the hooks are called as on Bun's own import", async () => {
+    const result = await mixedPair(aliased, keyOfRealPkg, {
+      files: realPkg,
+      setup: aliasHook(""),
+      fields: ", hookCalls",
+    });
+    const twin = result.twin();
+    expect(twin.record).toMatchObject({ text: G, url: "file://<dir>/node_modules/real.pkg/index.js", error: null });
+    // Bun offers the changed name to the hooks again on each resolution.
+    expect((twin.record.hookCalls as string[]).slice(0, 2)).toEqual(["alias.pkg", "real.pkg"]);
+    const cap = result.cap();
+    expect(cap.record).toEqual({
+      ...twin.record,
+      url: `file://<dir>/node_modules/real.pkg/index.js?${Q}`,
+      resolves: asked("alias.pkg", "real.pkg"),
+      loads: [`<dir>/m.mjs?${Q}`, `<dir>/node_modules/real.pkg/index.js?${Q}`],
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  // What the hook does when it is offered real.pkg, and what the import rejects with.
+  for (const [title, onReal, rejection] of [
+    [
+      "throws when it is offered that name: the import rejects with its error",
+      `throw new Error("the hook throws for " + args.path);`,
+      "the hook throws for real.pkg",
+    ],
+    [
+      "answers that name with { path: 1 }, which Bun refuses: the import rejects with Bun's error",
+      `return { path: 1 };`,
+      'Expected "path" to be a string',
+    ],
+  ] as const) {
+    test(`a user onResolve hook that answers a changed bare name and ${title}, as Bun's own import does`, async () => {
+      const result = await mixedPair(aliased, keyOfRealPkg, {
+        files: realPkg,
+        setup: aliasHook(onReal),
+        fields: ", hookCalls",
+      });
+      const twin = result.twin();
+      expect(twin.record).toMatchObject({
+        text: null,
+        url: null,
+        error: { message: expect.stringContaining(rejection) },
+      });
+      expect((twin.record.hookCalls as string[]).slice(0, 2)).toEqual(["alias.pkg", "real.pkg"]);
+      const { name, message } = twin.record.error as Rec;
+      const cap = result.cap();
+      expect(cap.record).toMatchObject({
+        text: null,
+        url: null,
+        error: { name, message },
+        hookCalls: twin.record.hookCalls,
+        resolves: asked("alias.pkg", "real.pkg"),
+        loads: [`<dir>/m.mjs?${Q}`],
+      });
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+
+  test("a user onResolve hook that throws: the import rejects with its error, as Bun's own import does, and resolve is not asked", async () => {
+    const hook = `
+      const hookCalls = [];
+      Bun.plugin({
+        name: "thrower",
+        setup(build) {
+          build.onResolve({ filter: /^\\.\\/g\\.js$/ }, args => {
+            hookCalls.push(args.path);
+            throw new Error("the hook throws for " + args.path);
+          });
+        },
+      });
+    `;
+    const result = await mixedPair(mixedForms["typed import first"], keyOfG, { setup: hook, fields: ", hookCalls" });
+    const twin = result.twin();
+    expect(twin.record).toMatchObject({
+      text: null,
+      url: null,
+      error: { message: expect.stringContaining("the hook throws for ./g.js") },
+    });
+    const { name, message } = twin.record.error as Rec;
+    const cap = result.cap();
+    expect(cap.record).toMatchObject({
+      text: null,
+      url: null,
+      error: { name, message },
+      hookCalls: twin.record.hookCalls,
+      resolves: [],
+      loads: [`<dir>/m.mjs?${Q}`],
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("a user onResolve hook that answers another namespace: resolve is not asked, and every request gets the hook's module, as on Bun's own import", async () => {
+    const hook = `
+      const hookCalls = [];
+      Bun.plugin({
+        name: "namespace",
+        setup(build) {
+          build.onResolve({ filter: /^\\.\\/g\\.js$/ }, args => {
+            hookCalls.push(args.path);
+            return { path: "g", namespace: "virtual" };
+          });
+          build.onLoad({ filter: /.*/, namespace: "virtual" }, () => ({
+            contents: 'export const url = "virtual";\\nexport default "virtual text";\\n',
+            loader: "js",
+          }));
+        },
+      });
+    `;
+    const result = await mixedPair(mixedForms["typed import first"], keyOfG, { setup: hook, fields: ", hookCalls" });
+    const twin = result.twin();
+    expect(twin.record).toMatchObject({ url: "virtual", error: null });
+    const cap = result.cap();
+    expect(cap.record).toEqual({ ...twin.record, resolves: [], loads: [`<dir>/m.mjs?${Q}`] });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("resolve throwing: every request gets Bun's own resolution, and resolve is asked once and leaves no failure", async () => {
+    // Its first call throws and any later one answers g.js's key, which a second call would show.
+    const resolve = `(() => {
+      let calls = 0;
+      return specifier => {
+        if (specifier !== "./g.js") return null;
+        if (calls++ === 0) throw new Error("resolve throws");
+        return { key: dir + "/g.js?omp-context=1" };
+      };
+    })()`;
+    const result = await mixedPair(mixedForms["typed import first"], resolve);
+    expect(result.twin().record).toEqual(native);
+    const cap = result.cap();
+    expect(cap.record).toEqual({ ...native, resolves: asked("./g.js"), loads: [`<dir>/m.mjs?${Q}`] });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("resolve answering { key: 42 }, which Bun refuses: every request gets Bun's own resolution, and resolve is asked once and leaves no failure", async () => {
+    const result = await mixedPair(
+      mixedForms["typed import first"],
+      `specifier => (specifier === "./g.js" ? { key: 42 } : null)`,
+    );
+    expect(result.twin().record).toEqual(native);
+    const cap = result.cap();
+    expect(cap.record).toEqual({ ...native, resolves: asked("./g.js"), loads: [`<dir>/m.mjs?${Q}`] });
+    expect(cap.exitCode).toBe(0);
+  });
+});

@@ -587,7 +587,7 @@ test.concurrent(
         registerLoad(makeTable({ resolve: specifier => (specifier === "./data.json" ? { key: import.meta.dir + "/data.json?omp-context=1" } : null) }));
         let out;
         const error = await capture(async () => (out = (await import(import.meta.dir + "/m.mjs?omp-context=1")).out));
-        report({ out, error, resolves: callsOf("resolve") });
+        report({ out, error, resolves: callsOf("resolve"), loads: callsOf("load").map(call => call.key) });
       `,
     });
     const twin = result.twin();
@@ -596,7 +596,13 @@ test.concurrent(
       error: null,
     });
     const cap = result.cap();
-    expect(cap.record).toEqual({ ...twin.record, resolves: [] });
+    // JSC does not say which request it resolves, so resolve is asked once with no type; a typed request is not asked
+    // of load.
+    expect(cap.record).toEqual({
+      ...twin.record,
+      resolves: [{ specifier: "./data.json", referrer: "<dir>/m.mjs", type: null, user: null }],
+      loads: [`<dir>/m.mjs?${Q}`],
+    });
     expect(cap.exitCode).toBe(0);
   },
 );

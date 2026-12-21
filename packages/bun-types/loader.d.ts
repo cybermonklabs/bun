@@ -38,6 +38,7 @@ declare module "bun:loader" {
     | "resolve-origin"
     | "plain-record"
     | "key-split"
+    | "mixed-form"
   )[];
 
   /**
@@ -119,6 +120,13 @@ declare module "bun:loader" {
      * `require`). `site` is the {@link ImportSite} of an `import()` whose calling frame runs a text of the importing
      * module that this load numbered; null for a static import, a `require` and any other `import()`. Null is Bun's own
      * resolution, in `mode`.
+     *
+     * A specifier that the importing text requests with two or more `type`s, one of them maybe none, is asked about
+     * once, with a null `type`, since Bun is not told which request it resolves. Every request of it then gets one
+     * module. An answer's key whose plain path is an absolute path serves when that path, with symlinks resolved, is
+     * the file of Bun's own resolution of `specifier`, or when that resolution fails. Bun's own resolution serves
+     * otherwise, also for a `{ boundModule: true }` answer, a key of another namespace, an answer that Bun refuses and
+     * a throw of `resolve`.
      */
     resolve(
       specifier: string,
@@ -133,7 +141,8 @@ declare module "bun:loader" {
      * What Bun loads for `key`, given the settled decision of the user's `file` hooks for the key's plain path,
      * unchanged (`user`; null when none matched): Bun runs those hooks once, in registration order, and the first
      * match decides. Null reads the key's plain path. `text` is the number Bun gives the text this call settles,
-     * counted from 1 per key.
+     * counted from 1 per key. Bun asks only for a request with no `type` attribute: a typed request of a key gets what
+     * Bun's own import of its plain path with that `type` gives, the hooks' decision first.
      */
     load(key: string, user: Contents | null, text: number): Contents | null;
 

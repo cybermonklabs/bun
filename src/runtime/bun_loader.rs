@@ -8,7 +8,7 @@ use std::sync::Arc;
 use bun_ast::Loader;
 use bun_bundler::options::ModuleType;
 use bun_jsc::virtual_machine::{ResolveMode, VirtualMachine};
-use bun_jsc::{ErrorableResolvedSource, ErrorableString, JSGlobalObject, JSValue};
+use bun_jsc::{ErrorableResolvedSource, ErrorableString, JSGlobalObject, JSValue, ResolveMessage};
 use bun_options_types::LoaderExt as _;
 use bun_options_types::schema::api;
 use bun_sourcemap::ParsedSourceMap;
@@ -62,7 +62,9 @@ extern "C" fn BunLoader__runOnResolve(
 /// Bun's own resolution of `specifier` from `source` once the `onResolve` hooks
 /// answered `answer` (null when none did), as `Zig__GlobalObject__resolve` gives it
 /// for an `import`, or as `Bun__resolveSync` gives it for a `require` (`require`);
-/// with `paths`, as `Bun__resolveSyncWithPaths` searches them.
+/// with `paths`, as `Bun__resolveSyncWithPaths` searches them. A resolution that
+/// fails sets `res` to its `ResolveMessage`; an answer of the hooks that Bun refuses
+/// is thrown, as a throw of theirs is.
 ///
 /// # Safety
 /// `paths` must be null or point to `paths_len` initialized strings that outlive the call.
@@ -106,7 +108,12 @@ unsafe extern "C" fn BunLoader__resolveAfterOnResolve(
         answer.cloned(),
     ) {
         Ok(Ok(path)) => *res = ErrorableString::ok(path),
-        Ok(Err(value)) => *res = ErrorableString::err(value),
+        Ok(Err(value)) if value.as_class_ref::<ResolveMessage>().is_some() => {
+            *res = ErrorableString::err(value)
+        }
+        Ok(Err(value)) => {
+            let _ = global.throw_value(value);
+        }
         Err(_) => debug_assert!(global.has_exception()),
     }
 }
@@ -118,13 +125,12 @@ const OTHER_LOADER: i32 = 0;
 /// The read failed; `ret` holds the error.
 const READ_FAILED: i32 = -1;
 
-/// The loader Bun's own `import` of `key` with `type_attribute` uses, and, when it is a
-/// JavaScript-family loader, the text Bun's own read of the key's plain path gives.
+/// The loader Bun's own untyped `import` of `key` uses, and, when it is a JavaScript-family
+/// loader, the text Bun's own read of the key's plain path gives.
 #[unsafe(no_mangle)]
 extern "C" fn BunLoader__readKeyedFile(
     global: &JSGlobalObject,
     key: &bun_core::String,
-    type_attribute: Option<&bun_core::String>,
     loader: &mut api::Loader,
     source: &mut bun_core::String,
     ret: &mut ErrorableResolvedSource,
@@ -132,7 +138,6 @@ extern "C" fn BunLoader__readKeyedFile(
     bun_jsc::mark_binding();
     let jsc_vm: *mut VirtualMachine = global.bun_vm_ptr();
     let key_utf8 = key.to_utf8();
-    let type_attribute_str: Option<&[u8]> = type_attribute.and_then(|s| s.as_utf8());
     let mut virtual_source: Option<bun_ast::Source> = None;
     let mut blob: Option<crate::webcore::Blob> = None;
     // SAFETY: `jsc_vm` is the live per-thread VM.
@@ -143,7 +148,7 @@ extern "C" fn BunLoader__readKeyedFile(
             global,
             &mut virtual_source,
             &mut blob,
-            type_attribute_str,
+            None,
         )
     }) else {
         return OTHER_LOADER;

@@ -637,7 +637,7 @@ describe("@types/bun integration test", () => {
            const names: BunLoaderName[] = ["js", "jsx", "ts", "tsx", "css", "html", "json", "jsonc", "json5", "toml", "yaml", "md", "xml", "text", "file", "napi", "wasm", "base64", "dataurl", "bunsh", "sqlite", "sqlite_embedded"];
            // @ts-expect-error - a misspelled loader name is not a BunLoaderName
            const misspelled: BunLoaderName = "jsonn";
-           const advertised: boolean = capabilities.includes("resolve-origin") && capabilities.includes("plain-record") && capabilities.includes("key-split");
+           const advertised: boolean = capabilities.includes("resolve-origin") && capabilities.includes("plain-record") && capabilities.includes("key-split") && capabilities.includes("mixed-form");
 
            const callback = Object.assign(function (this: { root: string }, path: string, depth: number) {
              return { path: this.root + path, depth };

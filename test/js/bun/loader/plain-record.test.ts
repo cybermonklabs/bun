@@ -373,18 +373,26 @@ test.concurrent(
 test.concurrent(
   "record is asked with no type when an importer requests the path with two type attributes, and its untyped request gets K's record",
   async () => {
-    const reach = `const { plain } = await import(import.meta.dir + "/mixed.mjs");\nreport({ plainIsOwn: plain === own, events });`;
+    const reach = [
+      `const { plain, text } = await import(import.meta.dir + "/mixed.mjs");`,
+      `report({ plainIsOwn: plain === own, textDefault: typeof text.default, textEvaluation: text.evaluation ?? null, evaluations: evaluations(), events });`,
+    ].join("\n");
     const { twin, cap } = await children(
       `const own = await import(P);\n${reach}`,
       `keyedLoad("omp-context=1");\nplainTable({ record: () => ({ key: K }) });\nconst own = await import(K);\n${reach}`,
     );
-    expect(twin).toMatchObject({ plainIsOwn: true });
-    expect(cap.record.plainIsOwn).toBe(true);
-    // The typed request resolves to K as well, since Bun cannot tell it from the untyped one.
+    // The user's hook answers the file's JavaScript text for the text request too, so natively that request is a second
+    // JavaScript record.
+    const typed = { plainIsOwn: true, textDefault: "undefined", textEvaluation: 2, evaluations: 2 };
+    expect(twin).toMatchObject(typed);
+    expect(cap.record).toMatchObject(typed);
+    // The typed request resolves to K as well, since Bun cannot tell it from the untyped one. It gets what Bun's own
+    // import of the path with its type gives, and K's load is asked only for the untyped request.
     const asked = (cap.record.events as Rec[]).filter(
       event => event.table === "record" || event.table === "plain load",
     );
     expect(asked).toEqual([recordOf("import"), recordOf("import")]);
+    expect((cap.record.events as Rec[]).filter(event => event.table === loadOfK.table)).toEqual([loadOfK]);
     expect(cap.exitCode).toBe(0);
   },
 );
