@@ -1476,6 +1476,57 @@ for (const [name, keyOf, from, gets] of [
   }
 }
 
+// The load owns a key that it gives a file of its graph from the first request of it, and that request's record keeps
+// the key for as long as JSC and Bun's require cache keep it, also once the load's table is dropped. Here the first
+// request is a require of the CommonJS file v.cjs under the key, which a user also registered as a build.module() name;
+// the table is dropped, and an import of the key follows, under a new table of the same query whose keyOf gives null
+// or under no table. The twin requires and then imports v.cjs by its plain path, which Bun's require map keeps as one
+// record.
+for (const [after, again] of [
+  ["a new table under the same query whose keyOf gives null", true],
+  ["no table", false],
+] as const) {
+  test.concurrent(
+    `a key of the load that is a build.module() name, reached first by a require of its CommonJS file: once the table is dropped, with ${after}, an import of the key gets the require's one record`,
+    async () => {
+      const report = `report({ exports: required, requiredIsDefault: required === imported.default, from: imported.default?.from ?? null, evaluations: globalThis.evaluations`;
+      const result = await pair({
+        "v.cjs": `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\nmodule.exports = { from: "disk" };\n`,
+        "twin.mjs": `
+          import { report } from "./observe.mjs";
+          const required = require(import.meta.dir + "/v.cjs");
+          const imported = await import(import.meta.dir + "/v.cjs");
+          ${report} });
+        `,
+        "cap.mjs": `${capPrelude}
+          import { calls, makeTable, report } from "./observe.mjs";
+          const key = import.meta.dir + "/v.cjs?omp-context=1";
+          Bun.plugin({
+            name: "virtual key",
+            setup(build) {
+              build.module(key, () => ({ exports: { default: { from: "virtual" } }, loader: "object" }));
+            },
+          });
+          const drop = registerLoad(makeTable({ name: "first", keyOf: path => path + "?omp-context=1" }));
+          const required = require(key);
+          drop();
+          ${again ? `registerLoad(makeTable({ name: "second", keyOf: () => null }));` : ""}
+          const imported = await import(key);
+          ${report}, asked: calls.filter(call => call.fn === "keyOf" || call.fn === "load").map(call => call.table + " " + call.fn) });
+        `,
+      });
+      const twin = result.twin();
+      expect(twin.record).toEqual({ exports: { from: "disk" }, requiredIsDefault: true, from: "disk", evaluations: 1 });
+      const cap = result.cap();
+      expect(cap.record).toEqual({
+        ...twin.record,
+        asked: ["first keyOf", "first load", ...(again ? ["second load"] : [])],
+      });
+      expect(cap.exitCode).toBe(0);
+    },
+  );
+}
+
 test.concurrent(
   "a user onResolve hook of namespace node sees, from a module under the key, what it sees on Bun's own import",
   async () => {

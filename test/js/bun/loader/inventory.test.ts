@@ -100,6 +100,13 @@ const rows: Record<string, readonly Case[]> = {
         gets,
       ]),
     ),
+    ...["a new table under the same query whose keyOf gives null", "no table"].map(after => [
+      "build.module() name",
+      "require of its CommonJS file",
+      "table is dropped",
+      after,
+      "import of the key gets the require's one record",
+    ]),
   ],
   "load-require": [
     ["free require"],
