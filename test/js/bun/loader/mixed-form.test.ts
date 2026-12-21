@@ -90,10 +90,14 @@ async function run(cwd: string, file: string): Promise<Run> {
   return { record: records[records.length - 1], stderr, exitCode };
 }
 
-/** Runs twin.mjs and cap.mjs at once; each getter throws what its child threw. */
+/**
+ * Runs twin.mjs and cap.mjs at once, each in its own copy of the files so that neither reads what the other writes;
+ * each getter throws what its child threw.
+ */
 async function pair(files: Record<string, string>) {
-  using dir = tempDir("mixed-form", { "observe.mjs": observe, ...files });
-  const [t, c] = await Promise.allSettled([run(String(dir), "twin.mjs"), run(String(dir), "cap.mjs")]);
+  using twinDir = tempDir("mixed-form", { "observe.mjs": observe, ...files });
+  using capDir = tempDir("mixed-form", { "observe.mjs": observe, ...files });
+  const [t, c] = await Promise.allSettled([run(String(twinDir), "twin.mjs"), run(String(capDir), "cap.mjs")]);
   const settled = (result: PromiseSettledResult<Run>) => {
     if (result.status === "rejected") throw result.reason;
     return result.value;
