@@ -3013,15 +3013,16 @@ fn transpile_source_code_of_any_provenance(
 
                 // The keyed load's second pass reads each import's specifier as written before the
                 // linker renames builtins.
-                let written: Option<Vec<Box<[u8]>>> = (!written_specifiers.is_null()).then(|| {
-                    parse_result
-                        .ast
-                        .import_records
-                        .as_slice()
-                        .iter()
-                        .map(|record| Box::<[u8]>::from(record.path.text))
-                        .collect()
-                });
+                let written: Option<Vec<crate::bun_loader::WrittenRecord>> =
+                    (!written_specifiers.is_null()).then(|| {
+                        parse_result
+                            .ast
+                            .import_records
+                            .as_slice()
+                            .iter()
+                            .map(crate::bun_loader::WrittenRecord::of)
+                            .collect()
+                    });
                 // Link import records.
                 // SAFETY: per fn contract — `jsc_vm` is the live per-thread VM;
                 // `origin` is read-only and `linker` is JS-thread-exclusive.
@@ -3042,6 +3043,7 @@ fn transpile_source_code_of_any_provenance(
                             .as_slice()
                             .iter()
                             .map(|record| record.path.text),
+                        parse_result.source.contents(),
                         // SAFETY: non-null per the `then` above; the caller owns the vector for the call.
                         unsafe { &mut *written_specifiers },
                     );
@@ -4630,7 +4632,7 @@ pub(crate) fn transpile_virtual_source(
     source_code: &bun_core::EncodedSlice,
     loader: Loader,
     module_type: ModuleType,
-    written_specifiers: *mut Vec<(Box<[u8]>, Box<[u8]>)>,
+    written_specifiers: *mut Vec<(Box<[u8]>, Box<[u8]>, Option<[u32; 2]>)>,
     ret: &mut ErrorableResolvedSource,
 ) -> bool {
     // Note: `bun_vm_ptr()` returns the FFI `*mut VirtualMachine` directly;

@@ -45,6 +45,8 @@ const rows: Record<string, readonly Case[]> = {
     ...["one line", "two lines"].map(layout => ["import()", "literal", "computed", layout, "own site"]),
     ["static import", "null site"],
     ["dropped load numbered", "null site"],
+    ["import()", 'literal "fs"', 'computed to "node:fs"'],
+    ["import()", 'literal "fs"', "line comment", "no-break space", "carriage return alone"],
     ["resolve returning null"],
     ...crossed(
       ["returning a path", "returning nothing", "returning another namespace"],

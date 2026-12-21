@@ -135,10 +135,12 @@ pub struct TranspileExtra {
     /// Null forbids async resolution.
     pub promise_ptr: *mut *mut JSInternalPromise,
     /// Non-null for a text that `bun:loader`'s keyed load runs, whose table is asked about each import's
-    /// specifier as the text holds it: receives `(specifier linked, specifier written)` in source order for
-    /// each import whose builtin specifier the linker renames, and for each import written as such a rename's
-    /// target.
-    pub written_specifiers: *mut Vec<(Box<[u8]>, Box<[u8]>)>,
+    /// specifier as the text holds it: receives `(specifier linked, specifier written, None)` in source order
+    /// for each import of the text's own requests whose builtin specifier the linker renames, and for each
+    /// such import written as such a rename's target; and `(specifier linked, specifier written, Some([line,
+    /// column]))` for each `import()` whose builtin specifier the linker renames, with where a stack trace
+    /// shows its call.
+    pub written_specifiers: *mut Vec<(Box<[u8]>, Box<[u8]>, Option<[u32; 2]>)>,
 }
 
 unsafe extern "Rust" {

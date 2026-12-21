@@ -807,6 +807,83 @@ describe.concurrent("the site of each import() in a module under the key, in .mj
   });
 });
 
+// Bun's linker renames the literal "fs" of a static import and of an import() to "node:fs", the specifier that a
+// computed import() passes too. Each literal is asked about as written, the computed one about what it passed.
+test.concurrent(
+  'an import() written with the literal "fs" and one computed to "node:fs", in a module under the key that imports "fs" statically too: resolve gets "fs" for each literal and "node:fs" for the computed one, which gets Bun\'s own node:fs',
+  async () => {
+    const module = [
+      `import * as fromStatic from "fs";`,
+      `const literal = await import("fs");`,
+      `const computed = await import(["node:", "fs"].join(""));`,
+      `const kind = ns => (ns.shim === true ? "shim" : typeof ns.readFileSync);`,
+      `export const out = { static: kind(fromStatic), literal: kind(literal), computed: kind(computed) };`,
+      ``,
+    ].join("\n");
+    const result = await pair({
+      "shim.mjs": `export const shim = true;\n`,
+      "m.mjs": module,
+      "twin.mjs": `
+        import { report } from "./observe.mjs";
+        report({ out: (await import(import.meta.dir + "/m.mjs")).out });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        registerLoad(makeTable({ resolve: specifier => (specifier === "fs" ? { key: import.meta.dir + "/shim.mjs?${Q}" } : null) }));
+        const { out } = await import(import.meta.dir + "/m.mjs?${Q}");
+        report({ out, resolves: callsOf("resolve") });
+      `,
+    });
+    expect(result.twin().record).toEqual({ out: { static: "function", literal: "function", computed: "function" } });
+    const cap = result.cap();
+    const asked = (specifier: string) => ({ specifier, referrer: "<dir>/m.mjs", type: null, user: null });
+    expect(cap.record).toEqual({
+      out: { static: "shim", literal: "shim", computed: "function" },
+      resolves: [asked("fs"), asked("fs"), asked("node:fs")],
+    });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+test.concurrent(
+  'an import() written with the literal "fs" after a line comment, after a no-break space, and after a carriage return alone, in a module under the key: resolve gets "fs" for each, and "node:fs" for a computed one',
+  async () => {
+    const module = [
+      `const commented = await import( // the builtin\n  "fs");`,
+      `const spaced = await import(\u00A0"fs");`,
+      `const broken = await import(\r"fs");\rconst after = await import("fs");`,
+      `const computed = await import(["node:", "fs"].join(""));`,
+      `const kind = ns => (ns.shim === true ? "shim" : typeof ns.readFileSync);`,
+      `export const out = { commented: kind(commented), spaced: kind(spaced), broken: kind(broken), after: kind(after), computed: kind(computed) };`,
+      ``,
+    ].join("\n");
+    const result = await pair({
+      "shim.mjs": `export const shim = true;\n`,
+      "m.mjs": module,
+      "twin.mjs": `
+        import { report } from "./observe.mjs";
+        report({ out: (await import(import.meta.dir + "/m.mjs")).out });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        registerLoad(makeTable({ resolve: specifier => (specifier === "fs" ? { key: import.meta.dir + "/shim.mjs?${Q}" } : null) }));
+        const { out } = await import(import.meta.dir + "/m.mjs?${Q}");
+        report({ out, resolves: callsOf("resolve").map(call => call.specifier) });
+      `,
+    });
+    const builtin = "function";
+    expect(result.twin().record).toEqual({
+      out: { commented: builtin, spaced: builtin, broken: builtin, after: builtin, computed: builtin },
+    });
+    const cap = result.cap();
+    expect(cap.record).toEqual({
+      out: { commented: "shim", spaced: "shim", broken: "shim", after: "shim", computed: builtin },
+      resolves: ["fs", "fs", "fs", "fs", "node:fs"],
+    });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
 // A JSX runtime package whose runtimes name themselves in what they return, and a module whose pragma names it.
 const jsxFiles: Record<string, string> = {
   "node_modules/my-jsx/package.json": JSON.stringify({

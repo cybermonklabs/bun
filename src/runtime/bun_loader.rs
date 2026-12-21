@@ -3,10 +3,13 @@
 //! (`src/jsc/modules/BunLoaderPlainLoad.cpp`) run around a table.
 
 use core::ffi::c_void;
+use std::io::Write as _;
 use std::sync::Arc;
 
-use bun_ast::Loader;
+use bun_ast::{ImportKind, ImportRecord, Loader};
 use bun_bundler::options::ModuleType;
+use bun_collections::HashMap;
+use bun_core::strings;
 use bun_jsc::virtual_machine::{ResolveMode, VirtualMachine};
 use bun_jsc::{ErrorableResolvedSource, ErrorableString, JSGlobalObject, JSValue, ResolveMessage};
 use bun_options_types::LoaderExt as _;
@@ -273,7 +276,8 @@ const TEXT_MODULE_TYPE: i32 = 3;
 /// Transpiles `source_code` with `loader` as the text of `key`, under the key, with the module type that
 /// `module_type_from` names: [`PACKAGE_MODULE_TYPE`], [`COMMON_JS_MODULE_TYPE`], [`TEXT_MODULE_TYPE`], or else (0)
 /// the one Bun gives the key's plain path ([`module_type_of`]), as Bun's own `require` does. `written` receives what
-/// [`note_written_specifiers`] found, as `linked`, NUL, `written`, NUL, ... (empty when the linker renamed nothing).
+/// [`note_written_specifiers`] found, as `linked`, NUL, `written`, NUL, `site`, NUL, ..., where `site` is `line:column`
+/// for an `import()` and empty for any other record (empty when the linker renamed nothing).
 #[unsafe(no_mangle)]
 extern "C" fn BunLoader__transpileKeyed(
     global: &JSGlobalObject,
@@ -320,7 +324,7 @@ extern "C" fn BunLoader__transpileKeyed(
         // `compileCommonJS` is given CommonJS text; a JSX probe has no `module` or `exports` that would say so.
         module_type = ModuleType::Cjs;
     }
-    let mut pairs: Vec<(Box<[u8]>, Box<[u8]>)> = Vec::new();
+    let mut pairs: Vec<(Box<[u8]>, Box<[u8]>, Option<[u32; 2]>)> = Vec::new();
     transpile_virtual_source(
         global,
         key,
@@ -335,36 +339,202 @@ extern "C" fn BunLoader__transpileKeyed(
         return;
     }
     let mut joined: Vec<u8> = Vec::new();
-    for (linked, as_written) in &pairs {
+    for (linked, as_written, site) in &pairs {
         joined.extend_from_slice(linked);
         joined.push(0);
         joined.extend_from_slice(as_written);
+        joined.push(0);
+        if let Some([line, column]) = site {
+            let _ = write!(&mut joined, "{line}:{column}");
+        }
         joined.push(0);
     }
     *written = bun_core::String::clone_utf8(&joined);
 }
 
-/// The keyed load's second pass over a text's import records: `written` holds each record's
-/// specifier before the linker ran and `linked` the same records' after. Pushes, in source order,
-/// `(linked, written)` for each record the linker renamed, and for each record written as the
-/// target of such a rename, since both reach one module request that the table is asked about.
+/// Which module request an import record of a keyed text makes.
+pub(crate) enum WrittenRequest {
+    /// One of the requests of the text's own record, which every record of its specifier reaches, apart from those of
+    /// an `import()`.
+    Static,
+    /// An `import()` written with a string literal, a request of its own: where the literal starts in the text.
+    Dynamic(Option<usize>),
+}
+
+/// An import record of a keyed text as the parser left it, before the linker ran.
+pub(crate) struct WrittenRecord {
+    specifier: Box<[u8]>,
+    request: WrittenRequest,
+}
+
+impl WrittenRecord {
+    /// `record` as the parser left it.
+    pub(crate) fn of(record: &ImportRecord) -> Self {
+        let request = if record.kind == ImportKind::Dynamic {
+            WrittenRequest::Dynamic(usize::try_from(record.range.loc.start).ok())
+        } else {
+            WrittenRequest::Static
+        };
+        WrittenRecord {
+            specifier: Box::from(record.path.text),
+            request,
+        }
+    }
+}
+
+/// For each string literal of `source` that an `import(` call leads to, where the `import` keyword of its call starts:
+/// the earliest `import` from which only white space, line terminators, comments and one `(` lead to the literal. An
+/// `import` after the keyword stands in a comment there, and one before it reaches the keyword itself, which is none
+/// of those.
+fn import_keywords(source: &[u8]) -> HashMap<usize, usize> {
+    let mut keywords = HashMap::new();
+    let mut from = 0;
+    while let Some(found) = strings::index_of(&source[from..], b"import") {
+        let keyword = from + found;
+        if let Some(literal) = call_argument(source, keyword + b"import".len()) {
+            keywords.entry(literal).or_insert_with(|| keyword);
+        }
+        from = keyword + 1;
+    }
+    keywords
+}
+
+/// Where the first argument starts of a call whose callee ends at byte `after` of `source`: past one `(` and the white
+/// space, line terminators and comments around it.
+fn call_argument(source: &[u8], after: usize) -> Option<usize> {
+    let open = skip_trivia(source, after)?;
+    if source.get(open) != Some(&b'(') {
+        return None;
+    }
+    skip_trivia(source, open + 1)
+}
+
+/// Byte `at` of `source` moved past the white space, line terminators and comments that start there; `None` for a
+/// block comment that does not end.
+fn skip_trivia(source: &[u8], mut at: usize) -> Option<usize> {
+    loop {
+        let rest = &source[at..];
+        if rest.starts_with(b"//") {
+            at += line_end(rest);
+        } else if rest.starts_with(b"/*") {
+            at += 2 + strings::index_of(&rest[2..], b"*/")? + 2;
+        } else {
+            match white_space_length(rest) {
+                0 => return Some(at),
+                length => at += length,
+            }
+        }
+    }
+}
+
+/// The length of the JavaScript white space or line terminator that `rest` starts with, in bytes; 0 for none.
+fn white_space_length(rest: &[u8]) -> usize {
+    match rest {
+        [b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r' | b' ', ..] => 1,
+        // U+00A0
+        [0xC2, 0xA0, ..] => 2,
+        // U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F, U+3000 and U+FEFF
+        [0xE1, 0x9A, 0x80, ..]
+        | [0xE2, 0x80, 0x80..=0x8A | 0xA8 | 0xA9 | 0xAF, ..]
+        | [0xE2, 0x81, 0x9F, ..]
+        | [0xE3, 0x80, 0x80, ..]
+        | [0xEF, 0xBB, 0xBF, ..] => 3,
+        _ => 0,
+    }
+}
+
+/// Where the first line terminator of `rest` (`\n`, `\r`, U+2028 or U+2029) starts; its length when it has none.
+fn line_end(rest: &[u8]) -> usize {
+    let mut from = 0;
+    while let Some(found) = strings::index_of_any(&rest[from..], b"\n\r\xE2") {
+        let at = from + found;
+        if rest[at] != 0xE2 || matches!(rest[at..], [0xE2, 0x80, 0xA8 | 0xA9, ..]) {
+            return at;
+        }
+        from = at + 1;
+    }
+    rest.len()
+}
+
+/// The 1-based line and UTF-16 column of byte offsets of `source`, with `\n`, `\r`, `\r\n`, U+2028 and U+2029 each
+/// ending a line, as Bun's source maps count lines (`LineOffsetTable`). An offset counts on from the line of the one
+/// before it, unless it is earlier.
+struct LineCounter<'a> {
+    source: &'a [u8],
+    line: usize,
+    line_start: usize,
+}
+
+impl LineCounter<'_> {
+    fn line_and_column(&mut self, offset: usize) -> Option<[u32; 2]> {
+        if offset < self.line_start {
+            self.line = 1;
+            self.line_start = 0;
+        }
+        let before = self.source.get(..offset)?;
+        loop {
+            let end = self.line_start + line_end(&before[self.line_start..]);
+            if end == before.len() {
+                break;
+            }
+            self.line += 1;
+            self.line_start = end
+                + match before[end..] {
+                    [b'\r', b'\n', ..] => 2,
+                    [0xE2, ..] => 3,
+                    _ => 1,
+                };
+        }
+        let column = strings::element_length_utf8_into_utf16(&before[self.line_start..]) + 1;
+        Some([u32::try_from(self.line).ok()?, u32::try_from(column).ok()?])
+    }
+}
+
+/// The keyed load's second pass over a text's import records: `written` holds each record as the
+/// parser left it and `linked` the same records' specifiers after the linker ran, in the text
+/// `source`. Pushes, in source order, `(linked, written, None)` for each record of the text's own
+/// requests that the linker renamed, and for each such record written as the target of such a
+/// rename, since both reach one module request that the table is asked about; and `(linked,
+/// written, Some(site))` for each `import()` that the linker renamed, whose call the table is asked
+/// about by its site: the line and column of its `import` keyword, where a stack trace shows it.
 pub(crate) fn note_written_specifiers<'a>(
-    written: &[Box<[u8]>],
+    written: &[WrittenRecord],
     linked: impl Iterator<Item = &'a [u8]> + Clone,
-    out: &mut Vec<(Box<[u8]>, Box<[u8]>)>,
+    source: &[u8],
+    out: &mut Vec<(Box<[u8]>, Box<[u8]>, Option<[u32; 2]>)>,
 ) {
     let renamed: Vec<&[u8]> = linked
         .clone()
         .zip(written)
-        .filter(|(after, before)| *after != &***before)
+        .filter(|(after, before)| {
+            matches!(before.request, WrittenRequest::Static) && *after != &*before.specifier
+        })
         .map(|(after, _)| after)
         .collect();
-    if renamed.is_empty() {
-        return;
-    }
+    // Finding the call sites takes a pass over the whole text, which only a renamed import() needs.
+    let mut keywords: Option<HashMap<usize, usize>> = None;
+    let mut lines = LineCounter {
+        source,
+        line: 1,
+        line_start: 0,
+    };
     for (after, before) in linked.zip(written) {
-        if after != &**before || renamed.contains(&after) {
-            out.push((Box::from(after), before.clone()));
+        match before.request {
+            WrittenRequest::Static => {
+                if after != &*before.specifier || renamed.contains(&after) {
+                    out.push((Box::from(after), before.specifier.clone(), None));
+                }
+            }
+            WrittenRequest::Dynamic(Some(literal)) if after != &*before.specifier => {
+                let keyword = keywords
+                    .get_or_insert_with(|| import_keywords(source))
+                    .get(&literal)
+                    .copied();
+                if let Some(site) = keyword.and_then(|keyword| lines.line_and_column(keyword)) {
+                    out.push((Box::from(after), before.specifier.clone(), Some(site)));
+                }
+            }
+            WrittenRequest::Dynamic(_) => {}
         }
     }
 }

@@ -61,8 +61,12 @@ public:
     HashMap<String, unsigned> texts;
     // Per key, each specifier that Bun's linker gave a builtin import of the key's text, with the specifiers the
     // text wrote for it in source order: the linker's rename joins them in one module request, and the table is
-    // asked about each as written.
+    // asked about each as written. An import() is a request of its own, which is not counted here.
     HashMap<String, HashMap<String, Vector<String>>> writtenSpecifiers;
+    // Per key, the specifier that each import() written with a string literal wrote, where Bun's linker renamed it
+    // for the key's last text: by the line and column where a stack trace shows the call, NUL, and the specifier it
+    // passes at run time.
+    HashMap<String, HashMap<String, String>> writtenDynamicSpecifiers;
     // Per key, the table's answer for each static import of the key's text (null: Bun's own resolution), by
     // type, specifier and the user hooks' answer. JSC resolves a static import again on later walks of the graph,
     // up to once per module of it for a builtin, and must get the same module each time.
@@ -231,26 +235,36 @@ struct KeyedFetch {
     bool require;
 };
 
-// Keeps what BunLoader__transpileKeyed's second pass found in the key's text (`linked`, NUL, `written`, NUL, ...) with
-// the key's table, for resolveKeyedImport, and forgets what the key's previous text's imports were answered.
+// Keeps what BunLoader__transpileKeyed's second pass found in the key's text (`linked`, NUL, `written`, NUL, `site`,
+// NUL, ...) with the key's table, for resolveKeyedImport, and forgets what the key's previous text's imports were
+// answered.
 static void keepWrittenSpecifiers(Zig::GlobalObject* globalObject, const String& key, uint64_t tableId, BunString& found)
 {
-    String pairs = found.transferToWTFString();
+    String triples = found.transferToWTFString();
     auto* table = globalObject->m_loadTables.tableOfId(tableId);
     if (!table)
         return;
     table->staticAnswers.remove(key);
     table->writtenSpecifiers.remove(key);
-    if (pairs.isEmpty())
+    table->writtenDynamicSpecifiers.remove(key);
+    if (triples.isEmpty())
         return;
-    auto parts = pairs.split('\0');
+    auto parts = triples.splitAllowingEmptyEntries('\0');
     HashMap<String, Vector<String>> written;
-    for (size_t i = 0; i + 1 < parts.size(); i += 2) {
+    HashMap<String, String> dynamicForms;
+    for (size_t i = 0; i + 2 < parts.size(); i += 3) {
+        if (!parts[i + 2].isEmpty()) {
+            dynamicForms.set(makeString(parts[i + 2], '\0', parts[i]), parts[i + 1]);
+            continue;
+        }
         auto& forms = written.add(parts[i], Vector<String>()).iterator->value;
         if (!forms.contains(parts[i + 1]))
             forms.append(parts[i + 1]);
     }
-    table->writtenSpecifiers.set(key, WTF::move(written));
+    if (!written.isEmpty())
+        table->writtenSpecifiers.set(key, WTF::move(written));
+    if (!dynamicForms.isEmpty())
+        table->writtenDynamicSpecifiers.set(key, WTF::move(dynamicForms));
 }
 
 // The module source of what Bun's transpiler made of a keyed text, as fetchESMSourceCode makes it.
@@ -770,11 +784,20 @@ std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JS
     if (mixed)
         type = String();
 
-    // The table is asked about each specifier the text wrote for this request, which Bun's linker may have renamed.
+    // The table is asked about each specifier the text wrote for this request, which Bun's linker may have renamed. An
+    // import() written with a string literal is found by its site in the text the key's table numbered last; any other,
+    // such as a computed one, is asked about the specifier it passed.
     Vector<String> written { specifier };
-    if (auto perKey = table->writtenSpecifiers.find(referrer); perKey != table->writtenSpecifiers.end()) {
-        if (auto forms = perKey->value.find(specifier); forms != perKey->value.end())
-            written = forms->value;
+    if (!dynamicImport) {
+        if (auto perKey = table->writtenSpecifiers.find(referrer); perKey != table->writtenSpecifiers.end()) {
+            if (auto forms = perKey->value.find(specifier); forms != perKey->value.end())
+                written = forms->value;
+        }
+    } else if (auto& site = dynamicImport->site; site && site->text == table->texts.get(referrer)) {
+        if (auto perKey = table->writtenDynamicSpecifiers.find(referrer); perKey != table->writtenDynamicSpecifiers.end()) {
+            if (auto form = perKey->value.find(makeString(site->line, ':', site->column, '\0', specifier)); form != perKey->value.end())
+                written = Vector<String> { form->value };
+        }
     }
 
     // As Bun's own resolution reads it: a file URL as its path, and a build.module() or mock.module() name first.
