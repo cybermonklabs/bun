@@ -425,6 +425,12 @@ const rows: Record<string, readonly Case[]> = {
       "Bun's own resolution",
     ]),
     ["with and without a type attribute", "TypeBox shim", "installed package", "Bun's own resolution"],
+    [
+      "with and without a type attribute",
+      "plugin namespace's module",
+      "no user hook answers first",
+      "Bun's own resolution",
+    ],
     ["with and without a type attribute", "only resolve answers"],
     ["with and without a type attribute", "only resolve answers", "{ boundModule: true }", "fails as before"],
     ["with and without a type attribute", "after the file changed"],

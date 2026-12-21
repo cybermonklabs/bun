@@ -354,6 +354,33 @@ describe.concurrent("a specifier that a module under the key requests with and w
     expect(cap.exitCode).toBe(0);
   });
 
+  // The table answers ./g.js with the key of a module that a user plugin serves in its own namespace, and no user hook
+  // answers the specifier, so the typed request would get that module's asset.
+  test("resolve answering the key of a plugin namespace's module, where no user hook answers first: every request gets Bun's own resolution, since the typed request would get another module's asset", async () => {
+    const result = await mixedPair(
+      mixedForms["typed import first"],
+      `specifier => (specifier === "./g.js" ? { key: "plugin-ns:g" } : null)`,
+      {
+        setup: `Bun.plugin({
+          name: "plugin namespace",
+          setup(build) {
+            build.onResolve({ filter: /.*/, namespace: "plugin-ns" }, args => ({ path: args.path, namespace: "plugin-ns" }));
+            build.onLoad({ filter: /.*/, namespace: "plugin-ns" }, () => ({
+              contents: 'export const url = "plugin namespace";\\nexport default "plugin namespace text";\\n',
+              loader: "js",
+            }));
+          },
+        });`,
+      },
+    );
+    expect(result.twin().record).toEqual(native);
+    const cap = result.cap();
+    const { resolves, loads, ...imports } = cap.record;
+    expect(imports).toEqual(native);
+    expect({ resolves, loads }).toEqual({ resolves: asked("./g.js"), loads: [`<dir>/m.mjs?${Q}`] });
+    expect(cap.exitCode).toBe(0);
+  });
+
   const onlyTable = `import text from "virt-pkg" with { type: "text" };\nimport { url } from "virt-pkg";\nexport { text, url };\n`;
   // A node_modules directory turns auto-install off, so Bun's own resolution of virt-pkg fails without the network.
   const onlyTableFiles = { "virt.js": G, "node_modules/.keep": "" };
