@@ -327,6 +327,11 @@ const rows: Record<string, readonly Case[]> = {
     ["requireWithOwner", "mode require", "null site"],
     ["owner key", "build.module() module", "plain native require"],
     ["owned require", "build.module() module", "resolve is not asked"],
+    ["owned require", "build.module() module whose name ends in its owner's query", "resolve is not asked"],
+    ...[
+      ["gives no file of its graph", "the virtual module, one object"],
+      ["gives a file of its graph", "the load's one record", "the load is asked once"],
+    ].map(terms => ["owned require", "build.module() name first", ...terms, "then an import of that key"]),
     ...["throw", "rejected promise", "pending promise"].map(kind => [kind, "leaves the next request native"]),
     ["direct calls preserve receiver", "return and thrown object"],
     ["one wrapper is reused", "clearAll", "without marking its original"],

@@ -60,13 +60,13 @@ export function table(loader, spec = {}) {
       events.push("table:" + name + " " + specifier);
       return spec.resolve?.(specifier, referrer, type, user, mode, ...site) ?? null;
     },
-    load(_key, user) {
-      return user;
+    load(key, user) {
+      return spec.load ? spec.load(key, user) : user;
     },
     require(key) { return spec.require ? spec.require(key) : createRequire(key.split("?")[0]); },
     compiled() {},
     builtin() { return false; },
-    keyOf() { return null; },
+    keyOf(path) { return spec.keyOf ? spec.keyOf(path) : null; },
   };
   return { drop: loader.registerLoad(object) };
 }
@@ -796,25 +796,75 @@ describe.concurrent("request-local origin and table lifetime", () => {
     });
   });
 
-  test("an owned require whose user hook answers the absolute path of a build.module() module, beside a file at that path, gets the module, and resolve is not asked", async () => {
-    // resolve answers the key of the file at the hook's answer, which loadKey would compile.
-    const setup = String.raw`Bun.plugin({ name: "virtual", setup(build) {
-      build.module(h.at("v.cjs"), () => ({ exports: { kind: "virtual" }, loader: "object" }));
-      build.onResolve({ filter: /request\.cjs$/ }, args => { h.note("virtual", args); return { path: h.at("v.cjs") }; });
-    } });`;
-    const { twin, cap } = await pair(
-      { "v.cjs": 'module.exports = { kind: "disk" };', "request.cjs": 'module.exports = { kind: "native" };' },
-      `${setup}
-       const value = h.native("./request.cjs");
-       h.emit({ kind: value.kind, hooks: h.hooks });`,
-      `${setup}
-       h.table(loader, { resolve: () => ({ key: h.key("v.cjs") }) });
-       const value = h.own(loader, h.key("entry.mjs"), h.native, "./request.cjs", h.commonJSGraph(loader));
-       h.emit({ kind: value.kind, hooks: h.hooks, routes: h.routes, graph: h.graph }, loader);`,
-    );
-    const hooks = [hook("virtual", "./request.cjs", "<dir>/entry.mjs")];
-    finish(twin, cap, { kind: "virtual", hooks }, { kind: "virtual", hooks, routes: [], graph: [] });
-  });
+  // resolve answers the key of the file at the hook's answer, which loadKey would compile. A name that ends in the
+  // owner's query is that key itself.
+  for (const [answer, name] of [
+    ["the absolute path of a build.module() module, beside a file at that path", `h.at("v.cjs")`],
+    [
+      "the absolute path of a build.module() module whose name ends in its owner's query, beside a file at its plain path",
+      `h.key("v.cjs")`,
+    ],
+  ] as const) {
+    test(`an owned require whose user hook answers ${answer}, gets the module, and resolve is not asked`, async () => {
+      const setup = String.raw`Bun.plugin({ name: "virtual", setup(build) {
+        build.module(${name}, () => ({ exports: { kind: "virtual" }, loader: "object" }));
+        build.onResolve({ filter: /request\.cjs$/ }, args => { h.note("virtual", args); return { path: ${name} }; });
+      } });`;
+      const { twin, cap } = await pair(
+        { "v.cjs": 'module.exports = { kind: "disk" };', "request.cjs": 'module.exports = { kind: "native" };' },
+        `${setup}
+         const value = h.native("./request.cjs");
+         h.emit({ kind: value.kind, hooks: h.hooks });`,
+        `${setup}
+         h.table(loader, { resolve: () => ({ key: h.key("v.cjs") }) });
+         const value = h.own(loader, h.key("entry.mjs"), h.native, "./request.cjs", h.commonJSGraph(loader));
+         h.emit({ kind: value.kind, hooks: h.hooks, routes: h.routes, graph: h.graph }, loader);`,
+      );
+      const hooks = [hook("virtual", "./request.cjs", "<dir>/entry.mjs")];
+      finish(twin, cap, { kind: "virtual", hooks }, { kind: "virtual", hooks, routes: [], graph: [] });
+    });
+  }
+
+  // An owned require reaches the owner's key of v.mjs first, a build.module() name that a user hook answers, and then
+  // the host imports that key. JSC keeps one record per key, so both get one object: the module where the owner's load
+  // gives no file of its graph that key, as natively, and where it does, the record that loadKey made under the key,
+  // with the load's table not asked again.
+  for (const [owns, owned, keyOf, gets] of [
+    [false, "which the owner's load gives no file of its graph", "() => null", "the virtual module, one object"],
+    [
+      true,
+      "which the owner's load gives a file of its graph",
+      'path => (path === h.at("v.mjs") ? h.key("v.mjs") : null)',
+      "the load's one record, and the load is asked once",
+    ],
+  ] as const) {
+    test(`an owned require that reaches the owner's key of a build.module() name first, ${owned}, and then an import of that key get ${gets}`, async () => {
+      const setup = String.raw`Bun.plugin({ name: "virtual", setup(build) {
+        build.module(h.key("v.mjs"), () => ({ exports: { default: { from: "virtual" } }, loader: "object" }));
+        build.onResolve({ filter: /request\.cjs$/ }, args => { h.note("virtual", args); return { path: h.key("v.mjs") }; });
+      } });`;
+      const report = `h.emit({ required: required.from, imported: imported.from, url: required.url ?? null, same: required === imported, hooks: h.hooks`;
+      const { twin, cap } = await pair(
+        { "v.mjs": 'export default { from: "file", url: import.meta.url };' },
+        `${setup}
+         const required = h.native("./request.cjs").default;
+         const imported = (await import(h.key("v.mjs"))).default;
+         ${report} });`,
+        `${setup}
+         const loads = [];
+         h.table(loader, { load: (key, user) => (loads.push(key), user), keyOf: ${keyOf} });
+         const required = h.own(loader, h.key("entry.mjs"), h.native, "./request.cjs", h.esGraph(loader)).default;
+         const imported = (await import(h.key("v.mjs"))).default;
+         ${report}, routes: h.routes, graph: h.graph, loads }, loader);`,
+      );
+      const hooks = [hook("virtual", "./request.cjs", "<dir>/entry.mjs")];
+      const native = { required: "virtual", imported: "virtual", url: null, same: true, hooks };
+      // The load's record is the file at the key's plain path that loadKey compiled under the key.
+      const loadRecord = { required: "file", imported: "file", url: `file://<dir>/v.mjs?${QUERY}` };
+      const graph = owns ? [{ key: `<dir>/v.mjs?${QUERY}`, nativePlaceholder: false }] : [];
+      finish(twin, cap, native, { ...native, ...(owns ? loadRecord : {}), routes: [], graph, loads: [] });
+    });
+  }
 
   test.each(["throw", "rejected promise", "pending promise"])("a %s leaves the next request native", async kind => {
     const answer = kind === "throw" ? 'throw new Error("user refusal");' : kind === "rejected promise" ? 'const rejected = Promise.reject(new Error("user refusal")); rejected.catch(() => {}); return rejected;' : "return new Promise(() => {});";

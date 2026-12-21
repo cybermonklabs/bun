@@ -212,8 +212,15 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
     String resolved = id.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
-    // A file of a load goes to the loader before Bun's require map holds anything for it.
-    if (owned.table && owned.isFileKey(globalObject, resolved)) {
+    // A file of a load goes to the loader before Bun's require map holds anything for it. A key that Bun's own
+    // virtual-module path serves is that module's, which Bun's own require serves.
+    bool fileOfLoad = owned.table && owned.isFileKey(globalObject, resolved);
+    if (fileOfLoad) {
+        bool virtualModule = servesVirtualModule(globalObject, resolved);
+        RETURN_IF_EXCEPTION(scope, {});
+        fileOfLoad = !virtualModule;
+    }
+    if (fileOfLoad) {
         MarkedArgumentBuffer arguments;
         arguments.append(id);
         ASSERT(!arguments.hasOverflowed());

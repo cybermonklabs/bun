@@ -61,11 +61,12 @@ declare module "bun:loader" {
    * `table.resolve`, then its own resolution in its `require` mode, once. A key of a file in a load is given to
    * `loadKey`, whose result, `undefined` included, is the result, before Bun's require map holds anything for it; any
    * other result continues as Bun's own `require` continues with it, with `options` and the number of arguments of
-   * the call. With no live table holding the query of `ownerKey`, for an `ownerKey` that is the name of a
-   * `build.module()` or `mock.module()` module that serves it (see the table's `load`), or while user code replaced
-   * `Module.prototype.require`, it is the plain call of `nativeRequire` with `specifier` and the arguments after
-   * `loadKey`. Throws a TypeError, before any other read, for an `ownerKey` that is not a string, a `nativeRequire`
-   * that is no such function, or a `loadKey` that is not a function.
+   * the call. A key that is the name of a `build.module()` or `mock.module()` module, and that its load neither made
+   * nor gives a file of its graph (`keyOf`), is that module's, also where it ends in a load's query, and Bun's own
+   * `require` serves it. With no live table holding the query of `ownerKey`, for an `ownerKey` that is such a module's,
+   * or while user code replaced `Module.prototype.require`, it is the plain call of `nativeRequire` with `specifier`
+   * and the arguments after `loadKey`. Throws a TypeError, before any other read, for an `ownerKey` that is not a
+   * string, a `nativeRequire` that is no such function, or a `loadKey` that is not a function.
    */
   export function requireWithOwner(
     ownerKey: string,
