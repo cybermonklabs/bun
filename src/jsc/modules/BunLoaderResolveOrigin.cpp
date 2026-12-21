@@ -72,7 +72,7 @@ bool OwnedRequire::isFileKey(Zig::GlobalObject* globalObject, const String& key)
 {
     if (!isAbsolutePath(key))
         return false;
-    size_t query = key.find('?');
+    size_t query = globalObject->m_loadTables.queryStart(key);
     if (query == notFound)
         return false;
     String keyQuery = key.substring(query + 1);
@@ -168,6 +168,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
         return throwVMTypeError(globalObject, scope, "requireWithOwner expects loadKey to be a function"_s);
     String owner = ownerKey.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
+    globalObject->m_loadTables.recordMadeKey(owner);
 
     // The require call this request makes: the specifier, then every argument after loadKey.
     int32_t argumentCount = static_cast<int32_t>(callFrame->argumentCount() - 3);

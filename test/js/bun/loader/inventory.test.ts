@@ -1,5 +1,5 @@
 // The BUN-CAP inventory: every case of the BUN-CAP table is a test of its capability's file, no test of
-// those files is skipped, and `bun:loader`'s `capabilities` names exactly the nine capabilities, each
+// those files is skipped, and `bun:loader`'s `capabilities` names exactly the ten capabilities, each
 // with its own file here.
 //
 // A case is held when one test's full name (its describe path, then its name) holds every term of the
@@ -316,6 +316,33 @@ const rows: Record<string, readonly Case[]> = {
       ["dot followed by a digit", "trailing dot", "directory-only dot", "colon arm", "absolute dotted path", "byte above 127"],
     ),
   ],
+  "key-split": [
+    ["?-free link", "one record, one evaluation"],
+    ["import.meta.url", "%3F", "import.meta.dir", "fileURLToPath(import.meta.url)"],
+    ["import.meta.resolve", "createRequire(import.meta.url)"],
+    ["literal and with a computed specifier", "import() from eval"],
+    ["bare import", "node_modules"],
+    ["stack and message", "missing import"],
+    ["CommonJS module", "require.cache key", "__filename", "__dirname"],
+    ["keyed JSON file", "neutral .js"],
+    ["graph files", "require.cache key", "first-? cut"],
+    ["no load made that key", "as native"],
+    ["no load query registered", "reads /abs/q"],
+    ["only another load query registered"],
+    ["Worker's realm"],
+    ["after its load is dropped"],
+    ["registerLoad", "query that holds ?"],
+    ["query of another form"],
+    ["a specifier that a source writes", "before the load starts", "after its table is dropped"],
+    ["graph CommonJS require", "./a.cjs?v=1?mtime=1"],
+    ["makeModuleRecord", "__filename and __dirname"],
+    ["compileCommonJS with a null loader"],
+    ["requireStep of a plain path", "requireUnderKey"],
+    ["requireStep with a path that holds ?", "own loader"],
+    ["requireWithOwner", "loadKey"],
+    ["onLoad and onResolve hooks", "real path"],
+    ["uncaught error", "source"],
+  ],
 };
 
 function words(text: string): string[] {
@@ -396,7 +423,7 @@ for (const [capability, cases] of Object.entries(rows)) {
   });
 }
 
-test.concurrent("capabilities names exactly the nine capabilities, each with its own test file", async () => {
+test.concurrent("capabilities names exactly the ten capabilities, each with its own test file", async () => {
   await using proc = Bun.spawn({
     cmd: [bunExe(), "-e", `console.log(JSON.stringify(require("bun:loader").capabilities));`],
     env: bunEnv,

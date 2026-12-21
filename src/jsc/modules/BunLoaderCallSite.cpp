@@ -243,6 +243,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_runText, (JSGlobalObject * lexicalGlobalObj
         return throwVMTypeError(globalObject, scope, "runText expects text to be a positive integer"_s);
     String key = keyValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
+    globalObject->m_loadTables.recordMadeKey(key);
     auto provider = runTextProvider(globalObject, key, text);
     if (!provider)
         return JSValue::encode(jsNull());

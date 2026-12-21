@@ -136,7 +136,7 @@ static JSValue serveDecision(Zig::GlobalObject* globalObject, const String& key,
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    String plainPathString = plainPathOfKey(key);
+    String plainPathString = globalObject->m_loadTables.plainPathOfKey(key);
     BunString plainPath = Bun::toString(plainPathString);
     OnLoadResult result = handleOnLoadResultNotPromise(globalObject, decision, &plainPath, false);
     RETURN_IF_EXCEPTION(scope, {});
@@ -190,7 +190,7 @@ static JSValue serveLoader(Zig::GlobalObject* globalObject, const String& key, u
         RELEASE_AND_RETURN(scope, serveTranspiled(globalObject, key, res, false, tableId, 0));
     }
 
-    String plainPathString = plainPathOfKey(key);
+    String plainPathString = globalObject->m_loadTables.plainPathOfKey(key);
     BunString plainPath = Bun::toString(plainPathString);
     BunString read = Zig::BunStringEmpty;
     ErrorableResolvedSource readError;
@@ -220,10 +220,11 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireStep, (JSGlobalObject * lexicalGloba
         return throwVMTypeError(globalObject, scope, "requireStep expects a path"_s);
     String path = pathValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
+    globalObject->m_loadTables.recordMadePath(path);
 
     // Bun's require loads a native addon with process.dlopen, which no hook or handler takes part in
     // (CommonJS.ts overridableRequire).
-    if (plainPathOfKey(path).endsWith(".node"_s))
+    if (globalObject->m_loadTables.plainPathOfKey(path).endsWith(".node"_s))
         return JSValue::encode(stepOf(globalObject, "loader"_s, jsString(vm, String("napi"_s))));
 
     BunString pathZ = Bun::toString(path);
@@ -264,6 +265,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalG
         return throwVMTypeError(globalObject, scope, "requireUnderKey expects a key and the step that requireStep gave"_s);
     String key = keyValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
+    globalObject->m_loadTables.recordMadeKey(key);
     uint64_t tableId = globalObject->m_loadTables.idOfKey(key);
     if (!tableId)
         return throwVMTypeError(globalObject, scope, makeString("No live load of this realm holds the query of "_s, key));

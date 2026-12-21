@@ -422,6 +422,8 @@ bun_dispatch::link_interface! {
     pub VmLoaderCtx[Runtime] {
         fn origin_host() -> &'static [u8];
         fn origin_path() -> &'static [u8];
+        // Where the query of the module key `key` starts, as the VM's realm splits a key.
+        fn key_query_start(key: &[u8]) -> Option<usize>;
         fn loaders() -> *const bun_collections::StringArrayHashMap<bun_ast::Loader>;
         fn eval_source() -> Option<*const bun_ast::Source>;
         // The path of the entry module, `None` when there is none (`bun bake`).

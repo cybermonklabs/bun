@@ -4117,7 +4117,37 @@ pub(crate) static SOURCE_CODE_PRINTER: Cell<Option<NonNull<bun_js_printer::Buffe
 #[thread_local]
 static SOURCE_CODE_PRINTER_FROM_MACRO: Cell<bool> = Cell::new(false);
 
+unsafe extern "C" {
+    /// BunLoaderKeyedLoad.cpp: where the realm of `global` splits `key` (`len` bytes of UTF-8):
+    /// [`SPLIT_AT_FIRST`], [`SPLIT_NOWHERE`] or [`SPLIT_AT_FINAL`].
+    fn BunLoader__madeKeySplit(global: &JSGlobalObject, key: *const u8, len: usize) -> i32;
+}
+
+/// At its first `?`, as Bun's own loading splits a module path.
+const SPLIT_AT_FIRST: i32 = 0;
+/// Nowhere: a key that a load made with no load query at its end is all path.
+const SPLIT_NOWHERE: i32 = 1;
+/// At its final `?`, before the load query of a key that a load made.
+const SPLIT_AT_FINAL: i32 = 2;
+
+/// Where the query of `key` starts in the realm of `global`: where the record of a key that a
+/// `bun:loader` load made puts it, also once the load is dropped, and at the first `?` for any
+/// other string (`LoadTables::queryStart`). `None` for no query.
+pub fn key_query_start(global: &JSGlobalObject, key: &[u8]) -> Option<usize> {
+    let first = bun_core::strings::index_of_char_usize(key, b'?')?;
+    // SAFETY: `key` is `key.len()` readable bytes for the call.
+    match unsafe { BunLoader__madeKeySplit(global, key.as_ptr(), key.len()) } {
+        SPLIT_NOWHERE => None,
+        SPLIT_AT_FINAL => bun_core::strings::last_index_of_char(key, b'?'),
+        split => {
+            debug_assert_eq!(split, SPLIT_AT_FIRST);
+            Some(first)
+        }
+    }
+}
+
 fn normalize_specifier_for_resolution<'a>(
+    global: &JSGlobalObject,
     specifier_: &'a [u8],
     query_string: &mut &'a [u8],
 ) -> &'a [u8] {
@@ -4126,7 +4156,7 @@ fn normalize_specifier_for_resolution<'a>(
     if bun_core::strings::has_prefix_comptime(specifier_, b"data:") {
         return specifier_;
     }
-    if let Some(i) = bun_core::strings::index_of_char_usize(specifier_, b'?') {
+    if let Some(i) = key_query_start(global, specifier_) {
         *query_string = &specifier_[i..];
         &specifier_[..i]
     } else {
@@ -5247,6 +5277,7 @@ impl VirtualMachine {
     /// arg to avoid duplicating the body for both monomorphizations.
     pub(crate) fn _resolve(
         &mut self,
+        global: &JSGlobalObject,
         ret: &mut ResolveFunctionResult,
         specifier: &[u8],
         source: &[u8],
@@ -5311,7 +5342,8 @@ impl VirtualMachine {
 
         let is_special_source = source == MAIN_FILE_NAME || Macro::is_macro_path(source);
         let mut query_string: &[u8] = b"";
-        let normalized_specifier = normalize_specifier_for_resolution(specifier, &mut query_string);
+        let normalized_specifier =
+            normalize_specifier_for_resolution(global, specifier, &mut query_string);
         let top_level_dir = self.top_level_dir();
         let source_to_use: &[u8] = if !is_special_source {
             if is_a_file_path {
@@ -5658,6 +5690,7 @@ impl VirtualMachine {
         let jsc_vm = unsafe { &mut *jsc_vm_ptr };
 
         let resolve_result = jsc_vm._resolve(
+            global,
             &mut result,
             specifier_utf8.slice(),
             normalize_source(source_utf8.slice()),
@@ -7968,7 +8001,7 @@ pub fn run_on_resolve(
     };
     // The importer's key ends in the query it was imported with.
     let importer = importer.to_utf8();
-    let importer = match bun_core::strings::index_of_char_usize(&importer, b'?') {
+    let importer = match key_query_start(global, &importer) {
         Some(query) => &importer[..query],
         None => &importer[..],
     };

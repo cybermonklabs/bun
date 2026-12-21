@@ -78,12 +78,6 @@ JSValue callLoadTable(JSGlobalObject* globalObject, JSObject* table, ASCIILitera
     RELEASE_AND_RETURN(scope, JSC::call(globalObject, function, callData, table, arguments));
 }
 
-String plainPathOfKey(const String& key)
-{
-    size_t query = key.find('?');
-    return query == notFound ? key : key.left(query);
-}
-
 bool isJavaScriptLoader(BunLoaderType loader)
 {
     return loader == BunLoaderTypeJS || loader == BunLoaderTypeJSX || loader == BunLoaderTypeTS || loader == BunLoaderTypeTSX;
@@ -204,8 +198,12 @@ String keyOfResolveAnswer(JSGlobalObject* globalObject, uint64_t tableId, JSValu
     if (JSObject* object = answer.getObject()) {
         JSValue key = object->get(globalObject, Identifier::fromString(vm, "key"_s));
         RETURN_IF_EXCEPTION(scope, {});
-        if (key.isString())
-            RELEASE_AND_RETURN(scope, key.toWTFString(globalObject));
+        if (key.isString()) {
+            String made = key.toWTFString(globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+            defaultGlobalObject(globalObject)->m_loadTables.recordMadeKey(made);
+            return made;
+        }
         JSValue boundModule = object->get(globalObject, Identifier::fromString(vm, "boundModule"_s));
         RETURN_IF_EXCEPTION(scope, {});
         if (boundModule.isTrue())
@@ -410,12 +408,45 @@ LoadTables::LoadTables()
 }
 LoadTables::~LoadTables() = default;
 
+void LoadTables::recordMadeKey(const String& key)
+{
+    size_t first = key.find('?');
+    if (first == notFound)
+        return;
+    size_t last = key.reverseFind('?');
+    size_t pathLength = m_registeredQueries.contains(key.substring(last + 1)) ? last : key.length();
+    if (pathLength != first)
+        m_madeKeys.add(key, static_cast<unsigned>(pathLength));
+}
+
+void LoadTables::recordMadePath(const String& path)
+{
+    if (path.contains('?'))
+        m_madeKeys.set(path, static_cast<unsigned>(path.length()));
+}
+
+size_t LoadTables::queryStart(const String& key) const
+{
+    if (!m_madeKeys.isEmpty()) {
+        auto made = m_madeKeys.find(key);
+        if (made != m_madeKeys.end())
+            return made->value == key.length() ? notFound : made->value;
+    }
+    return key.find('?');
+}
+
+String LoadTables::plainPathOfKey(const String& key) const
+{
+    size_t query = queryStart(key);
+    return query == notFound ? key : key.left(query);
+}
+
 LoadTables::Table* LoadTables::tableOfKey(const String& key) const
 {
     // A key such as `namespace:path?query`, which a plugin namespace serves, is Bun's own.
     if (!isAbsolutePath(key))
         return nullptr;
-    size_t query = key.find('?');
+    size_t query = queryStart(key);
     if (query == notFound)
         return nullptr;
     return m_byQuery.get(key.substring(query + 1));
@@ -474,8 +505,10 @@ uint64_t LoadTables::add(VM& vm, JSCell* owner, JSObject* object, Vector<String>
     table->id = ++m_lastId;
     table->object.set(vm, owner, object);
     table->queries = WTF::move(queries);
-    for (const auto& query : table->queries)
+    for (const auto& query : table->queries) {
         m_byQuery.set(query, table.get());
+        m_registeredQueries.add(query);
+    }
     uint64_t id = table->id;
     Locker locker { m_lock };
     m_tables.append(WTF::move(table));
@@ -626,7 +659,7 @@ std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JS
             for (size_t i = 0; i < written.size(); ++i) {
                 MarkedArgumentBuffer arguments;
                 arguments.append(jsString(vm, written[i]));
-                arguments.append(jsString(vm, plainPathOfKey(referrer)));
+                arguments.append(jsString(vm, tables.plainPathOfKey(referrer)));
                 arguments.append(type->isNull() ? jsNull() : jsString(vm, *type));
                 arguments.append(user.isNull() ? jsNull() : jsString(vm, user));
                 arguments.append(jsString(vm, String("import"_s)));
@@ -683,7 +716,7 @@ KeyedDynamicImport::KeyedDynamicImport(Zig::GlobalObject* globalObject, JSModule
         m_tables = &tables;
         return;
     }
-    referrer = plainPathOfKey(referrer);
+    referrer = tables.plainPathOfKey(referrer);
 }
 
 KeyedDynamicImport::~KeyedDynamicImport()
@@ -715,7 +748,7 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
         return {};
     KeyedFetch fetch {
         key,
-        plainPathOfKey(key),
+        tables.plainPathOfKey(key),
         referrer->toWTFString(),
         typeAttribute ? typeAttribute->toWTFString() : String(),
         table->id,
@@ -757,8 +790,12 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_registerLoad, (JSGlobalObject * lexicalGlob
         RETURN_IF_EXCEPTION(scope, {});
         if (!query.isString())
             return throwVMTypeError(globalObject, scope, "table.queries must be an array of strings"_s);
-        queries.append(query.toWTFString(globalObject));
+        String queryString = query.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
+        // A key's path may hold `?`, so a query that held one could not be told from it.
+        if (queryString.contains('?'))
+            return throwVMTypeError(globalObject, scope, makeString("table.queries must not hold \"?\", as \""_s, queryString, "\" does"_s));
+        queries.append(WTF::move(queryString));
     }
     if (queries.isEmpty())
         return throwVMTypeError(globalObject, scope, "table.queries must hold at least one query"_s);
@@ -780,3 +817,17 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_dropLoad, (JSGlobalObject * lexicalGlobalOb
 }
 
 } // namespace Bun
+
+// For key_query_start (src/jsc/VirtualMachine.rs), which reads a key as UTF-8 and finds its `?` by byte: where the realm
+// of `global` splits `key` (LoadTables::queryStart). 0: at its first `?`; 1: nowhere, it is all path; 2: at its final `?`.
+extern "C" int32_t BunLoader__madeKeySplit(JSC::JSGlobalObject* global, const unsigned char* key, size_t length)
+{
+    auto& tables = defaultGlobalObject(global)->m_loadTables;
+    if (!tables.hasMadeKeys())
+        return 0;
+    WTF::String keyString = WTF::String::fromUTF8(std::span { key, length });
+    size_t query = tables.queryStart(keyString);
+    if (query == keyString.find('?'))
+        return 0;
+    return query == notFound ? 1 : 2;
+}

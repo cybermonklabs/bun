@@ -84,6 +84,7 @@ export default {
     "call-site",
     "resolve-origin",
     "plain-record",
+    "key-split",
   ]),
   registerLoad,
   setPlainTable,

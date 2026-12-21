@@ -129,7 +129,7 @@ BoundBuiltinLoad builtinLoaderUnderLoad(Zig::GlobalObject* globalObject, JSCommo
     auto scope = DECLARE_THROW_SCOPE(vm);
     uint64_t tableId = record->m_loadTableId;
     String key = record->m_loadKey;
-    if (path != plainPathOfKey(key)) {
+    if (path != globalObject->m_loadTables.plainPathOfKey(key)) {
         MarkedArgumentBuffer arguments;
         arguments.append(jsString(vm, path));
         ASSERT(!arguments.hasOverflowed());
@@ -140,8 +140,9 @@ BoundBuiltinLoad builtinLoaderUnderLoad(Zig::GlobalObject* globalObject, JSCommo
         if (answer.isString()) {
             key = answer.toWTFString(globalObject);
             RETURN_IF_EXCEPTION(scope, BoundBuiltinLoad::Served);
+            globalObject->m_loadTables.recordMadeKey(key);
         }
-        if (!answer.isString() || globalObject->m_loadTables.idOfKey(key) != tableId || plainPathOfKey(key) != path) {
+        if (!answer.isString() || globalObject->m_loadTables.idOfKey(key) != tableId || globalObject->m_loadTables.plainPathOfKey(key) != path) {
             throwTypeError(globalObject, scope, makeString("table.keyOf must return null or a key of its own load for "_s, path));
             return BoundBuiltinLoad::Served;
         }
@@ -220,6 +221,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_compileCommonJS, (JSGlobalObject * lexicalG
         return throwVMTypeError(globalObject, scope, "compileCommonJS expects key and source to be strings"_s);
     String key = keyValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
+    globalObject->m_loadTables.recordMadeKey(key);
     String source = sourceValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
@@ -229,7 +231,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_compileCommonJS, (JSGlobalObject * lexicalG
     if (loaderValue.isUndefinedOrNull()) {
         // The loader map's pick for the plain path, never the extension registry.
         // Bun::toString takes no reference, so the String must outlive the call that reads it.
-        String plainPath = plainPathOfKey(key);
+        String plainPath = globalObject->m_loadTables.plainPathOfKey(key);
         BunString path = Bun::toString(plainPath);
         loader = Bun__getDefaultLoader(globalObject, &path);
     } else if (loaderValue.isString()) {
@@ -320,10 +322,11 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_makeModuleRecord, (JSGlobalObject * lexical
         return throwVMTypeError(globalObject, scope, "makeModuleRecord expects a key and a parent module or null"_s);
     String key = keyValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
+    globalObject->m_loadTables.recordMadeKey(key);
     uint64_t tableId = globalObject->m_loadTables.idOfKey(key);
     if (!tableId)
         return throwVMTypeError(globalObject, scope, makeString("No live load of this realm holds the query of "_s, key));
-    auto* record = JSCommonJSModule::create(globalObject, plainPathOfKey(key), constructEmptyObject(globalObject), false, parent.isObject() ? parent : jsNull());
+    auto* record = JSCommonJSModule::create(globalObject, globalObject->m_loadTables.plainPathOfKey(key), constructEmptyObject(globalObject), false, parent.isObject() ? parent : jsNull());
     RETURN_IF_EXCEPTION(scope, {});
     record->m_loadTableId = tableId;
     record->m_loadKey = WTF::move(key);

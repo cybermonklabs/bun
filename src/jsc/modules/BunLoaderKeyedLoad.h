@@ -4,6 +4,7 @@
 #include "headers-handwritten.h"
 #include "BunLoaderPlainLoad.h"
 #include <wtf/HashMap.h>
+#include <wtf/HashSet.h>
 #include <wtf/Lock.h>
 #include <wtf/Vector.h>
 #include <wtf/text/WTFString.h>
@@ -30,7 +31,8 @@ struct ImportSite {
 };
 
 // The loads that `registerLoad` of `bun:loader` registered in one realm, and its plain table. A load answers for each
-// module whose key is an absolute path followed by `?` and one of its queries.
+// module whose key is an absolute path followed by `?` and one of its queries; the path of a key that a load made may
+// hold `?` itself.
 class LoadTables {
     WTF_MAKE_NONCOPYABLE(LoadTables);
 
@@ -45,6 +47,18 @@ public:
     // realm numbered, such as one `bun test --isolate` replaced, can outlive it.
     uint64_t realm() const { return m_realm; }
     bool holds(const WTF::String& query) const { return m_byQuery.contains(query); }
+    bool hasMadeKeys() const { return !m_madeKeys.isEmpty(); }
+    // Records `key` as made by a load: Bun received it as a table's answer or as a key given to a `bun:loader`
+    // function. Its path ends at its final `?` when the text after it is a query that a load of this realm registered,
+    // and at its end otherwise.
+    void recordMadeKey(const WTF::String& key);
+    // Records `path`, which a `bun:loader` function's contract names a path, as made by a load and all path.
+    void recordMadePath(const WTF::String& path);
+    // Where the query of `key` starts: where its record puts it for a key that a load made, also once the load is
+    // dropped, and at its first `?` for any other string, as Bun's own loading splits a module path; notFound for none.
+    size_t queryStart(const WTF::String& key) const;
+    // The key without its query: the plain path that Bun reads and that the user's hooks are asked about.
+    WTF::String plainPathOfKey(const WTF::String& key) const;
     Table* tableOfKey(const WTF::String& key) const;
     // The object that `registerLoad` registered for the table of `key`, or null.
     JSC::JSObject* objectOfKey(const WTF::String& key) const;
@@ -90,6 +104,11 @@ private:
     WTF::Lock m_lock;
     WTF::Vector<std::unique_ptr<Table>> m_tables;
     WTF::HashMap<WTF::String, Table*> m_byQuery;
+    // Every query that a load of this realm registered, kept once the load is dropped.
+    WTF::HashSet<WTF::String> m_registeredQueries;
+    // The length of the path of each key that a load made, for a key that its first `?` would split elsewhere; kept
+    // once the load is dropped, since a key outlives its table.
+    WTF::HashMap<WTF::String, unsigned> m_madeKeys;
     uint64_t m_lastId { 0 };
     uint64_t m_realm { 0 };
     std::optional<PendingImport> m_pendingImport;
@@ -99,9 +118,6 @@ private:
 
 // Calls the method `name` of the table object `table` with the table as `this`; a TypeError when it is not a function.
 JSC::JSValue callLoadTable(JSC::JSGlobalObject*, JSC::JSObject* table, ASCIILiteral name, const JSC::ArgList&);
-
-// The key without its query: the plain path that Bun reads and that the user's hooks are asked about.
-WTF::String plainPathOfKey(const WTF::String& key);
 
 // Whether Bun compiles a text of `loader` as JavaScript (`js`, `jsx`, `ts` or `tsx`), and that loader's name.
 bool isJavaScriptLoader(BunLoaderType);

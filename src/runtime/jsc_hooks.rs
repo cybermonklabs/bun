@@ -1458,6 +1458,9 @@ mod vm_loader_ctx {
         Runtime for extern VirtualMachine => |this| {
             origin_host() => (*this).origin.host,
             origin_path() => (*this).origin.path,
+            key_query_start(key) => {
+                bun_jsc::virtual_machine::key_query_start(&*(*this).global, key)
+            },
             loaders() => &raw const (*this).transpiler.options.loaders,
             eval_source() => (*this)
                 .module_loader
@@ -3939,12 +3942,14 @@ pub(crate) fn loader_for_path(
 }
 
 /// `options.normalizeSpecifier(jsc_vm, slice)` — strip the VM's origin
-/// host/path prefix and split off the `?query`.
+/// host/path prefix and split off the query where the realm of `global`
+/// splits a module key ([`bun_jsc::virtual_machine::key_query_start`]).
 ///
 /// # Safety
 /// `jsc_vm` is the live per-thread VM.
 unsafe fn normalize_specifier_for_loader<'a>(
     jsc_vm: *mut VirtualMachine,
+    global: &JSGlobalObject,
     slice_: &'a [u8],
 ) -> (&'a [u8], &'a [u8], &'a [u8]) {
     let mut slice = slice_;
@@ -3968,8 +3973,7 @@ unsafe fn normalize_specifier_for_loader<'a>(
     }
     let specifier = slice;
     let mut query: &[u8] = b"";
-    if let Some(i) = bun_core::strings::index_of_char_usize(slice, b'?') {
-        let i = i as usize;
+    if let Some(i) = bun_jsc::virtual_machine::key_query_start(global, slice) {
         query = &slice[i..];
         slice = &slice[..i];
     }
@@ -3996,13 +4000,14 @@ pub(crate) struct LoaderResult<'a> {
 pub(crate) unsafe fn get_loader_and_virtual_source<'a>(
     specifier_str: &'a [u8],
     jsc_vm: *mut VirtualMachine,
+    global: &JSGlobalObject,
     virtual_source_to_use: &'a mut Option<bun_ast::Source>,
     blob_to_deinit: &mut Option<crate::webcore::Blob>,
     type_attribute_str: Option<&[u8]>,
 ) -> crate::Result<LoaderResult<'a>> {
     let (normalized_file_path_from_specifier, specifier, query) =
         // SAFETY: per fn contract.
-        unsafe { normalize_specifier_for_loader(jsc_vm, specifier_str) };
+        unsafe { normalize_specifier_for_loader(jsc_vm, global, specifier_str) };
     let mut path = Fs::Path::init(normalized_file_path_from_specifier);
 
     // SAFETY: per fn contract — `transpiler.options` is a value field of the VM.
@@ -4324,6 +4329,7 @@ pub(crate) unsafe extern "C" fn Bun__transpileFile(
         get_loader_and_virtual_source(
             _specifier.slice(),
             jsc_vm,
+            global,
             &mut virtual_source_to_use,
             &mut blob_to_deinit,
             type_attribute_str,

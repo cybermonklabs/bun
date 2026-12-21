@@ -14,7 +14,7 @@
  *     boundModule: { default: {} },
  *     resolve: () => null,
  *     load: () => null,
- *     require: key => createRequire(key.slice(0, key.indexOf("?"))),
+ *     require: key => createRequire(key.slice(0, key.lastIndexOf("?"))),
  *     compiled() {},
  *     keyOf: () => null,
  *     builtin: () => false,
@@ -37,6 +37,7 @@ declare module "bun:loader" {
     | "call-site"
     | "resolve-origin"
     | "plain-record"
+    | "key-split"
   )[];
 
   /**
@@ -94,11 +95,13 @@ declare module "bun:loader" {
   type ImportSite = { text: number; line: number; column: number };
 
   /**
-   * One load's answers for the modules that Bun runs under its keys: a key is a path, `?` and one of `queries`.
+   * One load's answers for the modules that Bun runs under its keys: a key is a path, `?` and one of `queries`. The
+   * path of a key that a load made may hold `?` itself (see {@link registerLoad}).
    */
   interface LoadTable {
     /**
-     * Every query of the load's keys, such as `mtime=<rank>` and `omp-context=<rank>`; Bun copies them at `registerLoad`.
+     * Every query of the load's keys, such as `mtime=<rank>` and `omp-context=<rank>`, none of which holds `?`; Bun
+     * copies them at `registerLoad`.
      */
     readonly queries: readonly string[];
 
@@ -175,8 +178,15 @@ declare module "bun:loader" {
 
   /**
    * Bun answers through `table` for each module whose key's query is one of `table.queries`. It throws for empty
-   * `queries` or for a query that a live table of the same realm holds. The returned function drops the table and
-   * all its queries, and does nothing when called again.
+   * `queries`, for a query that holds `?`, or for a query that a live table of the same realm holds. The returned
+   * function drops the table and all its queries, and does nothing when called again.
+   *
+   * Bun records each key that a load makes: each key that a table answers, and each key given to a `bun:loader`
+   * function. A recorded key's path ends at its final `?` when the text after it is a query that a load
+   * of the realm registered, and at its end otherwise. Bun splits a string equal to a recorded key there, also after
+   * the load is dropped: in loading, in resolution, in `import.meta`, in `require.cache`, in stack traces and in
+   * messages. It splits every other string at its first `?`, as its own loading does, every specifier that a source
+   * writes and that equals no recorded key included.
    */
   export function registerLoad(table: LoadTable): () => void;
 
@@ -284,7 +294,8 @@ declare module "bun:loader" {
    * user's `file` `onLoad` hooks, which run here, once (a pending answer throws Bun's own error, as does an answer Bun
    * refuses); else the function that user code assigned to `Module._extensions`, which Bun's `require` would call;
    * else the loader Bun's `require` would compile the file with, from its extension registry, its loader map
-   * (bunfig `[loader]`, `--loader`) and the path's default.
+   * (bunfig `[loader]`, `--loader`) and the path's default. `path` is all path: a `?` in it is part of the path, also
+   * where Bun later splits the same string (see {@link registerLoad}).
    */
   export function requireStep(
     path: string,

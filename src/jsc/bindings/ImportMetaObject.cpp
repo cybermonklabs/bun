@@ -92,7 +92,7 @@ ImportMetaObject* ImportMetaObject::create(JSC::JSGlobalObject* globalObject, JS
 
 ImportMetaObject* ImportMetaObject::createFromSpecifier(JSC::JSGlobalObject* globalObject, const String& specifier)
 {
-    auto index = specifier.find('?');
+    auto index = defaultGlobalObject(globalObject)->m_loadTables.queryStart(specifier);
     URL url;
     if (index != notFound) {
         StringView view = specifier;

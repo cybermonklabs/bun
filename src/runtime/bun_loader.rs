@@ -140,6 +140,7 @@ extern "C" fn BunLoader__readKeyedFile(
         get_loader_and_virtual_source(
             key_utf8.slice(),
             jsc_vm,
+            global,
             &mut virtual_source,
             &mut blob,
             type_attribute_str,
@@ -209,7 +210,14 @@ extern "C" fn BunLoader__requireStep(
     let mut blob: Option<crate::webcore::Blob> = None;
     // SAFETY: `jsc_vm` is the live per-thread VM.
     let Ok(lr) = (unsafe {
-        get_loader_and_virtual_source(path_utf8.slice(), jsc_vm, &mut virtual_source, &mut blob, None)
+        get_loader_and_virtual_source(
+            path_utf8.slice(),
+            jsc_vm,
+            global,
+            &mut virtual_source,
+            &mut blob,
+            None,
+        )
     }) else {
         let error = global
             .err(
@@ -282,7 +290,14 @@ extern "C" fn BunLoader__transpileKeyed(
     } else {
         // SAFETY: `jsc_vm` is the live per-thread VM.
         match unsafe {
-            get_loader_and_virtual_source(key_utf8.slice(), jsc_vm, &mut virtual_source, &mut blob, None)
+            get_loader_and_virtual_source(
+                key_utf8.slice(),
+                jsc_vm,
+                global,
+                &mut virtual_source,
+                &mut blob,
+                None,
+            )
         } {
             Ok(lr) if module_type_from == PACKAGE_MODULE_TYPE => package_module_type(&lr),
             Ok(lr) => module_type_of(&lr),

@@ -177,8 +177,12 @@ static String askResolve(Zig::GlobalObject* globalObject, const String& specifie
     if (JSObject* object = answer.getObject()) {
         JSValue key = object->get(globalObject, Identifier::fromString(vm, "key"_s));
         RETURN_IF_EXCEPTION(scope, {});
-        if (key.isString())
-            RELEASE_AND_RETURN(scope, key.toWTFString(globalObject));
+        if (key.isString()) {
+            String made = key.toWTFString(globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+            globalObject->m_loadTables.recordMadeKey(made);
+            return made;
+        }
     }
     throwTypeError(globalObject, scope, "table.resolve must return { key: string } or null"_s);
     return {};
@@ -210,6 +214,7 @@ static String askRecord(Zig::GlobalObject* globalObject, const String& path, ASC
         if (keyValue.isString()) {
             String key = keyValue.toWTFString(globalObject);
             RETURN_IF_EXCEPTION(scope, {});
+            globalObject->m_loadTables.recordMadeKey(key);
             if (globalObject->m_loadTables.tableOfKey(key))
                 return key;
             throwTypeError(globalObject, scope, makeString("table.record must name a key of a registered load, not \""_s, key, "\""_s));
@@ -303,7 +308,7 @@ bool requireLoadRecord(Zig::GlobalObject* globalObject, const String& key)
         return true;
     // Bun's own `require` keeps an ES module that an import loaded and sets aside its hooks' decision, but refuses a
     // pending one and one it cannot serve.
-    String path = plainPathOfKey(key);
+    String path = globalObject->m_loadTables.plainPathOfKey(key);
     BunString pathZ = Bun::toString(path);
     JSValue decision = JSValue::decode(Bun__runVirtualModule(globalObject, &pathZ));
     RETURN_IF_EXCEPTION(scope, false);
