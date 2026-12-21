@@ -63,7 +63,7 @@ export function makeTable(spec = {}) {
     },
     load(key, user, text) {
       note({ fn: "load", key, user: contents(user), text });
-      return null;
+      return spec.load ? spec.load(key, user, text) : null;
     },
     require: key => createRequire(plainOf(key)),
     compiled(key, text, source, ...reach) {
@@ -789,6 +789,61 @@ test.concurrent(
       compiled: [{ key: `<dir>/g.mjs?${Q}`, text: 1, source, reach: ["import", "js"] }],
       loads: [],
     });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+// The hook answers a.mjs and b.mjs with JavaScript code in place of the file's bytes, and the capability child's table
+// answers `load` with the user decision it is given, as the fork's loadForLoad does: a null answer would read the file
+// and drop the hook's content. The content and the hook calls are asserted before the count of `load` calls.
+test.concurrent(
+  "a user onLoad hook that supplies content other than the file's bytes runs for each keyed typed import, which gets the hook's content with the native twin's value and hook calls, and the table's load is not asked",
+  async () => {
+    const hook = `
+      const hookCalls = [];
+      Bun.plugin({
+        name: "typed content",
+        setup(build) {
+          build.onLoad({ filter: /\\/[ab]\\.mjs$/ }, args => {
+            hookCalls.push(args.path);
+            const name = args.path.endsWith("/a.mjs") ? "a" : "b";
+            return { contents: 'export default { from: "hook ' + name + '" };', loader: "js" };
+          });
+        },
+      });
+    `;
+    const imports = JSON.stringify([
+      ["a.mjs", "text"],
+      ["b.mjs", "json"],
+    ]);
+    const result = await pair({
+      "a.mjs": `export default { from: "file a" };\n`,
+      "b.mjs": `export default { from: "file b" };\n`,
+      "twin.mjs": `
+        import { report } from "./observe.mjs";
+        ${hook}
+        const got = [];
+        for (const [file, type] of ${imports}) got.push((await import(import.meta.dir + "/" + file, { with: { type } })).default);
+        report({ got, hookCalls });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        ${hook}
+        registerLoad(makeTable({ load: (key, user) => user }));
+        const got = [];
+        for (const [file, type] of ${imports}) got.push((await import(import.meta.dir + "/" + file + "?omp-context=1", { with: { type } })).default);
+        report({ got, hookCalls, loads: callsOf("load").map(call => call.key) });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({
+      got: [{ from: "hook a" }, { from: "hook b" }],
+      hookCalls: ["<dir>/a.mjs", "<dir>/b.mjs"],
+    });
+    const cap = result.cap();
+    const { loads, ...served } = cap.record;
+    expect(served).toEqual(twin.record);
+    expect(loads).toEqual([]);
     expect(cap.exitCode).toBe(0);
   },
 );

@@ -450,6 +450,13 @@ const rows: Record<string, readonly Case[]> = {
       "import.meta.url and a stack trace show the key",
       "site of that text's number",
     ],
+    [
+      "user onLoad hook",
+      "content other than the file's bytes",
+      "each keyed typed import",
+      "native twin's value and hook calls",
+      "table's load is not asked",
+    ],
     ...crossed(
       [".js", ".cjs", ".ts", ".tsx", ".txt"].map(ext => `neutral ${ext}`),
       ["package with no type", "package of type module", "package of type commonjs"],
