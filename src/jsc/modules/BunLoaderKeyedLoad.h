@@ -170,7 +170,8 @@ bool runUserResolveHooks(Zig::GlobalObject*, const WTF::String& specifier, const
 
 // The key of the build.module() or mock.module() module that `user`, the user's hooks' answer for a request from
 // `importer`, names; nullopt for none. Bun's own resolution takes such an answer before anything else once the hooks
-// ran (resolve_after_on_resolve), so it decides, and no table is asked about the request.
+// ran (resolve_after_on_resolve), so it decides, and no table's `resolve` is asked about the request; for an unowned
+// request, the plain table's `record` answers first about a name that is one of its paths (BunLoaderPlainLoad.h).
 std::optional<WTF::String> virtualModuleOfAnswer(Zig::GlobalObject*, const WTF::String& user, const WTF::String& importer);
 
 // Bun's own resolution of `specifier` from `importer`, in its `require` or `import` mode, once the user's hooks

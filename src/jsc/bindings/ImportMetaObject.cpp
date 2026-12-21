@@ -224,6 +224,14 @@ JSC::EncodedJSValue resolveSyncPrivate(JSC::JSGlobalObject* lexicalGlobalObject,
             auto fromString = from.toWTFString(globalObject);
             RETURN_IF_EXCEPTION(scope, {});
             if (auto resolvedString = globalObject->onLoadPlugins.resolveVirtualModule(moduleString, fromString)) {
+                // An unowned require of a path that the plain table holds keeps its `record` routing under a
+                // build.module() or mock.module() name (BunLoaderPlainLoad.h).
+                if (!owner && !isESM && !isRequireDotResolve && globalObject->m_loadTables.plainTable().isInstalled()) {
+                    JSValue key = Bun::requirePlainRecord(globalObject, jsString(vm, *resolvedString), parentModule);
+                    RETURN_IF_EXCEPTION(scope, {});
+                    if (key)
+                        return JSValue::encode(key);
+                }
                 if (moduleString == resolvedString.value())
                     return JSC::JSValue::encode(moduleName);
                 return JSC::JSValue::encode(jsString(vm, resolvedString.value()));

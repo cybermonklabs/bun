@@ -255,7 +255,8 @@ declare module "bun:loader" {
      * What Bun loads for one of `paths`, by `import` or `require`, given the settled decision of the user's `file`
      * hooks for it, unchanged (`user`; null when none matched): Bun runs those hooks first, in registration order, and
      * the first match decides. Bun serves the answer as it serves a hook's decision; null loads the file as Bun's own
-     * load does. A table that defines {@link PlainTable.record} is never asked.
+     * load does. Bun does not ask about a path that is the name of a `build.module()` or `mock.module()` module, which
+     * that module serves, as in Bun's own load. A table that defines {@link PlainTable.record} is never asked.
      */
     load(path: string, user: Contents | null): Contents | null;
 
@@ -264,7 +265,8 @@ declare module "bun:loader" {
      * text of that path's record (`mode` `"import"`), the record's `require`, or a `createRequire` function based on
      * that path (`mode` `"require"`); given the path that the user's `file` `onResolve` hooks returned (`user`; null
      * when none matched). A hook that answers another namespace, or the name of a `build.module()` or `mock.module()`
-     * module, decides alone. `type` is the import's `type` attribute. Null is Bun's own resolution from `referrer`, in
+     * module, decides alone, apart from {@link PlainTable.record} for such a name that is one of `paths`. `type` is the
+     * import's `type` attribute. Null is Bun's own resolution from `referrer`, in
      * `mode`. Code that `eval` or `new Function` made, `import.meta.resolve`, `require.resolve` and a `require` given
      * `paths`, which resolves from those paths, are not asked.
      */
@@ -292,7 +294,10 @@ declare module "bun:loader" {
      * Bun's own `require` serves a hook's text, so a CommonJS body does not run and an import makes no further hook
      * call. Any other answer, or a key whose query no live load holds,
      * throws a TypeError, and nothing is loaded. Null is Bun's own load
-     * of `path`. An owned request, an import in the own text of a module under a registered key or a
+     * of `path`. A `path` that is also the name of a `build.module()` or `mock.module()` module is asked about too,
+     * whether the request names it or a user `onResolve` hook answers it: the table's routing of its `paths` comes
+     * first, and null leaves the request to that module, as in Bun's own resolution. An owned request, an import in the
+     * own text of a module under a registered key or a
      * {@link requireWithOwner} request, is not asked: when its owner's table leaves it to Bun, it too gets Bun's own load
      * of `path`.
      */

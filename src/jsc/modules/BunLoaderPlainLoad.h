@@ -22,7 +22,8 @@ class JSCommonJSModule;
 // The plain table that `setPlainTable` of `bun:loader` installed in one realm. Bun asks it about each of its `paths`
 // that Bun's own load reaches, by `import` or `require`, and about each import whose effective referrer is such a
 // path, after the user's `file` hooks. A table that defines `record` is asked, before any user `onLoad` hook, which
-// record an unowned request of one of its `paths` binds, and never `load`.
+// record an unowned request of one of its `paths` binds, and never `load`; it is asked also about a path that is the
+// name of a build.module() or mock.module() module, whose module serves the request only where `record` answers null.
 class PlainTable {
     WTF_MAKE_NONCOPYABLE(PlainTable);
 
@@ -92,8 +93,9 @@ JSC::JSValue plainRequireDecision(Zig::GlobalObject*, JSCommonJSModule* target, 
 // Bun's own `require` of an ES module that an `import` loaded runs them.
 JSC::JSValue requireLoadRecord(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& key, BunString* referrer);
 
-// `$resolveSync` for an unowned `require` once Bun's own resolution gave `resolved`: the key that `table.record` names
-// when the plain table holds `resolved`, which the `require` loads in its place; the empty value for `resolved`.
+// `$resolveSync` for an unowned `require` once Bun's own resolution gave `resolved`, a build.module() or mock.module()
+// name among them: the key that `table.record` names when the plain table holds `resolved`, which the `require` loads
+// in its place; the empty value for `resolved`.
 JSC::JSValue requirePlainRecord(Zig::GlobalObject*, JSC::JSValue resolved, JSC::JSValue parentModule);
 
 // GlobalObject::moduleLoaderResolve: the import() of `referrer` that is resolving, taken before any user hook runs.
@@ -101,13 +103,15 @@ std::optional<PlainTable::PendingImport> takePlainDynamicImport(Zig::GlobalObjec
 
 // GlobalObject::moduleLoaderResolve: the key that an import in the own text of a record whose path the plain table
 // holds resolves to, after the user's `file` `onResolve` hooks and `table.resolve`, or after Bun's own resolution the
-// key that `table.record` names for its target; nullopt for Bun's own resolution.
+// key that `table.record` names for its target, also where that target is a build.module() or mock.module() name;
+// nullopt for Bun's own resolution.
 std::optional<JSC::Identifier> resolvePlainImport(Zig::GlobalObject*, JSC::JSModuleLoader*, JSC::JSValue specifier, JSC::JSValue referrer, const std::optional<PlainTable::PendingImport>&);
 
-// GlobalObject::moduleLoaderResolve, once Bun's own resolution gave `resolved` for an import that no table routed: the
-// key that `table.record` names when the plain table holds `resolved`, nullopt for Bun's own load. An import in a keyed
-// module's own text is owned, so `record` is not asked about it. A static import whose type is not known, as its
-// importer requests the specifier with two types, asks with none.
+// GlobalObject::moduleLoaderResolve, once Bun's own resolution gave `resolved`, a build.module() or mock.module() name
+// among them, for an import that no table routed: the key that `table.record` names when the plain table holds
+// `resolved`, nullopt for Bun's own load. An import in a keyed module's own text is owned, so `record` is not asked
+// about it. A static import whose type is not known, as its importer requests the specifier with two types, asks with
+// none.
 std::optional<JSC::Identifier> bindPlainImport(Zig::GlobalObject*, JSC::JSModuleLoader*, JSC::JSValue specifier, JSC::JSValue referrer, const std::optional<PlainTable::PendingImport>&, const WTF::String& resolved);
 
 // GlobalObject::moduleLoaderImportModule: tells resolvePlainImport and bindPlainImport the type attribute of an
@@ -125,7 +129,8 @@ private:
 
 // `$resolveSync` for a native `require` (not `require.resolve`) whose effective base `from` is a path the plain table
 // holds: the resolved id after the user's `file` `onResolve` hooks and `table.resolve`, or the key that `table.record`
-// names for Bun's own resolution of it; the empty value for Bun's own resolution.
+// names for Bun's own resolution of it or for a build.module() or mock.module() name that a hook answered; the empty
+// value for Bun's own resolution.
 JSC::JSValue resolvePlainRequire(Zig::GlobalObject*, JSC::JSValue specifier, JSC::JSValue from, JSC::JSValue parentModule);
 
 JSC_DECLARE_HOST_FUNCTION(jsBunLoader_setPlainTable);

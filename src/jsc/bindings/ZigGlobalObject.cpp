@@ -3683,6 +3683,14 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
 
     if (globalObject->onLoadPlugins.hasVirtualModules()) {
         if (auto resolvedString = globalObject->onLoadPlugins.resolveVirtualModule(keyString, referrerString)) {
+            // A path that the plain table holds keeps its `record` routing under a build.module() or mock.module()
+            // name (BunLoaderPlainLoad.h).
+            if (plainTable.isInstalled()) {
+                auto bound = Bun::bindPlainImport(globalObject, loader, key, referrer, plainDynamicImport, *resolvedString);
+                RETURN_IF_EXCEPTION(scope, {});
+                if (bound)
+                    return *bound;
+            }
             return Identifier::fromString(vm, resolvedString.value());
         }
     } else {

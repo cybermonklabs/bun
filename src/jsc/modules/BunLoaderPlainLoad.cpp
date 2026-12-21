@@ -67,7 +67,8 @@ struct PlainFetch {
     String type;
 };
 
-// A path that a build.module() or mock.module() function serves is that function's, as on Bun's own load.
+// `load` is not asked about a path that a build.module() or mock.module() function serves: that function's module
+// serves it, as on Bun's own load. `record` is asked about such a path as about any other (recordOfImport).
 static bool asksAbout(Zig::GlobalObject* globalObject, const String& path)
 {
     if (!globalObject->m_loadTables.plainTable().objectHolding(path))
@@ -225,11 +226,11 @@ static String askRecord(Zig::GlobalObject* globalObject, const String& path, ASC
     return {};
 }
 
-// The key that `table.record` names for an unowned import of `resolved` with the type attribute `type`.
+// The key that `table.record` names for an unowned import of `resolved` with the type attribute `type`. A path that a
+// build.module() or mock.module() function serves is asked about too: the table's routing of its own paths comes
+// first, and a null answer leaves the path to that function's module, as Bun's own resolution does.
 static std::optional<Identifier> recordOfImport(Zig::GlobalObject* globalObject, const String& resolved, const String& type)
 {
-    if (!asksAbout(globalObject, resolved))
-        return std::nullopt;
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     String key = askRecord(globalObject, resolved, "import"_s, type);
@@ -239,12 +240,24 @@ static std::optional<Identifier> recordOfImport(Zig::GlobalObject* globalObject,
     return Identifier::fromString(vm, key);
 }
 
-// The key that `table.record` names for an unowned `require` of `resolved`, or null.
-static String recordOfRequire(Zig::GlobalObject* globalObject, const String& resolved)
+// The key that `table.record` names for an unowned import of `path`, else `path`.
+static std::optional<Identifier> importOfPath(Zig::GlobalObject* globalObject, const String& path, const String& type)
 {
-    if (!asksAbout(globalObject, resolved))
-        return String();
-    return askRecord(globalObject, resolved, "require"_s, String());
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto bound = recordOfImport(globalObject, path, type);
+    RETURN_IF_EXCEPTION(scope, std::nullopt);
+    return bound ? *bound : Identifier::fromString(vm, path);
+}
+
+// The key that `table.record` names for an unowned `require` of `path`, else `path`.
+static JSValue requireOfPath(Zig::GlobalObject* globalObject, const String& path)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    String key = askRecord(globalObject, path, "require"_s, String());
+    RETURN_IF_EXCEPTION(scope, {});
+    return jsString(vm, key.isNull() ? path : key);
 }
 
 } // namespace PlainLoad
@@ -373,7 +386,7 @@ JSValue requirePlainRecord(Zig::GlobalObject* globalObject, JSValue resolvedValu
     auto scope = DECLARE_THROW_SCOPE(vm);
     String resolved = resolvedValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    String key = PlainLoad::recordOfRequire(globalObject, resolved);
+    String key = PlainLoad::askRecord(globalObject, resolved, "require"_s, String());
     RETURN_IF_EXCEPTION(scope, {});
     return key.isNull() ? JSValue() : jsString(vm, key);
 }
@@ -408,18 +421,19 @@ std::optional<Identifier> resolvePlainImport(Zig::GlobalObject* globalObject, JS
     if (!type)
         return std::nullopt;
 
-    // As Bun's own resolution reads it: a file URL as its path, and a build.module() or mock.module() name first.
+    // As Bun's own resolution reads it: a file URL as its path, and a build.module() or mock.module() name first, for
+    // which `record` answers first where the table holds that path.
     String resolving = resolvingSpecifier(specifier);
     if (globalObject->onLoadPlugins.hasVirtualModules()) {
         if (auto virtualModule = globalObject->onLoadPlugins.resolveVirtualModule(resolving, referrer))
-            return Identifier::fromString(vm, *virtualModule);
+            RELEASE_AND_RETURN(scope, PlainLoad::importOfPath(globalObject, *virtualModule, *type));
     }
 
     String user;
     bool otherNamespace = runUserResolveHooks(globalObject, resolving, referrer, user);
     RETURN_IF_EXCEPTION(scope, std::nullopt);
     if (auto virtualModule = virtualModuleOfAnswer(globalObject, user, referrer))
-        return Identifier::fromString(vm, *virtualModule);
+        RELEASE_AND_RETURN(scope, PlainLoad::importOfPath(globalObject, *virtualModule, *type));
     if (!otherNamespace) {
         String key = PlainLoad::askResolve(globalObject, specifier, referrer, *type, user, "import"_s);
         RETURN_IF_EXCEPTION(scope, std::nullopt);
@@ -429,9 +443,7 @@ std::optional<Identifier> resolvePlainImport(Zig::GlobalObject* globalObject, JS
 
     String resolved = resolveAfterUserHooks(globalObject, resolving, referrer, user, false);
     RETURN_IF_EXCEPTION(scope, std::nullopt);
-    auto bound = PlainLoad::recordOfImport(globalObject, resolved, *type);
-    RETURN_IF_EXCEPTION(scope, std::nullopt);
-    return bound ? *bound : Identifier::fromString(vm, resolved);
+    RELEASE_AND_RETURN(scope, PlainLoad::importOfPath(globalObject, resolved, *type));
 }
 
 std::optional<Identifier> bindPlainImport(Zig::GlobalObject* globalObject, JSModuleLoader* loader, JSValue specifierValue, JSValue referrerValue, const std::optional<PlainTable::PendingImport>& dynamicImport, const String& resolved)
@@ -503,7 +515,7 @@ JSValue resolvePlainRequire(Zig::GlobalObject* globalObject, JSValue specifierVa
     bool otherNamespace = runUserResolveHooks(globalObject, resolving, from, user);
     RETURN_IF_EXCEPTION(scope, {});
     if (auto virtualModule = virtualModuleOfAnswer(globalObject, user, from))
-        return jsString(vm, *virtualModule);
+        RELEASE_AND_RETURN(scope, PlainLoad::requireOfPath(globalObject, *virtualModule));
     if (!otherNamespace) {
         String key = PlainLoad::askResolve(globalObject, specifier, from, String(), user, "require"_s);
         RETURN_IF_EXCEPTION(scope, {});
@@ -513,9 +525,7 @@ JSValue resolvePlainRequire(Zig::GlobalObject* globalObject, JSValue specifierVa
 
     String resolved = resolveAfterUserHooks(globalObject, resolving, from, user, true);
     RETURN_IF_EXCEPTION(scope, {});
-    String key = PlainLoad::recordOfRequire(globalObject, resolved);
-    RETURN_IF_EXCEPTION(scope, {});
-    return jsString(vm, key.isNull() ? resolved : key);
+    RELEASE_AND_RETURN(scope, PlainLoad::requireOfPath(globalObject, resolved));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsBunLoader_setPlainTable, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
