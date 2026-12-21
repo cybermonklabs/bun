@@ -181,12 +181,12 @@ declare module "bun:loader" {
    * `queries`, for a query that holds `?`, or for a query that a live table of the same realm holds. The returned
    * function drops the table and all its queries, and does nothing when called again.
    *
-   * Bun records each key that a load makes: each key that a table answers, and each key given to a `bun:loader`
-   * function. A recorded key's path ends at its final `?` when the text after it is a query that a load
-   * of the realm registered, and at its end otherwise. Bun splits a string equal to a recorded key there, also after
-   * the load is dropped: in loading, in resolution, in `import.meta`, in `require.cache`, in stack traces and in
-   * messages. It splits every other string at its first `?`, as its own loading does, every specifier that a source
-   * writes and that equals no recorded key included.
+   * Bun records each key that a load makes and whose text after its final `?` is a query that a load of the realm
+   * registered: each such key that a table answers, and each such key given to a `bun:loader` function. A recorded
+   * key's path ends at its final `?`. Bun splits a string equal to a recorded key there, also after the load is
+   * dropped: in loading, in resolution, in `import.meta`, in `require.cache`, in stack traces and in messages. It
+   * splits every other string at its first `?`, as its own loading does: a key whose final query no load of the realm
+   * registered, and every specifier that a source writes and that equals no recorded key.
    */
   export function registerLoad(table: LoadTable): () => void;
 

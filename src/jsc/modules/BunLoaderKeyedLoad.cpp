@@ -410,13 +410,11 @@ LoadTables::~LoadTables() = default;
 
 void LoadTables::recordMadeKey(const String& key)
 {
-    size_t first = key.find('?');
-    if (first == notFound)
-        return;
     size_t last = key.reverseFind('?');
-    size_t pathLength = m_registeredQueries.contains(key.substring(last + 1)) ? last : key.length();
-    if (pathLength != first)
-        m_madeKeys.add(key, static_cast<unsigned>(pathLength));
+    if (last == notFound || last == key.find('?'))
+        return;
+    if (m_registeredQueries.contains(key.substring(last + 1)))
+        m_madeKeys.add(key, static_cast<unsigned>(last));
 }
 
 void LoadTables::recordMadePath(const String& path)

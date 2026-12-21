@@ -329,6 +329,7 @@ const rows: Record<string, readonly Case[]> = {
     ["no load made that key", "as native"],
     ["no load query registered", "reads /abs/q"],
     ["only another load query registered"],
+    ["final query no load registered", "/abs/q?x/a.ts?omp-probe=1"],
     ["Worker's realm"],
     ["after its load is dropped"],
     ["registerLoad", "query that holds ?"],

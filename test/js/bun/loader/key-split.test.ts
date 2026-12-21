@@ -1,9 +1,11 @@
 // key-split: a key that a load made splits at the load query at its end, so a file whose real path holds `?` keeps
 // that path under its key, also after the load is dropped: in loading, resolution, `import.meta`, `require.cache`,
 // stack traces and messages. A load makes a key when its table answers it or when a `bun:loader` function is given
-// it. Every other string splits at its first `?`, as Bun's own loading splits it: a specifier that a source writes,
-// a key that no load made, and every key of a realm where no load registered a query. A specifier that a source writes
-// and that equals a key a load made names that key's file. `registerLoad` refuses a query that holds `?`.
+// it, and the text after the key's final `?` is a query that a load of the realm registered. Every other string
+// splits at its first `?`, as Bun's own loading splits it: a specifier that a source writes, a key that no load made,
+// a table's answer whose final query no load registered, and every key of a realm where no load registered a query.
+// A specifier that a source writes and that equals a key a load made names that key's file. `registerLoad` refuses a
+// query that holds `?`.
 //
 // Native Bun cannot load a file whose real path holds `?`, so a native twin runs the same files under a directory
 // whose name holds no `?` (`qx` for `q?x`), with no table registered, and the capability child reaches `q?x`; each
@@ -498,6 +500,48 @@ test.concurrent(
     expect(result.twin().record).toEqual(readsQ);
     const cap = result.cap();
     expect(cap.record).toEqual({ ...readsQ, loads: [] });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+test.concurrent(
+  "a key that table.resolve answers whose final query no load registered, /abs/q?x/a.ts?omp-probe=1, reads /abs/q as official Bun does for that string, while a key under ? that ends in its load query reads its own file",
+  async () => {
+    const probe = `import.meta.dir + "/q?x/a.ts?omp-probe=1"`;
+    const reads = `const read = ns => ({ value: ns.default, path: ns.path, url: ns.url });`;
+    const result = await children({
+      ...GUARD,
+      "qx/a.ts": GUARD["q?x/a.ts"],
+      // A file whose name is the whole key: what Bun would read if it kept that key as all path.
+      "q?x/a.ts?omp-probe=1": `export default "whole-key file";\nexport const path = import.meta.path;\nexport const url = import.meta.url;\n`,
+      // In turn, so that the realm holds the record of the key of ./keyed when Bun splits the key of ./probe.
+      "p-entry.mjs": `export const keyed = await import("./keyed");\nexport const probe = await import("./probe");\n`,
+      "twin.mjs": [
+        `import { report } from "./observe.mjs";`,
+        reads,
+        `report({ keyed: read(await import(import.meta.dir + "/qx/a.ts")), probe: read(await import(${probe})) });`,
+      ].join("\n"),
+      "cap.mjs": [
+        `import { registerLoad } from "bun:loader";`,
+        `import { Q, callsOf, makeTable, report } from "./observe.mjs";`,
+        reads,
+        `const answers = { "./keyed": import.meta.dir + "/q?x/a.ts?" + Q, "./probe": ${probe} };`,
+        `registerLoad({ ...makeTable(), resolve: specifier => (answers[specifier] ? { key: answers[specifier] } : null) });`,
+        `const { keyed, probe } = await import(import.meta.dir + "/p-entry.mjs?" + Q);`,
+        `report({ keyed: read(keyed), probe: read(probe), loads: callsOf("load").map(call => call.key) });`,
+      ].join("\n"),
+    });
+    const probeRead = { value: "q file", path: "<dir>/q", url: "file://<dir>/q?x/a.ts?omp-probe=1" };
+    expect(result.twin().record).toEqual({
+      keyed: { value: "a.ts file", path: "<dir>/qx/a.ts", url: "file://<dir>/qx/a.ts" },
+      probe: probeRead,
+    });
+    const cap = result.cap();
+    expect(cap.record).toEqual({
+      keyed: { value: "a.ts file", path: "<dir>/q?x/a.ts", url: key("file://<dir>/q%3Fx/a.ts") },
+      probe: probeRead,
+      loads: [key("<dir>/p-entry.mjs"), key("<dir>/q?x/a.ts")],
+    });
     expect(cap.exitCode).toBe(0);
   },
 );

@@ -4125,7 +4125,7 @@ unsafe extern "C" {
 
 /// At its first `?`, as Bun's own loading splits a module path.
 const SPLIT_AT_FIRST: i32 = 0;
-/// Nowhere: a key that a load made with no load query at its end is all path.
+/// Nowhere: the path argument of a `bun:loader` function, such as `requireStep`'s, is all path.
 const SPLIT_NOWHERE: i32 = 1;
 /// At its final `?`, before the load query of a key that a load made.
 const SPLIT_AT_FINAL: i32 = 2;

@@ -48,9 +48,9 @@ public:
     uint64_t realm() const { return m_realm; }
     bool holds(const WTF::String& query) const { return m_byQuery.contains(query); }
     bool hasMadeKeys() const { return !m_madeKeys.isEmpty(); }
-    // Records `key` as made by a load: Bun received it as a table's answer or as a key given to a `bun:loader`
-    // function. Its path ends at its final `?` when the text after it is a query that a load of this realm registered,
-    // and at its end otherwise.
+    // Records `key`, which Bun received as a table's answer or as a key given to a `bun:loader` function, as made by a
+    // load when the text after its final `?` is a query that a load of this realm registered: its path ends at that
+    // `?`. A key that ends in no such query carries no load's query, so it keeps Bun's own split at its first `?`.
     void recordMadeKey(const WTF::String& key);
     // Records `path`, which a `bun:loader` function's contract names a path, as made by a load and all path.
     void recordMadePath(const WTF::String& path);
