@@ -251,6 +251,17 @@ const rows: Record<string, readonly Case[]> = {
       ["CommonJS file", "require first", route, "matching user file hook", "native twin's hook calls"],
       ["CommonJS file", "require first", route, "throws once"],
     ]),
+    ...crossed(["record naming K", "record answering null"], ["unowned import", "unowned require"]).map(
+      ([record, reach]) => [
+        record,
+        "path that is also a build.module() name",
+        reach,
+        "by that name, by a relative specifier, from a plain record",
+        "through a user hook's answer",
+        record === "record naming K" ? "K's one record" : "the module, as Bun's own resolution gives it",
+        "record is asked for each",
+      ],
+    ),
   ],
   "call-site": [
     ...crossed(

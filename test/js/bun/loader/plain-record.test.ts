@@ -145,6 +145,13 @@ const files = {
     '  globalThis.duringRequire = require("./target.mjs");',
     "};\n",
   ].join("\n"),
+  // A plain record that reaches target.mjs by its absolute name and by ./hooked.mjs, which a case's user hook answers
+  // with that name.
+  "record.mjs": [
+    'const target = import.meta.dir + "/target.mjs";',
+    'export const byName = mode => (mode === "import" ? import(target) : require(target));',
+    'export const byHook = mode => (mode === "import" ? import("./hooked.mjs") : require("./hooked.mjs"));\n',
+  ].join("\n"),
 };
 
 /**
@@ -702,4 +709,58 @@ for (const route of ["by K", "by record naming K"] as const) {
       expect(cap.exitCode).toBe(0);
     },
   );
+}
+
+// P is also the name of a build.module() module. Its unowned requests ask `record` first, as for any path of the
+// table: from code outside every load by P's name and by ./target.mjs, and from record.mjs, a path of the table too,
+// by P's name and by ./hooked.mjs, which a user hook answers with P. Where record names K, each gets K's one record;
+// where it answers null, each gets the module, as Bun's own resolution gives it to the twin, which has no table.
+const virtualP = String.raw`Bun.plugin({
+  name: "virtual P",
+  setup(build) {
+    build.module(P, () => ({ exports: { evaluation: "virtual" }, loader: "object" }));
+    build.onResolve({ filter: /^\.\/hooked\.mjs$/ }, () => ({ path: P }));
+  },
+});`;
+const recordOfR = { table: "record", path: "<dir>/record.mjs", mode: "import", type: null };
+
+for (const mode of ["import", "require"] as const) {
+  for (const named of [true, false]) {
+    test.concurrent(
+      `record ${named ? "naming K" : "answering null"} for a path that is also a build.module() name: an unowned ${mode} of it by that name, by a relative specifier, from a plain record by that name and through a user hook's answer gets ${named ? "K's one record" : "the module, as Bun's own resolution gives it"}, and record is asked for each`,
+      async () => {
+        const call = mode === "import" ? "await import" : "require";
+        const body = (own: string) =>
+          [
+            virtualP,
+            `const plainRecord = await import("./record.mjs");`,
+            `const got = [${call}(P), ${call}("./target.mjs"), await plainRecord.byName("${mode}"), await plainRecord.byHook("${mode}")];`,
+            `const own = await import(${own});`,
+            `report({ same: got.map(value => value === own), evaluation: got[0].evaluation, evaluations: evaluations(), events });`,
+          ].join("\n");
+        const { twin, cap } = await children(
+          body("P"),
+          [
+            `keyedLoad("omp-context=1");`,
+            `plainTable({ paths: [P, import.meta.dir + "/record.mjs"], record: path => (path === P ? ${named ? "{ key: K }" : "null"} : null) });`,
+            body(named ? "K" : "P"),
+          ].join("\n"),
+          false,
+        );
+        const module = { same: [true, true, true, true], evaluation: "virtual", evaluations: 0 };
+        expect(twin).toEqual({ ...module, events: [] });
+        // What each request gets comes before record's asks, so that where record is not asked a case whose answer is
+        // the module fails at the asks.
+        const { events, ...got } = cap.record;
+        expect(got).toEqual(named ? { same: [true, true, true, true], evaluation: 1, evaluations: 1 } : module);
+        const asked = recordOf(mode);
+        expect(events).toEqual(
+          named
+            ? [recordOfR, asked, loadOfK, asked, asked, asked]
+            : [recordOfR, asked, asked, asked, asked, recordOf("import")],
+        );
+        expect(cap.exitCode).toBe(0);
+      },
+    );
+  }
 }
