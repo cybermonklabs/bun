@@ -118,8 +118,14 @@ export function makeTable(spec = {}) {
 type Rec = { readonly [key: string]: unknown };
 type Run = { record: Rec; records: Rec[]; stderr: string; exitCode: number | null };
 
-async function run(cwd: string, ...args: string[]): Promise<Run> {
-  await using proc = Bun.spawn({ cmd: [bunExe(), ...args], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+async function run(cwd: string, args: string[], env: Record<string, string> = {}): Promise<Run> {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), ...args],
+    cwd,
+    env: { ...bunEnv, ...env },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   const records = stdout
     .split("\n")
@@ -129,10 +135,15 @@ async function run(cwd: string, ...args: string[]): Promise<Run> {
   return { record: records[records.length - 1], records, stderr, exitCode };
 }
 
-/** Runs the twin and the capability child at once; each getter throws what its child threw. */
-async function pair(files: Record<string, string>, twin = ["twin.mjs"], cap = ["cap.mjs"]) {
+/** Runs the twin and the capability child at once, with `env` added to each one's; each getter throws what its child threw. */
+async function pair(
+  files: Record<string, string>,
+  twin = ["twin.mjs"],
+  cap = ["cap.mjs"],
+  env: Record<string, string> = {},
+) {
   using dir = tempDir("keyed-load", { "observe.mjs": observe, ...files });
-  const [t, c] = await Promise.allSettled([run(String(dir), ...twin), run(String(dir), ...cap)]);
+  const [t, c] = await Promise.allSettled([run(String(dir), twin, env), run(String(dir), cap, env)]);
   const settled = (result: PromiseSettledResult<Run>) => {
     if (result.status === "rejected") throw result.reason;
     return result.value;
@@ -1235,7 +1246,7 @@ describe.concurrent("a key whose load returns null runs its file as Bun's own im
     for (const ext of extensions) typed[`${dir}/subject${ext}`] = neutral;
   }
   const subjects = Object.keys(typed).filter(name => !name.endsWith("/package.json"));
-  const children = (files: Record<string, string>, names: string[], setup = "") => ({
+  const children = (files: Record<string, string>, names: string[], setup = "", capSetup = setup) => ({
     ...files,
     "twin.mjs": `
       import { report, thrown } from "./observe.mjs";
@@ -1244,7 +1255,7 @@ describe.concurrent("a key whose load returns null runs its file as Bun's own im
     `,
     "cap.mjs": `${capPrelude}
       import { makeTable, report, thrown } from "./observe.mjs";
-      ${setup}
+      ${capSetup}
       registerLoad(makeTable());
       ${importEach(names, "?" + Q)}
     `,
@@ -1265,18 +1276,130 @@ describe.concurrent("a key whose load returns null runs its file as Bun's own im
     }
   }
 
-  // A key's module type is the one Bun's own import gives with no plugin registered, so a loader's own hooks leave it
-  // unchanged. With a plugin registered, Bun's own import gives a .cjs or .cts the type of its extension instead. This
-  // case fails when either side changes.
-  test("null load: with a user Bun.plugin registered, a neutral .cjs and .cts with no package type run as ES modules, where Bun's own import runs them as CommonJS", async () => {
-    const names = ["untyped/subject.cjs", "untyped/subject.cts"];
+  // With a plugin registered, Bun's own import gives a .cjs or .cts the type of its extension, and a key gets it too. A
+  // load's own nativeOnlyResolveHook registrations do not count, since Bun without the load holds none.
+  test("null load: with a user Bun.plugin registered, each neutral file gets the module type of Bun's own import, which runs a .cjs and .cts with no package type as CommonJS", async () => {
     const plugin = `Bun.plugin({ name: "unrelated", setup: build => build.onLoad({ filter: /\\.never$/ }, () => ({ contents: "" })) });`;
-    const result = await pair(children(typed, names, plugin));
+    const result = await pair(children(typed, subjects, plugin));
+    const twin = result.twin();
     const commonJS = { ran: ["object"], names: ["default"] };
+    expect(twin.record).toMatchObject({ "untyped/subject.cjs": commonJS, "untyped/subject.cts": commonJS });
+    const cap = result.cap();
+    expect(unkeyed(cap.record)).toEqual(twin.record);
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("null load: with only a load's own nativeOnlyResolveHook registered, each neutral file gets the module type of Bun's own import with no plugin, which runs a .cjs and .cts with no package type as ES modules", async () => {
+    const own = `import { nativeOnlyResolveHook } from "bun:loader";
+      Bun.plugin({ name: "the load's own", setup: build => build.onResolve({ filter: /\\.never$/ }, nativeOnlyResolveHook(() => undefined)) });`;
+    const result = await pair(children(typed, subjects, "", own));
+    const twin = result.twin();
     const esModule = { ran: ["undefined"], names: [] };
+    expect(twin.record).toMatchObject({ "untyped/subject.cjs": esModule, "untyped/subject.cts": esModule });
+    const cap = result.cap();
+    expect(unkeyed(cap.record)).toEqual(twin.record);
+    expect(cap.exitCode).toBe(0);
+  });
+
+  // Bun's own import compiles a file on the JS thread, with the module type of its extension, under each condition of
+  // Bun__transpileFile (transpiles_concurrently in src/runtime/jsc_hooks.rs), and Bun's own require always does.
+  const onThreadSubjects = ["module/subject.cjs", "module/subject.cts", "untyped/subject.cjs", "untyped/subject.cts"];
+  const commonJS = { ran: ["object"], names: ["default"] };
+  const allCommonJS = Object.fromEntries(onThreadSubjects.map(name => [name, commonJS]));
+
+  test("null load: by Bun's own require, each neutral file gets the module type of Bun's own require of it", async () => {
+    const requireEach = (suffix: string) => `
+      const out = {};
+      for (const name of ${JSON.stringify(subjects)}) {
+        globalThis.ran = [];
+        try {
+          require(import.meta.dir + "/" + name + ${JSON.stringify(suffix)});
+          out[name] = { ran: globalThis.ran };
+        } catch (error) {
+          out[name] = { error: thrown(error) };
+        }
+      }
+      report(out);
+    `;
+    const result = await pair({
+      ...typed,
+      "twin.mjs": `import { report, thrown } from "./observe.mjs";\n${requireEach("")}`,
+      "cap.mjs": `${capPrelude}import { makeTable, report, thrown } from "./observe.mjs";\nregisterLoad(makeTable());\n${requireEach("?" + Q)}`,
+    });
+    const twin = result.twin();
+    expect(twin.record).toMatchObject({
+      "module/subject.cjs": { ran: ["object"] },
+      "untyped/subject.cjs": { ran: ["object"] },
+    });
+    const cap = result.cap();
+    expect(unkeyed(cap.record)).toEqual(twin.record);
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("null load: imported by an ES module that a require loads, a synchronous load, each neutral file gets the module type of Bun's own import there", async () => {
+    const host = (suffix: string) =>
+      Object.fromEntries(
+        onThreadSubjects.map((name, i) => [
+          `host${suffix ? "-cap" : ""}-${i}.mjs`,
+          `import * as ns from "./${name}${suffix}";\nexport const names = Object.keys(ns);\n`,
+        ]),
+      );
+    const requireHosts = (prefix: string) => `
+      const out = {};
+      for (const [i, name] of ${JSON.stringify(onThreadSubjects)}.entries()) {
+        globalThis.ran = [];
+        try {
+          out[name] = { ran: globalThis.ran, names: require("./${prefix}-" + i + ".mjs").names };
+        } catch (error) {
+          out[name] = { error: thrown(error) };
+        }
+      }
+      report(out);
+    `;
+    const result = await pair({
+      ...typed,
+      ...host(""),
+      ...host("?" + Q),
+      "twin.mjs": `import { report, thrown } from "./observe.mjs";\n${requireHosts("host")}`,
+      "cap.mjs": `${capPrelude}import { makeTable, report, thrown } from "./observe.mjs";\nregisterLoad(makeTable());\n${requireHosts("host-cap")}`,
+    });
+    expect(result.twin().record).toEqual(allCommonJS);
+    const cap = result.cap();
+    expect(unkeyed(cap.record)).toEqual(allCommonJS);
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("null load: a neutral file of the package reflect-metadata, which Bun's own import compiles on the JS thread, gets the module type of Bun's own import", async () => {
+    const files = {
+      "node_modules/reflect-metadata/package.json": JSON.stringify({ name: "reflect-metadata", type: "module" }),
+      "node_modules/reflect-metadata/subject.cjs": neutral,
+      "node_modules/reflect-metadata/subject.cts": neutral,
+    };
+    const names = ["node_modules/reflect-metadata/subject.cjs", "node_modules/reflect-metadata/subject.cts"];
+    const result = await pair(children(files, names));
     expect(result.twin().record).toEqual({ [names[0]]: commonJS, [names[1]]: commonJS });
     const cap = result.cap();
-    expect(cap.record).toEqual({ [names[0]]: esModule, [names[1]]: esModule });
+    expect(unkeyed(cap.record)).toEqual(result.twin().record);
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("null load: with Node's compile cache enabled, each neutral file gets the module type of Bun's own import, which compiles it on the JS thread", async () => {
+    // The two children run at once, so each gets its own cache.
+    const enable = (child: string) =>
+      `require("node:module").enableCompileCache(import.meta.dir + "/compile-cache-${child}");`;
+    const result = await pair(children(typed, onThreadSubjects, enable("twin"), enable("cap")));
+    expect(result.twin().record).toEqual(allCommonJS);
+    const cap = result.cap();
+    expect(unkeyed(cap.record)).toEqual(allCommonJS);
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("null load: with Bun's async transpiler turned off, each neutral file gets the module type of Bun's own import, which compiles it on the JS thread", async () => {
+    const env = { BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER: "1" };
+    const result = await pair(children(typed, onThreadSubjects), undefined, undefined, env);
+    expect(result.twin().record).toEqual(allCommonJS);
+    const cap = result.cap();
+    expect(unkeyed(cap.record)).toEqual(allCommonJS);
     expect(cap.exitCode).toBe(0);
   });
 
@@ -1342,7 +1465,7 @@ describe.concurrent("a key whose load returns null runs its file as Bun's own im
         ${load("?" + Q)}
       `,
     });
-    const [twin, cap] = await Promise.all([run(String(twinDir), "twin.mjs"), run(String(capDir), "cap.mjs")]);
+    const [twin, cap] = await Promise.all([run(String(twinDir), ["twin.mjs"]), run(String(capDir), ["cap.mjs"])]);
     expect(twin.record).toMatchObject({ error: { name: "BuildMessage" } });
     expect(unkeyed(cap.record)).toEqual(twin.record);
     expect(cap.exitCode).toBe(0);

@@ -15,7 +15,7 @@ use bun_sourcemap::ParsedSourceMap;
 
 use crate::jsc_hooks::{
     RequireLoader, get_loader_and_virtual_source, module_type_of, package_module_type, read_source,
-    require_loader, transpile_virtual_source,
+    require_loader, transpile_virtual_source, transpiles_concurrently,
 };
 
 /// No `onResolve` hook answered.
@@ -260,9 +260,9 @@ extern "C" fn BunLoader__loaderNamed(name: &bun_core::String) -> u8 {
     }
 }
 
-/// The module type of the plain path's `package.json` alone ([`package_module_type`]): Bun's own `import` with no
-/// plugin registered gives the file that. With a plugin registered, Bun's own `import` takes [`module_type_of`]
-/// instead; a key's type does not follow it there, so the loader's own hooks leave the type unchanged.
+/// The module type Bun's own `import` with no plugin registered gives the plain path outside a synchronous load: its
+/// `package.json`'s alone ([`package_module_type`]) when `Bun__transpileFile` would hand it to the concurrent
+/// transpiler ([`transpiles_concurrently`]), else [`module_type_of`].
 const PACKAGE_MODULE_TYPE: i32 = 1;
 /// The module type Bun gives the key's plain path ([`module_type_of`]), and CommonJS where that gives none.
 const COMMON_JS_MODULE_TYPE: i32 = 2;
@@ -304,7 +304,14 @@ extern "C" fn BunLoader__transpileKeyed(
                 None,
             )
         } {
-            Ok(lr) if module_type_from == PACKAGE_MODULE_TYPE => package_module_type(&lr),
+            Ok(lr) if module_type_from == PACKAGE_MODULE_TYPE => {
+                // SAFETY: `jsc_vm` is the live per-thread VM.
+                if transpiles_concurrently(unsafe { &*jsc_vm }, &lr, false, true, false) {
+                    package_module_type(&lr)
+                } else {
+                    module_type_of(&lr)
+                }
+            }
             Ok(lr) => module_type_of(&lr),
             Err(_) => ModuleType::Unknown,
         }

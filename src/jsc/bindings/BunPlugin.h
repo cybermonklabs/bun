@@ -67,6 +67,18 @@ public:
         void append(JSC::VM& vm, JSC::RegExp* filter, JSC::JSObject* func, String& namespaceString, bool isNativeOnly = false);
 
         bool isEmpty() const { return fileNamespace.filters.isEmpty() && groups.isEmpty(); }
+        // Whether a registration is held other than one of a `bun:loader` nativeOnlyResolveHook wrapper, which Bun
+        // without that load would not hold.
+        bool hasEntryBesidesNativeOnly() const
+        {
+            if (fileNamespace.nativeOnly.contains(false))
+                return true;
+            for (const auto& group : groups) {
+                if (group.nativeOnly.contains(false))
+                    return true;
+            }
+            return false;
+        }
 
         void clear()
         {

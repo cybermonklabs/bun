@@ -160,9 +160,11 @@ void callCompiled(JSC::JSGlobalObject*, JSC::JSObject* table, const WTF::String&
 
 // What gives the module type of a key's text that transpileKeyedText compiles (BunLoader__transpileKeyed).
 enum class KeyedModuleType : int32_t {
-    // The key's plain path, as Bun's own require takes it: its extension, else for .js and .ts its package.json.
+    // The key's plain path, as Bun's own require takes it, and Bun's own import on the JS thread: its extension, else
+    // for .js and .ts its package.json.
     Path = 0,
-    // The plain path's package.json alone, as Bun's own import with no plugin registered takes it.
+    // As Bun's own import with no plugin registered and outside a synchronous load takes it: the plain path's
+    // package.json alone on the concurrent transpiler, else as Path.
     Package = 1,
     // As Path, and CommonJS where that gives none: the caller compiles the text as CommonJS.
     CommonJS = 2,
@@ -195,8 +197,9 @@ private:
 
 // fetchESMSourceCode: the source of a module under a registered key or of a load's own `node:module` record, or the
 // empty value when `specifier` is neither. A pending answer of the user's `onLoad` hook gives a promise of the source.
-// A given `decided` is set to whether the user's `file` `onLoad` hooks answered for the key's plain path.
-JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, bool* decided = nullptr);
+// A given `decided` is set to whether the user's `file` `onLoad` hooks answered for the key's plain path. `require`: a
+// `require` makes the fetch, which Bun's own `require` compiles as it compiles a file it requires.
+JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, bool* decided = nullptr, bool require = false);
 
 namespace KeyedLoad {
 // The module key of the load `tableId`'s own `node:module` record, which every `{ boundModule: true }` answer binds.

@@ -70,6 +70,13 @@ const rows: Record<string, readonly Case[]> = {
     ["table.keyOf", "graph path's key"],
     ["table.keyOf", "outside the graph"],
     ["plugin namespace", "live table's query", "Bun's own record"],
+    ["null load", "user Bun.plugin", "module type of Bun's own import"],
+    ["null load", "nativeOnlyResolveHook", "module type of Bun's own import with no plugin"],
+    ["null load", "Bun's own require", "module type of Bun's own require"],
+    ["null load", "ES module that a require loads", "synchronous load"],
+    ["null load", "reflect-metadata"],
+    ["null load", "Node's compile cache enabled"],
+    ["null load", "async transpiler turned off"],
   ],
   "load-require": [
     ["free require"],

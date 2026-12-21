@@ -309,7 +309,7 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     if (!entry) {
         BunString keyZ = Bun::toString(key);
         bool decided = false;
-        JSValue source = fetchKeyedSource(globalObject, &keyZ, referrer, nullptr, &decided);
+        JSValue source = fetchKeyedSource(globalObject, &keyZ, referrer, nullptr, &decided, true);
         RETURN_IF_EXCEPTION(scope, {});
         if (auto* promise = dynamicDowncast<JSPromise>(source)) {
             promise->markAsHandled();

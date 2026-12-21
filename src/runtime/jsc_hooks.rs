@@ -4163,12 +4163,44 @@ pub(crate) fn module_type_of(lr: &LoaderResult<'_>) -> ModuleType {
 }
 
 /// The module type the `package.json` of the file of `lr` gives, whatever the file's extension: all that Bun's own
-/// `import` takes on the concurrent transpiler (`RuntimeTranspilerStore::transpile`), where it goes while no plugin
-/// is registered.
+/// `import` takes on the concurrent transpiler (`RuntimeTranspilerStore::transpile`), where it goes when
+/// [`transpiles_concurrently`].
 pub(crate) fn package_module_type(lr: &LoaderResult<'_>) -> ModuleType {
     lr.package_json
         .map(|pkg| pkg.module_type)
         .unwrap_or(ModuleType::Unknown)
+}
+
+/// Whether `Bun__transpileFile` hands the file of `lr` to the concurrent transpiler, which gives it
+/// [`package_module_type`]; on this thread it gets [`module_type_of`]. `had_blob`: the specifier names a blob;
+/// `allow_promise`: the fetch may settle later, which a `require` and a synchronous load may not.
+pub(crate) fn transpiles_concurrently(
+    vm: &VirtualMachine,
+    lr: &LoaderResult<'_>,
+    had_blob: bool,
+    allow_promise: bool,
+    has_plugins: bool,
+) -> bool {
+    // Node compile cache: lazily initialize from env on the first fetch.
+    bun_jsc::node_compile_cache::init_from_env_once();
+    !had_blob
+        && allow_promise
+        && (vm.has_loaded || vm.is_in_preload)
+        && lr.loader.unwrap_or(Loader::File).is_java_script_like()
+        && !lr.is_main
+        // Plugins make this complicated.
+        // TODO: allow running concurrently when no onLoad handlers match a plugin.
+        && !has_plugins
+        && vm.transpiler_store.enabled
+        // With the Node compile cache enabled, transpile on-thread so the
+        // fetch hook sees every module.
+        && !bun_jsc::node_compile_cache::is_enabled()
+        // Disgusting workaround: polyfills like `reflect-metadata` are
+        // CJS-with-side-effects that other ESM depends on synchronously, so
+        // they must transpile on-thread.
+        && !lr
+            .package_json
+            .is_some_and(|pkg| ALWAYS_SYNC_MODULES.contains(&&*pkg.name))
 }
 
 /// What Bun's `require` of a file compiles it with: a loader, or the function that user code assigned to
@@ -4379,66 +4411,35 @@ pub(crate) unsafe extern "C" fn Bun__transpileFile(
     }
 
     let module_type = module_type_of(&lr);
-    let pkg_name: Option<&[u8]> = lr
-        .package_json
-        .and_then(|pkg| (!pkg.name.is_empty()).then_some(&*pkg.name));
 
-    // ── Concurrent-transpiler dispatch (`transpile_async:` block) ───────────
+    // ── Concurrent-transpiler dispatch ──────────────────────────────────────
     // We only run the transpiler concurrently when we can — today that's import statements and
-    // import expressions. Node compile cache: lazily initialize from env on the first fetch.
-    bun_jsc::node_compile_cache::init_from_env_once();
-
-    'transpile_async: {
-        let concurrent_loader = lr.loader.unwrap_or(Loader::File);
+    // import expressions.
+    // SAFETY: per fn contract — `jsc_vm` is the live per-thread VM.
+    let has_plugins = unsafe { (*jsc_vm).global().has_plugins() };
+    // SAFETY: per fn contract — `jsc_vm` is the live per-thread VM.
+    if transpiles_concurrently(
+        unsafe { &*jsc_vm },
+        &lr,
+        had_blob,
+        allow_promise,
+        has_plugins,
+    ) {
         // SAFETY: per fn contract — `jsc_vm` is the live per-thread VM.
-        let (has_loaded, is_in_preload, has_plugins, store_enabled) = unsafe {
-            (
-                (*jsc_vm).has_loaded,
-                (*jsc_vm).is_in_preload,
-                (*jsc_vm).global().has_plugins(),
-                (*jsc_vm).transpiler_store.enabled,
+        // `lr.path` borrows `_specifier`, which the store immediately
+        // heap-duplicates inside `transpile()`.
+        return unsafe {
+            (*jsc_vm).transpiler_store.transpile(
+                jsc_vm,
+                global,
+                specifier.clone(),
+                &lr.path,
+                referrer.clone(),
+                lr.loader.unwrap_or(Loader::File),
+                lr.package_json,
+                module_loader,
             )
         };
-        if !had_blob
-            && allow_promise
-            && (has_loaded || is_in_preload)
-            && concurrent_loader.is_java_script_like()
-            && !lr.is_main
-            // Plugins make this complicated.
-            // TODO: allow running concurrently when no onLoad handlers match a plugin.
-            && !has_plugins
-            && store_enabled
-            // With the Node compile cache enabled, transpile on-thread so the
-            // fetch hook sees every module.
-            && !bun_jsc::node_compile_cache::is_enabled()
-        {
-            // Disgusting workaround: polyfills like
-            // `reflect-metadata` are CJS-with-side-effects that other ESM
-            // depends on synchronously, so they must transpile on-thread.
-            if let Some(pkg_name_) = pkg_name {
-                for always_sync in ALWAYS_SYNC_MODULES {
-                    if pkg_name_ == *always_sync {
-                        break 'transpile_async;
-                    }
-                }
-            }
-
-            // SAFETY: per fn contract — `jsc_vm` is the live per-thread VM.
-            // `lr.path` borrows `_specifier`, which the store immediately
-            // heap-duplicates inside `transpile()`.
-            return unsafe {
-                (*jsc_vm).transpiler_store.transpile(
-                    jsc_vm,
-                    global,
-                    specifier.clone(),
-                    &lr.path,
-                    referrer.clone(),
-                    concurrent_loader,
-                    lr.package_json,
-                    module_loader,
-                )
-            };
-        }
     }
 
     // ── Synchronous-loader fallback ────────────────────────────────────────

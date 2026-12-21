@@ -227,6 +227,8 @@ struct KeyedFetch {
     String referrer;
     String type;
     uint64_t tableId;
+    // A `require` makes the fetch (BunLoaderPlainLoad.h requireLoadRecord).
+    bool require;
 };
 
 // Keeps what BunLoader__transpileKeyed's second pass found in the key's text (`linked`, NUL, `written`, NUL, ...) with
@@ -325,8 +327,19 @@ static JSValue loadPlainPath(Zig::GlobalObject* globalObject, const KeyedFetch& 
     RETURN_IF_EXCEPTION(scope, {});
 
     EncodedSlice slice = Zig::toEncodedSlice(source.impl());
+    // Bun's own require, and Bun's own import while a plugin is registered or in a synchronous load (a require of an ES
+    // module), compile the file on the JS thread, which gives it the module type of its extension. A load's own
+    // nativeOnlyResolveHook registrations do not count: Bun without the load holds none. Bun's own state decides
+    // the rest (BunLoader__transpileKeyed).
+    bool userPlugin = globalObject->onLoadPlugins.hasEntryBesidesNativeOnly() || globalObject->onResolvePlugins.hasEntryBesidesNativeOnly();
+    bool onThread = fetch.require || vm.m_synchronousModuleQueue || userPlugin;
+    KeyedModuleType type = onThread ? KeyedModuleType::Path : KeyedModuleType::Package;
+    // Bun's own require gives a text that the user's hooks decided on no module type, so its contents decide
+    // (Bun__transpileVirtualModule).
+    if (fetch.key == globalObject->m_loadTables.hookTextKey())
+        type = KeyedModuleType::Text;
     ErrorableResolvedSource res;
-    transpileKeyedText(globalObject, fetch.key, fetch.tableId, fetch.referrer, slice, loader, res, KeyedModuleType::Package);
+    transpileKeyedText(globalObject, fetch.key, fetch.tableId, fetch.referrer, slice, loader, res, type);
     RETURN_IF_EXCEPTION(scope, {});
     RELEASE_AND_RETURN(scope, sourceCodeOf(globalObject, fetch, res, text));
 }
@@ -851,7 +864,7 @@ KeyedDynamicImport::~KeyedDynamicImport()
         m_tables->clearPendingImport();
 }
 
-JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, BunString* referrer, BunString* typeAttribute, bool* decided)
+JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, BunString* referrer, BunString* typeAttribute, bool* decided, bool require)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -878,6 +891,7 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
         referrer->toWTFString(),
         typeAttribute ? typeAttribute->toWTFString() : String(),
         table->id,
+        require,
     };
 
     BunString plainPath = Bun::toString(fetch.plainPath);
