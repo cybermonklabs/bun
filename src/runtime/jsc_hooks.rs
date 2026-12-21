@@ -3033,7 +3033,12 @@ fn transpile_source_code_of_any_provenance(
                 if let Some(written) = written {
                     crate::bun_loader::note_written_specifiers(
                         &written,
-                        parse_result.ast.import_records.as_slice().iter().map(|record| record.path.text),
+                        parse_result
+                            .ast
+                            .import_records
+                            .as_slice()
+                            .iter()
+                            .map(|record| record.path.text),
                         // SAFETY: non-null per the `then` above; the caller owns the vector for the call.
                         unsafe { &mut *written_specifiers },
                     );

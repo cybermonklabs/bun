@@ -14,8 +14,8 @@ use bun_options_types::schema::api;
 use bun_sourcemap::ParsedSourceMap;
 
 use crate::jsc_hooks::{
-    RequireLoader, get_loader_and_virtual_source, module_type_of, package_module_type, read_source, require_loader,
-    transpile_virtual_source,
+    RequireLoader, get_loader_and_virtual_source, module_type_of, package_module_type, read_source,
+    require_loader, transpile_virtual_source,
 };
 
 /// No `onResolve` hook answered.
@@ -46,10 +46,15 @@ extern "C" fn BunLoader__runOnResolve(
         }
         Ok(Some(Ok(path))) => {
             // A one-letter namespace is a Windows drive, as Bun's own resolution reads it.
-            let other_namespace = bun_jsc::module_loader::plugin_namespace_and_path(path.to_utf8().slice())
-                .is_some_and(|(namespace, _)| namespace.len() > 1);
+            let other_namespace =
+                bun_jsc::module_loader::plugin_namespace_and_path(path.to_utf8().slice())
+                    .is_some_and(|(namespace, _)| namespace.len() > 1);
             *answer = path;
-            if other_namespace { OTHER_NAMESPACE_ANSWER } else { FILE_ANSWER }
+            if other_namespace {
+                OTHER_NAMESPACE_ANSWER
+            } else {
+                FILE_ANSWER
+            }
         }
     }
 }
@@ -207,7 +212,10 @@ extern "C" fn BunLoader__requireStep(
         get_loader_and_virtual_source(path_utf8.slice(), jsc_vm, &mut virtual_source, &mut blob, None)
     }) else {
         let error = global
-            .err(bun_jsc::ErrCode::ERR_MODULE_NOT_FOUND, format_args!("Blob not found"))
+            .err(
+                bun_jsc::ErrCode::ERR_MODULE_NOT_FOUND,
+                format_args!("Blob not found"),
+            )
             .to_js();
         let _ = global.throw_value(error);
         return THREW;
