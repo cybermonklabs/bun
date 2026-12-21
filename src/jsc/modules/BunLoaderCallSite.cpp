@@ -225,6 +225,11 @@ JSValue ownedBuiltinModule(Zig::GlobalObject* globalObject, CallFrame* callFrame
     RELEASE_AND_RETURN(scope, boundModuleDefaultExport(globalObject, tableId));
 }
 
+LineColumn stackTraceLineColumn(Zig::GlobalObject* globalObject, Zig::SourceProvider& provider, LineColumn position)
+{
+    return stackTracePosition(globalObject, CallingFrame { &provider, nullptr, position, Zig::sourceURL(&provider) });
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsBunLoader_runText, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -253,7 +258,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_runText, (JSGlobalObject * lexicalGlobalObj
         if (!line || !column)
             return throwVMTypeError(globalObject, scope, "position expects line and column to be positive integers"_s);
         LineColumn inProvider = providerPosition(*provider, { static_cast<unsigned>(line), static_cast<unsigned>(column) });
-        LineColumn mapped = stackTracePosition(globalObject, CallingFrame { provider.get(), nullptr, inProvider, Zig::sourceURL(provider.get()) });
+        LineColumn mapped = stackTraceLineColumn(globalObject, *provider, inProvider);
         JSObject* answer = constructEmptyObject(globalObject);
         answer->putDirect(vm, Identifier::fromString(vm, "line"_s), jsNumber(mapped.line));
         answer->putDirect(vm, Identifier::fromString(vm, "column"_s), jsNumber(mapped.column));

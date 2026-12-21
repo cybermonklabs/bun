@@ -55,10 +55,10 @@ export function table(loader, spec = {}) {
   const object = {
     queries: spec.queries ?? ["owner=one"],
     boundModule: spec.boundModule ?? { default: { bound: true } },
-    resolve(specifier, referrer, type, user, mode) {
+    resolve(specifier, referrer, type, user, mode, ...site) {
       routes.push({ table: name, specifier, referrer, type, user });
       events.push("table:" + name + " " + specifier);
-      return spec.resolve?.(specifier, referrer, type, user, mode) ?? null;
+      return spec.resolve?.(specifier, referrer, type, user, mode, ...site) ?? null;
     },
     load(_key, user) {
       return user;
@@ -772,6 +772,27 @@ describe.concurrent("request-local origin and table lifetime", () => {
       ...native,
       modes,
       graph: [{ key: `<dir>/keyed.mjs?${QUERY}`, nativePlaceholder: false }],
+    });
+  });
+
+  test("a requireWithOwner request asks table.resolve in mode require with a null site", async () => {
+    const { twin, cap } = await pair({},
+      `const value = h.native("./dep.cjs");
+       h.emit({ kind: value.kind, hooks: h.hooks });`,
+      `const asked = [];
+       h.table(loader, { resolve(_specifier, _referrer, _type, _user, mode, ...site) {
+         asked.push({ mode, site: site.length ? site[0] : "absent" });
+         return null;
+       } });
+       const value = h.own(loader, h.key("entry.mjs"), h.native, "./dep.cjs", h.esGraph(loader));
+       h.emit({ kind: value.kind, hooks: h.hooks, routes: h.routes, asked, graph: h.graph }, loader);`,
+    );
+    finish(twin, cap, { kind: "native", hooks: [] }, {
+      kind: "native",
+      hooks: [],
+      routes: [route("./dep.cjs", "<dir>/entry.mjs")],
+      asked: [{ mode: "require", site: null }],
+      graph: [],
     });
   });
 

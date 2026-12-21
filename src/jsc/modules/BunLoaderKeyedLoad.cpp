@@ -2,6 +2,8 @@
 
 #include "BunLoaderKeyedLoad.h"
 
+#include "BunLoaderCallSite.h"
+
 #include "helpers.h"
 #include "JSCommonJSModule.h"
 #include "ModuleGraph.h"
@@ -22,6 +24,7 @@
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSSourceCode.h>
 #include <JavaScriptCore/ModuleRegistryEntry.h>
+#include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/ScriptFetchParameters.h>
 #include <JavaScriptCore/StackVisitor.h>
 #include <wtf/SetForScope.h>
@@ -152,7 +155,7 @@ std::optional<String> staticImportType(VM& vm, JSModuleLoader* loader, const Str
     return type ? *type : String();
 }
 
-JSC::SourceProvider* callerSourceProvider(VM& vm)
+JSC::SourceProvider* callerSourceProvider(VM& vm, LineColumn* position)
 {
     JSC::SourceProvider* provider = nullptr;
     StackVisitor::visit(vm.topCallFrame, vm, [&](StackVisitor& visitor) -> WTF::IterationStatus {
@@ -167,6 +170,8 @@ JSC::SourceProvider* callerSourceProvider(VM& vm)
         case StackVisitor::Frame::CodeType::Module:
         case StackVisitor::Frame::CodeType::Global:
             provider = visitor->codeBlock()->source().provider();
+            if (position)
+                *position = visitor->computeLineAndColumn();
             return WTF::IterationStatus::Done;
         case StackVisitor::Frame::CodeType::Wasm:
             return WTF::IterationStatus::Done;
@@ -490,17 +495,12 @@ void LoadTables::drop(uint64_t id)
     }
 }
 
-void LoadTables::setPendingImport(const String& referrer, const String& type)
-{
-    m_pendingImport = PendingImport { referrer, type };
-}
-
-std::optional<String> LoadTables::takePendingImport(const String& referrer)
+std::optional<LoadTables::PendingImport> LoadTables::takePendingImport(const String& referrer)
 {
     auto pending = std::exchange(m_pendingImport, std::nullopt);
     if (!pending || pending->referrer != referrer)
         return std::nullopt;
-    return pending->type;
+    return pending;
 }
 
 template<typename Visitor>
@@ -570,7 +570,7 @@ std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JS
     auto& tables = globalObject->m_loadTables;
     String referrer = referrerValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, std::nullopt);
-    auto dynamicImportType = tables.takePendingImport(referrer);
+    auto dynamicImport = tables.takePendingImport(referrer);
     auto* table = tables.tableOfKey(referrer);
     if (!table || moduleGraphOfLoader(globalObject, loader))
         return std::nullopt;
@@ -579,7 +579,7 @@ std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JS
 
     String specifier = specifierValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, std::nullopt);
-    std::optional<String> type = dynamicImportType ? dynamicImportType : staticImportType(vm, loader, referrer, specifier);
+    std::optional<String> type = dynamicImport ? std::optional<String> { dynamicImport->type } : staticImportType(vm, loader, referrer, specifier);
     if (!type)
         return std::nullopt;
 
@@ -605,7 +605,7 @@ std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JS
         String answerOf = makeString(*type, '\0', specifier, '\0', user);
         std::optional<String> key;
         // The user's hooks may have dropped the table, so it is found again by its id.
-        if (!dynamicImportType) {
+        if (!dynamicImport) {
             if (auto* live = tables.tableOfId(tableId)) {
                 if (auto perKey = live->staticAnswers.find(referrer); perKey != live->staticAnswers.end()) {
                     if (auto known = perKey->value.find(answerOf); known != perKey->value.end())
@@ -614,6 +614,14 @@ std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JS
             }
         }
         if (!key) {
+            JSValue site = jsNull();
+            if (dynamicImport && dynamicImport->site) {
+                JSObject* object = constructEmptyObject(globalObject);
+                object->putDirect(vm, Identifier::fromString(vm, "text"_s), jsNumber(dynamicImport->site->text));
+                object->putDirect(vm, Identifier::fromString(vm, "line"_s), jsNumber(dynamicImport->site->line));
+                object->putDirect(vm, Identifier::fromString(vm, "column"_s), jsNumber(dynamicImport->site->column));
+                site = object;
+            }
             String answered;
             for (size_t i = 0; i < written.size(); ++i) {
                 MarkedArgumentBuffer arguments;
@@ -622,6 +630,7 @@ std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JS
                 arguments.append(type->isNull() ? jsNull() : jsString(vm, *type));
                 arguments.append(user.isNull() ? jsNull() : jsString(vm, user));
                 arguments.append(jsString(vm, String("import"_s)));
+                arguments.append(site);
                 ASSERT(!arguments.hasOverflowed());
                 JSValue answer = callLoadTable(globalObject, tableObject, "resolve"_s, arguments);
                 RETURN_IF_EXCEPTION(scope, std::nullopt);
@@ -637,7 +646,7 @@ std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JS
                 }
                 answered = WTF::move(answerKey);
             }
-            if (!dynamicImportType) {
+            if (!dynamicImport) {
                 if (auto* live = tables.tableOfId(tableId))
                     live->staticAnswers.add(referrer, HashMap<String, String>()).iterator->value.set(answerOf, answered);
             }
@@ -656,11 +665,21 @@ std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JS
 KeyedDynamicImport::KeyedDynamicImport(Zig::GlobalObject* globalObject, JSModuleLoader* loader, String& referrer, const ScriptFetchParameters* parameters)
 {
     auto& tables = globalObject->m_loadTables;
-    if (!tables.hasTables() || !tables.tableOfKey(referrer) || moduleGraphOfLoader(globalObject, loader))
+    auto* table = tables.hasTables() ? tables.tableOfKey(referrer) : nullptr;
+    if (!table || moduleGraphOfLoader(globalObject, loader))
         return;
-    auto* provider = callerSourceProvider(globalObject->vm());
+    LineColumn position;
+    auto* provider = callerSourceProvider(globalObject->vm(), &position);
     if (provider && provider->sourceURL() == referrer) {
-        tables.setPendingImport(referrer, importTypeOf(parameters));
+        std::optional<ImportSite> site;
+        // A text's number means something only to the table that numbered it, and a table's id is unique only in its
+        // realm.
+        auto* numbered = Zig::SourceProvider::withLoadIdentity(provider);
+        if (numbered && numbered->m_loadRealm == tables.realm() && numbered->m_loadTableId == table->id) {
+            position = stackTraceLineColumn(globalObject, *numbered, position);
+            site = ImportSite { numbered->m_loadText, position.line, position.column };
+        }
+        tables.setPendingImport({ referrer, importTypeOf(parameters), site });
         m_tables = &tables;
         return;
     }

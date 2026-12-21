@@ -35,6 +35,9 @@ const rows: Record<string, readonly Case[]> = {
     ["export … from"],
     ["type attribute"],
     ["computed specifier"],
+    ...["one line", "two lines"].map(layout => ["import()", "literal", "computed", layout, "own site"]),
+    ["static import", "null site"],
+    ["dropped load numbered", "null site"],
     ["resolve returning null"],
     ...crossed(
       ["returning a path", "returning nothing", "returning another namespace"],
@@ -260,6 +263,7 @@ const rows: Record<string, readonly Case[]> = {
     ...["eval", "new Function"].map(kind => ["generated import from", kind]),
     ["nested native require", "another owned request"],
     ["nested owned require", "keyed import", "own mode"],
+    ["requireWithOwner", "mode require", "null site"],
     ...["throw", "rejected promise", "pending promise"].map(kind => [kind, "leaves the next request native"]),
     ["direct calls preserve receiver", "return and thrown object"],
     ["one wrapper is reused", "clearAll", "without marking its original"],

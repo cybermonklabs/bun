@@ -12,6 +12,7 @@ namespace JSC {
 class JSModuleLoader;
 class ScriptFetchParameters;
 class SourceProvider;
+struct LineColumn;
 }
 
 namespace Zig {
@@ -19,6 +20,14 @@ class GlobalObject;
 }
 
 namespace Bun {
+
+// Where an import() in a text that a load numbered is: the text's number, and the line and column that a stack trace
+// shows for the frame that calls it, as `table.builtin` is asked.
+struct ImportSite {
+    unsigned text;
+    unsigned line;
+    unsigned column;
+};
 
 // The loads that `registerLoad` of `bun:loader` registered in one realm, and its plain table. A load answers for each
 // module whose key is an absolute path followed by `?` and one of its queries.
@@ -55,9 +64,15 @@ public:
     uint64_t add(JSC::VM&, JSC::JSCell* owner, JSC::JSObject* table, WTF::Vector<WTF::String>&& queries);
     void drop(uint64_t id);
 
-    // The type attribute of the import() that is resolving from `referrer` (null: none), for resolveKeyedImport.
-    void setPendingImport(const WTF::String& referrer, const WTF::String& type);
-    std::optional<WTF::String> takePendingImport(const WTF::String& referrer);
+    // The import() that is resolving from `referrer`, for resolveKeyedImport: its type attribute (null: none), and its
+    // site when the referrer's table numbered the text that calls it.
+    struct PendingImport {
+        WTF::String referrer;
+        WTF::String type;
+        std::optional<ImportSite> site;
+    };
+    void setPendingImport(PendingImport&& pending) { m_pendingImport = WTF::move(pending); }
+    std::optional<PendingImport> takePendingImport(const WTF::String& referrer);
     void clearPendingImport() { m_pendingImport = std::nullopt; }
 
     PlainTable& plainTable() { return m_plainTable; }
@@ -71,11 +86,6 @@ public:
     template<typename Visitor> void visit(Visitor&);
 
 private:
-    struct PendingImport {
-        WTF::String referrer;
-        WTF::String type;
-    };
-
     // The concurrent marker reads m_tables while the mutator adds and drops tables.
     WTF::Lock m_lock;
     WTF::Vector<std::unique_ptr<Table>> m_tables;
@@ -105,8 +115,9 @@ WTF::String importTypeOf(const JSC::ScriptFetchParameters*);
 std::optional<WTF::String> staticImportType(JSC::VM&, JSC::JSModuleLoader*, const WTF::String& referrer, const WTF::String& specifier);
 
 // The source provider of the code that called import(): the first frame below it that is neither native nor one of
-// JavaScriptCore's private builtins, as CallFrame::callerSourceOrigin reads it.
-JSC::SourceProvider* callerSourceProvider(JSC::VM&);
+// JavaScriptCore's private builtins, as CallFrame::callerSourceOrigin reads it. A given `position` is set to that
+// frame's line and column, before Bun's source map.
+JSC::SourceProvider* callerSourceProvider(JSC::VM&, JSC::LineColumn* position = nullptr);
 
 // `specifier` as Bun's own resolution reads it: a file URL as its path.
 WTF::String resolvingSpecifier(const WTF::String& specifier);
@@ -147,8 +158,9 @@ void transpileKeyedText(Zig::GlobalObject*, const WTF::String& key, uint64_t tab
 std::optional<JSC::Identifier> resolveKeyedImport(Zig::GlobalObject*, JSC::JSModuleLoader*, JSC::JSValue specifier, JSC::JSValue referrer);
 
 // GlobalObject::moduleLoaderImportModule: an import() whose calling frame runs the own source of the module under the
-// key `referrer` keeps the key as its referrer and hands its type attribute to resolveKeyedImport; one from other code
-// under that key, such as what eval or new Function made, resolves from the key's plain path, as Bun's own import does.
+// key `referrer` keeps the key as its referrer and hands its type attribute and its site to resolveKeyedImport; one
+// from other code under that key, such as what eval or new Function made, resolves from the key's plain path, as Bun's
+// own import does.
 class KeyedDynamicImport {
     WTF_MAKE_NONCOPYABLE(KeyedDynamicImport);
 

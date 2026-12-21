@@ -601,6 +601,195 @@ test.concurrent(
   },
 );
 
+type Site = { line: number; column: number };
+
+/**
+ * Removes each ⟦name⟧ marker from `template` and gives the text and each marker's line and column, 1-based and in
+ * UTF-16 code units, as a stack trace reports them.
+ */
+function place(template: string): { text: string; at: Record<string, Site> } {
+  const parts = template.split(/⟦([^⟧]*)⟧/);
+  const at: Record<string, Site> = {};
+  let text = parts[0];
+  for (let i = 1; i < parts.length; i += 2) {
+    const lines = text.split("\n");
+    at[parts[i]] = { line: lines.length, column: lines[lines.length - 1].length + 1 };
+    text += parts[i + 1];
+  }
+  return { text, at };
+}
+
+describe.concurrent("the site of each import() in a module under the key, in .mjs and .ts", () => {
+  // Each marker sits where a stack trace shows the frame that calls import(): at the `import` keyword. LATER's call
+  // runs once the load that numbered the text is dropped and a second load holds its query.
+  const modules: Record<string, { text: string; at: Record<string, Site> }> = {
+    "sites.mjs": place(
+      [
+        `import fromStatic from "./x.mjs";`,
+        `const one = [⟦L1⟧import("./x.mjs"), ⟦C1⟧import(["./x", ".mjs"].join(""))];`,
+        `const two = [`,
+        `  ⟦L2⟧import("./x.mjs"),`,
+        `  ⟦C2⟧import(["./x", ".mjs"].join("")),`,
+        `];`,
+        `export const urls = [fromStatic, ...(await Promise.all([...one, ...two])).map(ns => ns.default)];`,
+        `export const later = () => ⟦LATER⟧import("./x.mjs");`,
+        ``,
+      ].join("\n"),
+    ),
+    "sites.ts": place(
+      [
+        `type Spec = string;`,
+        `interface Loaded {`,
+        `  default: Spec;`,
+        `}`,
+        `import fromStatic from "./x.mjs";`,
+        `const one: Promise<Loaded>[] = [⟦L1⟧import("./x.mjs"), ⟦C1⟧import(["./x", ".mjs"].join("") as Spec)];`,
+        `const two: Promise<Loaded>[] = [`,
+        `  ⟦L2⟧import("./x.mjs" satisfies Spec),`,
+        `  ⟦C2⟧import(["./x", ".mjs"].join("") as Spec),`,
+        `];`,
+        `export const urls: Spec[] = [fromStatic, ...(await Promise.all([...one, ...two])).map(ns => ns.default)];`,
+        `export const later = (): Promise<Loaded> => ⟦LATER⟧import("./x.mjs");`,
+        ``,
+      ].join("\n"),
+    ),
+  };
+  const names = Object.keys(modules);
+  // Both children import each module and then call its `later`. The twin prints, for each resolution of ./x.mjs in
+  // Bun's own onResolve hook, the frame that a stack trace shows; the capability child prints what each table.resolve
+  // call was given, with the frame that a stack trace shows there.
+  const shared = once(() =>
+    pair({
+      "x.mjs": `export default import.meta.url;\n`,
+      ...Object.fromEntries(names.map(name => [name, modules[name].text])),
+      "twin.mjs": `
+        import { frames, report } from "./observe.mjs";
+        const asked = [];
+        Bun.plugin({
+          setup(build) {
+            build.onResolve({ filter: /^\\.\\/x\\.mjs$/ }, args => {
+              const frame = frames(new Error())[0];
+              asked.push({ importer: args.importer, at: frame ? { line: frame.line, column: frame.column } : null });
+            });
+          },
+        });
+        const loaded = {}, urls = {}, later = {};
+        for (const name of ${JSON.stringify(names)}) {
+          loaded[name] = await import(import.meta.dir + "/" + name);
+          urls[name] = loaded[name].urls;
+        }
+        for (const name of ${JSON.stringify(names)}) later[name] = (await loaded[name].later()).default;
+        report({ urls, later, asked });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { createRequire } from "node:module";
+        import { frames, report } from "./observe.mjs";
+        const resolves = [], loads = [];
+        const table = name => ({
+          queries: [${JSON.stringify(Q)}],
+          boundModule: {},
+          resolve(specifier, referrer, type, user, mode, ...site) {
+            const frame = frames(new Error())[0];
+            const at = frame ? { line: frame.line, column: frame.column } : null;
+            resolves.push({ table: name, specifier, referrer, type, user, mode, site: site.length ? site[0] : "absent", at });
+            return null;
+          },
+          load(key, user, text) {
+            loads.push({ table: name, key, text });
+            return null;
+          },
+          require: key => createRequire(key.split("?")[0]),
+          compiled() {},
+          keyOf: () => null,
+          builtin: () => false,
+        });
+        const drop = registerLoad(table("first"));
+        const loaded = {}, urls = {}, later = {};
+        for (const name of ${JSON.stringify(names)}) {
+          loaded[name] = await import(import.meta.dir + "/" + name + "?${Q}");
+          urls[name] = loaded[name].urls;
+        }
+        drop();
+        registerLoad(table("second"));
+        for (const name of ${JSON.stringify(names)}) later[name] = (await loaded[name].later()).default;
+        report({ urls, later, resolves, loads });
+      `,
+    }),
+  );
+  const at = (name: string, mark: string) => modules[name].at[mark];
+  /** The frames Bun's own onResolve hook saw for the imports of `name`, in order: the static import has none. */
+  const nativeFrames = (twin: Rec, name: string) =>
+    (twin.asked as Rec[]).filter(ask => ask.importer === `<dir>/${name}`).map(ask => ask.at);
+  /** The table.resolve calls for the imports of `name`, in order: the static import, L1, C1, L2, C2, then LATER. */
+  const resolvesOf = (cap: Rec, name: string) =>
+    (cap.resolves as Rec[]).filter(call => call.referrer === `<dir>/${name}`);
+  const asked = (table: string, name: string, site: unknown, frame: Site | null) => ({
+    table,
+    specifier: "./x.mjs",
+    referrer: `<dir>/${name}`,
+    type: null,
+    user: null,
+    mode: "import",
+    site,
+    at: frame,
+  });
+  const ownSite = (name: string, mark: string) => ({ text: 1, ...at(name, mark) });
+
+  test("an import() written as a literal and one computed to the same specifier, on one line: resolve gets each its own site, the text's number and the position a stack trace shows for that call", async () => {
+    const result = await shared();
+    const twin = result.twin();
+    const cap = result.cap();
+    expect(cap.record.urls).toEqual(twin.record.urls);
+    expect(cap.record.loads).toEqual(names.map(name => ({ table: "first", key: `<dir>/${name}?${Q}`, text: 1 })));
+    for (const name of names) {
+      expect(at(name, "L1")).not.toEqual(at(name, "C1"));
+      expect(nativeFrames(twin.record, name).slice(1, 3)).toEqual([at(name, "L1"), at(name, "C1")]);
+      expect(resolvesOf(cap.record, name).slice(1, 3)).toEqual([
+        asked("first", name, ownSite(name, "L1"), at(name, "L1")),
+        asked("first", name, ownSite(name, "C1"), at(name, "C1")),
+      ]);
+    }
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("an import() written as a literal and one computed to the same specifier, on two lines: resolve gets each its own site, the text's number and the position a stack trace shows for that call", async () => {
+    const result = await shared();
+    const twin = result.twin();
+    const cap = result.cap();
+    for (const name of names) {
+      expect(nativeFrames(twin.record, name).slice(3, 5)).toEqual([at(name, "L2"), at(name, "C2")]);
+      expect(resolvesOf(cap.record, name).slice(3, 5)).toEqual([
+        asked("first", name, ownSite(name, "L2"), at(name, "L2")),
+        asked("first", name, ownSite(name, "C2"), at(name, "C2")),
+      ]);
+    }
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("a static import of the same specifier gets mode import and a null site", async () => {
+    const result = await shared();
+    const twin = result.twin();
+    const cap = result.cap();
+    for (const name of names) {
+      expect(nativeFrames(twin.record, name)[0]).toBeNull();
+      expect(resolvesOf(cap.record, name)[0]).toEqual(asked("first", name, null, null));
+    }
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("an import() in a text that a dropped load numbered, made once a second load holds the query, gets a null site from the second load", async () => {
+    const result = await shared();
+    const twin = result.twin();
+    const cap = result.cap();
+    expect(cap.record.later).toEqual(twin.record.later);
+    for (const name of names) {
+      expect(nativeFrames(twin.record, name).slice(5)).toEqual([at(name, "LATER")]);
+      expect(resolvesOf(cap.record, name).slice(5)).toEqual([asked("second", name, null, at(name, "LATER"))]);
+    }
+    expect(cap.exitCode).toBe(0);
+  });
+});
+
 // A JSX runtime package whose runtimes name themselves in what they return, and a module whose pragma names it.
 const jsxFiles: Record<string, string> = {
   "node_modules/my-jsx/package.json": JSON.stringify({

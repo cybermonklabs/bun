@@ -120,6 +120,7 @@ JSValue resolveOwnedRequire(Zig::GlobalObject* globalObject, OwnedRequire& owned
         arguments.append(jsNull());
         arguments.append(user.isNull() ? jsNull() : jsString(vm, user));
         arguments.append(jsString(vm, String("require"_s)));
+        arguments.append(jsNull());
         ASSERT(!arguments.hasOverflowed());
         JSValue answer = callLoadTable(globalObject, owned.table, "resolve"_s, arguments);
         RETURN_IF_EXCEPTION(scope, {});

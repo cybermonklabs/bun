@@ -622,7 +622,7 @@ describe("@types/bun integration test", () => {
 
   // Runs on debug builds too, same as the Bun.mmap block above.
   describe("bun:loader", () => {
-    test("BunLoaderName, nativeOnlyResolveHook, requireWithOwner, runText and the tables' resolve mode check as declared", async () => {
+    test("BunLoaderName, nativeOnlyResolveHook, requireWithOwner, runText and the tables' resolve mode and site check as declared", async () => {
       const checkDir = join(TEMP_DIR, "bun-loader-check");
       const tsconfig = structuredClone(sourceTsconfig);
       tsconfig.include = ["bun-loader.ts"];
@@ -630,7 +630,7 @@ describe("@types/bun integration test", () => {
       await mkdir(checkDir, { recursive: true });
       await makeTree(checkDir, {
         "tsconfig.json": JSON.stringify(tsconfig, null, 2),
-        "bun-loader.ts": `import { capabilities, nativeOnlyResolveHook, requireWithOwner, runText, type BunLoaderName, type LoadTable, type PlainTable } from "bun:loader";
+        "bun-loader.ts": `import { capabilities, nativeOnlyResolveHook, requireWithOwner, runText, type BunLoaderName, type ImportSite, type LoadTable, type PlainTable } from "bun:loader";
            import type { OnResolveArgs } from "bun";
            import { createRequire } from "node:module";
 
@@ -690,11 +690,17 @@ describe("@types/bun integration test", () => {
            const loadTable: LoadTable = {
              queries: ["owner=one"],
              boundModule: {},
-             resolve(specifier, referrer, type, user, mode) {
+             resolve(specifier, referrer, type, user, mode, site) {
                if (mode === "require") return { key: referrer + "/" + specifier };
                mode satisfies "import";
                // @ts-expect-error - a misspelled mode is neither "require" nor "import"
                if (mode === "imports") return null;
+               if (site !== null) {
+                 site.text + site.line + site.column satisfies number;
+                 // @ts-expect-error - a site holds no file: the referrer names the importing module
+                 site.file;
+                 return { key: referrer + "#" + site.text };
+               }
                return type === null && user === null ? { boundModule: true } : null;
              },
              load: () => null,
@@ -703,9 +709,15 @@ describe("@types/bun integration test", () => {
              keyOf: () => null,
              builtin: () => false,
            };
-           loadTable.resolve("./dep.mjs", "/project/entry.mjs", null, null, "import");
+           const site: ImportSite = { text: 1, line: 2, column: 3 };
+           loadTable.resolve("./dep.mjs", "/project/entry.mjs", null, null, "import", site);
+           loadTable.resolve("./dep.mjs", "/project/entry.mjs", null, null, "require", null);
            // @ts-expect-error - resolve is given the request's mode
            loadTable.resolve("./dep.mjs", "/project/entry.mjs", null, null);
+           // @ts-expect-error - resolve is given the import()'s site, or null
+           loadTable.resolve("./dep.mjs", "/project/entry.mjs", null, null, "import");
+           // @ts-expect-error - a site's line is a number
+           loadTable.resolve("./dep.mjs", "/project/entry.mjs", null, null, "import", { text: 1, line: "2", column: 3 });
            const plainTable: PlainTable = {
              paths: new Set(["/project/plain.mjs"]),
              load: () => null,

@@ -87,6 +87,12 @@ declare module "bun:loader" {
   type Resolved = { key: string } | { boundModule: true };
 
   /**
+   * Where an `import()` is in a text that a load numbered: the text's number, as `load` numbers texts, and the line and
+   * column that a stack trace shows for the frame that calls it, as {@link LoadTable.builtin} is asked.
+   */
+  type ImportSite = { text: number; line: number; column: number };
+
+  /**
    * One load's answers for the modules that Bun runs under its keys: a key is a path, `?` and one of `queries`.
    */
   interface LoadTable {
@@ -106,7 +112,9 @@ declare module "bun:loader" {
      * `"import"`), or a {@link requireWithOwner} request whose owner's query is one of them (`mode` `"require"`); given
      * the path that the user's `file` `onResolve` hooks returned (`user`; null when none matched). `referrer` is the
      * importing module's plain path, or the base of the `require`, and `type` the import's `type` attribute (null for a
-     * `require`). Null is Bun's own resolution, in `mode`.
+     * `require`). `site` is the {@link ImportSite} of an `import()` whose calling frame runs a text of the importing
+     * module that this load numbered; null for a static import, a `require` and any other `import()`. Null is Bun's own
+     * resolution, in `mode`.
      */
     resolve(
       specifier: string,
@@ -114,6 +122,7 @@ declare module "bun:loader" {
       type: string | null,
       user: string | null,
       mode: "require" | "import",
+      site: ImportSite | null,
     ): Resolved | null;
 
     /**
