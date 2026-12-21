@@ -167,9 +167,10 @@ declare module "bun:loader" {
 
     /**
      * Bun is about to compile `source` under `key`, numbered `text` as `load` numbers texts. An `import` reports the
-     * text Bun's own read of the plain path gives after a null `load` answer, under that load's number. A `require`
-     * reports each JavaScript-family text from `requireUnderKey` or a saved builtin extension handler, with its loader
-     * and next text number.
+     * text Bun's own read of the plain path gives after a null `load` answer, under that load's number, and the
+     * JavaScript-family code that a user `file` hook decided for a request with a `type` attribute, which `load` is not
+     * asked about, under the next number. A `require` reports each JavaScript-family text from `requireUnderKey` or a
+     * saved builtin extension handler, with its loader and next text number.
      * Bun's own `_compile` reports its untranspiled content with `"compile"` and no loader.
      */
     compiled(

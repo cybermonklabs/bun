@@ -413,6 +413,12 @@ const rows: Record<string, readonly Case[]> = {
     ]),
     ["source file", "imports as text and another as text and untyped", "one text module in the load"],
     ["JSON file's key for every type", "imports it as json", "imports it as text and json", "one object"],
+    [
+      "typed request",
+      "user hook answers JavaScript code",
+      "numbered text that table.compiled gets",
+      "site of that number",
+    ],
   ],
 };
 

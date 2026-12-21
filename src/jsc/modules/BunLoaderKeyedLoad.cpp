@@ -358,9 +358,20 @@ static JSValue loadPlainPath(Zig::GlobalObject* globalObject, const KeyedFetch& 
     RELEASE_AND_RETURN(scope, sourceCodeOf(globalObject, fetch, res, text));
 }
 
+// The live table of the load `fetch` is for, or null with an error thrown: a pending `onLoad` hook may let it be dropped.
+static LoadTables::Table* tableOfFetch(Zig::GlobalObject* globalObject, const KeyedFetch& fetch)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    auto* table = globalObject->m_loadTables.tableOfId(fetch.tableId);
+    if (!table)
+        throwException(globalObject, scope, createError(globalObject, makeString("The load of "_s, fetch.key, " was dropped while the onLoad hook of its file was pending"_s)));
+    return table;
+}
+
 // A request of a key with a type attribute gets, under the key, what Bun's own import of the key's plain path with
 // that type gives: the decision of the user's hooks (`decided`, null for none), else the file read with the type's
-// loader. `load` is not asked, since what it answers is the module of the key's untyped request.
+// loader. `load` is not asked, since what it answers is the module of the key's untyped request. A hook's JavaScript
+// code is a text of the load, numbered and told to `table.compiled`, so that its import() calls carry a site.
 static JSValue loadTyped(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, OnLoadResult* decided)
 {
     auto& vm = globalObject->vm();
@@ -376,14 +387,34 @@ static JSValue loadTyped(Zig::GlobalObject* globalObject, const KeyedFetch& fetc
     }
     if (decided->type == OnLoadResultTypeObject)
         RELEASE_AND_RETURN(scope, Zig::createObjectModuleSourceCode(globalObject, decided->value.object.getObject(), String(fetch.key)));
-    // As Bun's own import makes a module of a hook's text (handleVirtualModuleResult); the table never numbers it.
-    Bun__transpileVirtualModule(globalObject, &key, &referrer, &decided->value.sourceText.string, decided->value.sourceText.loader, &res);
+    auto& code = decided->value.sourceText;
+    if (!isJavaScriptLoader(code.loader)) {
+        // As Bun's own import makes a module of a hook's text (handleVirtualModuleResult).
+        Bun__transpileVirtualModule(globalObject, &key, &referrer, &code.string, code.loader, &res);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (!res.success) {
+            throwException(globalObject, scope, JSValue::decode(res.result.err));
+            return {};
+        }
+        auto provider = Zig::SourceProvider::create(globalObject, res.result.value);
+        RELEASE_AND_RETURN(scope, JSSourceCode::create(vm, SourceCode(WTF::move(provider))));
+    }
+
+    auto* table = tableOfFetch(globalObject, fetch);
+    RETURN_IF_EXCEPTION(scope, {});
+    unsigned text = table->nextText(fetch.key);
+    callCompiled(globalObject, table->object.get(), fetch.key, text, code.value.isString() ? code.value : jsString(vm, Zig::toStringCopy(code.string)), "import"_s, code.loader);
+    RETURN_IF_EXCEPTION(scope, {});
+    transpileKeyedText(globalObject, fetch.key, fetch.tableId, fetch.referrer, code.string, code.loader, res, KeyedModuleType::Text);
     RETURN_IF_EXCEPTION(scope, {});
     if (!res.success) {
-        throwException(globalObject, scope, JSValue::decode(res.result.err));
+        Zig::throwException(scope, res.result.err, globalObject);
         return {};
     }
+    // One provider of what Bun printed, whatever kind of module it is, as Bun makes of a user hook's text
+    // (handleVirtualModuleResult).
     auto provider = Zig::SourceProvider::create(globalObject, res.result.value);
+    provider->setLoadIdentity(fetch.tableId, text);
     RELEASE_AND_RETURN(scope, JSSourceCode::create(vm, SourceCode(WTF::move(provider))));
 }
 
@@ -410,11 +441,8 @@ static JSValue loadUnderKey(Zig::GlobalObject* globalObject, const KeyedFetch& f
     if (!fetch.type.isNull())
         RELEASE_AND_RETURN(scope, loadTyped(globalObject, fetch, nullptr));
 
-    auto* table = globalObject->m_loadTables.tableOfId(fetch.tableId);
-    if (!table) {
-        throwException(globalObject, scope, createError(globalObject, makeString("The load of "_s, fetch.key, " was dropped while the onLoad hook of its file was pending"_s)));
-        return {};
-    }
+    auto* table = tableOfFetch(globalObject, fetch);
+    RETURN_IF_EXCEPTION(scope, {});
     unsigned text = table->nextText(fetch.key);
     // `load` may drop the table, so nothing below reads it but through this object.
     JSObject* tableObject = table->object.get();

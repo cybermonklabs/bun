@@ -4,9 +4,10 @@
 // Bun's own resolution of the specifier finds, symlinks resolved, or a key of a file when that resolution fails; Bun's
 // own resolution serves otherwise. A user onResolve hook whose answer is another namespace or names a build.module()
 // module decides alone, and `resolve` is not asked. A request of a key with a type attribute gets the file's own asset,
-// as Bun's own import of the key's plain path with that type gives it, and `load` is not asked about it. Each case runs
-// a native twin (the same files loaded by Bun's own `import`, no table registered) and the capability child, each in
-// its own process, and compares what they print.
+// as Bun's own import of the key's plain path with that type gives it, and `load` is not asked about it. A user hook's
+// JavaScript code for such a request runs under the key as a text of the load: Bun numbers it and tells `compiled` of
+// it, so each of its `import()` calls carries a site. Each case runs a native twin (the same files loaded by Bun's own
+// `import`, no table registered) and the capability child, each in its own process, and compares what they print.
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 
@@ -47,8 +48,9 @@ export function makeTable(spec = {}) {
   return {
     queries: spec.queries ?? ["omp-context=1"],
     boundModule: { default: { bound: true } },
-    resolve(specifier, referrer, type, user) {
+    resolve(specifier, referrer, type, user, mode, site) {
       note({ fn: "resolve", specifier, referrer, type, user });
+      note({ fn: "site", specifier, site: site ?? null });
       return spec.resolve ? spec.resolve(specifier, referrer, type, user) : null;
     },
     load(key, user, text) {
@@ -56,7 +58,9 @@ export function makeTable(spec = {}) {
       return null;
     },
     require: key => createRequire(plainOf(key)),
-    compiled() {},
+    compiled(key, text, source, ...reach) {
+      note({ fn: "compiled", key, text, source, reach });
+    },
     builtin: () => false,
     keyOf: () => null,
   };
@@ -687,3 +691,48 @@ describe.concurrent("a specifier that a module under the key requests with and w
     });
   }
 });
+
+const X = `export default import.meta.url;\n`;
+
+test.concurrent(
+  "a typed request of a key whose user hook answers JavaScript code: the code runs under the key as a numbered text that table.compiled gets, and its import() asks resolve with a site of that number",
+  async () => {
+    const code = `export const url = import.meta.url;\nexport const later = () => import("./x.mjs");\n`;
+    const hook = `
+      Bun.plugin({
+        name: "typed code",
+        setup(build) {
+          build.onLoad({ filter: /\\/g\\.mjs$/ }, () => ({ contents: ${JSON.stringify(code)}, loader: "js" }));
+        },
+      });
+    `;
+    const result = await pair({
+      "g.mjs": `export const url = "disk";\nexport const later = () => null;\n`,
+      "x.mjs": X,
+      "twin.mjs": `
+        import { report } from "./observe.mjs";
+        ${hook}
+        const ns = await import(import.meta.dir + "/g.mjs", { with: { type: "js" } });
+        report({ url: ns.url, later: (await ns.later()).default });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        ${hook}
+        registerLoad(makeTable());
+        const ns = await import(import.meta.dir + "/g.mjs?omp-context=1", { with: { type: "js" } });
+        report({ url: ns.url, later: (await ns.later()).default, sites: callsOf("site"), compiled: callsOf("compiled"), loads: callsOf("load") });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ url: "file://<dir>/g.mjs", later: "file://<dir>/x.mjs" });
+    const cap = result.cap();
+    expect(cap.record).toEqual({
+      url: `file://<dir>/g.mjs?${Q}`,
+      later: "file://<dir>/x.mjs",
+      sites: [{ specifier: "./x.mjs", site: { text: 1, line: 2, column: 28 } }],
+      compiled: [{ key: `<dir>/g.mjs?${Q}`, text: 1, source: code, reach: ["import", "js"] }],
+      loads: [],
+    });
+    expect(cap.exitCode).toBe(0);
+  },
+);
