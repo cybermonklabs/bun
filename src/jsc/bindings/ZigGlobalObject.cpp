@@ -3622,6 +3622,13 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
     if (!useImportMap)
         RELEASE_AND_RETURN(scope, key.toPropertyKey(globalObject));
 
+    auto& plainTable = globalObject->m_loadTables.plainTable();
+    std::optional<Bun::PlainTable::PendingImport> plainDynamicImport;
+    if (plainTable.isInstalled()) {
+        plainDynamicImport = Bun::takePlainDynamicImport(globalObject, referrer);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+
     if (globalObject->m_loadTables.hasTables()) {
         auto keyed = Bun::resolveKeyedImport(globalObject, loader, key, referrer);
         RETURN_IF_EXCEPTION(scope, {});
@@ -3629,8 +3636,8 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
             return *keyed;
     }
 
-    if (globalObject->m_loadTables.plainTable().isInstalled()) {
-        auto plain = Bun::resolvePlainImport(globalObject, loader, key, referrer);
+    if (plainTable.isInstalled()) {
+        auto plain = Bun::resolvePlainImport(globalObject, loader, key, referrer, plainDynamicImport);
         RETURN_IF_EXCEPTION(scope, {});
         if (plain)
             return *plain;
@@ -3694,9 +3701,14 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
     }
     auto resolved = res.result.value.transferToWTFString();
     auto query = queryZ.transferToWTFString();
+    if (!query.isEmpty())
+        resolved = makeString(resolved, query);
 
-    if (!query.isEmpty()) {
-        return Identifier::fromString(vm, makeString(resolved, query));
+    if (plainTable.isInstalled()) {
+        auto bound = Bun::bindPlainImport(globalObject, loader, key, referrer, plainDynamicImport, resolved);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (bound)
+            return *bound;
     }
     return Identifier::fromString(vm, resolved);
 }

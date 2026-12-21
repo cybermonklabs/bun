@@ -21,7 +21,8 @@ class JSCommonJSModule;
 
 // The plain table that `setPlainTable` of `bun:loader` installed in one realm. Bun asks it about each of its `paths`
 // that Bun's own load reaches, by `import` or `require`, and about each import whose effective referrer is such a
-// path, after the user's `file` hooks.
+// path, after the user's `file` hooks. A table that defines `record` is asked, before any user `onLoad` hook, which
+// record an unowned request of one of its `paths` binds, and never `load`.
 class PlainTable {
     WTF_MAKE_NONCOPYABLE(PlainTable);
 
@@ -39,11 +40,14 @@ public:
     // The installed table when its `paths` hold `path`, else null.
     JSC::JSObject* objectHolding(const WTF::String& path) const;
 
-    uint64_t install(JSC::VM&, JSC::JSCell* owner, JSC::JSObject*, WTF::HashSet<WTF::String>&& paths);
+    uint64_t install(JSC::VM&, JSC::JSCell* owner, JSC::JSObject*, WTF::HashSet<WTF::String>&& paths, bool definesRecord);
     // Drops the table installed as `id`; nothing once another table replaced it.
     void drop(uint64_t id);
+    // The installed table defined `record` when it was installed.
+    bool definesRecord() const { return m_definesRecord; }
 
-    // The import() that is resolving from a path of `paths`, for resolvePlainImport.
+    // The import() that is resolving: its referrer, type attribute and source, for resolvePlainImport and
+    // bindPlainImport.
     void setPendingImport(PendingImport&& pending) { m_pendingImport = WTF::move(pending); }
     std::optional<PendingImport> takePendingImport(const WTF::String& referrer);
     void clearPendingImport() { m_pendingImport = std::nullopt; }
@@ -61,25 +65,47 @@ private:
     WTF::HashSet<WTF::String> m_paths;
     std::optional<PendingImport> m_pendingImport;
     WTF::String m_fileLoad;
+    bool m_definesRecord { false };
 };
 
 // fetchESMSourceCode: an `import` of a path the plain table holds runs the user's `file` `onLoad` hooks here and asks
 // `table.load` with their decision. Gives the module source of the answer, or a promise of it while a hook's answer
 // is pending; for a null answer, the empty value with `loadFile` set, and Bun's own load then serves the file without
-// running the hooks again. The empty value with `loadFile` unset: the table does not hold the path.
+// running the hooks again. The empty value with `loadFile` unset: the table does not hold the path, or defines
+// `record`, so Bun's own load serves it with its hooks.
 JSC::JSValue fetchPlainSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, bool& loadFile);
 
 // fetchCommonJSModule: the decision of the user's `file` `onLoad` hooks for a `require` of `path`, passed through
-// `table.load` when the plain table holds the path. Bun serves the answer as it serves a hook's decision; the empty
-// value loads the file. A pending decision keeps Bun's own refusal.
+// `table.load` when the plain table holds the path and defines no `record`. Bun serves the answer as it serves a hook's
+// decision; the empty value loads the file. A pending decision keeps Bun's own refusal.
 JSC::JSValue plainRequireDecision(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& path, JSC::JSValue decision, bool wasModuleMock);
 
-// GlobalObject::moduleLoaderResolve: the key that an import in the own text of a record whose path the plain table
-// holds resolves to, after the user's `file` `onResolve` hooks and `table.resolve`; nullopt for Bun's own resolution.
-std::optional<JSC::Identifier> resolvePlainImport(Zig::GlobalObject*, JSC::JSModuleLoader*, JSC::JSValue specifier, JSC::JSValue referrer);
+// fetchCommonJSModule, before any user `onLoad` hook: whether `key` is a key of a registered load, which a `require`
+// (one that `table.record` sent there, or of the key itself) binds to that key's ES module (CommonJS.ts
+// requireResolved), made through its load's table when it does not exist yet. When it exists, the user's hooks run
+// for the key's plain path once, as Bun's own `require` of an ES module that an `import` loaded runs them.
+bool requireLoadRecord(Zig::GlobalObject*, const WTF::String& key);
 
-// GlobalObject::moduleLoaderImportModule: tells resolvePlainImport whether an import() from a path the plain table
-// holds runs in the own source of that path's record, and its type attribute.
+// `$resolveSync` for an unowned `require` once Bun's own resolution gave `resolved`: the key that `table.record` names
+// when the plain table holds `resolved`, which the `require` loads in its place; the empty value for `resolved`.
+JSC::JSValue requirePlainRecord(Zig::GlobalObject*, JSC::JSValue resolved, JSC::JSValue parentModule);
+
+// GlobalObject::moduleLoaderResolve: the import() of `referrer` that is resolving, taken before any user hook runs.
+std::optional<PlainTable::PendingImport> takePlainDynamicImport(Zig::GlobalObject*, JSC::JSValue referrer);
+
+// GlobalObject::moduleLoaderResolve: the key that an import in the own text of a record whose path the plain table
+// holds resolves to, after the user's `file` `onResolve` hooks and `table.resolve`, or after Bun's own resolution the
+// key that `table.record` names for its target; nullopt for Bun's own resolution.
+std::optional<JSC::Identifier> resolvePlainImport(Zig::GlobalObject*, JSC::JSModuleLoader*, JSC::JSValue specifier, JSC::JSValue referrer, const std::optional<PlainTable::PendingImport>&);
+
+// GlobalObject::moduleLoaderResolve, once Bun's own resolution gave `resolved` for an import that no table routed: the
+// key that `table.record` names when the plain table holds `resolved`, nullopt for Bun's own load. An import in a keyed
+// module's own text is owned, so `record` is not asked about it. A static import whose type is not known, as its
+// importer requests the specifier with two types, asks with none.
+std::optional<JSC::Identifier> bindPlainImport(Zig::GlobalObject*, JSC::JSModuleLoader*, JSC::JSValue specifier, JSC::JSValue referrer, const std::optional<PlainTable::PendingImport>&, const WTF::String& resolved);
+
+// GlobalObject::moduleLoaderImportModule: tells resolvePlainImport and bindPlainImport the type attribute of an
+// import(), and whether one from a path the plain table holds runs in the own source of that path's record.
 class PlainDynamicImport {
     WTF_MAKE_NONCOPYABLE(PlainDynamicImport);
 
@@ -92,8 +118,8 @@ private:
 };
 
 // `$resolveSync` for a native `require` (not `require.resolve`) whose effective base `from` is a path the plain table
-// holds: the resolved id after the user's `file` `onResolve` hooks and `table.resolve`, or the empty value for Bun's
-// own resolution.
+// holds: the resolved id after the user's `file` `onResolve` hooks and `table.resolve`, or the key that `table.record`
+// names for Bun's own resolution of it; the empty value for Bun's own resolution.
 JSC::JSValue resolvePlainRequire(Zig::GlobalObject*, JSC::JSValue specifier, JSC::JSValue from, JSC::JSValue parentModule);
 
 JSC_DECLARE_HOST_FUNCTION(jsBunLoader_setPlainTable);

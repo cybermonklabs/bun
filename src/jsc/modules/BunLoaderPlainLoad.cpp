@@ -18,6 +18,7 @@
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSSet.h>
 #include <JavaScriptCore/JSSourceCode.h>
+#include <JavaScriptCore/ModuleRegistryEntry.h>
 #include <JavaScriptCore/ScriptFetchParameters.h>
 #include <wtf/SetForScope.h>
 
@@ -31,11 +32,12 @@ JSObject* PlainTable::objectHolding(const String& path) const
     return object && !path.isNull() && m_paths.contains(path) ? object : nullptr;
 }
 
-uint64_t PlainTable::install(VM& vm, JSCell* owner, JSObject* object, HashSet<String>&& paths)
+uint64_t PlainTable::install(VM& vm, JSCell* owner, JSObject* object, HashSet<String>&& paths, bool definesRecord)
 {
     m_id = ++m_lastId;
     m_object.set(vm, owner, object);
     m_paths = WTF::move(paths);
+    m_definesRecord = definesRecord;
     return m_id;
 }
 
@@ -182,6 +184,64 @@ static String askResolve(Zig::GlobalObject* globalObject, const String& specifie
     return {};
 }
 
+// `table.record(path, mode, type)` of a table that defines `record`: the key of a registered load that it names, or
+// null for Bun's own load of `path`. Any other answer throws before anything is loaded. A table that the user's hooks
+// replaced or dropped is not asked.
+static String askRecord(Zig::GlobalObject* globalObject, const String& path, ASCIILiteral mode, const String& type)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto& plain = globalObject->m_loadTables.plainTable();
+    JSObject* table = plain.objectHolding(path);
+    if (!table || !plain.definesRecord())
+        return String();
+    MarkedArgumentBuffer arguments;
+    arguments.append(jsString(vm, path));
+    arguments.append(jsString(vm, String(mode)));
+    arguments.append(type.isNull() ? jsNull() : jsString(vm, type));
+    ASSERT(!arguments.hasOverflowed());
+    JSValue answer = callLoadTable(globalObject, table, "record"_s, arguments);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (answer.isUndefinedOrNull())
+        return String();
+    if (JSObject* object = answer.getObject()) {
+        JSValue keyValue = object->get(globalObject, Identifier::fromString(vm, "key"_s));
+        RETURN_IF_EXCEPTION(scope, {});
+        if (keyValue.isString()) {
+            String key = keyValue.toWTFString(globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (globalObject->m_loadTables.tableOfKey(key))
+                return key;
+            throwTypeError(globalObject, scope, makeString("table.record must name a key of a registered load, not \""_s, key, "\""_s));
+            return {};
+        }
+    }
+    throwTypeError(globalObject, scope, "table.record must return { key: string } or null"_s);
+    return {};
+}
+
+// The key that `table.record` names for an unowned import of `resolved` with the type attribute `type`.
+static std::optional<Identifier> recordOfImport(Zig::GlobalObject* globalObject, const String& resolved, const String& type)
+{
+    if (!asksAbout(globalObject, resolved))
+        return std::nullopt;
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    String key = askRecord(globalObject, resolved, "import"_s, type);
+    RETURN_IF_EXCEPTION(scope, std::nullopt);
+    if (key.isNull())
+        return std::nullopt;
+    return Identifier::fromString(vm, key);
+}
+
+// The key that `table.record` names for an unowned `require` of `resolved`, or null.
+static String recordOfRequire(Zig::GlobalObject* globalObject, const String& resolved)
+{
+    if (!asksAbout(globalObject, resolved))
+        return String();
+    return askRecord(globalObject, resolved, "require"_s, String());
+}
+
 } // namespace PlainLoad
 
 JSValue fetchPlainSource(Zig::GlobalObject* globalObject, BunString* specifier, BunString* referrer, BunString* typeAttribute, bool& loadFile)
@@ -189,11 +249,12 @@ JSValue fetchPlainSource(Zig::GlobalObject* globalObject, BunString* specifier, 
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     String path = specifier->toWTFString();
-    if (globalObject->m_loadTables.plainTable().fileLoad() == path) {
+    auto& plain = globalObject->m_loadTables.plainTable();
+    if (plain.fileLoad() == path) {
         loadFile = true;
         return {};
     }
-    if (!PlainLoad::asksAbout(globalObject, path))
+    if (!PlainLoad::asksAbout(globalObject, path) || plain.definesRecord())
         return {};
     PlainLoad::PlainFetch fetch { path, referrer->toWTFString(), typeAttribute ? typeAttribute->toWTFString() : String() };
 
@@ -223,7 +284,7 @@ JSValue fetchPlainSource(Zig::GlobalObject* globalObject, BunString* specifier, 
 
 JSValue plainRequireDecision(Zig::GlobalObject* globalObject, JSCommonJSModule* target, const String& path, JSValue decision, bool wasModuleMock)
 {
-    if (wasModuleMock || target->moduleGraph() || !PlainLoad::asksAbout(globalObject, path))
+    if (wasModuleMock || target->moduleGraph() || !PlainLoad::asksAbout(globalObject, path) || globalObject->m_loadTables.plainTable().definesRecord())
         return decision;
     if (decision && dynamicDowncast<JSPromise>(decision))
         return decision;
@@ -231,7 +292,63 @@ JSValue plainRequireDecision(Zig::GlobalObject* globalObject, JSCommonJSModule* 
     RELEASE_AND_RETURN(scope, PlainLoad::askLoad(globalObject, path, decision));
 }
 
-std::optional<Identifier> resolvePlainImport(Zig::GlobalObject* globalObject, JSModuleLoader* loader, JSValue specifierValue, JSValue referrerValue)
+bool requireLoadRecord(Zig::GlobalObject* globalObject, const String& key)
+{
+    if (!globalObject->m_loadTables.tableOfKey(key))
+        return false;
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* entry = globalObject->moduleLoader()->registryEntry(Identifier::fromString(vm, key));
+    if (!entry || !entry->record())
+        return true;
+    // Bun's own `require` keeps an ES module that an import loaded and sets aside its hooks' decision, but refuses a
+    // pending one and one it cannot serve.
+    String path = plainPathOfKey(key);
+    BunString pathZ = Bun::toString(path);
+    JSValue decision = JSValue::decode(Bun__runVirtualModule(globalObject, &pathZ));
+    RETURN_IF_EXCEPTION(scope, false);
+    if (auto* promise = decision ? dynamicDowncast<JSPromise>(decision) : nullptr) {
+        promise->markAsHandled();
+        throwTypeError(globalObject, scope, makeString("require() async module \""_s, path, "\" is unsupported. use \"await import()\" instead."_s));
+        return false;
+    }
+    if (decision && !decision.isUndefinedOrNull()) {
+        OnLoadResult checked = handleOnLoadResultNotPromise(globalObject, decision, &pathZ, false);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (checked.type == OnLoadResultTypeError) {
+            throwException(globalObject, scope, checked.value.error);
+            return false;
+        }
+    }
+    return true;
+}
+
+JSValue requirePlainRecord(Zig::GlobalObject* globalObject, JSValue resolvedValue, JSValue parentModule)
+{
+    if (!resolvedValue.isString())
+        return {};
+    if (auto* parent = dynamicDowncast<JSCommonJSModule>(parentModule); parent && parent->moduleGraph())
+        return {};
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    String resolved = resolvedValue.toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    String key = PlainLoad::recordOfRequire(globalObject, resolved);
+    RETURN_IF_EXCEPTION(scope, {});
+    return key.isNull() ? JSValue() : jsString(vm, key);
+}
+
+std::optional<PlainTable::PendingImport> takePlainDynamicImport(Zig::GlobalObject* globalObject, JSValue referrerValue)
+{
+    if (!referrerValue.isString())
+        return std::nullopt;
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    String referrer = referrerValue.toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, std::nullopt);
+    return globalObject->m_loadTables.plainTable().takePendingImport(referrer);
+}
+
+std::optional<Identifier> resolvePlainImport(Zig::GlobalObject* globalObject, JSModuleLoader* loader, JSValue specifierValue, JSValue referrerValue, const std::optional<PlainTable::PendingImport>& dynamicImport)
 {
     if (!referrerValue.isString())
         return std::nullopt;
@@ -240,7 +357,6 @@ std::optional<Identifier> resolvePlainImport(Zig::GlobalObject* globalObject, JS
     auto& plain = globalObject->m_loadTables.plainTable();
     String referrer = referrerValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, std::nullopt);
-    auto dynamicImport = plain.takePendingImport(referrer);
     if (!plain.objectHolding(referrer) || moduleGraphOfLoader(globalObject, loader))
         return std::nullopt;
     if (dynamicImport && !dynamicImport->ownSource)
@@ -271,16 +387,52 @@ std::optional<Identifier> resolvePlainImport(Zig::GlobalObject* globalObject, JS
 
     String resolved = resolveAfterUserHooks(globalObject, resolving, referrer, user, false);
     RETURN_IF_EXCEPTION(scope, std::nullopt);
-    return Identifier::fromString(vm, resolved);
+    auto bound = PlainLoad::recordOfImport(globalObject, resolved, *type);
+    RETURN_IF_EXCEPTION(scope, std::nullopt);
+    return bound ? *bound : Identifier::fromString(vm, resolved);
+}
+
+std::optional<Identifier> bindPlainImport(Zig::GlobalObject* globalObject, JSModuleLoader* loader, JSValue specifierValue, JSValue referrerValue, const std::optional<PlainTable::PendingImport>& dynamicImport, const String& resolved)
+{
+    auto& plain = globalObject->m_loadTables.plainTable();
+    if (!plain.definesRecord() || !plain.objectHolding(resolved) || moduleGraphOfLoader(globalObject, loader))
+        return std::nullopt;
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    String referrer;
+    if (referrerValue.isString()) {
+        referrer = referrerValue.toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, std::nullopt);
+    }
+    // An import in a keyed module's own text is owned also when resolveKeyedImport, which did not know its type, left
+    // it to Bun's own resolution.
+    if (globalObject->m_loadTables.tableOfKey(referrer))
+        return std::nullopt;
+    String type;
+    if (dynamicImport)
+        type = dynamicImport->type;
+    else {
+        String specifier = specifierValue.toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, std::nullopt);
+        // An importer that requests the specifier with two types does not say which request is resolving. `record` is
+        // asked with no type, so that the untyped request still gets the record it names, and Bun's own load does not
+        // make a second one.
+        type = staticImportType(vm, loader, referrer, specifier).value_or(String());
+    }
+    RELEASE_AND_RETURN(scope, PlainLoad::recordOfImport(globalObject, resolved, type));
 }
 
 PlainDynamicImport::PlainDynamicImport(Zig::GlobalObject* globalObject, JSModuleLoader* loader, const String& referrer, const ScriptFetchParameters* parameters)
 {
     auto& plain = globalObject->m_loadTables.plainTable();
-    if (!plain.objectHolding(referrer) || moduleGraphOfLoader(globalObject, loader))
+    if (!plain.isInstalled() || moduleGraphOfLoader(globalObject, loader))
         return;
-    auto* provider = callerSourceProvider(globalObject->vm());
-    plain.setPendingImport({ referrer, importTypeOf(parameters), provider && provider->sourceURL() == referrer });
+    bool ownSource = false;
+    if (plain.objectHolding(referrer)) {
+        auto* provider = callerSourceProvider(globalObject->vm());
+        ownSource = provider && provider->sourceURL() == referrer;
+    }
+    plain.setPendingImport({ referrer, importTypeOf(parameters), ownSource });
     m_table = &plain;
 }
 
@@ -321,7 +473,9 @@ JSValue resolvePlainRequire(Zig::GlobalObject* globalObject, JSValue specifierVa
 
     String resolved = resolveAfterUserHooks(globalObject, resolving, from, user, true);
     RETURN_IF_EXCEPTION(scope, {});
-    return jsString(vm, resolved);
+    String key = PlainLoad::recordOfRequire(globalObject, resolved);
+    RETURN_IF_EXCEPTION(scope, {});
+    return jsString(vm, key.isNull() ? resolved : key);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsBunLoader_setPlainTable, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
@@ -348,7 +502,9 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_setPlainTable, (JSGlobalObject * lexicalGlo
         paths.add(WTF::move(string));
     });
     RETURN_IF_EXCEPTION(scope, {});
-    uint64_t id = globalObject->m_loadTables.plainTable().install(vm, globalObject, table, WTF::move(paths));
+    JSValue record = table->get(globalObject, Identifier::fromString(vm, "record"_s));
+    RETURN_IF_EXCEPTION(scope, {});
+    uint64_t id = globalObject->m_loadTables.plainTable().install(vm, globalObject, table, WTF::move(paths), !record.isUndefined());
     return JSValue::encode(jsNumber(static_cast<double>(id)));
 }
 

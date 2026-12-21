@@ -83,6 +83,7 @@ export default {
     "plain-load",
     "call-site",
     "resolve-origin",
+    "plain-record",
   ]),
   registerLoad,
   setPlainTable,

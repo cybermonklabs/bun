@@ -637,7 +637,7 @@ describe("@types/bun integration test", () => {
            const names: BunLoaderName[] = ["js", "jsx", "ts", "tsx", "css", "html", "json", "jsonc", "json5", "toml", "yaml", "md", "xml", "text", "file", "napi", "wasm", "base64", "dataurl", "bunsh", "sqlite", "sqlite_embedded"];
            // @ts-expect-error - a misspelled loader name is not a BunLoaderName
            const misspelled: BunLoaderName = "jsonn";
-           const advertised: boolean = capabilities.includes("resolve-origin");
+           const advertised: boolean = capabilities.includes("resolve-origin") && capabilities.includes("plain-record");
 
            const callback = Object.assign(function (this: { root: string }, path: string, depth: number) {
              return { path: this.root + path, depth };
@@ -728,7 +728,21 @@ describe("@types/bun integration test", () => {
              },
            };
            // @ts-expect-error - the mode is "require" or "import"
-           plainTable.resolve("cond.pkg", "/project/plain.mjs", null, null, "default");`,
+           plainTable.resolve("cond.pkg", "/project/plain.mjs", null, null, "default");
+           const recordTable: PlainTable = {
+             paths: new Set(["/project/plain.mjs"]),
+             load: () => null,
+             resolve: () => null,
+             record(path, mode, type) {
+               const narrowed: "require" | "import" = mode;
+               return narrowed === "import" && type === null ? { key: path + "?owner=one" } : null;
+             },
+           };
+           recordTable.record?.("/project/plain.mjs", "require", null);
+           // @ts-expect-error - record is given the request's mode and type
+           recordTable.record?.("/project/plain.mjs", "require");
+           // @ts-expect-error - record answers { key } or null, not a key alone
+           const keyAlone: PlainTable = { paths: new Set(), load: () => null, resolve: () => null, record: path => path };`,
       });
 
       await using proc = Bun.spawn({

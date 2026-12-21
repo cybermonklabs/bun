@@ -1,5 +1,5 @@
 // The BUN-CAP inventory: every case of the BUN-CAP table is a test of its capability's file, no test of
-// those files is skipped, and `bun:loader`'s `capabilities` names exactly the eight capabilities, each
+// those files is skipped, and `bun:loader`'s `capabilities` names exactly the nine capabilities, each
 // with its own file here.
 //
 // A case is held when one test's full name (its describe path, then its name) holds every term of the
@@ -16,6 +16,13 @@ type Case = readonly string[];
 
 const loaders = ["js", "jsx", "ts", "tsx"];
 const crossed = (left: string[], right: string[]): Case[] => left.flatMap(a => right.map(b => [a, b]));
+const recordOrders: Case[] = [
+  ["import(K) then import(P)"],
+  ["K present", "import(P) then require(P)"],
+  ["K present", "require(P) then import(P)"],
+  ["K absent", "import(P) then require(P)"],
+  ["K absent", "require(P) then import(P)"],
+];
 
 /** The cases of each row of the BUN-CAP table, by capability; each file is `<capability>.test.ts`. */
 const rows: Record<string, readonly Case[]> = {
@@ -182,6 +189,22 @@ const rows: Record<string, readonly Case[]> = {
     ["table replaced"],
     ["dropped by its returned function"],
     ["plain record", "own mode"],
+  ],
+  "plain-record": [
+    ...["record naming K", "table with no record"].flatMap(table =>
+      ["with a matching user file hook", "with no user hook"].flatMap(hooks =>
+        recordOrders.map(order => [table, ...order, hooks]),
+      ),
+    ),
+    ["record naming K", "during K's load"],
+    ["record answering null", "import(P) then require(P)"],
+    ["record answering null", "require(P) then import(P)"],
+    ["record", "type attribute"],
+    ["record", "two type attributes"],
+    ["record", "no registered load"],
+    ["record", "other than { key: string } or null"],
+    ["owned require", "own record", "not asked"],
+    ["owned computed import()", "own record", "not asked"],
   ],
   "call-site": [
     ...crossed(
@@ -373,7 +396,7 @@ for (const [capability, cases] of Object.entries(rows)) {
   });
 }
 
-test.concurrent("capabilities names exactly the eight capabilities, each with its own test file", async () => {
+test.concurrent("capabilities names exactly the nine capabilities, each with its own test file", async () => {
   await using proc = Bun.spawn({
     cmd: [bunExe(), "-e", `console.log(JSON.stringify(require("bun:loader").capabilities));`],
     env: bunEnv,

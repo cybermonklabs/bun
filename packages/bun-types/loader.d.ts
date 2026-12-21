@@ -36,6 +36,7 @@ declare module "bun:loader" {
     | "plain-load"
     | "call-site"
     | "resolve-origin"
+    | "plain-record"
   )[];
 
   /**
@@ -210,7 +211,7 @@ declare module "bun:loader" {
      * What Bun loads for one of `paths`, by `import` or `require`, given the settled decision of the user's `file`
      * hooks for it, unchanged (`user`; null when none matched): Bun runs those hooks first, in registration order, and
      * the first match decides. Bun serves the answer as it serves a hook's decision; null loads the file as Bun's own
-     * load does.
+     * load does. A table that defines {@link PlainTable.record} is never asked.
      */
     load(path: string, user: Contents | null): Contents | null;
 
@@ -230,6 +231,22 @@ declare module "bun:loader" {
       user: string | null,
       mode: "require" | "import",
     ): HostCopy | null;
+
+    /**
+     * Which record an unowned `import` or `require` of one of `paths` binds (`mode`), asked only of a table that
+     * defines `record`, which Bun reads at `setPlainTable`: when Bun's own resolution, after the user's `file`
+     * `onResolve` hooks, gives `path`, and before any user `onLoad` hook runs for it. `type` is the import's `type`
+     * attribute: null for none, for a `require`, and for a static import whose importer requests the same specifier
+     * with two types, as Bun cannot tell those requests apart. `{ key }` must name a key of a registered load: Bun
+     * binds that key's record, for `import` and `require` alike, and makes it through that load's table, as a keyed
+     * import does, when it does not exist yet. The user's `file` `onLoad` hooks run for `path` once when Bun makes the
+     * record, and once for a `require` of a record that exists, as Bun's own `require` of an ES module that an import
+     * loaded runs them; a `require` gives what Bun's `require` of that record gives. Any other answer, or a key whose
+     * query no live load holds, throws a TypeError, and nothing is loaded. Null is Bun's own load of `path`. An owned
+     * request, an import in the own text of a module under a registered key or a {@link requireWithOwner} request, is
+     * not asked: when its owner's table leaves it to Bun, it too gets Bun's own load of `path`.
+     */
+    record?(path: string, mode: "require" | "import", type: string | null): { key: string } | null;
   }
 
   /**

@@ -1,0 +1,479 @@
+// plain-record: a plain table that defines `record` names, for an unowned `import` or `require` of a path in its
+// `paths`, the key of a registered load whose record the request binds, asked once Bun's own resolution gave the path
+// and before any user `onLoad` hook runs for it; Bun never asks such a table `load`. Each case runs a native twin (the
+// same reaches of the same files by Bun's own `import` and `require`, no load or table) and the capability child,
+// each in its own process, and compares the records, evaluations and hook calls they print.
+import { expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+
+/** One JSON line a child printed; each test checks the fields it reads with the assertion that reads them. */
+type Rec = { readonly [key: string]: unknown };
+type Run = { record: Rec; stderr: string; exitCode: number | null };
+
+async function run(cwd: string, file: string): Promise<Run> {
+  await using proc = Bun.spawn({ cmd: [bunExe(), file], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const records = stdout
+    .split("\n")
+    .filter(line => line.startsWith("{"))
+    .map((line): Rec => JSON.parse(line));
+  if (records.length === 0) throw new Error(`${file} wrote no record (exit code ${exitCode}):\n${stderr}`);
+  return { record: records[records.length - 1], stderr, exitCode };
+}
+
+// target.mjs counts its evaluations. The user's file hooks and, in the capability child, the tables write one list of
+// events, so a child shows which hook ran at each reach and where each table was asked. The capability child
+// registers the load "omp-context=1", whose key K of target.mjs a table's `record` may name.
+const observe = String.raw`
+import { readFileSync } from "node:fs";
+const dir = import.meta.dir;
+export const P = dir + "/target.mjs";
+export const K = P + "?omp-context=1";
+export const events = [];
+export const evaluations = () => globalThis.targetEvaluations ?? 0;
+export function report(record) {
+  console.log(JSON.stringify(record, (_, v) => (typeof v === "string" ? v.replaceAll(dir, "<dir>") : v)));
+}
+export async function failure(reach) {
+  try {
+    await reach();
+    return null;
+  } catch (error) {
+    return { name: error?.name ?? null, message: String(error?.message ?? error) };
+  }
+}
+export function userHooks() {
+  Bun.plugin({
+    name: "user file hooks",
+    setup(build) {
+      build.onResolve({ filter: /^\.\/target\.mjs$/ }, args => {
+        events.push({ hook: "onResolve", path: args.path });
+      });
+      build.onLoad({ filter: /\/target\.mjs$/ }, args => {
+        events.push({ hook: "onLoad", path: args.path });
+        return { contents: readFileSync(args.path, "utf8"), loader: "js" };
+      });
+    },
+  });
+}
+`;
+const tables = String.raw`
+import { registerLoad, setPlainTable } from "bun:loader";
+import { createRequire } from "node:module";
+import { P, events } from "./observe.mjs";
+export function keyedLoad(query) {
+  return registerLoad({
+    queries: [query],
+    boundModule: {},
+    resolve(specifier, referrer, type, user, mode) {
+      events.push({ table: query + " resolve", specifier, mode });
+      return null;
+    },
+    load(key) {
+      events.push({ table: query + " load", key });
+      return null;
+    },
+    require: key => createRequire(key.slice(0, key.indexOf("?"))),
+    compiled() {},
+    keyOf: () => null,
+    builtin: () => false,
+  });
+}
+export function plainTable({ record, load = () => null }) {
+  const table = {
+    paths: new Set([P]),
+    load(path, user) {
+      events.push({ table: "plain load", path });
+      return load(path, user);
+    },
+    resolve: () => null,
+  };
+  if (record)
+    table.record = (path, mode, type) => {
+      events.push({ table: "record", path, mode, type });
+      return record(path, mode, type);
+    };
+  return setPlainTable(table);
+}
+`;
+const files = {
+  "observe.mjs": observe,
+  "tables.mjs": tables,
+  "target.mjs": [
+    "globalThis.duringEvaluation?.();",
+    "export const evaluation = (globalThis.targetEvaluations = (globalThis.targetEvaluations ?? 0) + 1);\n",
+  ].join("\n"),
+  "owner.mjs": "export const load = specifier => import(specifier);\n",
+  "mixed.mjs": `import * as plain from "./target.mjs";\nimport * as text from "./target.mjs" with { type: "text" };\nexport { plain, text };\n`,
+  // Host code, outside every load: it reaches target.mjs by its plain path while target.mjs evaluates.
+  "host.cjs": [
+    "exports.reach = () => {",
+    "  globalThis.duringEvaluation = undefined;",
+    '  globalThis.duringImport = import("./target.mjs");',
+    '  globalThis.duringRequire = require("./target.mjs");',
+    "};\n",
+  ].join("\n"),
+};
+
+/**
+ * Runs a case's twin, when it has one, and its capability child, each after the common imports and, unless `hooks` is
+ * false, with the user's file hooks registered.
+ */
+async function children(twin: string | null, cap: string, hooks = true): Promise<{ twin: Rec | null; cap: Run }> {
+  const head =
+    `import { K, P, events, evaluations, failure, report, userHooks } from "./observe.mjs";\n` +
+    `import { createRequire } from "node:module";\n` +
+    (hooks ? "userHooks();\n" : "");
+  using dir = tempDir("plain-record", {
+    ...files,
+    ...(twin === null ? {} : { "twin.mjs": head + twin + "\n" }),
+    "cap.mjs":
+      head +
+      `import { keyedLoad, plainTable } from "./tables.mjs";\nimport { requireWithOwner } from "bun:loader";\n` +
+      cap +
+      "\n",
+  });
+  const [t, c] = await Promise.allSettled([
+    twin === null ? Promise.resolve(null) : run(String(dir), "twin.mjs"),
+    run(String(dir), "cap.mjs"),
+  ]);
+  if (t.status === "rejected") throw t.reason;
+  if (c.status === "rejected") throw c.reason;
+  if (t.value) expect(t.value.exitCode).toBe(0);
+  return { twin: t.value?.record ?? null, cap: c.value };
+}
+
+const onLoad = { hook: "onLoad", path: "<dir>/target.mjs" };
+const onResolve = { hook: "onResolve", path: "./target.mjs" };
+const loadOfK = { table: "omp-context=1 load", key: "<dir>/target.mjs?omp-context=1" };
+const plainLoad = { table: "plain load", path: "<dir>/target.mjs" };
+const recordOf = (mode: "import" | "require", type: string | null = null) => ({
+  table: "record",
+  path: "<dir>/target.mjs",
+  mode,
+  type,
+});
+const hooksOf = (events: unknown) => (events as Rec[]).filter(event => "hook" in event);
+const withoutHooks = (events: readonly Rec[]) => events.filter(event => !("hook" in event));
+
+const reached = { import: "imported", require: "required" } as const;
+/**
+ * A twin and a capability child that reach target.mjs by `reaches`, in order, from code outside every load, with the
+ * own record imported before or after them: the plain path's in the twin, K's in the capability child, whose table's
+ * `record`, when it defines one, names K.
+ */
+function inOrder(reaches: readonly ("import" | "require")[], own: "before" | "after", record: boolean) {
+  const body = (ownImport: string) =>
+    [
+      ...(own === "before" ? [ownImport] : []),
+      ...reaches.map(
+        by => `const ${reached[by]} = ${by === "import" ? `await import("./target.mjs")` : `require("./target.mjs")`};`,
+      ),
+      ...(own === "after" ? [ownImport] : []),
+      `report({ ${reaches.map(by => `${reached[by]}IsOwn: ${reached[by]} === own`).join(", ")}, evaluations: evaluations(), events });`,
+    ].join("\n");
+  return {
+    twin: body(`const own = await import(P);`),
+    cap:
+      `keyedLoad("omp-context=1");\nplainTable(${record ? "{ record: () => ({ key: K }) }" : "{}"});\n` +
+      body(`const own = await import(K);`),
+  };
+}
+
+// Each order with the user's file hooks: the native twin's hook calls, the capability child's events when the table's
+// `record` names K, and, for a table with no `record`, the records, evaluations and events of today's load, which the
+// run on the member head 05f2f82b records. With no user hook, the events are the same without the hook calls.
+const orders = [
+  {
+    order: "import(K) then import(P)",
+    outcome: "give K's one record, with the native twin's hook calls",
+    reaches: ["import"],
+    own: "before",
+    twin: [onLoad, onResolve],
+    record: [onLoad, loadOfK, onResolve, recordOf("import")],
+    today: { isOwn: false, evaluations: 2, events: [onLoad, loadOfK, onResolve, onLoad, plainLoad] },
+  },
+  {
+    order: "K present: import(P) then require(P)",
+    outcome: "give K's one record, with the native twin's hook calls",
+    reaches: ["import", "require"],
+    own: "before",
+    twin: [onLoad, onResolve, onResolve, onLoad],
+    record: [onLoad, loadOfK, onResolve, recordOf("import"), onResolve, recordOf("require"), onLoad],
+    today: {
+      isOwn: false,
+      evaluations: 2,
+      events: [onLoad, loadOfK, onResolve, onLoad, plainLoad, onResolve, onLoad, plainLoad],
+    },
+  },
+  {
+    order: "K present: require(P) then import(P)",
+    outcome: "give K's one record, with the native twin's hook calls",
+    reaches: ["require", "import"],
+    own: "before",
+    twin: [onLoad, onResolve, onLoad, onResolve],
+    record: [onLoad, loadOfK, onResolve, recordOf("require"), onLoad, onResolve, recordOf("import")],
+    today: { isOwn: false, evaluations: 2, events: [onLoad, loadOfK, onResolve, onLoad, plainLoad, onResolve] },
+  },
+  {
+    order: "K absent: import(P) then require(P)",
+    outcome: "make K's record once through its load's table, with the native twin's hook calls",
+    reaches: ["import", "require"],
+    own: "after",
+    twin: [onResolve, onLoad, onResolve, onLoad],
+    record: [onResolve, recordOf("import"), onLoad, loadOfK, onResolve, recordOf("require"), onLoad],
+    today: {
+      isOwn: false,
+      evaluations: 2,
+      events: [onResolve, onLoad, plainLoad, onResolve, onLoad, plainLoad, onLoad, loadOfK],
+    },
+  },
+  {
+    order: "K absent: require(P) then import(P)",
+    outcome: "make K's record once through its load's table, with the native twin's hook calls",
+    reaches: ["require", "import"],
+    own: "after",
+    twin: [onResolve, onLoad, onResolve],
+    record: [onResolve, recordOf("require"), onLoad, loadOfK, onResolve, recordOf("import")],
+    today: { isOwn: false, evaluations: 2, events: [onResolve, onLoad, plainLoad, onResolve, onLoad, loadOfK] },
+  },
+] as const;
+
+for (const row of orders) {
+  for (const hooks of [true, false]) {
+    const hookLabel = hooks ? "with a matching user file hook" : "with no user hook";
+    const twinEvents = hooks ? row.twin : [];
+    const isOwn = (value: boolean) => Object.fromEntries(row.reaches.map(by => [`${reached[by]}IsOwn`, value]));
+
+    test.concurrent(`record naming K, ${row.order}, ${hookLabel}: ${row.outcome}`, async () => {
+      const order = inOrder(row.reaches, row.own, true);
+      const { twin, cap } = await children(order.twin, order.cap, hooks);
+      expect(twin).toEqual({ ...isOwn(true), evaluations: 1, events: twinEvents });
+      expect(cap.record).toEqual({
+        ...isOwn(true),
+        evaluations: 1,
+        events: hooks ? row.record : withoutHooks(row.record),
+      });
+      expect(hooksOf(cap.record.events)).toEqual(twinEvents);
+      expect(cap.exitCode).toBe(0);
+    });
+
+    test.concurrent(
+      `a table with no record, ${row.order}, ${hookLabel}: today's records, evaluations and hook calls`,
+      async () => {
+        const order = inOrder(row.reaches, row.own, false);
+        const { twin, cap } = await children(order.twin, order.cap, hooks);
+        expect(twin).toEqual({ ...isOwn(true), evaluations: 1, events: twinEvents });
+        expect(cap.record).toEqual({
+          ...isOwn(row.today.isOwn),
+          evaluations: row.today.evaluations,
+          events: hooks ? row.today.events : withoutHooks(row.today.events),
+        });
+        expect(cap.exitCode).toBe(0);
+      },
+    );
+  }
+}
+
+test.concurrent(
+  "record naming K during K's load: an unowned import(P) and require(P) by a host function that a file of K's graph calls as it evaluates get K's one record, with the native twin's hook calls",
+  async () => {
+    const reach = (ownImport: string) =>
+      [
+        `globalThis.duringEvaluation = require("./host.cjs").reach;`,
+        ownImport,
+        `const imported = await globalThis.duringImport;`,
+        `report({ importedIsOwn: imported === own, requiredIsOwn: globalThis.duringRequire === own, evaluations: evaluations(), events });`,
+      ].join("\n");
+    const { twin, cap } = await children(
+      reach(`const own = await import(P);`),
+      `keyedLoad("omp-context=1");\nplainTable({ record: () => ({ key: K }) });\n` +
+        reach(`const own = await import(K);`),
+    );
+    const twinEvents = [onLoad, onResolve, onResolve, onLoad];
+    expect(twin).toEqual({ importedIsOwn: true, requiredIsOwn: true, evaluations: 1, events: twinEvents });
+    expect(cap.record).toEqual({
+      importedIsOwn: true,
+      requiredIsOwn: true,
+      evaluations: 1,
+      events: [onLoad, loadOfK, onResolve, recordOf("import"), onResolve, recordOf("require"), onLoad],
+    });
+    expect(hooksOf(cap.record.events)).toEqual(twinEvents);
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+for (const row of [
+  {
+    order: "import(P) then require(P)",
+    reaches: [`const imported = await import("./target.mjs");`, `const required = require("./target.mjs");`],
+    twin: [onResolve, onLoad, onResolve, onLoad],
+    cap: [onResolve, recordOf("import"), onLoad, onResolve, recordOf("require"), onLoad],
+  },
+  {
+    order: "require(P) then import(P)",
+    reaches: [`const required = require("./target.mjs");`, `const imported = await import("./target.mjs");`],
+    twin: [onResolve, onLoad, onResolve],
+    cap: [onResolve, recordOf("require"), onLoad, onResolve, recordOf("import")],
+  },
+]) {
+  test.concurrent(
+    `record answering null: ${row.order} get Bun's own record with one evaluation and the native twin's hook calls, and load is not asked`,
+    async () => {
+      const reaches = [
+        ...row.reaches,
+        `report({ requiredIsImported: required === imported, evaluation: imported.evaluation ?? null, evaluations: evaluations(), events });`,
+      ].join("\n");
+      // `load` would answer a record of other exports, so an answer of it shows.
+      const { twin, cap } = await children(
+        reaches,
+        [
+          `keyedLoad("omp-context=1");`,
+          `plainTable({ record: () => null, load: () => ({ exports: { fromLoad: true }, loader: "object" }) });`,
+          reaches,
+        ].join("\n"),
+      );
+      expect(twin).toEqual({ requiredIsImported: true, evaluation: 1, evaluations: 1, events: row.twin });
+      expect(cap.record).toEqual({ requiredIsImported: true, evaluation: 1, evaluations: 1, events: row.cap });
+      expect(hooksOf(cap.record.events)).toEqual(row.twin);
+      expect(cap.exitCode).toBe(0);
+    },
+  );
+}
+
+test.concurrent(
+  "record gets an import's type attribute, and its null answer is Bun's own load of the path, with no load question",
+  async () => {
+    const typed = [
+      `const typed = await import("./target.mjs", { with: { type: "text" } });`,
+      `report({ typedIsOwn: typed === own, typedDefault: typeof typed.default, evaluations: evaluations(), events });`,
+    ].join("\n");
+    const { twin, cap } = await children(
+      `const own = await import(P);\n${typed}`,
+      [
+        `keyedLoad("omp-context=1");`,
+        `plainTable({ record: (path, mode, type) => (type === null ? { key: K } : null) });`,
+        `const own = await import(K);`,
+        typed,
+      ].join("\n"),
+    );
+    // The user's hook answers the file's JavaScript text for the text import too, so natively that import is a second
+    // JavaScript record, which Bun's own load gives the capability child as well.
+    expect(twin).toEqual({
+      typedIsOwn: false,
+      typedDefault: "undefined",
+      evaluations: 2,
+      events: [onLoad, onResolve, onLoad],
+    });
+    expect(cap.record).toEqual({ ...twin!, events: [onLoad, loadOfK, onResolve, recordOf("import", "text"), onLoad] });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+test.concurrent(
+  "record is asked with no type when an importer requests the path with two type attributes, and its untyped request gets K's record",
+  async () => {
+    const reach = `const { plain } = await import(import.meta.dir + "/mixed.mjs");\nreport({ plainIsOwn: plain === own, events });`;
+    const { twin, cap } = await children(
+      `const own = await import(P);\n${reach}`,
+      `keyedLoad("omp-context=1");\nplainTable({ record: () => ({ key: K }) });\nconst own = await import(K);\n${reach}`,
+    );
+    expect(twin).toMatchObject({ plainIsOwn: true });
+    expect(cap.record.plainIsOwn).toBe(true);
+    // The typed request resolves to K as well, since Bun cannot tell it from the untyped one.
+    const asked = (cap.record.events as Rec[]).filter(
+      event => event.table === "record" || event.table === "plain load",
+    );
+    expect(asked).toEqual([recordOf("import"), recordOf("import")]);
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+for (const [title, record, message] of [
+  [
+    "record naming a key that no registered load holds throws a TypeError by import and by require, with no evaluation",
+    `() => ({ key: P + "?nobody=1" })`,
+    'table.record must name a key of a registered load, not "<dir>/target.mjs?nobody=1"',
+  ],
+  [
+    "record answering other than { key: string } or null throws a TypeError by import and by require, with no evaluation",
+    `(path, mode) => (mode === "import" ? { key: 1 } : K)`,
+    "table.record must return { key: string } or null",
+  ],
+] as const) {
+  test.concurrent(title, async () => {
+    const { cap } = await children(
+      null,
+      [
+        `keyedLoad("omp-context=1");`,
+        `plainTable({ record: ${record} });`,
+        `const imported = await failure(() => import("./target.mjs"));`,
+        `const required = await failure(() => require("./target.mjs"));`,
+        `report({ imported, required, evaluations: evaluations(), events });`,
+      ].join("\n"),
+    );
+    const error = { name: "TypeError", message };
+    expect(cap.record).toEqual({
+      imported: error,
+      required: error,
+      evaluations: 0,
+      events: [onResolve, recordOf("import"), onResolve, recordOf("require")],
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+}
+
+for (const by of ["require", "computed import()"] as const) {
+  test.concurrent(
+    `an owned ${by} of a path in another load's plain table gets Bun's own record, and the plain table is not asked`,
+    async () => {
+      // The load "owner=two" owns the request and its table answers null; the plain table holds target.mjs for the
+      // load "omp-context=1", and would answer that load's record by `record` and by `load`.
+      const setup = [
+        `keyedLoad("omp-context=1");`,
+        `keyedLoad("owner=two");`,
+        `const own = await import(K);`,
+        ...(by === "require" ? [] : [`const owner = await import(import.meta.dir + "/owner.mjs?owner=two");`]),
+        `plainTable({ record: () => ({ key: K }), load: () => ({ exports: own, loader: "object" }) });`,
+        `events.length = 0;`,
+      ];
+      const reach =
+        by === "require"
+          ? [
+              `const got = requireWithOwner(import.meta.dir + "/owner.mjs?owner=two", createRequire(import.meta.dir + "/owner.mjs"), "./target.mjs", key => {`,
+              `  throw new Error("not a file of a load: " + key);`,
+              `});`,
+            ]
+          : [`const got = await owner.load("./target.mjs");`];
+      const nativeReach =
+        by === "require"
+          ? [`const got = createRequire(import.meta.dir + "/owner.mjs")("./target.mjs");`]
+          : [
+              `const owner = await import(import.meta.dir + "/owner.mjs");`,
+              `const got = await owner.load("./target.mjs");`,
+            ];
+      const { twin, cap } = await children(
+        [...nativeReach, `report({ evaluation: got.evaluation, evaluations: evaluations(), events });`].join("\n"),
+        [
+          ...setup,
+          ...reach,
+          `report({ fromLoad: got === own, evaluation: got.evaluation, evaluations: evaluations(), events });`,
+        ].join("\n"),
+      );
+      expect(twin).toEqual({ evaluation: 1, evaluations: 1, events: [onResolve, onLoad] });
+      const ownerResolve = {
+        table: "owner=two resolve",
+        specifier: "./target.mjs",
+        mode: by === "require" ? "require" : "import",
+      };
+      expect(cap.record).toEqual({
+        fromLoad: false,
+        evaluation: 2,
+        evaluations: 2,
+        events: [onResolve, ownerResolve, onLoad],
+      });
+      expect(hooksOf(cap.record.events)).toEqual(twin!.events);
+      expect(cap.exitCode).toBe(0);
+    },
+  );
+}

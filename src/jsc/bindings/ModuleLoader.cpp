@@ -673,6 +673,15 @@ JSValue fetchCommonJSModule(
     if (globalObject->m_loadTables.tableOfBoundModuleKey(specifierWtfString))
         RELEASE_AND_RETURN(scope, jsNumber(-1));
 
+    // A key of a registered load, such as the one the plain table's `record` named for a plain path, is that load's
+    // ES module, which the module loader makes through the load's table (BunLoaderPlainLoad.h).
+    if (!typeAttribute && !target->moduleGraph() && globalObject->m_loadTables.hasTables()) {
+        bool loadRecord = Bun::requireLoadRecord(globalObject, specifierWtfString);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (loadRecord)
+            RELEASE_AND_RETURN(scope, jsNumber(-1));
+    }
+
     bool wasModuleMock = false;
 
     // When "bun test" is enabled, allow users to override builtin modules

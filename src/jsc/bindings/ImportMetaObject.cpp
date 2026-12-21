@@ -328,6 +328,14 @@ JSC::EncodedJSValue resolveSyncPrivate(JSC::JSGlobalObject* lexicalGlobalObject,
                     goto cleanup;
                 }
 
+                if (!isRequireDotResolve && globalObject->m_loadTables.plainTable().isInstalled()) {
+                    JSValue key = Bun::requirePlainRecord(globalObject, JSC::JSValue::decode(result), parentModule);
+                    if (scope.exception()) [[unlikely]]
+                        result = {};
+                    else if (key)
+                        result = JSValue::encode(key);
+                }
+
             cleanup:
                 for (auto& path : paths) {
                     path.deref();
@@ -370,6 +378,14 @@ JSC::EncodedJSValue resolveSyncPrivate(JSC::JSGlobalObject* lexicalGlobalObject,
     if (!JSC::JSValue::decode(result).isString()) {
         JSC::throwException(lexicalGlobalObject, scope, JSC::JSValue::decode(result));
         return {};
+    }
+
+    // An unowned require of a path that the plain table's `record` sends to a load's key loads that key.
+    if (!isESM && !isRequireDotResolve && globalObject && globalObject->m_loadTables.plainTable().isInstalled()) {
+        JSValue key = Bun::requirePlainRecord(globalObject, JSC::JSValue::decode(result), parentModule);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (key)
+            return JSValue::encode(key);
     }
 
     scope.release();
