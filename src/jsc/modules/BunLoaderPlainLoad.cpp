@@ -416,6 +416,8 @@ std::optional<Identifier> resolvePlainImport(Zig::GlobalObject* globalObject, JS
     String user;
     bool otherNamespace = runUserResolveHooks(globalObject, resolving, referrer, user);
     RETURN_IF_EXCEPTION(scope, std::nullopt);
+    if (auto virtualModule = virtualModuleOfAnswer(globalObject, user, referrer))
+        return Identifier::fromString(vm, *virtualModule);
     if (!otherNamespace) {
         String key = PlainLoad::askResolve(globalObject, specifier, referrer, *type, user, "import"_s);
         RETURN_IF_EXCEPTION(scope, std::nullopt);
@@ -498,6 +500,8 @@ JSValue resolvePlainRequire(Zig::GlobalObject* globalObject, JSValue specifierVa
     String user;
     bool otherNamespace = runUserResolveHooks(globalObject, resolving, from, user);
     RETURN_IF_EXCEPTION(scope, {});
+    if (auto virtualModule = virtualModuleOfAnswer(globalObject, user, from))
+        return jsString(vm, *virtualModule);
     if (!otherNamespace) {
         String key = PlainLoad::askResolve(globalObject, specifier, from, String(), user, "require"_s);
         RETURN_IF_EXCEPTION(scope, {});

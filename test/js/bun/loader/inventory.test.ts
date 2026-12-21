@@ -199,6 +199,7 @@ const rows: Record<string, readonly Case[]> = {
     ["table replaced"],
     ["dropped by its returned function"],
     ["plain record", "own mode"],
+    ["plain record", "build.module() module", "resolve is not asked"],
   ],
   "plain-record": [
     ...["record naming K", "table with no record"].flatMap(table =>

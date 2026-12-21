@@ -249,10 +249,10 @@ declare module "bun:loader" {
      * Where an import goes whose effective referrer is one of `paths`: a static import or an `import()` in the own
      * text of that path's record (`mode` `"import"`), the record's `require`, or a `createRequire` function based on
      * that path (`mode` `"require"`); given the path that the user's `file` `onResolve` hooks returned (`user`; null
-     * when none matched). A hook that answers another namespace decides alone. `type` is the import's `type`
-     * attribute. Null is Bun's own resolution from `referrer`, in `mode`. Code that `eval` or `new Function` made,
-     * `import.meta.resolve`, `require.resolve` and a `require` given `paths`, which resolves from those paths, are not
-     * asked.
+     * when none matched). A hook that answers another namespace, or the name of a `build.module()` or `mock.module()`
+     * module, decides alone. `type` is the import's `type` attribute. Null is Bun's own resolution from `referrer`, in
+     * `mode`. Code that `eval` or `new Function` made, `import.meta.resolve`, `require.resolve` and a `require` given
+     * `paths`, which resolves from those paths, are not asked.
      */
     resolve(
       specifier: string,
