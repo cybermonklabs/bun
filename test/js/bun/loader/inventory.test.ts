@@ -412,12 +412,12 @@ const rows: Record<string, readonly Case[]> = {
     ["uncaught error", "source"],
   ],
   "mixed-form": [
-    ...["typed import first", "untyped import first", "untyped export … from beside a typed import"].map(form => [
-      "with and without a type attribute",
-      form,
-      "load's record",
-      "file's own text",
-    ]),
+    ...[
+      "typed import first",
+      "untyped import first",
+      "untyped export … from beside a typed import",
+      "untyped export … from first, beside a typed import",
+    ].map(form => ["with and without a type attribute", form, "load's record", "file's own text"]),
     ["with and without a type attribute", "same file reached through a symlink"],
     ...["host copy", "{ boundModule: true }"].map(answer => [
       "with and without a type attribute",

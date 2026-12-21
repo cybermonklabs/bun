@@ -234,6 +234,7 @@ const mixedForms = {
   "untyped import first": `import { url } from "./g.js";\nimport text from "./g.js" with { type: "text" };\nexport { text, url };\n`,
   // Bun's printer drops the attributes of `export … from`, as for Bun's own import.
   "untyped export … from beside a typed import": `import text from "./g.js" with { type: "text" };\nexport { url } from "./g.js";\nexport { text };\n`,
+  "untyped export … from first, beside a typed import": `export { url } from "./g.js";\nimport text from "./g.js" with { type: "text" };\nexport { text };\n`,
 };
 
 /**
