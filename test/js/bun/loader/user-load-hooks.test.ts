@@ -2,9 +2,10 @@
 // decision to `table.load`; `requireStep` and `requireUnderKey` give a load's `require` the step Bun's
 // own `require` takes next and serve it under the key.
 //
-// Each case runs two children over the same files in one directory: `cap.mjs`, which uses `bun:loader`,
-// and `twin.mjs`, its native twin, which loads the same files with Bun's own `require` or `import` and no
-// table. Each child prints one JSON record; the test compares the two records.
+// Each case runs two children at once, each over its own copy of the same files: `cap.mjs`, which uses
+// `bun:loader`, and `twin.mjs`, its native twin, which loads the same files with Bun's own `require` or
+// `import` and no table. Each child prints one JSON record, with its directory written as "<dir>"; the
+// test compares the two records.
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 
@@ -20,7 +21,7 @@ export const read = path => readFileSync(path, "utf8");
 export const nodeRequire = createRequire(at("h.mjs"));
 
 export function emit(record) {
-  process.stdout.write("\n" + JSON.stringify(record) + "\n");
+  process.stdout.write("\n" + JSON.stringify(record).replaceAll(import.meta.dir, "<dir>") + "\n");
 }
 
 // Messages are compared without the load's query, since a keyed text's messages carry its key.
@@ -161,10 +162,17 @@ async function child(dir: string, entry: string, args: string[]): Promise<ChildR
   return JSON.parse(record);
 }
 
-// Runs the twin and the capability child over the same files; a failure of the twin is reported first.
+// Runs the twin and the capability child, each in its own copy of the files so that neither reads what the other
+// writes; a failure of the twin is reported first.
 async function run(files: Record<string, string>, cap: string, twin: string, args: string[] = []) {
-  using dir = tempDir("bun-loader-user-load-hooks", { ...files, "h.mjs": HELPER, "cap.mjs": cap, "twin.mjs": twin });
-  const [t, c] = await Promise.allSettled([child(String(dir), "twin.mjs", args), child(String(dir), "cap.mjs", args)]);
+  const copy = () =>
+    tempDir("bun-loader-user-load-hooks", { ...files, "h.mjs": HELPER, "cap.mjs": cap, "twin.mjs": twin });
+  using twinDir = copy();
+  using capDir = copy();
+  const [t, c] = await Promise.allSettled([
+    child(String(twinDir), "twin.mjs", args),
+    child(String(capDir), "cap.mjs", args),
+  ]);
   if (t.status === "rejected") throw t.reason;
   if (c.status === "rejected") throw c.reason;
   return { twin: t.value, cap: c.value };
