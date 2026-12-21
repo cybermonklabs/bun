@@ -135,15 +135,19 @@ async function run(cwd: string, args: string[], env: Record<string, string> = {}
   return { record: records[records.length - 1], records, stderr, exitCode };
 }
 
-/** Runs the twin and the capability child at once, with `env` added to each one's; each getter throws what its child threw. */
+/**
+ * Runs the twin and the capability child at once, with `env` added to each one's, each in its own copy of the files so
+ * that neither reads what the other writes; each getter throws what its child threw.
+ */
 async function pair(
   files: Record<string, string>,
   twin = ["twin.mjs"],
   cap = ["cap.mjs"],
   env: Record<string, string> = {},
 ) {
-  using dir = tempDir("keyed-load", { "observe.mjs": observe, ...files });
-  const [t, c] = await Promise.allSettled([run(String(dir), twin, env), run(String(dir), cap, env)]);
+  using twinDir = tempDir("keyed-load", { "observe.mjs": observe, ...files });
+  using capDir = tempDir("keyed-load", { "observe.mjs": observe, ...files });
+  const [t, c] = await Promise.allSettled([run(String(twinDir), twin, env), run(String(capDir), cap, env)]);
   const settled = (result: PromiseSettledResult<Run>) => {
     if (result.status === "rejected") throw result.reason;
     return result.value;
@@ -153,9 +157,9 @@ async function pair(
 
 /** As `pair`, for hosts that `bun build --compile` makes of twin.mjs and cap.mjs, run as their own executables. */
 async function compiledPair(files: Record<string, string>) {
-  using dir = tempDir("keyed-load-compiled", { "observe.mjs": observe, ...files });
-  const cwd = String(dir);
   const host = async (name: string): Promise<Run> => {
+    using dir = tempDir("keyed-load-compiled", { "observe.mjs": observe, ...files });
+    const cwd = String(dir);
     {
       await using build = Bun.spawn({
         cmd: [bunExe(), "build", "--compile", `./${name}.mjs`, "--outfile", `./${name}`],
