@@ -639,6 +639,64 @@ test.concurrent(
 );
 
 test.concurrent(
+  "after its table is dropped, a graph file's import() and require() and host code's require() of the require.cache key that its load made get the load's one record, and host code's require() of the same path under another query splits at its first ?, as native",
+  async () => {
+    const tree = {
+      "deep/c.cjs": `globalThis.commonJSEvaluations = (globalThis.commonJSEvaluations ?? 0) + 1;\nmodule.exports = { filename: __filename };\n`,
+      "deep/again.mjs": `export const importAgain = async key => (await import(key)).default;\n`,
+      "deep/again.cjs": `module.exports = key => require(key);\n`,
+    };
+    const entry = (link: string) => `
+    export const commonJS = (await import("./${link}/deep/c.cjs")).default;
+    export const importAgain = (await import("./${link}/deep/again.mjs")).importAgain;
+    export const requireAgain = (await import("./${link}/deep/again.cjs")).default;
+  `;
+    // `dropping` runs once the load has made the key of c.cjs and before anything reads it again. mtime=2 is a query
+    // that the capability child's load registered but under which it made no key.
+    const host = (entryFile: string, dropping: string) => `
+    const { commonJS, importAgain, requireAgain } = await import(import.meta.dir + "/${entryFile}");
+    const requireHere = createRequire(import.meta.url);
+    const madeKey = Object.keys(requireHere.cache).find(key => key.includes("/c.cjs"));
+    ${dropping}
+    const again = {
+      importedByGraph: (await importAgain(madeKey)) === commonJS,
+      requiredByGraph: requireAgain(madeKey) === commonJS,
+      required: requireHere(madeKey) === commonJS,
+      evaluations: globalThis.commonJSEvaluations,
+    };
+    const unmade = requireHere(import.meta.dir + "/q?x/deep/c.cjs?mtime=2").default;
+  `;
+    const result = await children(
+      {
+        ...trees(tree),
+        ...entries("d-entry", entry),
+        "q": `export default "q file";\n`,
+        "twin.mjs": [
+          `import { createRequire } from "node:module";`,
+          `import { report } from "./observe.mjs";`,
+          host("d-entry-twin.mjs", ""),
+          `report({ madeKey, again, unmade });`,
+        ].join("\n"),
+        "cap.mjs": [
+          `import { registerLoad } from "bun:loader";`,
+          `import { createRequire } from "node:module";`,
+          `import { Q, calls, makeTable, report } from "./observe.mjs";`,
+          `const drop = registerLoad(makeTable({ queries: [Q, "mtime=2"] }));`,
+          host("d-entry-cap.mjs?" + Q, "drop();\nconst dropped = calls.length;"),
+          `report({ madeKey, again, unmade, afterDrop: calls.slice(dropped) });`,
+        ].join("\n"),
+      },
+      LINKS,
+    );
+    const again = { importedByGraph: true, requiredByGraph: true, required: true, evaluations: 1 };
+    expect(result.twin().record).toEqual({ madeKey: "<dir>/qx/deep/c.cjs", again, unmade: "q file" });
+    const cap = result.cap();
+    expect(cap.record).toEqual({ madeKey: key("<dir>/q?x/deep/c.cjs"), again, unmade: "q file", afterDrop: [] });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+test.concurrent(
   "registerLoad with a query that holds ? throws a TypeError and registers none of its queries",
   async () => {
     const result = await children({

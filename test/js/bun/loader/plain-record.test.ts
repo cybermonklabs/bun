@@ -429,6 +429,26 @@ test.concurrent(
   },
 );
 
+test.concurrent(
+  "record answering null, asked with no type when an importer requests the path with two type attributes: each request gets what Bun's own import gives it, and no load is asked",
+  async () => {
+    const reach = [
+      `const { plain, text } = await import(import.meta.dir + "/mixed.mjs");`,
+      `const own = await import(P);`,
+      `report({ plainIsOwn: plain === own, text: text.default, evaluations: evaluations(), events });`,
+    ].join("\n");
+    const { twin, cap } = await children(
+      reach,
+      `keyedLoad("omp-context=1");\nplainTable({ record: () => null });\n${reach}`,
+      false,
+    );
+    expect(twin).toEqual({ plainIsOwn: true, text: files["target.mjs"], evaluations: 1, events: [] });
+    // Each request of mixed.mjs reaches record after Bun's own resolution, and so does the import of P.
+    expect(cap.record).toEqual({ ...twin!, events: [recordOf("import"), recordOf("import"), recordOf("import")] });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
 for (const [title, record, message] of [
   [
     "record naming a key that no registered load holds throws a TypeError by import and by require, with no evaluation",
