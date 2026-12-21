@@ -704,11 +704,15 @@ bool servesVirtualModule(Zig::GlobalObject* globalObject, const String& key)
     if (tables.isVirtualKey(key))
         return true;
     auto& plugins = globalObject->onLoadPlugins;
-    if (!plugins.hasVirtualModules() || !plugins.virtualModules->contains(key))
+    if (!plugins.hasVirtualModules() || !plugins.virtualModules->contains(key) || tables.isOwnedKey(key))
         return false;
     auto* table = tables.tableOfKey(key);
-    if (!table || table->madeKeys.contains(key))
+    if (!table)
         return false;
+    if (table->madeKeys.contains(key)) {
+        tables.recordOwnedKey(key);
+        return false;
+    }
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     String path = tables.plainPathOfKey(key);
@@ -726,6 +730,7 @@ bool servesVirtualModule(Zig::GlobalObject* globalObject, const String& key)
         RETURN_IF_EXCEPTION(scope, false);
         if (given == key) {
             tables.recordMadeKey(key);
+            tables.recordOwnedKey(key);
             return false;
         }
     }

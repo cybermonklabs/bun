@@ -110,6 +110,11 @@ public:
     // this record, as the key's text names the load.
     void recordVirtualKey(const WTF::String& key) { m_virtualKeys.add(key); }
     bool isVirtualKey(const WTF::String& key) const { return m_virtualKeys.contains(key); }
+    // The names of build.module() or mock.module() modules that servesVirtualModule gave a load. Bun's own
+    // virtual-module path never serves such a key, also once no live load holds its query, so a later request gets
+    // the record that the first one made, which JSC or Bun's require cache keeps.
+    void recordOwnedKey(const WTF::String& key) { m_ownedKeys.add(key); }
+    bool isOwnedKey(const WTF::String& key) const { return m_ownedKeys.contains(key); }
 
     template<typename Visitor> void visit(Visitor&);
 
@@ -130,8 +135,10 @@ private:
     bool m_routedResolve { false };
     WTF::String m_hookTextKey;
     WTF::String m_pathArgument;
-    // Kept for the realm, as Bun keeps the module that the key's first fetch gave.
+    // Kept for the realm, as JSC keeps the module that the key's first fetch gave and Bun's require cache the module
+    // that its first require made.
     WTF::HashSet<WTF::String> m_virtualKeys;
+    WTF::HashSet<WTF::String> m_ownedKeys;
 };
 
 // Calls the method `name` of the table object `table` with the table as `this`; a TypeError when it is not a function.
@@ -219,9 +226,9 @@ private:
 // Whether Bun's own virtual-module path serves `key`, a key whose query a live load holds: `key` is the name of a
 // build.module() or mock.module() module, and the load did not make it and gives no file of its graph that key
 // (`table.keyOf` of its plain path answers another key or null). A key that the load made or gives a file of its graph
-// is the load's, whatever module a user registered under that name. Either decision is kept for the key
-// (LoadTables::recordVirtualKey, recordMadeKey), so the key gets one module. A throw of `keyOf`, or a TypeError for
-// an answer that is neither a string nor null, is left pending.
+// is the load's, whatever module a user registered under that name. Either decision is kept for the key for the realm
+// (LoadTables::recordVirtualKey, recordOwnedKey), also once the load's table is dropped, so the key gets one module. A
+// throw of `keyOf`, or a TypeError for an answer that is neither a string nor null, is left pending.
 bool servesVirtualModule(Zig::GlobalObject*, const WTF::String& key);
 
 // fetchESMSourceCode: the source of a module under a registered key or of a load's own `node:module` record, or the

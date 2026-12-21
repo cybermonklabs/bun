@@ -139,6 +139,9 @@ class GlobalObject;
 } // namespace Zig
 
 namespace Bun {
-JSC::JSValue runVirtualModule(Zig::GlobalObject*, BunString* specifier, bool& wasModuleMock);
+class JSModuleGraph;
+// `graph`: the Bun.ModuleGraph whose loader asks, or null for the realm's loader, whose loads can own a key that a
+// build.module() or mock.module() module is registered under (BunLoaderKeyedLoad.h servesVirtualModule).
+JSC::JSValue runVirtualModule(Zig::GlobalObject*, BunString* specifier, bool& wasModuleMock, JSModuleGraph* graph);
 JSC::Structure* createModuleMockStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSValue prototype);
 }

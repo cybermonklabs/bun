@@ -161,7 +161,9 @@ declare module "bun:loader" {
      * made the key or `keyOf` gives it for its plain path: that module serves the key for every request, also where it
      * ends in one of `queries`, as in Bun's own load, and the module's own imports and `require` resolve as Bun's own
      * do. A key that this load made or gives a file of its graph stays the load's, whatever module a user registered
-     * under that name. Once `keyOf` answers about such a key, Bun keeps that decision for it.
+     * under that name. Bun decides once for such a key, at its first fetch or `require`, and keeps the decision for the
+     * realm, also once this table is dropped: a key that stayed the load's keeps the record that its first request
+     * made, through any later table of the same query or Bun's own load, and the module never serves it.
      */
     load(key: string, user: Contents | null, text: number): Contents | null;
 
