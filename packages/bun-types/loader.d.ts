@@ -134,6 +134,10 @@ declare module "bun:loader" {
      * the file of Bun's own resolution of `specifier`, or when that resolution fails. Bun's own resolution serves
      * otherwise, also for a `{ boundModule: true }` answer, a key of another namespace, an answer that Bun refuses and
      * a throw of `resolve`.
+     *
+     * It is not asked about a request whose user `onResolve` hook answered another namespace, nor about an import whose
+     * hook answered the name of a `build.module()` or `mock.module()` module: that answer decides, as in Bun's own
+     * resolution.
      */
     resolve(
       specifier: string,

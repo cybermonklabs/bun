@@ -1139,6 +1139,48 @@ describe.concurrent("a user onResolve hook of namespace file whose filter matche
       });
     }
   }
+
+  test("returning the absolute path of a build.module() module, beside a file at that path: the import gets the module, and resolve is not asked", async () => {
+    // resolve answers the key of the file at the hook's answer, whose default names the file and its key.
+    const virtualHook = `
+      const hookCalls = [];
+      Bun.plugin({
+        name: "x resolver",
+        setup(build) {
+          build.module(import.meta.dir + "/v.mjs", () => ({ exports: { default: "virtual module" }, loader: "object" }));
+          build.onResolve({ filter: /x\\.mjs$/ }, args => {
+            hookCalls.push({ path: args.path, importer: args.importer });
+            return { path: import.meta.dir + "/v.mjs" };
+          });
+        },
+      });
+    `;
+    const result = await pair({
+      "m.mjs": `import x from "./x.mjs";\nexport { x };\n`,
+      "x.mjs": `export default "x " + import.meta.url;\n`,
+      "v.mjs": `export default "v " + import.meta.url;\n`,
+      "twin.mjs": `
+        import { report } from "./observe.mjs";
+        ${virtualHook}
+        report({ x: (await import(import.meta.dir + "/m.mjs")).x, hookCalls });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { dirname, join } from "node:path";
+        import { callsOf, distinct, makeTable, report } from "./observe.mjs";
+        ${virtualHook}
+        registerLoad(makeTable({
+          resolve: (specifier, referrer, type, user) => ({ key: (user ?? join(dirname(referrer), specifier)) + "?omp-context=1" }),
+        }));
+        const { x } = await import(import.meta.dir + "/m.mjs?omp-context=1");
+        report({ x, hookCalls, resolves: distinct(callsOf("resolve")), loads: callsOf("load").map(call => call.key) });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ x: "virtual module", hookCalls: [{ path: "./x.mjs", importer: "<dir>/m.mjs" }] });
+    const cap = result.cap();
+    expect(cap.record).toEqual({ ...twin.record, resolves: [], loads: [`<dir>/m.mjs?${Q}`] });
+    expect(cap.exitCode).toBe(0);
+  });
 });
 
 test.concurrent(

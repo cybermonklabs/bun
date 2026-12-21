@@ -2,10 +2,11 @@
 // attribute or with two types, gets one module for every request of it. JavaScriptCore does not tell Bun which request
 // it resolves, so the load's `resolve` is asked once, with no type. Its answer serves when it is a key of the file that
 // Bun's own resolution of the specifier finds, symlinks resolved, or a key of a file when that resolution fails; Bun's
-// own resolution serves otherwise. A request of a key with a type attribute gets the file's own asset, as Bun's own
-// import of the key's plain path with that type gives it, and `load` is not asked about it. Each case runs a native
-// twin (the same files loaded by Bun's own `import`, no table registered) and the capability child, each in its own
-// process, and compares what they print.
+// own resolution serves otherwise. A user onResolve hook whose answer is another namespace or names a build.module()
+// module decides alone, and `resolve` is not asked. A request of a key with a type attribute gets the file's own asset,
+// as Bun's own import of the key's plain path with that type gives it, and `load` is not asked about it. Each case runs
+// a native twin (the same files loaded by Bun's own `import`, no table registered) and the capability child, each in
+// its own process, and compares what they print.
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 
@@ -477,6 +478,43 @@ describe.concurrent("a specifier that a module under the key requests with and w
     expect(cap.record).toEqual({ ...twin.record, resolves: [], loads: [`<dir>/m.mjs?${Q}`] });
     expect(cap.exitCode).toBe(0);
   });
+
+  // The hook answers ./g.js with the name of a build.module() module, whose url is "virtual". resolve answers the key
+  // of a file for it; at an absolute name that is the key of the file v.js at the same path, whose url is "disk".
+  for (const [answer, name, resolve] of [
+    ["a build.module() name", `"virtual-g"`, keyOfG],
+    [
+      "the absolute path of a build.module() module, beside a file at that path",
+      `import.meta.dir + "/v.js"`,
+      `specifier => (specifier === "./g.js" ? { key: dir + "/v.js?omp-context=1" } : null)`,
+    ],
+  ] as const) {
+    test(`a user onResolve hook that answers ${answer}: resolve is not asked, and every request gets the virtual module, as on Bun's own import`, async () => {
+      const hook = `
+        const hookCalls = [];
+        Bun.plugin({
+          name: "virtual",
+          setup(build) {
+            build.module(${name}, () => ({ exports: { default: "virtual text", url: "virtual" }, loader: "object" }));
+            build.onResolve({ filter: /^\\.\\/g\\.js$/ }, args => {
+              hookCalls.push(args.path);
+              return { path: ${name} };
+            });
+          },
+        });
+      `;
+      const result = await mixedPair(mixedForms["typed import first"], resolve, {
+        files: { "v.js": `export const url = "disk";\n` },
+        setup: hook,
+        fields: ", hookCalls",
+      });
+      const twin = result.twin();
+      expect(twin.record).toMatchObject({ text: "virtual text", url: "virtual", error: null });
+      const cap = result.cap();
+      expect(cap.record).toEqual({ ...twin.record, resolves: [], loads: [`<dir>/m.mjs?${Q}`] });
+      expect(cap.exitCode).toBe(0);
+    });
+  }
 
   test("resolve throwing: every request gets Bun's own resolution, and resolve is asked once and leaves no failure", async () => {
     // Its first call throws and any later one answers g.js's key: a second call about m.mjs would show it, and the

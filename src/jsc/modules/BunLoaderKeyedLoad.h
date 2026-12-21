@@ -152,6 +152,11 @@ WTF::String resolvingSpecifier(const WTF::String& specifier);
 // answered (null: none did). True when that path is of another namespace, which decides alone.
 bool runUserResolveHooks(Zig::GlobalObject*, const WTF::String& specifier, const WTF::String& importer, WTF::String& user);
 
+// The key of the build.module() or mock.module() module that `user`, the user's hooks' answer for a request from
+// `importer`, names; nullopt for none. Bun's own resolution takes such an answer before anything else once the hooks
+// ran (resolve_after_on_resolve), so it decides, and no table is asked about the request.
+std::optional<WTF::String> virtualModuleOfAnswer(Zig::GlobalObject*, const WTF::String& user, const WTF::String& importer);
+
 // Bun's own resolution of `specifier` from `importer`, in its `require` or `import` mode, once the user's hooks
 // answered `user` (null: none did), searching `paths` in place of the importer's own when there are any: the resolved
 // key with its query, or null with an exception thrown. A second offer of a changed name to the hooks skips the same

@@ -634,6 +634,12 @@ bool runUserResolveHooks(Zig::GlobalObject* globalObject, const String& specifie
     return hook == otherNamespaceAnswer;
 }
 
+std::optional<String> virtualModuleOfAnswer(Zig::GlobalObject* globalObject, const String& user, const String& importer)
+{
+    auto& plugins = globalObject->onLoadPlugins;
+    return plugins.hasVirtualModules() ? plugins.resolveVirtualModule(user, importer) : std::nullopt;
+}
+
 // resolveAfterUserHooks without the query that Bun's resolution keeps from `specifier`, which goes to `query`. A failed
 // resolution gives null with its error in `failure`, not thrown. When Bun's resolution offers a changed bare name to the
 // user's hooks again, a throw of theirs or an answer of theirs that Bun refuses comes back as a pending exception
@@ -806,6 +812,8 @@ std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JS
     String user;
     bool otherNamespace = runUserResolveHooks(globalObject, resolving, referrer, user);
     RETURN_IF_EXCEPTION(scope, std::nullopt);
+    if (auto virtualModule = virtualModuleOfAnswer(globalObject, user, referrer))
+        return Identifier::fromString(vm, *virtualModule);
 
     if (!otherNamespace) {
         String answerOf = makeString(*type, '\0', specifier, '\0', user);
