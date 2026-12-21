@@ -113,6 +113,8 @@ JSValue resolveOwnedRequire(Zig::GlobalObject* globalObject, OwnedRequire& owned
     String user;
     bool otherNamespace = runUserResolveHooks(globalObject, resolving, from, user);
     RETURN_IF_EXCEPTION(scope, {});
+    if (auto virtualModule = virtualModuleOfAnswer(globalObject, user, from))
+        return jsString(vm, *virtualModule);
     if (!otherNamespace) {
         MarkedArgumentBuffer arguments;
         arguments.append(jsString(vm, specifier));

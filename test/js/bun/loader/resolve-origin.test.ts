@@ -796,6 +796,26 @@ describe.concurrent("request-local origin and table lifetime", () => {
     });
   });
 
+  test("an owned require whose user hook answers the absolute path of a build.module() module, beside a file at that path, gets the module, and resolve is not asked", async () => {
+    // resolve answers the key of the file at the hook's answer, which loadKey would compile.
+    const setup = String.raw`Bun.plugin({ name: "virtual", setup(build) {
+      build.module(h.at("v.cjs"), () => ({ exports: { kind: "virtual" }, loader: "object" }));
+      build.onResolve({ filter: /request\.cjs$/ }, args => { h.note("virtual", args); return { path: h.at("v.cjs") }; });
+    } });`;
+    const { twin, cap } = await pair(
+      { "v.cjs": 'module.exports = { kind: "disk" };', "request.cjs": 'module.exports = { kind: "native" };' },
+      `${setup}
+       const value = h.native("./request.cjs");
+       h.emit({ kind: value.kind, hooks: h.hooks });`,
+      `${setup}
+       h.table(loader, { resolve: () => ({ key: h.key("v.cjs") }) });
+       const value = h.own(loader, h.key("entry.mjs"), h.native, "./request.cjs", h.commonJSGraph(loader));
+       h.emit({ kind: value.kind, hooks: h.hooks, routes: h.routes, graph: h.graph }, loader);`,
+    );
+    const hooks = [hook("virtual", "./request.cjs", "<dir>/entry.mjs")];
+    finish(twin, cap, { kind: "virtual", hooks }, { kind: "virtual", hooks, routes: [], graph: [] });
+  });
+
   test.each(["throw", "rejected promise", "pending promise"])("a %s leaves the next request native", async kind => {
     const answer = kind === "throw" ? 'throw new Error("user refusal");' : kind === "rejected promise" ? 'const rejected = Promise.reject(new Error("user refusal")); rejected.catch(() => {}); return rejected;' : "return new Promise(() => {});";
     const setup = String.raw`

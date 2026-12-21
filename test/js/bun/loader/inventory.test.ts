@@ -304,6 +304,7 @@ const rows: Record<string, readonly Case[]> = {
     ["nested native require", "another owned request"],
     ["nested owned require", "keyed import", "own mode"],
     ["requireWithOwner", "mode require", "null site"],
+    ["owned require", "build.module() module", "resolve is not asked"],
     ...["throw", "rejected promise", "pending promise"].map(kind => [kind, "leaves the next request native"]),
     ["direct calls preserve receiver", "return and thrown object"],
     ["one wrapper is reused", "clearAll", "without marking its original"],
