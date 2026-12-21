@@ -298,6 +298,46 @@ describe.concurrent("imports of node:module from a module under the key", () => 
 });
 
 test.concurrent(
+  "an import() from code that module._compile compiles with a load's key as its filename, on a record that no load made, gets Bun's own resolution from the plain path",
+  async () => {
+    const compile = `
+      import Module from "node:module";
+      const key = import.meta.dir + "/m.cjs?${Q}";
+      const record = new Module(key);
+      record._compile('module.exports = [import("./g.mjs"), import("pkg")];', key);
+      const [relative, root] = await Promise.all(record.exports);
+      const plain = { relative: relative === (await import("./g.mjs")), root: root === (await import("pkg")) };
+    `;
+    const result = await pair({
+      "g.mjs": `export default import.meta.url;\n`,
+      "node_modules/pkg/package.json": JSON.stringify({ name: "pkg", main: "main.js", module: "module.js" }),
+      "node_modules/pkg/main.js": `export const target = "main";\n`,
+      "node_modules/pkg/module.js": `export const target = "module";\n`,
+      "twin.mjs": `
+        import { report } from "./observe.mjs";
+        ${compile}
+        report({ relative: relative.default, root: root.target, plain });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        registerLoad(makeTable());
+        ${compile}
+        report({ relative: relative.default, root: root.target, plain, resolves: callsOf("resolve") });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({
+      relative: "file://<dir>/g.mjs",
+      root: "main",
+      plain: { relative: true, root: true },
+    });
+    const cap = result.cap();
+    expect(cap.record).toEqual({ ...twin.record, resolves: [] });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+test.concurrent(
   "a { boundModule: true } answer from resolve for module and for node:module gives one record, with a catch-all user file hook that must not run",
   async () => {
     const module = [
@@ -794,14 +834,15 @@ describe.concurrent("the site of each import() in a module under the key, in .mj
     expect(cap.exitCode).toBe(0);
   });
 
-  test("an import() in a text that a dropped load numbered, made once a second load holds the query, gets a null site from the second load", async () => {
+  test("an import() in a text that a dropped load numbered, made once a second load holds the query, resolves from the module's plain path as Bun's own import does, and the second load is not asked", async () => {
     const result = await shared();
     const twin = result.twin();
     const cap = result.cap();
+    expect(twin.record.later).toEqual(Object.fromEntries(names.map(name => [name, "file://<dir>/x.mjs"])));
     expect(cap.record.later).toEqual(twin.record.later);
     for (const name of names) {
       expect(nativeFrames(twin.record, name).slice(5)).toEqual([at(name, "LATER")]);
-      expect(resolvesOf(cap.record, name).slice(5)).toEqual([asked("second", name, null, at(name, "LATER"))]);
+      expect(resolvesOf(cap.record, name).slice(5)).toEqual([]);
     }
     expect(cap.exitCode).toBe(0);
   });

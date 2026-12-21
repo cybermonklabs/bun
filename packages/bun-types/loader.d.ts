@@ -116,17 +116,18 @@ declare module "bun:loader" {
      * Where a request of the load goes: an import in the own text of a module under one of `queries` (`mode`
      * `"import"`), or a {@link requireWithOwner} request whose owner's query is one of them (`mode` `"require"`); given
      * the path that the user's `file` `onResolve` hooks returned (`user`; null when none matched). `specifier` is what
-     * the importing text wrote, also where Bun renames a builtin's specifier; for an `import()` with no `site`, or of a
-     * computed specifier, it is the string the call passed. `referrer` is the importing module's plain path, or the
-     * base of the `require`, and `type` the import's `type` attribute (null for a `require`). `site` is the
-     * {@link ImportSite} of an `import()` whose calling frame runs a text of the importing module that this load
-     * numbered; null for a static import, a `require` and any other `import()`. Null is Bun's own resolution, in
-     * `mode`.
+     * the importing text wrote, also where Bun renames a builtin's specifier; for an `import()` of a computed
+     * specifier, it is the string the call passed. `referrer` is the importing module's plain path, or the base of the
+     * `require`, and `type` the import's `type` attribute (null for a `require`). `site` is the {@link ImportSite} of an
+     * `import()`; null for a static import and a `require`. An `import()` whose calling frame runs other code under the
+     * key than a text that this load numbered, such as eval or `new Function` code or a text that another load or
+     * realm numbered, is not asked about: it resolves from the importing module's plain path, as Bun's own import does.
+     * Null is Bun's own resolution, in `mode`.
      *
      * So a literal `import()` of a builtin that Bun renames, such as `"fs"`, is asked about the renamed form, such as
-     * `"node:fs"`, where its call runs a text of the key that this table did not number, or a text older than the last
-     * one that it numbered, and where a string or a comment before its `import` keyword itself holds text such as
-     * `import (//`, which can make Bun place the call at that text instead of at its own keyword.
+     * `"node:fs"`, where its call runs a text older than the last one that this table numbered, and where a string or a
+     * comment before its `import` keyword itself holds text such as `import (//`, which can make Bun place the call at
+     * that text instead of at its own keyword.
      *
      * A specifier that the importing text requests with two or more `type`s, one of them maybe none, is asked about
      * once, with a null `type`, since Bun is not told which request it resolves. Every request of it then gets one

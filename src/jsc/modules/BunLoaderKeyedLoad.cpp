@@ -795,9 +795,9 @@ std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JS
             if (auto forms = perKey->value.find(specifier); forms != perKey->value.end())
                 written = forms->value;
         }
-    } else if (auto& site = dynamicImport->site; site && site->text == table->texts.get(referrer)) {
+    } else if (auto& site = dynamicImport->site; site.text == table->texts.get(referrer)) {
         if (auto perKey = table->writtenDynamicSpecifiers.find(referrer); perKey != table->writtenDynamicSpecifiers.end()) {
-            if (auto form = perKey->value.find(makeString(site->line, ':', site->column, '\0', specifier)); form != perKey->value.end())
+            if (auto form = perKey->value.find(makeString(site.line, ':', site.column, '\0', specifier)); form != perKey->value.end())
                 written = Vector<String> { form->value };
         }
     }
@@ -829,11 +829,11 @@ std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JS
         }
         if (!key) {
             JSValue site = jsNull();
-            if (dynamicImport && dynamicImport->site) {
+            if (dynamicImport) {
                 JSObject* object = constructEmptyObject(globalObject);
-                object->putDirect(vm, Identifier::fromString(vm, "text"_s), jsNumber(dynamicImport->site->text));
-                object->putDirect(vm, Identifier::fromString(vm, "line"_s), jsNumber(dynamicImport->site->line));
-                object->putDirect(vm, Identifier::fromString(vm, "column"_s), jsNumber(dynamicImport->site->column));
+                object->putDirect(vm, Identifier::fromString(vm, "text"_s), jsNumber(dynamicImport->site.text));
+                object->putDirect(vm, Identifier::fromString(vm, "line"_s), jsNumber(dynamicImport->site.line));
+                object->putDirect(vm, Identifier::fromString(vm, "column"_s), jsNumber(dynamicImport->site.column));
                 site = object;
             }
             String answered = (mixed ? askResolveOrNull : askResolve)(globalObject, tableObject, tableId, written, specifier, tables.plainPathOfKey(referrer), *type, user, site);
@@ -869,16 +869,12 @@ KeyedDynamicImport::KeyedDynamicImport(Zig::GlobalObject* globalObject, JSModule
         return;
     LineColumn position;
     auto* provider = callerSourceProvider(globalObject->vm(), &position);
-    if (provider && provider->sourceURL() == referrer) {
-        std::optional<ImportSite> site;
-        // A text's number means something only to the table that numbered it, and a table's id is unique only in its
-        // realm.
-        auto* numbered = Zig::SourceProvider::withLoadIdentity(provider);
-        if (numbered && numbered->m_loadRealm == tables.realm() && numbered->m_loadTableId == table->id) {
-            position = stackTraceLineColumn(globalObject, *numbered, position);
-            site = ImportSite { numbered->m_loadText, position.line, position.column };
-        }
-        tables.setPendingImport({ referrer, importTypeOf(parameters), site });
+    // A text's number means something only to the table that numbered it, and a table's id is unique only in its
+    // realm.
+    auto* numbered = provider && provider->sourceURL() == referrer ? Zig::SourceProvider::withLoadIdentity(provider) : nullptr;
+    if (numbered && numbered->m_loadRealm == tables.realm() && numbered->m_loadTableId == table->id) {
+        position = stackTraceLineColumn(globalObject, *numbered, position);
+        tables.setPendingImport({ referrer, importTypeOf(parameters), ImportSite { numbered->m_loadText, position.line, position.column } });
         m_tables = &tables;
         return;
     }

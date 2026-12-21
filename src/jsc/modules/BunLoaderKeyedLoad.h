@@ -78,11 +78,11 @@ public:
     void drop(uint64_t id);
 
     // The import() that is resolving from `referrer`, for resolveKeyedImport: its type attribute (null: none), and its
-    // site when the referrer's table numbered the text that calls it.
+    // site in the text that calls it, which the referrer's table numbered.
     struct PendingImport {
         WTF::String referrer;
         WTF::String type;
-        std::optional<ImportSite> site;
+        ImportSite site;
     };
     void setPendingImport(PendingImport&& pending) { m_pendingImport = WTF::move(pending); }
     std::optional<PendingImport> takePendingImport(const WTF::String& referrer);
@@ -189,10 +189,10 @@ void transpileKeyedText(Zig::GlobalObject*, const WTF::String& key, uint64_t tab
 // resolves to, or nullopt for Bun's own resolution.
 std::optional<JSC::Identifier> resolveKeyedImport(Zig::GlobalObject*, JSC::JSModuleLoader*, JSC::JSValue specifier, JSC::JSValue referrer);
 
-// GlobalObject::moduleLoaderImportModule: an import() whose calling frame runs the own source of the module under the
-// key `referrer` keeps the key as its referrer and hands its type attribute and its site to resolveKeyedImport; one
-// from other code under that key, such as what eval or new Function made, resolves from the key's plain path, as Bun's
-// own import does.
+// GlobalObject::moduleLoaderImportModule: an import() whose calling frame runs a text of the module under the key
+// `referrer` that the key's table numbered keeps the key as its referrer and hands its type attribute and its site to
+// resolveKeyedImport; one from any other code under that key, such as what eval or new Function made or a text that
+// another load or realm numbered, resolves from the key's plain path, as Bun's own import does.
 class KeyedDynamicImport {
     WTF_MAKE_NONCOPYABLE(KeyedDynamicImport);
 
