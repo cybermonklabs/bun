@@ -297,35 +297,68 @@ JSValue plainRequireDecision(Zig::GlobalObject* globalObject, JSCommonJSModule* 
     RELEASE_AND_RETURN(scope, PlainLoad::askLoad(globalObject, path, decision));
 }
 
-bool requireLoadRecord(Zig::GlobalObject* globalObject, const String& key)
+JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* target, const String& key, BunString* referrer)
 {
     if (!globalObject->m_loadTables.tableOfKey(key))
-        return false;
+        return {};
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* entry = globalObject->moduleLoader()->registryEntry(Identifier::fromString(vm, key));
-    if (!entry || !entry->record())
-        return true;
+    auto* loader = globalObject->moduleLoader();
+    Identifier keyIdentifier = Identifier::fromString(vm, key);
+    auto* entry = loader->registryEntry(keyIdentifier);
+    if (!entry) {
+        BunString keyZ = Bun::toString(key);
+        bool decided = false;
+        JSValue source = fetchKeyedSource(globalObject, &keyZ, referrer, nullptr, &decided);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (auto* promise = dynamicDowncast<JSPromise>(source)) {
+            promise->markAsHandled();
+            throwTypeError(globalObject, scope, makeString("require() async module \""_s, key, "\" is unsupported. use \"await import()\" instead."_s));
+            return {};
+        }
+        // A CommonJS text went into `target` (createCommonJSModule), which the user's hooks did not decide on, and is
+        // evaluated there, as Bun's own `require` evaluates a CommonJS file: the module loader never holds it, and a
+        // later import reads the key again, as Bun's own import of the file does.
+        if (!target->hasEvaluated && !target->sourceCode.isNull()) {
+            target->load(vm, globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+            return target;
+        }
+        // Any other module goes to the module loader, as Bun's own `require` hands it a hook's text. A CommonJS text
+        // that the hooks decided on is an ES module there (fetchKeyedSource), which never calls its wrapper, so its
+        // body does not run, as natively, and a later import gets it without asking the hooks again.
+        JSC::VM::SynchronousModuleQueue queue;
+        queue.prev = vm.m_synchronousModuleQueue;
+        vm.m_synchronousModuleQueue = &queue;
+        loader->provideFetch(globalObject, keyIdentifier, ScriptFetchParameters::Type::JavaScript, source);
+        if (!scope.exception())
+            JSModuleLoader::drainSynchronousModuleQueue(globalObject);
+        vm.m_synchronousModuleQueue = queue.prev;
+        RETURN_IF_EXCEPTION(scope, {});
+        return jsNumber(-1);
+    }
+    if (!entry->record())
+        return jsNumber(-1);
     // Bun's own `require` keeps an ES module that an import loaded and sets aside its hooks' decision, but refuses a
     // pending one and one it cannot serve.
     String path = globalObject->m_loadTables.plainPathOfKey(key);
     BunString pathZ = Bun::toString(path);
     JSValue decision = JSValue::decode(Bun__runVirtualModule(globalObject, &pathZ));
-    RETURN_IF_EXCEPTION(scope, false);
+    RETURN_IF_EXCEPTION(scope, {});
     if (auto* promise = decision ? dynamicDowncast<JSPromise>(decision) : nullptr) {
         promise->markAsHandled();
         throwTypeError(globalObject, scope, makeString("require() async module \""_s, path, "\" is unsupported. use \"await import()\" instead."_s));
-        return false;
+        return {};
     }
     if (decision && !decision.isUndefinedOrNull()) {
         OnLoadResult checked = handleOnLoadResultNotPromise(globalObject, decision, &pathZ, false);
-        RETURN_IF_EXCEPTION(scope, false);
+        RETURN_IF_EXCEPTION(scope, {});
         if (checked.type == OnLoadResultTypeError) {
             throwException(globalObject, scope, checked.value.error);
-            return false;
+            return {};
         }
     }
-    return true;
+    return jsNumber(-1);
 }
 
 JSValue requirePlainRecord(Zig::GlobalObject* globalObject, JSValue resolvedValue, JSValue parentModule)

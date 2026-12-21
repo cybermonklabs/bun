@@ -97,6 +97,10 @@ public:
     bool& routedResolve() { return m_routedResolve; }
     bool takeRoutedResolve() { return std::exchange(m_routedResolve, false); }
 
+    // The key whose fetch serves its text as Bun's own `require` serves a text that the user's hooks decided on: as an
+    // ES module, whatever its kind (fetchKeyedSource); null for none.
+    WTF::String& hookTextKey() { return m_hookTextKey; }
+
     template<typename Visitor> void visit(Visitor&);
 
 private:
@@ -114,6 +118,7 @@ private:
     std::optional<PendingImport> m_pendingImport;
     PlainTable m_plainTable;
     bool m_routedResolve { false };
+    WTF::String m_hookTextKey;
 };
 
 // Calls the method `name` of the table object `table` with the table as `this`; a TypeError when it is not a function.
@@ -190,7 +195,8 @@ private:
 
 // fetchESMSourceCode: the source of a module under a registered key or of a load's own `node:module` record, or the
 // empty value when `specifier` is neither. A pending answer of the user's `onLoad` hook gives a promise of the source.
-JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute);
+// A given `decided` is set to whether the user's `file` `onLoad` hooks answered for the key's plain path.
+JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, bool* decided = nullptr);
 
 namespace KeyedLoad {
 // The module key of the load `tableId`'s own `node:module` record, which every `{ boundModule: true }` answer binds.

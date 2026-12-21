@@ -261,7 +261,7 @@ static JSValue sourceCodeOf(Zig::GlobalObject* globalObject, const KeyedFetch& f
         return {};
     }
     auto& source = res.result.value;
-    if (source.isCommonJSModule) {
+    if (source.isCommonJSModule && fetch.key != globalObject->m_loadTables.hookTextKey()) {
         auto created = Bun::createCommonJSModule(globalObject, nullptr, jsString(vm, fetch.key), source, false, fetch.tableId, text);
         RETURN_IF_EXCEPTION(scope, {});
         if (!created.has_value())
@@ -851,7 +851,7 @@ KeyedDynamicImport::~KeyedDynamicImport()
         m_tables->clearPendingImport();
 }
 
-JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, BunString* referrer, BunString* typeAttribute)
+JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, BunString* referrer, BunString* typeAttribute, bool* decided)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -883,6 +883,8 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
     BunString plainPath = Bun::toString(fetch.plainPath);
     JSValue decision = JSValue::decode(Bun__runVirtualModule(globalObject, &plainPath));
     RETURN_IF_EXCEPTION(scope, {});
+    if (decided)
+        *decided = decision && !decision.isUndefinedOrNull();
     if (auto* promise = decision ? dynamicDowncast<JSPromise>(decision) : nullptr) {
         // A pending or rejected answer of the user's hook is awaited, as Bun's own import awaits it.
         auto* continuation = JSNativeStdFunction::create(vm, globalObject, 1, String(), [fetch = WTF::move(fetch)](JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame) -> EncodedJSValue {
@@ -894,6 +896,9 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
             return loadedPromise;
         RELEASE_AND_RETURN(scope, JSPromise::resolvedPromise(globalObject, loaded));
     }
+    // A caller that asks whether the hooks decided is a `require`, which natively hands a decided text to the module
+    // loader as an ES module (ModuleLoader.cpp handleVirtualModuleResult).
+    SetForScope hookText { tables.hookTextKey(), decided && *decided ? key : String() };
     RELEASE_AND_RETURN(scope, loadUnderKey(globalObject, fetch, decision));
 }
 

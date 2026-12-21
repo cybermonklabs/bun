@@ -21,16 +21,22 @@ async function run(cwd: string, file: string): Promise<Run> {
   return { record: records[records.length - 1], stderr, exitCode };
 }
 
-// target.mjs counts its evaluations. The user's file hooks and, in the capability child, the tables write one list of
-// events, so a child shows which hook ran at each reach and where each table was asked. The capability child
-// registers the load "omp-context=1", whose key K of target.mjs a table's `record` may name.
+// target.mjs counts its evaluations, and target.cjs, a CommonJS file, its own; its body throws once when a child sets
+// globalThis.throwOnce. The user's file hooks and, in the capability child, the tables write one list of events, so a
+// child shows which hook ran at each reach and where each table was asked. The capability child registers the load
+// "omp-context=1", whose key K of target.mjs, or CK of target.cjs, a table's `record` may name.
 const observe = String.raw`
 import { readFileSync } from "node:fs";
 const dir = import.meta.dir;
 export const P = dir + "/target.mjs";
 export const K = P + "?omp-context=1";
+export const CP = dir + "/target.cjs";
+export const CK = CP + "?omp-context=1";
+export const NP = dir + "/neutral.cjs";
+export const NK = NP + "?omp-context=1";
 export const events = [];
 export const evaluations = () => globalThis.targetEvaluations ?? 0;
+export const cjsEvaluations = () => globalThis.cjsEvaluations ?? 0;
 export function report(record) {
   console.log(JSON.stringify(record, (_, v) => (typeof v === "string" ? v.replaceAll(dir, "<dir>") : v)));
 }
@@ -50,6 +56,22 @@ export function userHooks() {
         events.push({ hook: "onResolve", path: args.path });
       });
       build.onLoad({ filter: /\/target\.mjs$/ }, args => {
+        events.push({ hook: "onLoad", path: args.path });
+        return { contents: readFileSync(args.path, "utf8"), loader: "js" };
+      });
+    },
+  });
+}
+// The same hooks for a CommonJS file.
+export function cjsHooks(file = "target.cjs") {
+  const name = file.replaceAll(".", "\\.");
+  Bun.plugin({
+    name: "user file hooks of " + file,
+    setup(build) {
+      build.onResolve({ filter: new RegExp("^\\./" + name + "$") }, args => {
+        events.push({ hook: "onResolve", path: args.path });
+      });
+      build.onLoad({ filter: new RegExp("/" + name + "$") }, args => {
         events.push({ hook: "onLoad", path: args.path });
         return { contents: readFileSync(args.path, "utf8"), loader: "js" };
       });
@@ -79,9 +101,9 @@ export function keyedLoad(query) {
     builtin: () => false,
   });
 }
-export function plainTable({ record, load = () => null }) {
+export function plainTable({ record, load = () => null, paths = [P] }) {
   const table = {
-    paths: new Set([P]),
+    paths: new Set(paths),
     load(path, user) {
       events.push({ table: "plain load", path });
       return load(path, user);
@@ -104,6 +126,16 @@ const files = {
     "export const evaluation = (globalThis.targetEvaluations = (globalThis.targetEvaluations ?? 0) + 1);\n",
   ].join("\n"),
   "owner.mjs": "export const load = specifier => import(specifier);\n",
+  // A .cjs file with no import, export, module, exports or require: its contents make it no CommonJS module.
+  "neutral.cjs": "globalThis.cjsEvaluations = (globalThis.cjsEvaluations ?? 0) + 1;\n",
+  "target.cjs": [
+    "globalThis.cjsEvaluations = (globalThis.cjsEvaluations ?? 0) + 1;",
+    "if (globalThis.throwOnce) {",
+    "  globalThis.throwOnce = false;",
+    '  throw new Error("first evaluation");',
+    "}",
+    "module.exports = { evaluation: globalThis.cjsEvaluations };\n",
+  ].join("\n"),
   "mixed.mjs": `import * as plain from "./target.mjs";\nimport * as text from "./target.mjs" with { type: "text" };\nexport { plain, text };\n`,
   // Host code, outside every load: it reaches target.mjs by its plain path while target.mjs evaluates.
   "host.cjs": [
@@ -121,7 +153,7 @@ const files = {
  */
 async function children(twin: string | null, cap: string, hooks = true): Promise<{ twin: Rec | null; cap: Run }> {
   const head =
-    `import { K, P, events, evaluations, failure, report, userHooks } from "./observe.mjs";\n` +
+    `import { CK, CP, K, NK, NP, P, cjsEvaluations, cjsHooks, events, evaluations, failure, report, userHooks } from "./observe.mjs";\n` +
     `import { createRequire } from "node:module";\n` +
     (hooks ? "userHooks();\n" : "");
   using dir = tempDir("plain-record", {
@@ -481,6 +513,154 @@ for (const by of ["require", "computed import()"] as const) {
         events: [onResolve, ownerResolve, onLoad],
       });
       expect(hooksOf(cap.record.events)).toEqual(twin!.events);
+      expect(cap.exitCode).toBe(0);
+    },
+  );
+}
+
+// A require that reaches target.cjs first, by its key CK or by record naming CK, evaluates the load's text into the
+// record that Bun's require placed, as Bun's own require evaluates the file, and an import then reads CK through its
+// load again and gets that record, as Bun's own import of a CommonJS file that a require loaded reads the file again.
+const loadOfCK = { table: "omp-context=1 load", key: "<dir>/target.cjs?omp-context=1" };
+type Reach = { require: string; import: string };
+
+for (const route of ["by K", "by record naming K"] as const) {
+  const byKey = route === "by K";
+  const setup = byKey
+    ? `keyedLoad("omp-context=1");`
+    : `keyedLoad("omp-context=1");\nplainTable({ paths: [CP], record: () => ({ key: CK }) });`;
+  // The twin reaches the plain path; the capability child reaches CK, or the plain path that record names CK for.
+  const child = (twin: boolean, body: (reach: Reach) => string[]) =>
+    [
+      ...(twin ? [] : [setup]),
+      ...body(
+        byKey
+          ? { require: `require(${twin ? "CP" : "CK"})`, import: `import(${twin ? "CP" : "CK"})` }
+          : { require: `require("./target.cjs")`, import: `import("./target.cjs")` },
+      ),
+    ].join("\n");
+  /** What the capability child's tables are asked for each reach, in order. */
+  const asked = (...modes: ("import" | "require")[]) =>
+    modes.flatMap(mode =>
+      byKey ? [loadOfCK] : [{ table: "record", path: "<dir>/target.cjs", mode, type: null }, loadOfCK],
+    );
+
+  test.concurrent(
+    `CommonJS file, require first ${route}: require then import give one record, its exports and one evaluation, as Bun's own require and import of the file`,
+    async () => {
+      const body = (reach: Reach) => [
+        `const required = ${reach.require};`,
+        `const imported = await ${reach.import};`,
+        `report({ exports: required, requiredIsDefault: required === imported.default, names: Object.keys(imported).sort(), evaluations: cjsEvaluations(), events });`,
+      ];
+      const { twin, cap } = await children(child(true, body), child(false, body), false);
+      const native = {
+        exports: { evaluation: 1 },
+        requiredIsDefault: true,
+        names: ["default", "evaluation"],
+        evaluations: 1,
+      };
+      expect(twin).toEqual({ ...native, events: [] });
+      expect(cap.record).toEqual({ ...native, events: asked("require", "import") });
+      expect(cap.exitCode).toBe(0);
+    },
+  );
+
+  test.concurrent(
+    `CommonJS file, require first ${route}, a body that throws once: the failed require keeps no record, so the next require evaluates the file again, and an import then gets that record`,
+    async () => {
+      const body = (reach: Reach) => [
+        `globalThis.throwOnce = true;`,
+        `const first = await failure(() => ${reach.require});`,
+        `const required = ${reach.require};`,
+        `const imported = await ${reach.import};`,
+        `report({ first, exports: required, requiredIsDefault: required === imported.default, evaluations: cjsEvaluations(), events });`,
+      ];
+      const { twin, cap } = await children(child(true, body), child(false, body), false);
+      const native = {
+        first: { name: "Error", message: "first evaluation" },
+        exports: { evaluation: 2 },
+        requiredIsDefault: true,
+        evaluations: 2,
+      };
+      expect(twin).toEqual({ ...native, events: [] });
+      expect(cap.record).toEqual({ ...native, events: asked("require", "require", "import") });
+      expect(cap.exitCode).toBe(0);
+    },
+  );
+
+  test.concurrent(
+    `CommonJS file, require first ${route}, with a matching user file hook that answers its text: as natively, the module loader runs that text as an ES module, so the body never runs, require gives an empty namespace, and require then import make the native twin's hook calls`,
+    async () => {
+      const body = (reach: Reach) => [
+        `cjsHooks();`,
+        `const required = ${reach.require};`,
+        `const imported = await ${reach.import};`,
+        `report({ evaluations: cjsEvaluations(), required, keys: Object.keys(imported), requiredIsDefault: required === imported.default, events });`,
+      ];
+      const { twin, cap } = await children(child(true, body), child(false, body), false);
+      const onLoadCJS = { hook: "onLoad", path: "<dir>/target.cjs" };
+      const onResolveCJS = { hook: "onResolve", path: "./target.cjs" };
+      // Natively the module loader runs the hook's CommonJS text as an ES module, which never calls its wrapper.
+      const native = { evaluations: 0, required: {}, keys: [], requiredIsDefault: false };
+      const twinEvents = byKey ? [onLoadCJS] : [onResolveCJS, onLoadCJS, onResolveCJS];
+      expect(twin).toEqual({ ...native, events: twinEvents });
+      expect(cap.record).toEqual({
+        ...native,
+        events: byKey
+          ? [onLoadCJS, loadOfCK]
+          : [
+              onResolveCJS,
+              { table: "record", path: "<dir>/target.cjs", mode: "require", type: null },
+              onLoadCJS,
+              loadOfCK,
+              onResolveCJS,
+              { table: "record", path: "<dir>/target.cjs", mode: "import", type: null },
+            ],
+      });
+      expect(hooksOf(cap.record.events)).toEqual(twinEvents);
+      expect(cap.exitCode).toBe(0);
+    },
+  );
+
+  test.concurrent(
+    `neutral .cjs file, require first ${route}, with a matching user file hook that answers its text: as natively, the module loader runs that text as an ES module whose body runs once, require gives an empty namespace, and require then import make the native twin's hook calls`,
+    async () => {
+      const reach = (twin: boolean): Reach =>
+        byKey
+          ? { require: `require(${twin ? "NP" : "NK"})`, import: `import(${twin ? "NP" : "NK"})` }
+          : { require: `require("./neutral.cjs")`, import: `import("./neutral.cjs")` };
+      const body = (twin: boolean) =>
+        [
+          `cjsHooks("neutral.cjs");`,
+          `const required = ${reach(twin).require};`,
+          `const imported = await ${reach(twin).import};`,
+          `report({ evaluations: cjsEvaluations(), required, keys: Object.keys(imported), requiredIsDefault: required === imported.default, events });`,
+        ].join("\n");
+      const capSetup = byKey
+        ? `keyedLoad("omp-context=1");`
+        : `keyedLoad("omp-context=1");\nplainTable({ paths: [NP], record: () => ({ key: NK }) });`;
+      const { twin, cap } = await children(body(true), `${capSetup}\n${body(false)}`, false);
+      const onLoadNeutral = { hook: "onLoad", path: "<dir>/neutral.cjs" };
+      const onResolveNeutral = { hook: "onResolve", path: "./neutral.cjs" };
+      const loadOfNK = { table: "omp-context=1 load", key: "<dir>/neutral.cjs?omp-context=1" };
+      const recordOfNK = (mode: "import" | "require") => ({
+        table: "record",
+        path: "<dir>/neutral.cjs",
+        mode,
+        type: null,
+      });
+      // Natively the module loader runs the hook's text, which its contents make an ES module.
+      const native = { evaluations: 1, required: {}, keys: [], requiredIsDefault: false };
+      const twinEvents = byKey ? [onLoadNeutral] : [onResolveNeutral, onLoadNeutral, onResolveNeutral];
+      expect(twin).toEqual({ ...native, events: twinEvents });
+      expect(cap.record).toEqual({
+        ...native,
+        events: byKey
+          ? [onLoadNeutral, loadOfNK]
+          : [onResolveNeutral, recordOfNK("require"), onLoadNeutral, loadOfNK, onResolveNeutral, recordOfNK("import")],
+      });
+      expect(hooksOf(cap.record.events)).toEqual(twinEvents);
       expect(cap.exitCode).toBe(0);
     },
   );

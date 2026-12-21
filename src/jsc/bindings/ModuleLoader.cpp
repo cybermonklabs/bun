@@ -673,13 +673,13 @@ JSValue fetchCommonJSModule(
     if (globalObject->m_loadTables.tableOfBoundModuleKey(specifierWtfString))
         RELEASE_AND_RETURN(scope, jsNumber(-1));
 
-    // A key of a registered load, such as the one the plain table's `record` named for a plain path, is that load's
-    // ES module, which the module loader makes through the load's table (BunLoaderPlainLoad.h).
+    // A key of a registered load, such as the one the plain table's `record` named for a plain path, is made through
+    // the load's table (BunLoaderPlainLoad.h).
     if (!typeAttribute && !target->moduleGraph() && globalObject->m_loadTables.hasTables()) {
-        bool loadRecord = Bun::requireLoadRecord(globalObject, specifierWtfString);
+        JSValue loadRecord = Bun::requireLoadRecord(globalObject, target, specifierWtfString, referrer);
         RETURN_IF_EXCEPTION(scope, {});
         if (loadRecord)
-            RELEASE_AND_RETURN(scope, jsNumber(-1));
+            RELEASE_AND_RETURN(scope, loadRecord);
     }
 
     bool wasModuleMock = false;

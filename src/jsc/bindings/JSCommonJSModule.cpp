@@ -1613,21 +1613,10 @@ std::optional<JSC::SourceCode> createCommonJSModule(
         moduleObject = dynamicDowncast<JSCommonJSModule>(entry);
     }
 
-    if (!moduleObject) {
-        size_t index = sourceURL.reverseFind(PLATFORM_SEP, sourceURL.length());
-        JSString* dirname;
-        JSString* filename = requireMapKey;
-        if (index != WTF::notFound) {
-            dirname = JSC::jsSubstring(globalObject, requireMapKey, 0, index);
-            RETURN_IF_EXCEPTION(scope, {});
-        } else {
-            dirname = jsEmptyString(vm);
-        }
-        // The process's entry point is module "."; a graph has no such module.
-        if (!graph && requireMap->size() == 0) {
-            requireMapKey = JSC::jsString(vm, WTF::String("."_s));
-        }
-
+    // A record that Bun's own `require` of a load's key placed before the key's text was fetched (CommonJS.ts
+    // requireResolved) gets that text, as Bun's own `require` evaluates a file into the record it placed.
+    bool requirePlaced = loadTableId && moduleObject && !moduleObject->hasEvaluated && moduleObject->sourceCode.isNull();
+    if (!moduleObject || requirePlaced) {
         if (globalObject->hasOverriddenModuleWrapper) [[unlikely]] {
             auto concat = makeString(
                 globalObject->m_moduleWrapperStart,
@@ -1644,17 +1633,35 @@ std::optional<JSC::SourceCode> createCommonJSModule(
             Bun::IsolatedModuleCache::insert(vm, sourceURL, sourceProvider.get());
         }
         sourceOrigin = sourceProvider->sourceOrigin();
-        moduleObject = JSCommonJSModule::create(
-            vm,
-            globalObject->CommonJSModuleObjectStructure(),
-            requireMapKey, filename, dirname, JSC::SourceCode(WTF::move(sourceProvider)), graph);
+        if (requirePlaced) {
+            moduleObject->sourceCode = JSC::SourceCode(WTF::move(sourceProvider));
+        } else {
+            size_t index = sourceURL.reverseFind(PLATFORM_SEP, sourceURL.length());
+            JSString* dirname;
+            JSString* filename = requireMapKey;
+            if (index != WTF::notFound) {
+                dirname = JSC::jsSubstring(globalObject, requireMapKey, 0, index);
+                RETURN_IF_EXCEPTION(scope, {});
+            } else {
+                dirname = jsEmptyString(vm);
+            }
+            // The process's entry point is module "."; a graph has no such module.
+            if (!graph && requireMap->size() == 0) {
+                requireMapKey = JSC::jsString(vm, WTF::String("."_s));
+            }
 
-        moduleObject->putDirect(vm,
-            WebCore::clientData(vm)->builtinNames().exportsPublicName(),
-            JSC::constructEmptyObject(globalObject, globalObject->objectPrototype()), 0);
+            moduleObject = JSCommonJSModule::create(
+                vm,
+                globalObject->CommonJSModuleObjectStructure(),
+                requireMapKey, filename, dirname, JSC::SourceCode(WTF::move(sourceProvider)), graph);
 
-        requireMap->set(globalObject, filename, moduleObject);
-        RETURN_IF_EXCEPTION(scope, {});
+            moduleObject->putDirect(vm,
+                WebCore::clientData(vm)->builtinNames().exportsPublicName(),
+                JSC::constructEmptyObject(globalObject, globalObject->objectPrototype()), 0);
+
+            requireMap->set(globalObject, filename, moduleObject);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
     } else {
         sourceOrigin = Zig::toSourceOrigin(sourceURL, isBuiltIn);
     }

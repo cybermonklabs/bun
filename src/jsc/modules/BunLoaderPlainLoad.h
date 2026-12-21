@@ -80,11 +80,17 @@ JSC::JSValue fetchPlainSource(Zig::GlobalObject*, BunString* specifier, BunStrin
 // decision; the empty value loads the file. A pending decision keeps Bun's own refusal.
 JSC::JSValue plainRequireDecision(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& path, JSC::JSValue decision, bool wasModuleMock);
 
-// fetchCommonJSModule, before any user `onLoad` hook: whether `key` is a key of a registered load, which a `require`
-// (one that `table.record` sent there, or of the key itself) binds to that key's ES module (CommonJS.ts
-// requireResolved), made through its load's table when it does not exist yet. When it exists, the user's hooks run
-// for the key's plain path once, as Bun's own `require` of an ES module that an `import` loaded runs them.
-bool requireLoadRecord(Zig::GlobalObject*, const WTF::String& key);
+// fetchCommonJSModule, before any user `onLoad` hook, for a `require` of `key` (one that `table.record` sent there, or
+// of the key itself) into `target`, the record that Bun's `require` placed for it (CommonJS.ts requireResolved): the
+// empty value when `key` is no key of a registered load. When the module loader holds nothing for the key, the key's
+// load makes its module, with `referrer` as Bun's own `require` passes it: a CommonJS text is evaluated into `target`,
+// which is returned, and any other module goes to the module loader and gives -1, which binds the `require` to that
+// ES module (CommonJS.ts requireResolved). When the user's hooks decided, a CommonJS text goes to the module loader
+// as well, as Bun's own `require` hands it a hook's text, and gives -1. When the module loader holds the key, -1 binds the
+// `require` to it; when it
+// holds its record, the user's hooks run for the key's plain path once first, as Bun's own `require` of an ES module
+// that an `import` loaded runs them.
+JSC::JSValue requireLoadRecord(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& key, BunString* referrer);
 
 // `$resolveSync` for an unowned `require` once Bun's own resolution gave `resolved`: the key that `table.record` names
 // when the plain table holds `resolved`, which the `require` loads in its place; the empty value for `resolved`.

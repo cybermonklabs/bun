@@ -205,6 +205,11 @@ const rows: Record<string, readonly Case[]> = {
     ["record", "other than { key: string } or null"],
     ["owned require", "own record", "not asked"],
     ["owned computed import()", "own record", "not asked"],
+    ...["by K", "by record naming K"].flatMap(route => [
+      ["CommonJS file", "require first", route, "one evaluation"],
+      ["CommonJS file", "require first", route, "matching user file hook", "native twin's hook calls"],
+      ["CommonJS file", "require first", route, "throws once"],
+    ]),
   ],
   "call-site": [
     ...crossed(

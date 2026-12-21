@@ -260,10 +260,16 @@ declare module "bun:loader" {
      * binds that key's record, for `import` and `require` alike, and makes it through that load's table, as a keyed
      * import does, when it does not exist yet. The user's `file` `onLoad` hooks run for `path` once when Bun makes the
      * record, and once for a `require` of a record that exists, as Bun's own `require` of an ES module that an import
-     * loaded runs them; a `require` gives what Bun's `require` of that record gives. Any other answer, or a key whose
-     * query no live load holds, throws a TypeError, and nothing is loaded. Null is Bun's own load of `path`. An owned
-     * request, an import in the own text of a module under a registered key or a {@link requireWithOwner} request, is
-     * not asked: when its owner's table leaves it to Bun, it too gets Bun's own load of `path`.
+     * loaded runs them; a `require` gives what Bun's `require` of that record gives. When a `require` makes the record
+     * and the load gives a CommonJS text with no decision of the user's `onLoad` hooks, the record is that CommonJS
+     * module, and an import of it reads the key through the load again, as Bun's own import of a CommonJS file that a
+     * `require` loaded reads the file again. With a decision, the text goes to the module loader as an ES module, as
+     * Bun's own `require` serves a hook's text, so a CommonJS body does not run and an import makes no further hook
+     * call. Any other answer, or a key whose query no live load holds,
+     * throws a TypeError, and nothing is loaded. Null is Bun's own load
+     * of `path`. An owned request, an import in the own text of a module under a registered key or a
+     * {@link requireWithOwner} request, is not asked: when its owner's table leaves it to Bun, it too gets Bun's own load
+     * of `path`.
      */
     record?(path: string, mode: "require" | "import", type: string | null): { key: string } | null;
   }
