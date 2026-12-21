@@ -4,10 +4,11 @@
 // Bun's own resolution of the specifier finds, symlinks resolved, or a key of a file when that resolution fails; Bun's
 // own resolution serves otherwise. A user onResolve hook whose answer is another namespace or names a build.module()
 // module decides alone, and `resolve` is not asked. A request of a key with a type attribute gets the file's own asset,
-// as Bun's own import of the key's plain path with that type gives it, and `load` is not asked about it. A user hook's
-// JavaScript code for such a request runs under the key as a text of the load: Bun numbers it and tells `compiled` of
-// it, so each of its `import()` calls carries a site. Each case runs a native twin (the same files loaded by Bun's own
-// `import`, no table registered) and the capability child, each in its own process, and compares what they print.
+// as Bun's own import of the key's plain path with that type gives it, and `load` is not asked about it. When the text
+// that such a request runs is JavaScript, a user hook's code or the file read with the type's loader, it runs under the
+// key as a text of the load: Bun numbers it and tells `compiled` of it, so each of its `import()` calls carries a site.
+// Each case runs a native twin (the same files loaded by Bun's own `import`, no table registered) and the capability
+// child, each in its own process, and compares what they print.
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 
@@ -39,6 +40,13 @@ export async function capture(fn) {
   } catch (error) {
     return { name: error?.name ?? null, message: error?.message ?? String(error) };
   }
+}
+export function topFrame(stack) {
+  for (const line of String(stack).split("\n")) {
+    const match = /^\s*at (?:.* \()?(\/.*?):(\d+):(\d+)\)?$/.exec(line);
+    if (match && match[1].startsWith(dir)) return { file: match[1], line: +match[2], column: +match[3] };
+  }
+  return null;
 }
 export function callsOf(fn) {
   return calls.filter(call => call.fn === fn).map(({ fn: _fn, ...rest }) => rest);
@@ -736,3 +744,122 @@ test.concurrent(
     expect(cap.exitCode).toBe(0);
   },
 );
+
+test.concurrent(
+  "a typed request of a key with type js and no hook decision runs the file under the key: import.meta.url and a stack trace show the key, table.compiled gets its text, and its import() asks resolve with a site of that text's number",
+  async () => {
+    const source = `export const url = import.meta.url;\nexport const stack = new Error().stack;\nexport const later = () => import("./x.mjs");\n`;
+    const result = await pair({
+      "g.mjs": source,
+      "x.mjs": X,
+      "twin.mjs": `
+        import { report, topFrame } from "./observe.mjs";
+        const ns = await import(import.meta.dir + "/g.mjs", { with: { type: "js" } });
+        report({ url: ns.url, at: topFrame(ns.stack), later: (await ns.later()).default });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { callsOf, makeTable, report, topFrame } from "./observe.mjs";
+        registerLoad(makeTable());
+        const ns = await import(import.meta.dir + "/g.mjs?omp-context=1", { with: { type: "js" } });
+        report({ url: ns.url, at: topFrame(ns.stack), later: (await ns.later()).default, sites: callsOf("site"), compiled: callsOf("compiled"), loads: callsOf("load") });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toMatchObject({
+      url: "file://<dir>/g.mjs",
+      at: { file: "<dir>/g.mjs", line: 2 },
+      later: "file://<dir>/x.mjs",
+    });
+    const cap = result.cap();
+    expect(cap.record).toEqual({
+      url: `file://<dir>/g.mjs?${Q}`,
+      at: { ...(twin.record.at as Rec), file: `<dir>/g.mjs?${Q}` },
+      later: "file://<dir>/x.mjs",
+      sites: [{ specifier: "./x.mjs", site: { text: 1, line: 3, column: 28 } }],
+      compiled: [{ key: `<dir>/g.mjs?${Q}`, text: 1, source, reach: ["import", "js"] }],
+      loads: [],
+    });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+function once<T>(fn: () => Promise<T>): () => Promise<T> {
+  let promise: Promise<T> | undefined;
+  return () => (promise ??= fn());
+}
+
+// No import, export, module, exports or require: the module type alone decides whether the text runs as CommonJS,
+// where `arguments` is the wrapper's, or as an ES module.
+const neutral = "globalThis.ran.push(typeof arguments);\n";
+
+describe.concurrent("a typed request of a key with a JavaScript type and no hook decision", () => {
+  const packages: [string, string, Record<string, string>][] = [
+    ["untyped", "with no type", {}],
+    ["module", "of type module", { type: "module" }],
+    ["commonjs", "of type commonjs", { type: "commonjs" }],
+  ];
+  // Each file's extension and the type attribute that imports it, which names the loader Bun compiles it with. A .txt
+  // has no JavaScript loader of its own, so only the type makes Bun read its package's type for it.
+  const subjects: [string, string][] = [
+    [".js", "js"],
+    [".cjs", "js"],
+    [".ts", "ts"],
+    [".tsx", "tsx"],
+    [".txt", "js"],
+  ];
+  const files: Record<string, string> = {};
+  const requests: [string, string][] = [];
+  for (const [dir, , type] of packages) {
+    files[`${dir}/package.json`] = JSON.stringify({ name: dir, ...type });
+    for (const [ext, attribute] of subjects) {
+      files[`${dir}/subject${ext}`] = neutral;
+      requests.push([`${dir}/subject${ext}`, attribute]);
+    }
+  }
+  /** A child's code that imports each file with its type in turn: what its text pushed and its namespace's names, or what it threw. */
+  const importEach = (suffix: string) => `
+    const out = {};
+    for (const [name, type] of ${JSON.stringify(requests)}) {
+      globalThis.ran = [];
+      const error = await capture(async () => {
+        const ns = await import(import.meta.dir + "/" + name + ${JSON.stringify(suffix)}, { with: { type } });
+        out[name] = { ran: globalThis.ran, names: Object.keys(ns) };
+      });
+      if (error) out[name] = { error };
+    }
+  `;
+  const types = once(() =>
+    pair({
+      ...files,
+      "twin.mjs": `
+        import { capture, report } from "./observe.mjs";
+        ${importEach("")}
+        report(out);
+      `,
+      "cap.mjs": `${capPrelude}
+        import { callsOf, capture, makeTable, report } from "./observe.mjs";
+        registerLoad(makeTable());
+        ${importEach("?" + Q)}
+        report({ out, compiled: callsOf("compiled") });
+      `,
+    }),
+  );
+
+  for (const [dir, label] of packages) {
+    for (const [ext, attribute] of subjects) {
+      test(`a typed import with type ${attribute} of a neutral ${ext} in a package ${label} runs under the key with the module type of Bun's own import with that type, and table.compiled gets its text`, async () => {
+        const name = `${dir}/subject${ext}`;
+        const key = `<dir>/${name}?${Q}`;
+        const result = await types();
+        const twin = result.twin();
+        expect(twin.record[name]).toMatchObject({ ran: [expect.any(String)] });
+        const cap = result.cap();
+        expect((cap.record.out as Rec)[name]).toEqual(twin.record[name]);
+        expect((cap.record.compiled as Rec[]).filter(call => call.key === key)).toEqual([
+          { key, text: 1, source: neutral, reach: ["import", attribute] },
+        ]);
+        expect(cap.exitCode).toBe(0);
+      });
+    }
+  }
+});

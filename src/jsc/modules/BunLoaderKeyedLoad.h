@@ -182,8 +182,9 @@ enum class KeyedModuleType : int32_t {
 };
 
 // Bun's transpile of `source`, a text of `key` in the load `tableId`, with `loader`, under the key, with the module
-// type that `moduleType` names. What the text's imports wrote is kept with the table for resolveKeyedImport.
-void transpileKeyedText(Zig::GlobalObject*, const WTF::String& key, uint64_t tableId, const WTF::String& referrer, const EncodedSlice& source, BunLoaderType, ErrorableResolvedSource&, KeyedModuleType moduleType = KeyedModuleType::Path);
+// type that `moduleType` names for the key's plain path imported with `typeAttribute`, the request's type attribute
+// (null: none). What the text's imports wrote is kept with the table for resolveKeyedImport.
+void transpileKeyedText(Zig::GlobalObject*, const WTF::String& key, uint64_t tableId, const WTF::String& referrer, const EncodedSlice& source, BunLoaderType, ErrorableResolvedSource&, KeyedModuleType moduleType = KeyedModuleType::Path, const WTF::String& typeAttribute = WTF::String());
 
 // GlobalObject::moduleLoaderResolve: the key that an import in the own text of a module under a registered key
 // resolves to, or nullopt for Bun's own resolution.

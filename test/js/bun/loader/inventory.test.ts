@@ -419,6 +419,16 @@ const rows: Record<string, readonly Case[]> = {
       "numbered text that table.compiled gets",
       "site of that number",
     ],
+    [
+      "typed request",
+      "type js and no hook decision",
+      "import.meta.url and a stack trace show the key",
+      "site of that text's number",
+    ],
+    ...crossed(
+      [".js", ".cjs", ".ts", ".tsx", ".txt"].map(ext => `neutral ${ext}`),
+      ["package with no type", "package of type module", "package of type commonjs"],
+    ).map(([file, scope]) => ["typed import with type", file, scope, "module type of Bun's own import with that type"]),
   ],
 };
 
