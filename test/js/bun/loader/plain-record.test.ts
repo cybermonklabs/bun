@@ -403,6 +403,24 @@ test.concurrent(
 );
 
 test.concurrent(
+  "a typed import of a path that the plain table holds, with no user hook, gets the file's own asset, as Bun's own import gives it",
+  async () => {
+    const typed = [
+      `const typed = await import("./target.mjs", { with: { type: "text" } });`,
+      `report({ text: typed.default, evaluations: evaluations(), events });`,
+    ].join("\n");
+    const { twin, cap } = await children(
+      typed,
+      [`keyedLoad("omp-context=1");`, `plainTable({ record: () => null });`, typed].join("\n"),
+      false,
+    );
+    expect(twin).toEqual({ text: files["target.mjs"], evaluations: 0, events: [] });
+    expect(cap.record).toEqual({ ...twin!, events: [recordOf("import", "text")] });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+test.concurrent(
   "record is asked with no type when an importer requests the path with two type attributes, and its untyped request gets K's record",
   async () => {
     const reach = [

@@ -189,6 +189,45 @@ test.concurrent(
   },
 );
 
+test.concurrent(
+  "a single typed import of a file under a load's key, with type text and with type json, gets the file's own asset, as Bun's own import gives it, and resolve is asked once with that type",
+  async () => {
+    const source = `export const url: string = import.meta.url;\n`;
+    const result = await pair({
+      "g.ts": source,
+      "data.json": `{ "from": "data.json" }\n`,
+      "text.mjs": `import text from "./g.ts" with { type: "text" };\nexport { text };\n`,
+      "json.mjs": `import data from "./data.json" with { type: "json" };\nexport { data };\n`,
+      "twin.mjs": `
+        import { report } from "./observe.mjs";
+        const { text } = await import(import.meta.dir + "/text.mjs");
+        const { data } = await import(import.meta.dir + "/json.mjs");
+        report({ text, data });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        const dir = import.meta.dir;
+        const keys = { "./g.ts": dir + "/g.ts?omp-context=1", "./data.json": dir + "/data.json?omp-context=1" };
+        registerLoad(makeTable({ resolve: specifier => (specifier in keys ? { key: keys[specifier] } : null) }));
+        const { text } = await import(dir + "/text.mjs?omp-context=1");
+        const { data } = await import(dir + "/json.mjs?omp-context=1");
+        report({ text, data, resolves: callsOf("resolve") });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ text: source, data: { from: "data.json" } });
+    const cap = result.cap();
+    expect(cap.record).toEqual({
+      ...twin.record,
+      resolves: [
+        { specifier: "./g.ts", referrer: "<dir>/text.mjs", type: "text", user: null },
+        { specifier: "./data.json", referrer: "<dir>/json.mjs", type: "json", user: null },
+      ],
+    });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
 const G = `export const url = import.meta.url;\n`;
 const mixedForms = {
   "typed import first": `import text from "./g.js" with { type: "text" };\nimport { url } from "./g.js";\nexport { text, url };\n`,
@@ -279,10 +318,41 @@ describe.concurrent("a specifier that a module under the key requests with and w
       });
       expect(result.twin().record).toEqual(native);
       const cap = result.cap();
-      expect(cap.record).toEqual({ ...native, resolves: asked("./g.js"), loads: [`<dir>/m.mjs?${Q}`] });
+      // What Bun's own resolution gives comes before the table's asks, so that where the table is not asked the case
+      // fails at its asks.
+      const { resolves, loads, ...imports } = cap.record;
+      expect(imports).toEqual(native);
+      expect({ resolves, loads }).toEqual({ resolves: asked("./g.js"), loads: [`<dir>/m.mjs?${Q}`] });
       expect(cap.exitCode).toBe(0);
     });
   }
+
+  // The table answers the bare specifier of an installed package with another host file, as the fork answers TypeBox
+  // with its shim, so the typed request would get that file's asset.
+  test("resolve answering the TypeBox shim for a bare specifier of an installed package: every request gets Bun's own resolution, since the typed request would get another file's asset", async () => {
+    const result = await mixedPair(
+      `import text from "@sinclair/typebox" with { type: "text" };\nimport { url } from "@sinclair/typebox";\nexport { text, url };\n`,
+      `specifier => (specifier === "@sinclair/typebox" ? { key: dir + "/shim/typebox.mjs" } : null)`,
+      {
+        files: {
+          "node_modules/@sinclair/typebox/package.json": JSON.stringify({
+            name: "@sinclair/typebox",
+            type: "module",
+            main: "index.js",
+          }),
+          "node_modules/@sinclair/typebox/index.js": G,
+          "shim/typebox.mjs": `export const url = "TypeBox shim";\n`,
+        },
+      },
+    );
+    const typebox = { text: G, url: "file://<dir>/node_modules/@sinclair/typebox/index.js", error: null };
+    expect(result.twin().record).toEqual(typebox);
+    const cap = result.cap();
+    const { resolves, loads, ...imports } = cap.record;
+    expect(imports).toEqual(typebox);
+    expect({ resolves, loads }).toEqual({ resolves: asked("@sinclair/typebox"), loads: [`<dir>/m.mjs?${Q}`] });
+    expect(cap.exitCode).toBe(0);
+  });
 
   const onlyTable = `import text from "virt-pkg" with { type: "text" };\nimport { url } from "virt-pkg";\nexport { text, url };\n`;
   // A node_modules directory turns auto-install off, so Bun's own resolution of virt-pkg fails without the network.
@@ -355,6 +425,42 @@ describe.concurrent("a specifier that a module under the key requests with and w
     expect(cap.exitCode).toBe(0);
   });
 
+  test("three loads of one module, each with its own query, each get their own record of a path that the module imports in two forms", async () => {
+    const counted = `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\nexport const url = import.meta.url;\n`;
+    const result = await pair({
+      "g.js": counted,
+      "m.mjs": mixedForms["typed import first"],
+      "twin.mjs": `
+        import { report } from "./observe.mjs";
+        const { text, url } = await import(import.meta.dir + "/m.mjs");
+        report({ text, url, evaluations: globalThis.evaluations });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        const dir = import.meta.dir;
+        const queries = ["omp-context=1", "omp-context=2", "omp-context=3"];
+        for (const query of queries)
+          registerLoad(makeTable({ queries: [query], resolve: specifier => (specifier === "./g.js" ? { key: dir + "/g.js?" + query } : null) }));
+        const got = [];
+        for (const query of queries) {
+          const { text, url } = await import(dir + "/m.mjs?" + query);
+          got.push({ text, url });
+        }
+        report({ texts: got.map(load => load.text), urls: got.map(load => load.url), evaluations: globalThis.evaluations, resolves: callsOf("resolve") });
+      `,
+    });
+    expect(result.twin().record).toEqual({ text: counted, url: "file://<dir>/g.js", evaluations: 1 });
+    const cap = result.cap();
+    const { texts, ...records } = cap.record;
+    expect(texts).toEqual([counted, counted, counted]);
+    expect(records).toEqual({
+      urls: [1, 2, 3].map(rank => `file://<dir>/g.js?omp-context=${rank}`),
+      evaluations: 3,
+      resolves: [1, 2, 3].flatMap(() => asked("./g.js")),
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+
   const aliased = `import text from "alias.pkg" with { type: "text" };\nimport { url } from "alias.pkg";\nexport { text, url };\n`;
   const keyOfRealPkg = `specifier => (specifier === "alias.pkg" ? { key: dir + "/node_modules/real.pkg/index.js?omp-context=1" } : null)`;
   const realPkg = {
@@ -388,8 +494,10 @@ describe.concurrent("a specifier that a module under the key requests with and w
     // Bun offers the changed name to the hooks again on each resolution.
     expect((twin.record.hookCalls as string[]).slice(0, 2)).toEqual(["alias.pkg", "real.pkg"]);
     const cap = result.cap();
-    expect(cap.record).toEqual({
-      ...twin.record,
+    // The hook calls and what Bun gives come before the table's asks and the key that the table's answer gives.
+    const { text, error, hookCalls, ...answered } = cap.record;
+    expect({ text, error, hookCalls }).toEqual({ text: G, error: null, hookCalls: twin.record.hookCalls });
+    expect(answered).toEqual({
       url: `file://<dir>/node_modules/real.pkg/index.js?${Q}`,
       resolves: asked("alias.pkg", "real.pkg"),
       loads: [`<dir>/m.mjs?${Q}`, `<dir>/node_modules/real.pkg/index.js?${Q}`],
@@ -430,6 +538,8 @@ describe.concurrent("a specifier that a module under the key requests with and w
         url: null,
         error: { name, message },
         hookCalls: twin.record.hookCalls,
+      });
+      expect({ resolves: cap.record.resolves, loads: cap.record.loads }).toEqual({
         resolves: asked("alias.pkg", "real.pkg"),
         loads: [`<dir>/m.mjs?${Q}`],
       });
@@ -553,7 +663,7 @@ describe.concurrent("a specifier that a module under the key requests with and w
       files: { "later.mjs": `import { url } from "./g.js";\nexport { url };\n` },
       setup: `let later = () => import(import.meta.dir + "/later.mjs");`,
       capSetup: `later = () => import(dir + "/later.mjs?omp-context=1");`,
-      fields: ", later: (await later()).url",
+      fields: ", later: await later().then(ns => ns.url, error => ({ error: String(error?.message ?? error) }))",
     });
     expect(result.twin().record).toEqual({ ...native, later: "file://<dir>/g.js" });
     const cap = result.cap();
@@ -562,6 +672,23 @@ describe.concurrent("a specifier that a module under the key requests with and w
       later: `file://<dir>/g.js?${Q}`,
       resolves: [...asked("./g.js"), { specifier: "./g.js", referrer: "<dir>/later.mjs", type: null, user: null }],
       loads: [`<dir>/m.mjs?${Q}`, `<dir>/later.mjs?${Q}`, `<dir>/g.js?${Q}`],
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("a single-type import whose resolve throws fails with the table's error, with no fallback", async () => {
+    const result = await mixedPair(
+      `import text from "./g.js" with { type: "text" };\nexport { text };\n`,
+      `specifier => {\n        if (specifier === "./g.js") throw new Error("resolve throws");\n        return null;\n      }`,
+    );
+    expect(result.twin().record).toEqual({ text: G, url: null, error: null });
+    const cap = result.cap();
+    expect(cap.record).toEqual({
+      text: null,
+      url: null,
+      error: { name: "Error", message: "resolve throws" },
+      resolves: [{ specifier: "./g.js", referrer: "<dir>/m.mjs", type: "text", user: null }],
+      loads: [`<dir>/m.mjs?${Q}`],
     });
     expect(cap.exitCode).toBe(0);
   });
