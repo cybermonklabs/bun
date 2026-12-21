@@ -316,8 +316,9 @@ declare module "bun:loader" {
    * user's `file` `onLoad` hooks, which run here, once (a pending answer throws Bun's own error, as does an answer Bun
    * refuses); else the function that user code assigned to `Module._extensions`, which Bun's `require` would call;
    * else the loader Bun's `require` would compile the file with, from its extension registry, its loader map
-   * (bunfig `[loader]`, `--loader`) and the path's default. `path` is all path: a `?` in it is part of the path, also
-   * where Bun later splits the same string (see {@link registerLoad}).
+   * (bunfig `[loader]`, `--loader`) and the path's default. `path` is all path in this call: a `?` in it is part of the
+   * path. Nothing is recorded for it, so Bun splits the same string elsewhere as it splits any other (see
+   * {@link registerLoad}).
    */
   export function requireStep(
     path: string,

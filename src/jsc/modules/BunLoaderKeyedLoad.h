@@ -47,15 +47,14 @@ public:
     // realm numbered, such as one `bun test --isolate` replaced, can outlive it.
     uint64_t realm() const { return m_realm; }
     bool holds(const WTF::String& query) const { return m_byQuery.contains(query); }
-    bool hasMadeKeys() const { return !m_madeKeys.isEmpty(); }
+    bool splitsEveryKeyAtFirst() const { return m_madeKeys.isEmpty() && m_pathArgument.isNull(); }
     // Records `key`, which Bun received as a table's answer or as a key given to a `bun:loader` function, as made by a
     // load when the text after its final `?` is a query that a load of this realm registered: its path ends at that
     // `?`. A key that ends in no such query carries no load's query, so it keeps Bun's own split at its first `?`.
     void recordMadeKey(const WTF::String& key);
-    // Records `path`, which a `bun:loader` function's contract names a path, as made by a load and all path.
-    void recordMadePath(const WTF::String& path);
     // Where the query of `key` starts: where its record puts it for a key that a load made, also once the load is
-    // dropped, and at its first `?` for any other string, as Bun's own loading splits a module path; notFound for none.
+    // dropped, nowhere for the path argument that requireStep is reading, and at its first `?` for any other string, as
+    // Bun's own loading splits a module path; notFound for none.
     size_t queryStart(const WTF::String& key) const;
     // The key without its query: the plain path that Bun reads and that the user's hooks are asked about.
     WTF::String plainPathOfKey(const WTF::String& key) const;
@@ -101,6 +100,10 @@ public:
     // ES module, whatever its kind (fetchKeyedSource); null for none.
     WTF::String& hookTextKey() { return m_hookTextKey; }
 
+    // requireStep's argument while Bun reads it, which the contract names a path: it holds no query in that call alone,
+    // and nothing is recorded for it, so a later import of the same string splits as any other string does.
+    WTF::String& pathArgument() { return m_pathArgument; }
+
     template<typename Visitor> void visit(Visitor&);
 
 private:
@@ -119,6 +122,7 @@ private:
     PlainTable m_plainTable;
     bool m_routedResolve { false };
     WTF::String m_hookTextKey;
+    WTF::String m_pathArgument;
 };
 
 // Calls the method `name` of the table object `table` with the table as `this`; a TypeError when it is not a function.

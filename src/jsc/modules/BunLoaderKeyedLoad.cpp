@@ -483,18 +483,14 @@ void LoadTables::recordMadeKey(const String& key)
         m_madeKeys.add(key, static_cast<unsigned>(last));
 }
 
-void LoadTables::recordMadePath(const String& path)
-{
-    if (path.contains('?'))
-        m_madeKeys.set(path, static_cast<unsigned>(path.length()));
-}
-
 size_t LoadTables::queryStart(const String& key) const
 {
+    if (!m_pathArgument.isNull() && key == m_pathArgument)
+        return notFound;
     if (!m_madeKeys.isEmpty()) {
         auto made = m_madeKeys.find(key);
         if (made != m_madeKeys.end())
-            return made->value == key.length() ? notFound : made->value;
+            return made->value;
     }
     return key.find('?');
 }
@@ -991,7 +987,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_dropLoad, (JSGlobalObject * lexicalGlobalOb
 extern "C" int32_t BunLoader__madeKeySplit(JSC::JSGlobalObject* global, const unsigned char* key, size_t length)
 {
     auto& tables = defaultGlobalObject(global)->m_loadTables;
-    if (!tables.hasMadeKeys())
+    if (tables.splitsEveryKeyAtFirst())
         return 0;
     WTF::String keyString = WTF::String::fromUTF8(std::span { key, length });
     size_t query = tables.queryStart(keyString);

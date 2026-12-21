@@ -356,6 +356,8 @@ const rows: Record<string, readonly Case[]> = {
     ["compileCommonJS with a null loader"],
     ["requireStep of a plain path", "requireUnderKey"],
     ["requireStep with a path that holds ?", "own loader"],
+    ["no load registered", "requireStep", "records nothing", "official Bun"],
+    ["made", "requireStep as a path", "later import()", "load's one record"],
     ["requireWithOwner", "loadKey"],
     ["onLoad and onResolve hooks", "real path"],
     ["uncaught error", "source"],

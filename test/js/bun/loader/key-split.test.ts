@@ -1029,6 +1029,78 @@ test.concurrent(
 );
 
 test.concurrent(
+  "with no load registered, requireStep of /abs/q?x/a.ts records nothing: a later import() of that string reads /abs/q as official Bun does",
+  async () => {
+    const path = `import.meta.dir + "/q?x/a.ts"`;
+    const result = await children({
+      ...GUARD,
+      "twin.mjs": `import { report } from "./observe.mjs";\n${readOf(path)}report(read);\n`,
+      "cap.mjs": [
+        `import { requireStep } from "bun:loader";`,
+        `import { report } from "./observe.mjs";`,
+        `const step = requireStep(${path});`,
+        `${readOf(path)}report({ step, ...read });`,
+      ].join("\n"),
+    });
+    const official = { value: "q file", path: "<dir>/q", url: "file://<dir>/q?x/a.ts" };
+    expect(result.twin().record).toEqual(official);
+    const cap = result.cap();
+    // In its own call the path is all path, so the .ts file gets the ts loader.
+    expect(cap.record).toEqual({ step: { loader: "ts" }, ...official });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+test.concurrent(
+  "a key that its load made, given to requireStep as a path, keeps its split at its load query: a later import() of the key gets the load's one record",
+  async () => {
+    const reads = `const read = ns => ({ value: ns.default, path: ns.path, url: ns.url });`;
+    const result = await children({
+      ...GUARD,
+      "qx/a.ts": GUARD["q?x/a.ts"],
+      "k-entry.mjs": `import * as keyed from "./keyed";\nexport { keyed };\n`,
+      "twin.mjs": [
+        `import { capture, report } from "./observe.mjs";`,
+        reads,
+        `const keyed = await import(import.meta.dir + "/qx/a.ts");`,
+        `let again;`,
+        `const error = await capture(async () => (again = await import(import.meta.dir + "/qx/a.ts")));`,
+        `report({ ...read(keyed), same: again === keyed, error });`,
+      ].join("\n"),
+      "cap.mjs": [
+        `import { registerLoad, requireStep } from "bun:loader";`,
+        `import { Q, callsOf, capture, makeTable, report } from "./observe.mjs";`,
+        reads,
+        `const made = import.meta.dir + "/q?x/a.ts?" + Q;`,
+        `registerLoad({ ...makeTable(), resolve: specifier => (specifier === "./keyed" ? { key: made } : null) });`,
+        `const { keyed } = await import(import.meta.dir + "/k-entry.mjs?" + Q);`,
+        `requireStep(made);`,
+        `let again;`,
+        `const error = await capture(async () => (again = await import(made)));`,
+        `report({ ...read(keyed), same: again === keyed, error, loads: callsOf("load").map(call => call.key) });`,
+      ].join("\n"),
+    });
+    expect(result.twin().record).toEqual({
+      value: "a.ts file",
+      path: "<dir>/qx/a.ts",
+      url: "file://<dir>/qx/a.ts",
+      same: true,
+      error: null,
+    });
+    const cap = result.cap();
+    expect(cap.record).toEqual({
+      value: "a.ts file",
+      path: "<dir>/q?x/a.ts",
+      url: key("file://<dir>/q%3Fx/a.ts"),
+      same: true,
+      error: null,
+      loads: [key("<dir>/k-entry.mjs"), key("<dir>/q?x/a.ts")],
+    });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+test.concurrent(
   "requireWithOwner from an owner under a ? directory gives loadKey the key of a file of its load",
   async () => {
     const result = await children(

@@ -17,6 +17,7 @@
 #include <JavaScriptCore/JSSourceCode.h>
 #include <JavaScriptCore/ModuleRegistryEntry.h>
 #include <JavaScriptCore/ScriptFetchParameters.h>
+#include <wtf/SetForScope.h>
 #include <wtf/text/MakeString.h>
 
 extern "C" int32_t BunLoader__requireStep(JSC::JSGlobalObject*, const BunString* path, JSC::EncodedJSValue* handler, BunString* loader);
@@ -220,11 +221,10 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireStep, (JSGlobalObject * lexicalGloba
         return throwVMTypeError(globalObject, scope, "requireStep expects a path"_s);
     String path = pathValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    globalObject->m_loadTables.recordMadePath(path);
 
     // Bun's require loads a native addon with process.dlopen, which no hook or handler takes part in
     // (CommonJS.ts overridableRequire).
-    if (globalObject->m_loadTables.plainPathOfKey(path).endsWith(".node"_s))
+    if (path.endsWith(".node"_s))
         return JSValue::encode(stepOf(globalObject, "loader"_s, jsString(vm, String("napi"_s))));
 
     BunString pathZ = Bun::toString(path);
@@ -247,6 +247,9 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireStep, (JSGlobalObject * lexicalGloba
 
     EncodedJSValue handler = JSValue::encode(jsUndefined());
     BunString loader = Zig::BunStringEmpty;
+    // Only Bun's own read below takes the argument as all path: an import that a user hook above started split the
+    // same string as Bun splits any string.
+    SetForScope pathOnly { globalObject->m_loadTables.pathArgument(), path };
     int32_t step = BunLoader__requireStep(globalObject, &pathZ, &handler, &loader);
     RETURN_IF_EXCEPTION(scope, {});
     if (step == stepHandler)
