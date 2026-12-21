@@ -50,7 +50,8 @@ public:
     bool splitsEveryKeyAtFirst() const { return m_madeKeys.isEmpty() && m_pathArgument.isNull(); }
     // Records `key`, which Bun received as a table's answer or as a key given to a `bun:loader` function, as made by a
     // load when the text after its final `?` is a query that a load of this realm registered: its path ends at that
-    // `?`. A key that ends in no such query carries no load's query, so it keeps Bun's own split at its first `?`.
+    // `?`, and the live load of that query keeps it as a key it made (servesVirtualModule). A key that ends in no such
+    // query carries no load's query, so it keeps Bun's own split at its first `?`.
     void recordMadeKey(const WTF::String& key);
     // Where the query of `key` starts: where its record puts it for a key that a load made, also once the load is
     // dropped, nowhere for the path argument that requireStep is reading, and at its first `?` for any other string, as
@@ -104,6 +105,12 @@ public:
     // and nothing is recorded for it, so a later import of the same string splits as any other string does.
     WTF::String& pathArgument() { return m_pathArgument; }
 
+    // The keys that Bun's own virtual-module path serves although a live load holds their query
+    // (servesVirtualModule). The fetch and a `require` of such a key, and the requests of its module's own text, read
+    // this record, as the key's text names the load.
+    void recordVirtualKey(const WTF::String& key) { m_virtualKeys.add(key); }
+    bool isVirtualKey(const WTF::String& key) const { return m_virtualKeys.contains(key); }
+
     template<typename Visitor> void visit(Visitor&);
 
 private:
@@ -123,6 +130,8 @@ private:
     bool m_routedResolve { false };
     WTF::String m_hookTextKey;
     WTF::String m_pathArgument;
+    // Kept for the realm, as Bun keeps the module that the key's first fetch gave.
+    WTF::HashSet<WTF::String> m_virtualKeys;
 };
 
 // Calls the method `name` of the table object `table` with the table as `this`; a TypeError when it is not a function.
@@ -187,13 +196,15 @@ enum class KeyedModuleType : int32_t {
 void transpileKeyedText(Zig::GlobalObject*, const WTF::String& key, uint64_t tableId, const WTF::String& referrer, const EncodedSlice& source, BunLoaderType, ErrorableResolvedSource&, KeyedModuleType moduleType = KeyedModuleType::Path, const WTF::String& typeAttribute = WTF::String());
 
 // GlobalObject::moduleLoaderResolve: the key that an import in the own text of a module under a registered key
-// resolves to, or nullopt for Bun's own resolution.
+// resolves to, or nullopt for Bun's own resolution. A key that Bun's own virtual-module path serves
+// (LoadTables::isVirtualKey) is that module's, whose imports are Bun's own.
 std::optional<JSC::Identifier> resolveKeyedImport(Zig::GlobalObject*, JSC::JSModuleLoader*, JSC::JSValue specifier, JSC::JSValue referrer);
 
 // GlobalObject::moduleLoaderImportModule: an import() whose calling frame runs a text of the module under the key
 // `referrer` that the key's table numbered keeps the key as its referrer and hands its type attribute and its site to
 // resolveKeyedImport; one from any other code under that key, such as what eval or new Function made or a text that
-// another load or realm numbered, resolves from the key's plain path, as Bun's own import does.
+// another load or realm numbered, resolves from the key's plain path, as Bun's own import does. One under a key that
+// Bun's own virtual-module path serves is Bun's own, with the key as its referrer.
 class KeyedDynamicImport {
     WTF_MAKE_NONCOPYABLE(KeyedDynamicImport);
 
@@ -205,10 +216,20 @@ private:
     LoadTables* m_tables { nullptr };
 };
 
+// Whether Bun's own virtual-module path serves `key`, a key whose query a live load holds: `key` is the name of a
+// build.module() or mock.module() module, and the load did not make it and gives no file of its graph that key
+// (`table.keyOf` of its plain path answers another key or null). A key that the load made or gives a file of its graph
+// is the load's, whatever module a user registered under that name. Either decision is kept for the key
+// (LoadTables::recordVirtualKey, recordMadeKey), so the key gets one module. A throw of `keyOf`, or a TypeError for
+// an answer that is neither a string nor null, is left pending.
+bool servesVirtualModule(Zig::GlobalObject*, const WTF::String& key);
+
 // fetchESMSourceCode: the source of a module under a registered key or of a load's own `node:module` record, or the
-// empty value when `specifier` is neither. A pending answer of the user's `onLoad` hook gives a promise of the source.
-// A given `decided` is set to whether the user's `file` `onLoad` hooks answered for the key's plain path. `require`: a
-// `require` makes the fetch, which Bun's own `require` compiles as it compiles a file it requires.
+// empty value when `specifier` is neither, or is a key that Bun's own virtual-module path serves (servesVirtualModule;
+// a `require`'s caller, requireLoadRecord, has decided that). A pending answer of the user's `onLoad` hook gives a
+// promise of the source. A given `decided` is set to whether the user's `file` `onLoad` hooks answered for the key's
+// plain path. `require`: a `require` makes the fetch, which Bun's own `require` compiles as it compiles a file it
+// requires.
 JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, bool* decided = nullptr, bool require = false);
 
 namespace KeyedLoad {

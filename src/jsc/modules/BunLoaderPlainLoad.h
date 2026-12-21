@@ -82,14 +82,14 @@ JSC::JSValue plainRequireDecision(Zig::GlobalObject*, JSCommonJSModule* target, 
 
 // fetchCommonJSModule, before any user `onLoad` hook, for a `require` of `key` (one that `table.record` sent there, or
 // of the key itself) into `target`, the record that Bun's `require` placed for it (CommonJS.ts requireResolved): the
-// empty value when `key` is no key of a registered load. When the module loader holds nothing for the key, the key's
-// load makes its module, with `referrer` as Bun's own `require` passes it: a CommonJS text is evaluated into `target`,
-// which is returned, and any other module goes to the module loader and gives -1, which binds the `require` to that
-// ES module (CommonJS.ts requireResolved). When the user's hooks decided, a CommonJS text goes to the module loader
-// as well, as Bun's own `require` hands it a hook's text, and gives -1. When the module loader holds the key, -1 binds the
-// `require` to it; when it
-// holds its record, the user's hooks run for the key's plain path once first, as Bun's own `require` of an ES module
-// that an `import` loaded runs them.
+// empty value when `key` is no key of a registered load, or is a key that Bun's own virtual-module path serves
+// (servesVirtualModule), which Bun's own `require` serves too. When the module loader holds nothing for the key, the
+// key's load makes its module, with `referrer` as Bun's own `require` passes it: a CommonJS text is evaluated into
+// `target`, which is returned, and any other module goes to the module loader and gives -1, which binds the `require`
+// to that ES module (CommonJS.ts requireResolved). When the user's hooks decided, a CommonJS text goes to the module
+// loader as well, as Bun's own `require` hands it a hook's text, and gives -1. When the module loader holds the key,
+// -1 binds the `require` to it; when it holds its record, the user's hooks run for the key's plain path once first, as
+// Bun's own `require` of an ES module that an `import` loaded runs them.
 JSC::JSValue requireLoadRecord(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& key, BunString* referrer);
 
 // `$resolveSync` for an unowned `require` once Bun's own resolution gave `resolved`: the key that `table.record` names

@@ -71,6 +71,9 @@ public:
     // type, specifier and the user hooks' answer. JSC resolves a static import again on later walks of the graph,
     // up to once per module of it for a builtin, and must get the same module each time.
     HashMap<String, HashMap<String, String>> staticAnswers;
+    // Every key that this load made: one that it answered or that `keyOf` gave, or one given to a `bun:loader`
+    // function with its query.
+    HashSet<String> madeKeys;
 
     unsigned nextText(const String& key) { return ++texts.add(key, 0).iterator->value; }
 };
@@ -530,10 +533,12 @@ LoadTables::~LoadTables() = default;
 void LoadTables::recordMadeKey(const String& key)
 {
     size_t last = key.reverseFind('?');
-    if (last == notFound || last == key.find('?'))
+    if (last == notFound || !m_registeredQueries.contains(key.substring(last + 1)))
         return;
-    if (m_registeredQueries.contains(key.substring(last + 1)))
+    if (last != key.find('?'))
         m_madeKeys.add(key, static_cast<unsigned>(last));
+    if (auto* table = tableOfKey(key))
+        table->madeKeys.add(key);
 }
 
 size_t LoadTables::queryStart(const String& key) const
@@ -693,6 +698,41 @@ std::optional<String> virtualModuleOfAnswer(Zig::GlobalObject* globalObject, con
     return plugins.hasVirtualModules() ? plugins.resolveVirtualModule(user, importer) : std::nullopt;
 }
 
+bool servesVirtualModule(Zig::GlobalObject* globalObject, const String& key)
+{
+    auto& tables = globalObject->m_loadTables;
+    if (tables.isVirtualKey(key))
+        return true;
+    auto& plugins = globalObject->onLoadPlugins;
+    if (!plugins.hasVirtualModules() || !plugins.virtualModules->contains(key))
+        return false;
+    auto* table = tables.tableOfKey(key);
+    if (!table || table->madeKeys.contains(key))
+        return false;
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    String path = tables.plainPathOfKey(key);
+    MarkedArgumentBuffer arguments;
+    arguments.append(jsString(vm, path));
+    ASSERT(!arguments.hasOverflowed());
+    JSValue answer = callLoadTable(globalObject, table->object.get(), "keyOf"_s, arguments);
+    RETURN_IF_EXCEPTION(scope, false);
+    if (!answer.isUndefinedOrNull()) {
+        if (!answer.isString()) {
+            throwTypeError(globalObject, scope, makeString("table.keyOf must return null or a key of its own load for "_s, path));
+            return false;
+        }
+        String given = answer.toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (given == key) {
+            tables.recordMadeKey(key);
+            return false;
+        }
+    }
+    tables.recordVirtualKey(key);
+    return true;
+}
+
 // resolveAfterUserHooks without the query that Bun's resolution keeps from `specifier`, which goes to `query`. A failed
 // resolution gives null with its error in `failure`, not thrown. When Bun's resolution offers a changed bare name to the
 // user's hooks again, a throw of theirs or an answer of theirs that Bun refuses comes back as a pending exception
@@ -825,7 +865,7 @@ std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JS
     RETURN_IF_EXCEPTION(scope, std::nullopt);
     auto dynamicImport = tables.takePendingImport(referrer);
     auto* table = tables.tableOfKey(referrer);
-    if (!table || moduleGraphOfLoader(globalObject, loader))
+    if (!table || tables.isVirtualKey(referrer) || moduleGraphOfLoader(globalObject, loader))
         return std::nullopt;
     uint64_t tableId = table->id;
     JSObject* tableObject = table->object.get();
@@ -918,7 +958,7 @@ KeyedDynamicImport::KeyedDynamicImport(Zig::GlobalObject* globalObject, JSModule
 {
     auto& tables = globalObject->m_loadTables;
     auto* table = tables.hasTables() ? tables.tableOfKey(referrer) : nullptr;
-    if (!table || moduleGraphOfLoader(globalObject, loader))
+    if (!table || tables.isVirtualKey(referrer) || moduleGraphOfLoader(globalObject, loader))
         return;
     LineColumn position;
     auto* provider = callerSourceProvider(globalObject->vm(), &position);
@@ -958,6 +998,12 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
         RELEASE_AND_RETURN(scope, Zig::createObjectModuleSourceCode(globalObject, exports, WTF::move(key)));
     }
 
+    if (!require) {
+        bool virtualModule = servesVirtualModule(globalObject, key);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (virtualModule)
+            return {};
+    }
     auto* table = tables.tableOfKey(key);
     if (!table)
         return {};

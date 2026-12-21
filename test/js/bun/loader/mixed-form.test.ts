@@ -496,12 +496,18 @@ describe.concurrent("a specifier that a module under the key requests with and w
   });
 
   // The hook answers ./g.js with the name of a build.module() module, whose url is "virtual". resolve answers the key
-  // of a file for it; at an absolute name that is the key of the file v.js at the same path, whose url is "disk".
+  // of a file for it; at an absolute name that is the key of the file v.js at that name's plain path, whose url is
+  // "disk", and a name that ends in the load's query is that key itself.
   for (const [answer, name, resolve] of [
     ["a build.module() name", `"virtual-g"`, keyOfG],
     [
       "the absolute path of a build.module() module, beside a file at that path",
       `import.meta.dir + "/v.js"`,
+      `specifier => (specifier === "./g.js" ? { key: dir + "/v.js?omp-context=1" } : null)`,
+    ],
+    [
+      "the absolute path of a build.module() module whose name ends in the load's query, beside a file at its plain path",
+      `import.meta.dir + "/v.js?omp-context=1"`,
       `specifier => (specifier === "./g.js" ? { key: dir + "/v.js?omp-context=1" } : null)`,
     ],
   ] as const) {

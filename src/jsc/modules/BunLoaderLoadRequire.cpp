@@ -22,7 +22,7 @@ void setKeyedImportMetaRequire(Zig::GlobalObject* globalObject, Zig::ImportMetaO
     String keyString = key.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, );
     JSObject* table = globalObject->m_loadTables.objectOfKey(keyString);
-    if (!table)
+    if (!table || globalObject->m_loadTables.isVirtualKey(keyString))
         return;
 
     MarkedArgumentBuffer arguments;

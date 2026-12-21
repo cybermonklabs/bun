@@ -1185,48 +1185,296 @@ describe.concurrent("a user onResolve hook of namespace file whose filter matche
     }
   }
 
-  test("returning the absolute path of a build.module() module, beside a file at that path: the import gets the module, and resolve is not asked", async () => {
-    // resolve answers the key of the file at the hook's answer, whose default names the file and its key.
-    const virtualHook = `
-      const hookCalls = [];
+  // resolve answers the key of the file at the hook's answer, whose default names the file and its key. A name that ends
+  // in the load's query is that key itself.
+  for (const [answer, name] of [
+    ["the absolute path of a build.module() module, beside a file at that path", `import.meta.dir + "/v.mjs"`],
+    [
+      "the absolute path of a build.module() module whose name ends in the load's query, beside a file at its plain path",
+      `import.meta.dir + "/v.mjs?omp-context=1"`,
+    ],
+  ] as const) {
+    test(`returning ${answer}: the import gets the module, and resolve is not asked`, async () => {
+      const virtualHook = `
+        const hookCalls = [];
+        Bun.plugin({
+          name: "x resolver",
+          setup(build) {
+            build.module(${name}, () => ({ exports: { default: "virtual module" }, loader: "object" }));
+            build.onResolve({ filter: /x\\.mjs$/ }, args => {
+              hookCalls.push({ path: args.path, importer: args.importer });
+              return { path: ${name} };
+            });
+          },
+        });
+      `;
+      const result = await pair({
+        "m.mjs": `import x from "./x.mjs";\nexport { x };\n`,
+        "x.mjs": `export default "x " + import.meta.url;\n`,
+        "v.mjs": `export default "v " + import.meta.url;\n`,
+        "twin.mjs": `
+          import { report } from "./observe.mjs";
+          ${virtualHook}
+          report({ x: (await import(import.meta.dir + "/m.mjs")).x, hookCalls });
+        `,
+        "cap.mjs": `${capPrelude}
+          import { dirname, join } from "node:path";
+          import { callsOf, distinct, makeTable, report } from "./observe.mjs";
+          ${virtualHook}
+          registerLoad(makeTable({
+            resolve: (specifier, referrer, type, user) => ({ key: (user ?? join(dirname(referrer), specifier)) + "?omp-context=1" }),
+          }));
+          const { x } = await import(import.meta.dir + "/m.mjs?omp-context=1");
+          report({ x, hookCalls, resolves: distinct(callsOf("resolve")), loads: callsOf("load").map(call => call.key) });
+        `,
+      });
+      const twin = result.twin();
+      expect(twin.record).toEqual({ x: "virtual module", hookCalls: [{ path: "./x.mjs", importer: "<dir>/m.mjs" }] });
+      const cap = result.cap();
+      expect(cap.record).toEqual({ ...twin.record, resolves: [], loads: [`<dir>/m.mjs?${Q}`] });
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+});
+
+// The load gives each key a file of its graph, so the keys stay the load's although a user registered each as a
+// build.module() name. The twin imports the files at the keys' plain paths, which the load reads.
+test.concurrent(
+  "a key of the load that a user also registered as a build.module() name: the load's own import of it, from the host or from a module under a key whose resolve answers it, gets the load's record",
+  async () => {
+    const virtual = `
       Bun.plugin({
-        name: "x resolver",
+        name: "virtual keys",
         setup(build) {
-          build.module(import.meta.dir + "/v.mjs", () => ({ exports: { default: "virtual module" }, loader: "object" }));
-          build.onResolve({ filter: /x\\.mjs$/ }, args => {
-            hookCalls.push({ path: args.path, importer: args.importer });
-            return { path: import.meta.dir + "/v.mjs" };
-          });
+          for (const name of ["v.mjs", "w.mjs"])
+            build.module(import.meta.dir + "/" + name + "?omp-context=1", () => ({ exports: { default: "virtual module" }, loader: "object" }));
         },
       });
     `;
     const result = await pair({
-      "m.mjs": `import x from "./x.mjs";\nexport { x };\n`,
-      "x.mjs": `export default "x " + import.meta.url;\n`,
+      "m.mjs": `import v from "./v.mjs";\nexport { v };\n`,
       "v.mjs": `export default "v " + import.meta.url;\n`,
+      "w.mjs": `export default "w " + import.meta.url;\n`,
       "twin.mjs": `
         import { report } from "./observe.mjs";
-        ${virtualHook}
-        report({ x: (await import(import.meta.dir + "/m.mjs")).x, hookCalls });
+        ${virtual}
+        const { v } = await import(import.meta.dir + "/m.mjs");
+        const { default: w } = await import(import.meta.dir + "/w.mjs");
+        report({ v, w });
       `,
       "cap.mjs": `${capPrelude}
-        import { dirname, join } from "node:path";
-        import { callsOf, distinct, makeTable, report } from "./observe.mjs";
-        ${virtualHook}
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        ${virtual}
         registerLoad(makeTable({
-          resolve: (specifier, referrer, type, user) => ({ key: (user ?? join(dirname(referrer), specifier)) + "?omp-context=1" }),
+          resolve: specifier => (specifier === "./v.mjs" ? { key: import.meta.dir + "/v.mjs?omp-context=1" } : null),
+          keyOf: path => path + "?omp-context=1",
         }));
-        const { x } = await import(import.meta.dir + "/m.mjs?omp-context=1");
-        report({ x, hookCalls, resolves: distinct(callsOf("resolve")), loads: callsOf("load").map(call => call.key) });
+        const { v } = await import(import.meta.dir + "/m.mjs?omp-context=1");
+        const { default: w } = await import(import.meta.dir + "/w.mjs?omp-context=1");
+        report({ v, w, loads: callsOf("load").map(call => call.key) });
       `,
     });
     const twin = result.twin();
-    expect(twin.record).toEqual({ x: "virtual module", hookCalls: [{ path: "./x.mjs", importer: "<dir>/m.mjs" }] });
+    expect(twin.record).toEqual({ v: "v file://<dir>/v.mjs", w: "w file://<dir>/w.mjs" });
     const cap = result.cap();
-    expect(cap.record).toEqual({ ...twin.record, resolves: [], loads: [`<dir>/m.mjs?${Q}`] });
+    expect(cap.record).toEqual({
+      v: `v file://<dir>/v.mjs?${Q}`,
+      w: `w file://<dir>/w.mjs?${Q}`,
+      loads: [`<dir>/m.mjs?${Q}`, `<dir>/v.mjs?${Q}`, `<dir>/w.mjs?${Q}`],
+    });
     expect(cap.exitCode).toBe(0);
+  },
+);
+
+// Requests of the host, which Bun resolves with no table: the hook answers a build.module() name that ends in the
+// load's query, at whose plain path the file v.mjs has the marker "disk".
+test.concurrent(
+  "the host's import and require whose user hook answers a build.module() name that ends in the load's query, beside a file at its plain path, get the module, and load is not asked",
+  async () => {
+    const hook = `
+      const hookCalls = [];
+      Bun.plugin({
+        name: "virtual",
+        setup(build) {
+          build.module(import.meta.dir + "/v.mjs?omp-context=1", () => ({ exports: { marker: "virtual" }, loader: "object" }));
+          build.onResolve({ filter: /^\\.\\/x\\.(?:mjs|cjs)$/ }, args => {
+            hookCalls.push(args.path);
+            return { path: import.meta.dir + "/v.mjs?omp-context=1" };
+          });
+        },
+      });
+    `;
+    const reach = `const imported = (await import("./x.mjs")).marker;\nconst required = require("./x.cjs").marker;`;
+    const result = await pair({
+      "v.mjs": `export const marker = "disk";\n`,
+      "twin.mjs": `
+        import { report } from "./observe.mjs";
+        ${hook}
+        ${reach}
+        report({ imported, required, hookCalls });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        ${hook}
+        registerLoad(makeTable());
+        ${reach}
+        report({ imported, required, hookCalls, loads: callsOf("load").map(call => call.key) });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ imported: "virtual", required: "virtual", hookCalls: ["./x.mjs", "./x.cjs"] });
+    const cap = result.cap();
+    expect(cap.record).toEqual({ ...twin.record, loads: [] });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+// The host's hook answers ./x.mjs with a build.module() name that ends in the load's query, whose module has
+// JavaScript source. A second hook notes each request of ./dep.mjs and ./dep.cjs with its importer.
+test.concurrent(
+  "a build.module() module with JavaScript source that a user hook answers under a key of the load: its own import, import() and import.meta.require resolve as Bun's own do, and neither resolve nor require of the table is asked",
+  async () => {
+    const source = [
+      `import dep from "./dep.mjs";`,
+      `export const marker = "virtual";`,
+      `export const imported = dep;`,
+      `export const later = () => import("./dep.mjs").then(ns => ns.default);`,
+      `export const required = import.meta.require("./dep.cjs");`,
+      `export const meta = import.meta.url;`,
+    ].join("\n");
+    const hook = `
+      const depCalls = [];
+      Bun.plugin({
+        name: "virtual source",
+        setup(build) {
+          build.module(import.meta.dir + "/v.mjs?omp-context=1", () => ({ contents: ${JSON.stringify(source)}, loader: "js" }));
+          build.onResolve({ filter: /^\\.\\/x\\.mjs$/ }, () => ({ path: import.meta.dir + "/v.mjs?omp-context=1" }));
+          build.onResolve({ filter: /^\\.\\/dep\\.(?:mjs|cjs)$/ }, args => {
+            depCalls.push({ path: args.path, importer: args.importer });
+          });
+        },
+      });
+    `;
+    const reach = `const ns = await import("./x.mjs");
+      const got = { marker: ns.marker, imported: ns.imported, later: await ns.later(), required: ns.required, meta: ns.meta };`;
+    const result = await pair({
+      "v.mjs": `export const marker = "disk";\n`,
+      "dep.mjs": `export default "dep";\n`,
+      "dep.cjs": `module.exports = "dep cjs";\n`,
+      "twin.mjs": `
+        import { report } from "./observe.mjs";
+        ${hook}
+        ${reach}
+        report({ ...got, depCalls });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        ${hook}
+        registerLoad(makeTable());
+        ${reach}
+        report({ ...got, depCalls, resolves: callsOf("resolve"), requires: callsOf("require"), loads: callsOf("load").map(call => call.key) });
+      `,
+    });
+    const twin = result.twin();
+    const dep = (path: string) => ({ path, importer: "<dir>/v.mjs" });
+    expect(twin.record).toEqual({
+      marker: "virtual",
+      imported: "dep",
+      later: "dep",
+      required: "dep cjs",
+      meta: `file://<dir>/v.mjs?${Q}`,
+      depCalls: [dep("./dep.mjs"), dep("./dep.cjs"), dep("./dep.mjs")],
+    });
+    const cap = result.cap();
+    expect(cap.record).toEqual({ ...twin.record, resolves: [], requires: [], loads: [] });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+// JSC keeps one module record per key, so where a build.module() name ends in a live load's query, each request of it
+// must get the same module, whichever comes first. Each child runs, in the case's order, an import of the key itself
+// ("load"), a host require and a host import whose user hook answers the key, and notes for each where its default
+// export came from ("load" for the load's record, "virtual" for the module, "disk" for the file) and whether it is the
+// first request's object.
+const orderSetup = `
+  const key = import.meta.dir + "/v.mjs?omp-context=1";
+  Bun.plugin({
+    name: "virtual key",
+    setup(build) {
+      build.module(key, () => ({ exports: { default: { from: "virtual" } }, loader: "object" }));
+      build.onResolve({ filter: /^\\.\\/x\\.(?:mjs|cjs)$/ }, () => ({ path: key }));
+    },
   });
-});
+  const steps = {
+    load: async () => (await import(key)).default,
+    "hook require": async () => require("./x.cjs").default,
+    "hook import": async () => (await import("./x.mjs")).default,
+  };
+  async function run(order) {
+    const got = [];
+    let first;
+    for (const step of order) {
+      try {
+        const value = await steps[step]();
+        first ??= value;
+        got.push({ step, from: value?.from ?? null, same: value === first });
+      } catch (error) {
+        got.push({ step, error: String(error?.message ?? error) });
+      }
+    }
+    return got;
+  }
+`;
+for (const [name, keyOf, from, gets] of [
+  [
+    "a key that the live load gives a file of its graph",
+    `path => path + "?omp-context=1"`,
+    "load",
+    "the load's one record",
+  ],
+  [
+    "a name that ends in the live load's query and names no file of its graph",
+    `() => null`,
+    "virtual",
+    "the virtual module, one object, and load is not asked",
+  ],
+] as const) {
+  for (const [when, order] of [
+    ["the load reaches it first", ["load", "hook require", "hook import"]],
+    ["a user hook answers it first", ["hook require", "hook import", "load"]],
+  ] as const) {
+    test.concurrent(
+      `a build.module() name that is ${name}, where ${when}: every import and require of it gets ${gets}`,
+      async () => {
+        const result = await pair({
+          "v.mjs": `export default { from: "disk" };\n`,
+          "twin.mjs": `
+          import { report } from "./observe.mjs";
+          ${orderSetup}
+          report({ got: await run(${JSON.stringify(order)}) });
+        `,
+          "cap.mjs": `${capPrelude}
+          import { callsOf, makeTable, report } from "./observe.mjs";
+          ${orderSetup}
+          registerLoad(makeTable({
+            load: loaded => (loaded === key ? { contents: 'export default { from: "load" };', loader: "js" } : null),
+            keyOf: ${keyOf},
+          }));
+          report({ got: await run(${JSON.stringify(order)}), loads: callsOf("load").map(call => call.key) });
+        `,
+        });
+        const twin = result.twin();
+        expect(twin.record).toEqual({ got: order.map(step => ({ step, from: "virtual", same: true })) });
+        const cap = result.cap();
+        expect(cap.record).toEqual({
+          got: order.map(step => ({ step, from, same: true })),
+          loads: from === "load" ? [`<dir>/v.mjs?${Q}`] : [],
+        });
+        expect(cap.exitCode).toBe(0);
+      },
+    );
+  }
+}
 
 test.concurrent(
   "a user onResolve hook of namespace node sees, from a module under the key, what it sees on Bun's own import",

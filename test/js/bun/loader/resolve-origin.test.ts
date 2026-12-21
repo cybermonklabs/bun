@@ -858,6 +858,35 @@ describe.concurrent("request-local origin and table lifetime", () => {
       graph: [{ key: "<dir>/old.cjs?owner=one", nativePlaceholder: false }, ...(change === "drop" ? [] : [{ key: "<dir>/new.cjs?owner=one", nativePlaceholder: false }])],
     });
   });
+
+  // The host's own require, which Bun resolves with no table, meets a user hook that answers the owner's key of v.cjs,
+  // a build.module() name that the owner's load gives no file of its graph. An owned require with that key as its owner
+  // is then the module's own require.
+  test("an owned require whose owner key a user hook answered as a build.module() module is the plain native require, and resolve is not asked", async () => {
+    const setup = String.raw`Bun.plugin({ name: "virtual", setup(build) {
+      build.module(h.key("v.cjs"), () => ({ exports: { kind: "virtual" }, loader: "object" }));
+      build.onResolve({ filter: /virtual\.cjs$/ }, args => { h.note("virtual", args); return { path: h.key("v.cjs") }; });
+    } });`;
+    const { twin, cap } = await pair(
+      { "v.cjs": 'module.exports = { kind: "disk" };' },
+      `${setup}
+       const value = h.native("./virtual.cjs");
+       const dep = h.native("./dep.cjs");
+       h.emit({ kind: value.kind, dep: dep.kind, hooks: h.hooks });`,
+      `${setup}
+       h.table(loader, { resolve: () => ({ key: h.key("v.cjs") }) });
+       const value = h.native("./virtual.cjs");
+       const dep = h.own(loader, h.key("v.cjs"), h.native, "./dep.cjs", h.commonJSGraph(loader));
+       h.emit({ kind: value.kind, dep: dep.kind, hooks: h.hooks, routes: h.routes, graph: h.graph }, loader);`,
+    );
+    const hooks = [hook("virtual", "./virtual.cjs", "<dir>/entry.mjs")];
+    finish(
+      twin,
+      cap,
+      { kind: "virtual", dep: "native", hooks },
+      { kind: "virtual", dep: "native", hooks, routes: [], graph: [] },
+    );
+  });
 });
 
 describe.concurrent("native-only callback wrappers", () => {

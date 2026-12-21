@@ -54,6 +54,7 @@ const rows: Record<string, readonly Case[]> = {
       ["before registerLoad", "after registerLoad"],
     ).map(terms => ["onResolve", ...terms]),
     ["onResolve", "absolute path of a build.module() module", "resolve is not asked"],
+    ["onResolve", "build.module() module whose name ends in the load's query", "resolve is not asked"],
     ["load returning contents"],
     ["load returning null"],
     ["line holding a keyed import"],
@@ -81,6 +82,24 @@ const rows: Record<string, readonly Case[]> = {
     ["null load", "reflect-metadata"],
     ["null load", "Node's compile cache enabled"],
     ["null load", "async transpiler turned off"],
+    ["key of the load", "build.module() name", "load's own import", "load's record"],
+    ["host's import and require", "build.module() name that ends in the load's query", "load is not asked"],
+    [
+      "build.module() module with JavaScript source",
+      "own import, import() and import.meta.require",
+      "neither resolve nor require of the table is asked",
+    ],
+    ...[
+      ["key that the live load gives a file of its graph", "the load's one record"],
+      ["names no file of its graph", "the virtual module, one object"],
+    ].flatMap(([key, gets]) =>
+      ["the load reaches it first", "a user hook answers it first"].map(when => [
+        "build.module() name",
+        key,
+        when,
+        gets,
+      ]),
+    ),
   ],
   "load-require": [
     ["free require"],
@@ -201,6 +220,7 @@ const rows: Record<string, readonly Case[]> = {
     ["dropped by its returned function"],
     ["plain record", "own mode"],
     ["plain record", "build.module() module", "resolve is not asked"],
+    ["plain record", "build.module() module whose name ends in a live load's query", "resolve is not asked"],
   ],
   "plain-record": [
     ...["record naming K", "table with no record"].flatMap(table =>
@@ -305,6 +325,7 @@ const rows: Record<string, readonly Case[]> = {
     ["nested native require", "another owned request"],
     ["nested owned require", "keyed import", "own mode"],
     ["requireWithOwner", "mode require", "null site"],
+    ["owner key", "build.module() module", "plain native require"],
     ["owned require", "build.module() module", "resolve is not asked"],
     ...["throw", "rejected promise", "pending promise"].map(kind => [kind, "leaves the next request native"]),
     ["direct calls preserve receiver", "return and thrown object"],
@@ -388,12 +409,11 @@ const rows: Record<string, readonly Case[]> = {
     ["with and without a type attribute", "changed bare name", "throws when it is offered that name"],
     ["with and without a type attribute", "changed bare name", "{ path: 1 }", "which Bun refuses"],
     ["with and without a type attribute", "answers another namespace", "resolve is not asked"],
-    ...["a build.module() name", "the absolute path of a build.module() module"].map(answer => [
-      "with and without a type attribute",
-      answer,
-      "resolve is not asked",
-      "virtual module",
-    ]),
+    ...[
+      "a build.module() name",
+      "the absolute path of a build.module() module",
+      "a build.module() module whose name ends in the load's query",
+    ].map(answer => ["with and without a type attribute", answer, "resolve is not asked", "virtual module"]),
     ["with and without a type attribute", "{ key: 42 }", "which Bun refuses"],
     ["with and without a type attribute", "first-? cut names another file", "every request gets that other file"],
     ["with and without a type attribute", "package root whose main names another file", "main file"],

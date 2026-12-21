@@ -126,7 +126,7 @@ const files = {
   "node_modules/cond.pkg/require.cjs": `module.exports = { branch: "require" };\n`,
   "node_modules/cond.pkg/default.cjs": `module.exports = { branch: "default" };\n`,
   // A plain record whose import and require of ./g.mjs a user hook answers with the absolute name of a build.module()
-  // module, and the file at that name.
+  // module, and the file at that name's plain path.
   "virtual-record.mjs": `import { marker as imported } from "./g.mjs";\nconst required = require("./g.mjs").marker;\nexport { imported, required };\n`,
   "v.mjs": `export const marker = "disk";\n`,
 };
@@ -336,46 +336,75 @@ test.concurrent("a plain record's import and require reach the plain table each 
   expect(cap.exitCode).toBe(0);
 });
 
-test.concurrent(
-  "a plain record's import and require whose user hook answers the absolute path of a build.module() module, beside a file at that path, get the module, and the plain table's resolve is not asked",
-  async () => {
-    // Run-time imports, so that the hook and the capability child's table are in place before Bun resolves the
-    // record's requests. The table answers the file at the hook's answer, under a query, as a host copy.
-    const setup = [
-      `const offered = [];`,
-      `Bun.plugin({`,
-      `  name: "virtual",`,
-      `  setup(build) {`,
-      `    build.module(import.meta.dir + "/v.mjs", () => ({ exports: { marker: "virtual" }, loader: "object" }));`,
-      `    build.onResolve({ filter: /^\\.\\/g\\.mjs$/ }, args => {`,
-      `      offered.push(args.path);`,
-      `      return { path: import.meta.dir + "/v.mjs" };`,
-      `    });`,
-      `  },`,
-      `});`,
-    ].join("\n");
-    const reachRecord = `const { imported, required } = await import(import.meta.dir + "/virtual-record.mjs");`;
-    const { twin, cap } = await pair(
-      `${setup}\n${reachRecord}\nreport({ imported, required, offered });`,
-      [
-        setup,
-        `setPlainTable({`,
-        `  paths: new Set([import.meta.dir + "/virtual-record.mjs"]),`,
-        `  load: () => null,`,
-        `  resolve(specifier, referrer, type, user, mode) {`,
-        `    asked.push({ specifier, user, mode });`,
-        `    return { key: import.meta.dir + "/v.mjs?plain=1" };`,
+// The second name ends in the query of a load that the capability child registers, which gives no file of its graph
+// that key; the load notes every key it is asked to load and every path keyOf is asked about.
+const liveLoad = String.raw`import { registerLoad } from "bun:loader";
+const loads = [];
+const keyOfs = [];
+const unasked = fn => () => {
+  throw new Error("the load's " + fn + " was asked");
+};
+registerLoad({
+  queries: ["omp-context=1"],
+  boundModule: {},
+  resolve: unasked("resolve"),
+  load: key => (loads.push(key), null),
+  require: () => require,
+  compiled: () => {},
+  builtin: unasked("builtin"),
+  keyOf: path => (keyOfs.push(path), null),
+});`;
+
+for (const [answer, name, load] of [
+  ["the absolute path of a build.module() module, beside a file at that path", `import.meta.dir + "/v.mjs"`, null],
+  [
+    "the absolute path of a build.module() module whose name ends in a live load's query, beside a file at its plain path",
+    `import.meta.dir + "/v.mjs?omp-context=1"`,
+    liveLoad,
+  ],
+] as const) {
+  test.concurrent(
+    `a plain record's import and require whose user hook answers ${answer}, get the module, and the plain table's resolve is not asked`,
+    async () => {
+      // Run-time imports, so that the hook and the capability child's table are in place before Bun resolves the
+      // record's requests. The table answers the file at the hook's answer, under a query, as a host copy.
+      const setup = [
+        `const offered = [];`,
+        `Bun.plugin({`,
+        `  name: "virtual",`,
+        `  setup(build) {`,
+        `    build.module(${name}, () => ({ exports: { marker: "virtual" }, loader: "object" }));`,
+        `    build.onResolve({ filter: /^\\.\\/g\\.mjs$/ }, args => {`,
+        `      offered.push(args.path);`,
+        `      return { path: ${name} };`,
+        `    });`,
         `  },`,
         `});`,
-        reachRecord,
-        `report({ imported, required, offered, asked });`,
-      ].join("\n"),
-      { imported: "virtual", required: "virtual" },
-    );
-    expect(cap.record).toEqual({ ...twin, asked: [] });
-    expect(cap.exitCode).toBe(0);
-  },
-);
+      ].join("\n");
+      const reachRecord = `const { imported, required } = await import(import.meta.dir + "/virtual-record.mjs");`;
+      const { twin, cap } = await pair(
+        `${setup}\n${reachRecord}\nreport({ imported, required, offered });`,
+        [
+          setup,
+          ...(load ? [load] : []),
+          `setPlainTable({`,
+          `  paths: new Set([import.meta.dir + "/virtual-record.mjs"]),`,
+          `  load: () => null,`,
+          `  resolve(specifier, referrer, type, user, mode) {`,
+          `    asked.push({ specifier, user, mode });`,
+          `    return { key: import.meta.dir + "/v.mjs?plain=1" };`,
+          `  },`,
+          `});`,
+          reachRecord,
+          `report({ imported, required, offered, asked${load ? ", loads, keyOfs" : ""} });`,
+        ].join("\n"),
+        { imported: "virtual", required: "virtual" },
+      );
+      expect(cap.record).toEqual({ ...twin, asked: [], ...(load ? { loads: [], keyOfs: ["<dir>/v.mjs"] } : {}) });
+      expect(cap.exitCode).toBe(0);
+    },
+  );
+}
 
 test.concurrent("resolves a host-served import from a plain path through the plain table after user hooks", async () => {
   const reaches = ["static", "dynamic", "esm-require", "cjs-require", "create-require"] as const;

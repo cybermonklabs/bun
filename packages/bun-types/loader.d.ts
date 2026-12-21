@@ -61,7 +61,8 @@ declare module "bun:loader" {
    * `table.resolve`, then its own resolution in its `require` mode, once. A key of a file in a load is given to
    * `loadKey`, whose result, `undefined` included, is the result, before Bun's require map holds anything for it; any
    * other result continues as Bun's own `require` continues with it, with `options` and the number of arguments of
-   * the call. With no live table holding the query of `ownerKey`, or while user code replaced
+   * the call. With no live table holding the query of `ownerKey`, for an `ownerKey` that is the name of a
+   * `build.module()` or `mock.module()` module that serves it (see the table's `load`), or while user code replaced
    * `Module.prototype.require`, it is the plain call of `nativeRequire` with `specifier` and the arguments after
    * `loadKey`. Throws a TypeError, before any other read, for an `ownerKey` that is not a string, a `nativeRequire`
    * that is no such function, or a `loadKey` that is not a function.
@@ -154,6 +155,12 @@ declare module "bun:loader" {
      * match decides. Null reads the key's plain path. `text` is the number Bun gives the text this call settles,
      * counted from 1 per key. Bun asks only for a request with no `type` attribute: a typed request of a key gets what
      * Bun's own import of its plain path with that `type` gives, the hooks' decision first.
+     *
+     * Bun does not ask about a key that is the name of a `build.module()` or `mock.module()` module, unless this load
+     * made the key or `keyOf` gives it for its plain path: that module serves the key for every request, also where it
+     * ends in one of `queries`, as in Bun's own load, and the module's own imports and `require` resolve as Bun's own
+     * do. A key that this load made or gives a file of its graph stays the load's, whatever module a user registered
+     * under that name. Once `keyOf` answers about such a key, Bun keeps that decision for it.
      */
     load(key: string, user: Contents | null, text: number): Contents | null;
 
@@ -183,7 +190,9 @@ declare module "bun:loader" {
 
     /**
      * The key of a plain path in this load's graph, or null outside it. A saved builtin extension handler asks when
-     * its filename argument differs from the bound record's own path.
+     * its filename argument differs from the bound record's own path. Bun asks about the plain path of a key under one
+     * of `queries` that is the name of a `build.module()` or `mock.module()` module, which serves it when the answer is
+     * not that key (see `load`).
      */
     keyOf(path: string): string | null;
 

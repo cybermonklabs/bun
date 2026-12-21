@@ -299,10 +299,12 @@ JSValue plainRequireDecision(Zig::GlobalObject* globalObject, JSCommonJSModule* 
 
 JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* target, const String& key, BunString* referrer)
 {
-    if (!globalObject->m_loadTables.tableOfKey(key))
-        return {};
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
+    bool virtualModule = servesVirtualModule(globalObject, key);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (virtualModule || !globalObject->m_loadTables.tableOfKey(key))
+        return {};
     auto* loader = globalObject->moduleLoader();
     Identifier keyIdentifier = Identifier::fromString(vm, key);
     auto* entry = loader->registryEntry(keyIdentifier);

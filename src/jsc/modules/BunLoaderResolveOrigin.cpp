@@ -176,7 +176,9 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
     int32_t argumentCount = static_cast<int32_t>(callFrame->argumentCount() - 3);
     JSValue parent = handle->boundThis();
     auto* parentModule = dynamicDowncast<JSCommonJSModule>(parent);
-    if (!globalObject->m_loadTables.idOfKey(owner) || requireIsReplaced(globalObject) || (parentModule && parentModule->moduleGraph())) {
+    // An owner key that Bun's own virtual-module path serves is that module's, whose `require` is Bun's own.
+    auto& tables = globalObject->m_loadTables;
+    if (!tables.idOfKey(owner) || tables.isVirtualKey(owner) || requireIsReplaced(globalObject) || (parentModule && parentModule->moduleGraph())) {
         MarkedArgumentBuffer arguments;
         for (size_t i = 2; i < callFrame->argumentCount(); ++i) {
             if (i != 3)
