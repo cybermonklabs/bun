@@ -579,6 +579,161 @@ const result = await h.attempt(() => h.view(h.nodeRequire(h.at("target.js"))));
     });
   }
 
+  // requireStep refuses a pending answer of the user's hook as an async module, and, as Bun's own require does, gives
+  // its value, once it settles, to Bun's own handling of a hook's answer (handleVirtualModuleResult), which compiles its
+  // contents and runs nothing: contents that do not parse reject a promise that nothing handles.
+  for (const [answered, contents, exits] of [
+    ["contents that do not parse", "module.exports = (;", { exitCode: 1, rejections: ["Unexpected ;"] }],
+    [
+      "contents that parse",
+      "globalThis.__evals = (globalThis.__evals ?? 0) + 1;\nmodule.exports = 1;\n",
+      { exitCode: 0, rejections: [] },
+    ],
+  ] as const) {
+    test(`requireStep of a path whose user file hook gives a pending answer with ${answered}: it throws what Bun's own require of the file throws, and the process reports what Bun's own require leaves`, async () => {
+      const hook = String.raw`
+const hookCalls = [];
+const answers = [];
+Bun.plugin({
+  name: "user",
+  setup(build) {
+    build.onLoad({ filter: /target\.js$/ }, args => {
+      hookCalls.push(args.path);
+      const answer = (async () => { await null; return { contents: ${JSON.stringify(contents)}, loader: "js" }; })();
+      answers.push(answer);
+      return answer;
+    });
+  },
+});
+`;
+      // The answers settle after Bun's own reactions to them.
+      const settled = "await Promise.allSettled(answers);\n";
+      const cap =
+        CAP +
+        hook +
+        String.raw`
+const t = h.recordingTable(loader);
+const result = await h.attempt(() => h.view(loader.requireStep(h.at("target.js"))));
+` +
+        settled +
+        `h.emit({ hookCalls, result, evals: globalThis.__evals ?? 0, load: t.of("load") });\n`;
+      const twin =
+        TWIN +
+        hook +
+        String.raw`
+const result = await h.attempt(() => h.view(h.nodeRequire(h.at("target.js"))));
+` +
+        settled +
+        `h.emit({ hookCalls, result, evals: globalThis.__evals ?? 0 });\n`;
+      const result = await run({ "target.js": TARGET }, cap, twin, [], true);
+      const error = {
+        name: "TypeError",
+        message: `require() async module "<dir>/target.js" is unsupported. use "await import()" instead.`,
+      };
+      expect(result.twin).toEqual({ hookCalls: ["<dir>/target.js"], result: { error }, evals: 0, ...exits });
+      expect(result.cap).toEqual({ ...result.twin, load: [] });
+    });
+  }
+
+  // A require of a key that no load made, whose ES record an import made, gives the hook's decision to Bun's own
+  // handling of a hook's answer before that record serves it, as Bun's own require does: contents that do not parse
+  // throw Bun's error, an object answer with an __esModule default is the require's exports, and contents that compile
+  // leave the import's record and do not run.
+  const IMPORTED_ES = `globalThis.__evals = (globalThis.__evals ?? 0) + 1;\nexport default { from: "disk" };\n`;
+  const settledHook = (answer: string) => String.raw`
+let hookCalls = 0;
+Bun.plugin({
+  name: "user",
+  setup(build) {
+    build.onLoad({ filter: /es\.js$/ }, () => {
+      hookCalls++;
+      return ${answer};
+    });
+  },
+});
+`;
+  // What a require gave: whether it is the import's record, and the `from` of its default export or of itself.
+  const OUTCOME = String.raw`
+const outcome = value => ({ isImport: value === ns, from: value?.default?.from ?? value?.from ?? null });
+`;
+  for (const [answered, answer, result] of [
+    [
+      "contents that do not parse",
+      `{ contents: "module.exports = (;", loader: "js" }`,
+      { error: { name: "BuildMessage", message: "Unexpected ;" } },
+    ],
+    [
+      "contents that compile",
+      `{ contents: "globalThis.__evals = (globalThis.__evals ?? 0) + 1; module.exports = 1;", loader: "js" }`,
+      { value: { isImport: true, from: "disk" } },
+    ],
+    [
+      "an object module with an __esModule default",
+      `{ exports: { __esModule: true, default: { from: "hook" } }, loader: "object" }`,
+      { value: { isImport: false, from: "hook" } },
+    ],
+  ] as const) {
+    test(`requireUnderKey for a key that no load made, imported first, whose user file hook then answers ${answered}: it gives what Bun's own require of the file gives`, async () => {
+      const cap =
+        CAP +
+        OUTCOME +
+        String.raw`
+const t = h.recordingTable(loader);
+const ns = await import(h.key("es.js"));
+` +
+        settledHook(answer) +
+        String.raw`
+const result = await h.attempt(() => outcome(loader.requireUnderKey(h.key("es.js"), loader.requireStep(h.at("es.js")))));
+h.emit({ result, hookCalls, evals: globalThis.__evals ?? 0, load: t.of("load").length });
+`;
+      const twin =
+        TWIN +
+        OUTCOME +
+        String.raw`
+const ns = await import(h.at("es.js"));
+` +
+        settledHook(answer) +
+        String.raw`
+const result = await h.attempt(() => outcome(h.nodeRequire(h.at("es.js"))));
+h.emit({ result, hookCalls, evals: globalThis.__evals ?? 0 });
+`;
+      const { cap: got, twin: native } = await run({ "es.js": IMPORTED_ES }, cap, twin);
+      expect(native).toEqual({ result, hookCalls: 1, evals: 1 });
+      expect(got).toEqual({ ...native, load: 1 });
+    });
+  }
+
+  // A key that a load made keeps the record that a request of it made, and the hook's decision is set aside: its
+  // contents are not compiled. Bun's own second require of the file gets the same record from its require cache, and
+  // runs no hook.
+  test("requireUnderKey for a key that a first requireUnderKey made, whose user file hook then answers contents that do not parse: the existing record serves it, and the contents are not compiled", async () => {
+    const bad = `{ contents: "module.exports = (;", loader: "js" }`;
+    const cap =
+      CAP +
+      String.raw`
+const t = h.recordingTable(loader);
+const first = loader.requireUnderKey(h.key("es.js"), loader.requireStep(h.at("es.js")));
+` +
+      settledHook(bad) +
+      String.raw`
+const result = await h.attempt(() => loader.requireUnderKey(h.key("es.js"), loader.requireStep(h.at("es.js"))) === first);
+h.emit({ result, hookCalls, evals: globalThis.__evals ?? 0 });
+`;
+    const twin =
+      TWIN +
+      String.raw`
+const first = h.nodeRequire(h.at("es.js"));
+` +
+      settledHook(bad) +
+      String.raw`
+const result = await h.attempt(() => h.nodeRequire(h.at("es.js")) === first);
+h.emit({ result, hookCalls, evals: globalThis.__evals ?? 0 });
+`;
+    const { cap: got, twin: native } = await run({ "es.js": IMPORTED_ES }, cap, twin);
+    expect(native).toEqual({ result: { value: true }, hookCalls: 0, evals: 1 });
+    expect(got).toEqual({ result: { value: true }, hookCalls: 1, evals: 1 });
+  });
+
   test("a CommonJS file reached by import, with the hook calls counted: the hooks run once per record", async () => {
     const body = `globalThis.__evals = (globalThis.__evals ?? 0) + 1;\nmodule.exports = { value: "cjs" };\n`;
     const hook = String.raw`

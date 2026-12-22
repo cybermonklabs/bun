@@ -25,6 +25,14 @@ const recordOrders: Case[] = [
 ];
 /** The answers of a user onLoad hook that Bun refuses, as the cases name them. */
 const refusedAnswers = ["null", "undefined", "a pending null", "a pending undefined", "a pending rejection"];
+/** The contents of a pending answer of a user onLoad hook that a require refuses, as the cases name them. */
+const pendingContents = ["contents that do not parse", "contents that parse"];
+/** The settled answers of a user onLoad hook that a require of a key with an ES record meets, as the cases name them. */
+const settledAnswers = [
+  "contents that do not parse",
+  "contents that compile",
+  "an object module with an __esModule default",
+];
 
 /** The cases of each row of the BUN-CAP table, by capability; each file is `<capability>.test.ts`. */
 const rows: Record<string, readonly Case[]> = {
@@ -146,6 +154,15 @@ const rows: Record<string, readonly Case[]> = {
     ],
     ...crossed(
       ["build.module() name", "key that the load's resolve answers"],
+      [
+        "CommonJS file's body throws, reached first by a require: once the table is dropped, a require of the key runs the body again and throws a new error",
+        "CommonJS file's body throws, reached first by an import: once the table is dropped, a require of the key throws the first error again",
+        "CommonJS file's body throws, reached first by a require: once the table is dropped, an import of the key runs the body again and throws a new error",
+        "ES file's body throws, reached first by an import: once the table is dropped, a require of the key throws the first error again",
+      ],
+    ).map(([key, sequence]) => [key, sequence, "as Bun's own requests of the file do"]),
+    ...crossed(
+      ["build.module() name", "key that the load's resolve answers"],
       refusedAnswers.map(answer => `no table and a user onLoad hook of its file that answers ${answer}`),
     ).flatMap(([key, after]) => [
       [
@@ -193,6 +210,31 @@ const rows: Record<string, readonly Case[]> = {
         "a require of the key fails as Bun's own require of the file fails",
       ],
     ]),
+    ...pendingContents.flatMap(contents => [
+      [
+        "key that no load made",
+        "live load whose table answers nothing",
+        "imported first",
+        `user onLoad hook of its file whose pending answer has ${contents}`,
+        "a require of the key fails as Bun's own require of the file fails",
+        "the process reports what Bun's own require leaves",
+      ],
+      [
+        "key that no load made",
+        "live load whose table answers nothing",
+        "with no record",
+        `user onLoad hook of its file whose pending answer has ${contents}`,
+        "a require of the key fails as Bun's own require of the file fails",
+        "the process reports what Bun's own require leaves",
+      ],
+    ]),
+    ...settledAnswers.map(answer => [
+      "key that no load made",
+      "live load whose table answers nothing",
+      "imported first",
+      `user onLoad hook of its file that answers ${answer}`,
+      "a require of the key gets what Bun's own require of the file gets",
+    ]),
   ],
   "load-require": [
     ["free require"],
@@ -214,6 +256,22 @@ const rows: Record<string, readonly Case[]> = {
       `whose user file hook answers ${answer}`,
       "throws what Bun's own require of the file throws",
     ]),
+    ...pendingContents.map(contents => [
+      "requireStep",
+      `whose user file hook gives a pending answer with ${contents}`,
+      "throws what Bun's own require of the file throws",
+      "the process reports what Bun's own require leaves",
+    ]),
+    ...settledAnswers.map(answer => [
+      "requireUnderKey for a key that no load made, imported first",
+      `whose user file hook then answers ${answer}`,
+      "it gives what Bun's own require of the file gives",
+    ]),
+    [
+      "requireUnderKey for a key that a first requireUnderKey made",
+      "contents that do not parse",
+      "the existing record serves it, and the contents are not compiled",
+    ],
     ["CommonJS file reached by import", "counted"],
     ["two matching hooks"],
     ["hook that throws"],
