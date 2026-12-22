@@ -146,7 +146,11 @@ import * as h from "./h.mjs";
 type Side = "cap" | "twin";
 type ChildRecord = Record<string, unknown>;
 
-async function child(dir: string, entry: string, args: string[]): Promise<ChildRecord> {
+/**
+ * One child's record. A child that `exits` may end with any exit code; its record then also holds that code and the
+ * message of each rejection that nothing handled, as Bun printed it.
+ */
+async function child(dir: string, entry: string, args: string[], exits = false): Promise<ChildRecord> {
   await using proc = Bun.spawn({
     cmd: [bunExe(), ...args, entry],
     cwd: dir,
@@ -156,22 +160,27 @@ async function child(dir: string, entry: string, args: string[]): Promise<ChildR
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   const record = stdout.trim().split("\n").at(-1) ?? "";
-  if (exitCode !== 0 || !record.startsWith("{")) {
+  if ((exitCode !== 0 && !exits) || !record.startsWith("{")) {
     throw new Error(`${entry} exited with code ${exitCode} and wrote no record:\n${stderr}${stdout}`);
   }
-  return JSON.parse(record);
+  if (!exits) return JSON.parse(record);
+  return {
+    ...JSON.parse(record),
+    exitCode,
+    rejections: Array.from(stderr.matchAll(/^error: (.*)$/gm), match => match[1]),
+  };
 }
 
 // Runs the twin and the capability child, each in its own copy of the files so that neither reads what the other
 // writes; a failure of the twin is reported first.
-async function run(files: Record<string, string>, cap: string, twin: string, args: string[] = []) {
+async function run(files: Record<string, string>, cap: string, twin: string, args: string[] = [], exits = false) {
   const copy = () =>
     tempDir("bun-loader-user-load-hooks", { ...files, "h.mjs": HELPER, "cap.mjs": cap, "twin.mjs": twin });
   using twinDir = copy();
   using capDir = copy();
   const [t, c] = await Promise.allSettled([
-    child(String(twinDir), "twin.mjs", args),
-    child(String(capDir), "cap.mjs", args),
+    child(String(twinDir), "twin.mjs", args, exits),
+    child(String(capDir), "cap.mjs", args, exits),
   ]);
   if (t.status === "rejected") throw t.reason;
   if (c.status === "rejected") throw c.reason;
@@ -476,6 +485,79 @@ h.emit({ hookCalls, result });
     expect(result.cap.hookCalls).toEqual(result.twin.hookCalls);
     expect(result.cap.load).toEqual([]);
   });
+
+  // requireStep refuses a pending answer of the user's hook as Bun's own require does, as an async module, and, as Bun's
+  // own require does, still gives its value to Bun's validator, whose refusal, or the answer's rejection, rejects a
+  // promise that nothing handles. Bun's hook runner refuses a null or undefined that the hook returns.
+  for (const [answered, answer, refusal, pending] of [
+    ["null", "null", { name: "TypeError", message: "onLoad() expects an object returned" }, false],
+    ["undefined", "undefined", { name: "TypeError", message: "onLoad() expects an object returned" }, false],
+    [
+      "a pending null",
+      "(async () => { await null; return null; })()",
+      { name: "Error", message: "Expected module mock to return an object" },
+      true,
+    ],
+    [
+      "a pending undefined",
+      "(async () => { await null; return undefined; })()",
+      { name: "Error", message: "Expected module mock to return an object" },
+      true,
+    ],
+    [
+      "a pending rejection",
+      `(async () => { await null; throw new Error("hook rejected later"); })()`,
+      { name: "Error", message: "hook rejected later" },
+      true,
+    ],
+  ] as const) {
+    test(`requireStep of a path whose user file hook answers ${answered}: it throws what Bun's own require of the file throws, and the process reports what Bun's own require leaves`, async () => {
+      const hook = String.raw`
+const hookCalls = [];
+const answers = [];
+Bun.plugin({
+  name: "user",
+  setup(build) {
+    build.onLoad({ filter: /target\.js$/ }, args => {
+      hookCalls.push(args.path);
+      const answer = ${answer};
+      answers.push(answer);
+      return answer;
+    });
+  },
+});
+`;
+      // The answers settle after Bun's own reactions to them.
+      const settled = "await Promise.allSettled(answers);\n";
+      const cap =
+        CAP +
+        hook +
+        String.raw`
+const t = h.recordingTable(loader);
+const result = await h.attempt(() => h.view(loader.requireStep(h.at("target.js"))));
+` +
+        settled +
+        `h.emit({ hookCalls, result, load: t.of("load") });\n`;
+      const twin =
+        TWIN +
+        hook +
+        String.raw`
+const result = await h.attempt(() => h.view(h.nodeRequire(h.at("target.js"))));
+` +
+        settled +
+        `h.emit({ hookCalls, result });\n`;
+      const result = await run({ "target.js": TARGET }, cap, twin, [], true);
+      const error = pending
+        ? {
+            name: "TypeError",
+            message: `require() async module "<dir>/target.js" is unsupported. use "await import()" instead.`,
+          }
+        : refusal;
+      const exits = pending ? { exitCode: 1, rejections: [refusal.message] } : { exitCode: 0, rejections: [] };
+      expect(result.twin).toEqual({ hookCalls: ["<dir>/target.js"], result: { error }, ...exits });
+      expect(result.cap).toEqual({ ...result.twin, load: [] });
+    });
+  }
 
   test("a CommonJS file reached by import, with the hook calls counted: the hooks run once per record", async () => {
     const body = `globalThis.__evals = (globalThis.__evals ?? 0) + 1;\nmodule.exports = { value: "cjs" };\n`;

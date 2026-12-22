@@ -223,6 +223,50 @@ describe.concurrent("a plain path in the installed table's paths", () => {
   }
 });
 
+// A user hook whose answer Bun refuses fails an import of a path in the set as Bun's own import of the file fails, and
+// the table is not asked: Bun's hook runner refuses a null or undefined that the hook returns, and Bun's own import
+// gives a pending answer's value to its validator, which refuses null and undefined, or fails with its rejection.
+for (const [answered, answer, refusal] of [
+  ["null", "null", { name: "TypeError", message: "onLoad() expects an object returned" }],
+  ["undefined", "undefined", { name: "TypeError", message: "onLoad() expects an object returned" }],
+  [
+    "a pending null",
+    "(async () => { await null; return null; })()",
+    { name: "Error", message: "Expected module mock to return an object" },
+  ],
+  [
+    "a pending undefined",
+    "(async () => { await null; return undefined; })()",
+    { name: "Error", message: "Expected module mock to return an object" },
+  ],
+  [
+    "a pending rejection",
+    `(async () => { await null; throw new Error("hook rejected later"); })()`,
+    { name: "Error", message: "hook rejected later" },
+  ],
+] as const) {
+  test.concurrent(
+    `a path in the set whose user file hook answers ${answered}: its import fails as Bun's own import of the file fails, and the table is not asked`,
+    async () => {
+      const refusing = [
+        `Bun.plugin({ name: "refusing", setup(build) { build.onLoad({ filter: /a\\.mjs$/ }, args => {`,
+        `  hookCalls.push({ hook: "refusing", path: args.path });`,
+        `  return ${answer};`,
+        `}); } });`,
+        `let failed = null;`,
+        `try { await import(a); } catch (error) { failed = { name: error.name, message: error.message }; }`,
+      ].join("\n");
+      const { twin, cap } = await pair(
+        `${refusing}\nreport({ failed, hookCalls });`,
+        `setPlainTable(plainTable("table", [a], () => null));\n${refusing}\nreport({ failed, hookCalls, asked });`,
+        { failed: refusal, hookCalls: [{ hook: "refusing", path: "<dir>/a.mjs" }] },
+      );
+      expect(cap.record).toEqual({ ...twin, asked: [] });
+      expect(cap.exitCode).toBe(0);
+    },
+  );
+}
+
 test.concurrent("a path outside the set is never asked about", async () => {
   const outside = `const b = await reach.import(import.meta.dir + "/b.mjs");\nconst c = await reach.require(import.meta.dir + "/c.cjs");`;
   const { twin, cap } = await pair(

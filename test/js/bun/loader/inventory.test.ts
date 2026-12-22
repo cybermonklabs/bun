@@ -23,6 +23,8 @@ const recordOrders: Case[] = [
   ["K absent", "import(P) then require(P)"],
   ["K absent", "require(P) then import(P)"],
 ];
+/** The answers of a user onLoad hook that Bun refuses, as the cases name them. */
+const refusedAnswers = ["null", "undefined", "a pending null", "a pending undefined", "a pending rejection"];
 
 /** The cases of each row of the BUN-CAP table, by capability; each file is `<capability>.test.ts`. */
 const rows: Record<string, readonly Case[]> = {
@@ -142,6 +144,55 @@ const rows: Record<string, readonly Case[]> = {
       "import of the key with a type attribute gets the file's own text",
       "load is not asked",
     ],
+    ...crossed(
+      ["build.module() name", "key that the load's resolve answers"],
+      refusedAnswers.map(answer => `no table and a user onLoad hook of its file that answers ${answer}`),
+    ).flatMap(([key, after]) => [
+      [
+        key,
+        "require of its CommonJS file",
+        "table is dropped",
+        after,
+        "import of the key fails as Bun's own import of the file fails",
+      ],
+      [
+        key,
+        "import of its ES file",
+        "table is dropped",
+        after,
+        "require of the key fails as Bun's own require of the file fails",
+      ],
+    ]),
+    [
+      "key that the load's resolve answers",
+      "owned require of its CommonJS file",
+      "table is dropped",
+      "user onLoad hook of its file whose contents do not parse",
+      "import of the key gets the require's one record",
+      "Bun's own import of the file fails to parse them",
+    ],
+    ...refusedAnswers.flatMap(answer => [
+      [
+        "key that no load made",
+        "live load whose table answers nothing",
+        `user onLoad hook of its file that answers ${answer}`,
+        "an import of the key fails as Bun's own import of the file fails",
+      ],
+      [
+        "key that no load made",
+        "live load whose table answers nothing",
+        "imported first",
+        `user onLoad hook of its file that answers ${answer}`,
+        "a require of the key fails as Bun's own require of the file fails",
+      ],
+      [
+        "key that no load made",
+        "live load whose table answers nothing",
+        "with no record",
+        `user onLoad hook of its file that answers ${answer}`,
+        "a require of the key fails as Bun's own require of the file fails",
+      ],
+    ]),
   ],
   "load-require": [
     ["free require"],
@@ -158,6 +209,11 @@ const rows: Record<string, readonly Case[]> = {
     ...["json", "toml", "yaml", "md", "xml"].map(format => [`${format} answers`]),
     ["pending", "by import"],
     ["pending", "by require"],
+    ...refusedAnswers.map(answer => [
+      "requireStep",
+      `whose user file hook answers ${answer}`,
+      "throws what Bun's own require of the file throws",
+    ]),
     ["CommonJS file reached by import", "counted"],
     ["two matching hooks"],
     ["hook that throws"],
@@ -270,6 +326,11 @@ const rows: Record<string, readonly Case[]> = {
     ["plain record", "own mode"],
     ["plain record", "build.module() module", "resolve is not asked"],
     ["plain record", "build.module() module whose name ends in a live load's query", "resolve is not asked"],
+    ...refusedAnswers.map(answer => [
+      `whose user file hook answers ${answer}`,
+      "its import fails as Bun's own import of the file fails",
+      "table is not asked",
+    ]),
   ],
   "plain-record": [
     ...["record naming K", "table with no record"].flatMap(table =>

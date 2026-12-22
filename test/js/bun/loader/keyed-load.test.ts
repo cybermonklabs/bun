@@ -1495,16 +1495,23 @@ const V_CJS = `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\nmodu
 const V_MJS = `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\nexport default { from: "disk" };\n`;
 const keyOfNullTable = `registerLoad(makeTable({ name: "second", keyOf: () => null }));`;
 const objectTable = `registerLoad(makeTable({ name: "second", load: () => ({ exports: { __esModule: true, default: { from: "second" } }, loader: "object" }) }));`;
-const lateHook = `
+/**
+ * A user onLoad hook of v.cjs and v.mjs, installed late, that notes each path it gets and returns `answer`, which it
+ * keeps in `globalThis.answers`.
+ */
+const hookAnswering = (answer: string) => `
           Bun.plugin({
             name: "late hook",
             setup(build) {
               build.onLoad({ filter: /\\/v\\.[cm]js/ }, args => {
                 hooked.push(args.path);
-                return { exports: { __esModule: true, default: { from: "hook" } }, loader: "object" };
+                const answer = ${answer};
+                (globalThis.answers ??= []).push(answer);
+                return answer;
               });
             },
           });`;
+const lateHook = hookAnswering(`{ exports: { __esModule: true, default: { from: "hook" } }, loader: "object" }`);
 const keyKinds = {
   virtual: {
     name: "a key of the load that is a build.module() name",
@@ -1557,16 +1564,16 @@ function droppedCap(
             .map(call => [call.table, call.fn, call.key ?? call.path ?? call.specifier].join(" ")) });
         `;
 }
-/** The twin: `first` and `next` reach `file` by its plain path, with the late hook installed between them when `hook`. */
-function droppedTwin(file: string, first: string, hook: boolean, next: string, fields: string) {
+/** The twin: `first` and `next` reach `file` by its plain path, with the user hook `hook` installed between them. */
+function droppedTwin(file: string, first: string, hook: string, next: string, fields: string) {
   const reach = (text: string) => text.replaceAll("KEY", `import.meta.dir + "/${file}"`);
   return `
           import { report } from "./observe.mjs";
           const hooked = [];
           ${reach(first)}
-          ${hook ? lateHook : ""}
+          ${hook}
           ${reach(next)}
-          report({ ${fields}, evaluations: globalThis.evaluations, hooked });
+          report({ ${fields}, evaluations: globalThis.evaluations ?? 0, hooked });
         `;
 }
 
@@ -1590,7 +1597,7 @@ for (const [kind, after, setup, table, hook] of [
         "twin.mjs": droppedTwin(
           "v.cjs",
           "const required = require(KEY);",
-          hook,
+          hook ? lateHook : "",
           "const imported = await import(KEY);",
           fields,
         ),
@@ -1651,7 +1658,7 @@ for (const [kind, after, setup, table] of [
         "twin.mjs": droppedTwin(
           "v.mjs",
           "const imported = await import(KEY);",
-          true,
+          lateHook,
           "const required = require(KEY);",
           fields,
         ),
@@ -1712,6 +1719,272 @@ test.concurrent(
     expect(cap.exitCode).toBe(0);
   },
 );
+
+// A user onLoad hook whose answer Bun refuses fails a request of the key as it fails Bun's own load of the file,
+// whether or not the key's record lives. Bun's hook runner refuses a null or undefined that the hook returns. An answer
+// still pending when the runner gets it is awaited by an import, and Bun's own load gives its value to Bun's
+// validator, which refuses null and undefined, or fails with its rejection. A require refuses a pending answer as an
+// async module, and Bun's own require still gives its value to that validator, whose refusal, or the answer's
+// rejection, rejects a promise that nothing handles.
+const hookRefused = { name: "TypeError", message: "onLoad() expects an object returned" };
+const validatorRefused = { name: "Error", message: "Expected module mock to return an object" };
+const refusedAnswers = [
+  { answered: "null", answer: "null", pending: false, refusal: hookRefused },
+  { answered: "undefined", answer: "undefined", pending: false, refusal: hookRefused },
+  {
+    answered: "a pending null",
+    answer: "(async () => { await null; return null; })()",
+    pending: true,
+    refusal: validatorRefused,
+  },
+  {
+    answered: "a pending undefined",
+    answer: "(async () => { await null; return undefined; })()",
+    pending: true,
+    refusal: validatorRefused,
+  },
+  {
+    answered: "a pending rejection",
+    answer: `(async () => { await null; throw new Error("hook rejected later"); })()`,
+    pending: true,
+    refusal: { name: "Error", message: "hook rejected later" },
+  },
+] as const;
+type Refused = (typeof refusedAnswers)[number];
+/**
+ * Code that makes `request` and sets `failed` to the name and message of what it threw, or to null, and then waits for
+ * the hook's answers to settle, after Bun's own reactions to them.
+ */
+const failing = (request: string) => `
+          let failed = null;
+          try {
+            ${request};
+          } catch (error) {
+            failed = { name: error.name, message: error.message };
+          }
+          await Promise.allSettled(globalThis.answers ?? []);`;
+/** How a child exited, and the message of each rejection that nothing handled, as Bun printed it. */
+function unhandled(run: Run) {
+  return { exitCode: run.exitCode, rejections: Array.from(run.stderr.matchAll(/^error: (.*)$/gm), match => match[1]) };
+}
+/** What Bun's own require of `path` throws for the hook's answer: a pending one is an async module. */
+function requireRefusal(path: string, { pending, refusal }: Refused) {
+  return pending
+    ? { name: "TypeError", message: `require() async module "${path}" is unsupported. use "await import()" instead.` }
+    : refusal;
+}
+/** How Bun's own require leaves the process for the hook's answer: a pending one's refusal is a rejection. */
+function requireUnhandled({ pending, refusal }: Refused) {
+  return pending ? { exitCode: 1, rejections: [refusal.message] } : { exitCode: 0, rejections: [] };
+}
+for (const kind of ["virtual", "resolved"] as const) {
+  for (const refused of refusedAnswers) {
+    const hook = hookAnswering(refused.answer);
+    const reached = kind === "virtual" ? "a require" : "an owned require";
+    test.concurrent(
+      `${keyKinds[kind].name}, reached first by ${reached} of its CommonJS file: once the table is dropped, with no table and a user onLoad hook of its file that answers ${refused.answered}, an import of the key fails as Bun's own import of the file fails`,
+      async () => {
+        const result = await pair({
+          "v.cjs": V_CJS,
+          "twin.mjs": droppedTwin(
+            "v.cjs",
+            "const required = require(KEY);",
+            hook,
+            failing("await import(KEY)"),
+            "failed",
+          ),
+          "cap.mjs": droppedCap(
+            "v.cjs",
+            kind,
+            keyKinds[kind].requireFirst,
+            hook,
+            failing("await import(key)"),
+            "failed",
+          ),
+        });
+        const twin = result.twin();
+        expect(twin.record).toEqual({ failed: refused.refusal, evaluations: 1, hooked: ["<dir>/v.cjs"] });
+        expect(unhandled(twin)).toEqual({ exitCode: 0, rejections: [] });
+        const cap = result.cap();
+        const { evaluations, asked, hooked, ...got } = cap.record;
+        expect(got).toEqual({ failed: refused.refusal });
+        expect(unhandled(cap)).toEqual(unhandled(twin));
+        expect(evaluations).toBe(1);
+        expect(asked).toEqual(firstAsks[`${kind} v.cjs`]);
+        expect(hooked).toEqual((twin.record.hooked as string[]).map(path => `${path}?${Q}`));
+      },
+    );
+    test.concurrent(
+      `${keyKinds[kind].name}, reached first by an import of its ES file: once the table is dropped, with no table and a user onLoad hook of its file that answers ${refused.answered}, a require of the key fails as Bun's own require of the file fails`,
+      async () => {
+        const result = await pair({
+          "v.mjs": V_MJS,
+          "m.mjs": `import * as v from "./v.mjs";\nexport { v };\n`,
+          "twin.mjs": droppedTwin(
+            "v.mjs",
+            "const imported = await import(KEY);",
+            hook,
+            failing("require(KEY)"),
+            "failed",
+          ),
+          "cap.mjs": droppedCap("v.mjs", kind, keyKinds[kind].importFirst, hook, failing("require(key)"), "failed"),
+        });
+        const twin = result.twin();
+        expect(twin.record).toEqual({
+          failed: requireRefusal("<dir>/v.mjs", refused),
+          evaluations: 1,
+          hooked: ["<dir>/v.mjs"],
+        });
+        expect(unhandled(twin)).toEqual(requireUnhandled(refused));
+        const cap = result.cap();
+        const { evaluations, asked, hooked, ...got } = cap.record;
+        expect(got).toEqual({ failed: requireRefusal(`<dir>/v.mjs?${Q}`, refused) });
+        expect(unhandled(cap)).toEqual(unhandled(twin));
+        expect(evaluations).toBe(1);
+        expect(asked).toEqual(firstAsks[`${kind} v.mjs`]);
+        expect(hooked).toEqual((twin.record.hooked as string[]).map(path => `${path}?${Q}`));
+      },
+    );
+  }
+}
+
+// A set-aside answer is checked as Bun checks a hook's answer, and its contents are not compiled. Bun's own import of
+// the file uses the hook's contents and fails to parse them; the load sets them aside for a key whose record lives, so
+// the import gets that record.
+test.concurrent(
+  "a key that the load's resolve answers, reached first by an owned require of its CommonJS file: once the table is dropped, with no table and a user onLoad hook of its file whose contents do not parse, an import of the key gets the require's one record, where Bun's own import of the file fails to parse them",
+  async () => {
+    const hook = hookAnswering(`{ contents: "module.exports = (;", loader: "js" }`);
+    const importing = `let imported = null;${failing("imported = await import(KEY)")}`;
+    const fields = "failed, gotRecord: imported?.default === required";
+    const result = await pair({
+      "v.cjs": V_CJS,
+      "twin.mjs": droppedTwin("v.cjs", "const required = require(KEY);", hook, importing, fields),
+      "cap.mjs": droppedCap(
+        "v.cjs",
+        "resolved",
+        keyKinds.resolved.requireFirst,
+        hook,
+        importing.replaceAll("KEY", "key"),
+        fields,
+      ),
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({
+      failed: { name: "BuildMessage", message: "Unexpected ;" },
+      gotRecord: false,
+      evaluations: 1,
+      hooked: ["<dir>/v.cjs"],
+    });
+    expect(unhandled(twin)).toEqual({ exitCode: 0, rejections: [] });
+    const cap = result.cap();
+    const { evaluations, asked, hooked, ...got } = cap.record;
+    expect(got).toEqual({ failed: null, gotRecord: true });
+    expect(unhandled(cap)).toEqual(unhandled(twin));
+    expect(evaluations).toBe(1);
+    expect(asked).toEqual(firstAsks["resolved v.cjs"]);
+    expect(hooked).toEqual([`<dir>/v.cjs?${Q}`]);
+  },
+);
+
+/**
+ * The capability child for `key`, the key of `file` under the load "first", which no load made: host code reaches it
+ * by its own string, and the table answers nothing, so Bun reads the file. `first` runs, the user hook `hook` is
+ * installed and `next` runs. It reports `failed`, the evaluations of the file's body, each path that the hook got, and
+ * each keyOf, resolve and load call of the table.
+ */
+function unmadeCap(file: string, first: string, hook: string, next: string) {
+  return `
+          import { registerLoad } from "bun:loader";
+          import { calls, makeTable, report } from "./observe.mjs";
+          const key = import.meta.dir + "/${file}?omp-context=1";
+          const hooked = [];
+          registerLoad(makeTable({ name: "first" }));
+          ${first}
+          ${hook}
+          ${next}
+          report({ failed, evaluations: globalThis.evaluations ?? 0, hooked, asked: calls
+            .filter(call => ["keyOf", "resolve", "load"].includes(call.fn))
+            .map(call => [call.table, call.fn, call.key ?? call.path ?? call.specifier].join(" ")) });
+        `;
+}
+
+// A key that no load made, under its live load, reached by its own string: the hook runs about the key's plain path
+// before the table is asked (fetchKeyedSource), or, for a require of a key whose ES record the module loader holds,
+// before that record is bound (requireLoadRecord). An answer that Bun refuses fails the request as it fails Bun's own
+// request of the file, and the table is not asked about the key once a request is refused.
+for (const refused of refusedAnswers) {
+  const hook = hookAnswering(refused.answer);
+  const unmade = `a key that no load made, under a live load whose table answers nothing`;
+  test.concurrent(
+    `${unmade}, with a user onLoad hook of its file that answers ${refused.answered}: an import of the key fails as Bun's own import of the file fails`,
+    async () => {
+      const result = await pair({
+        "v.mjs": V_MJS,
+        "twin.mjs": droppedTwin("v.mjs", "", hook, failing("await import(KEY)"), "failed"),
+        "cap.mjs": unmadeCap("v.mjs", "", hook, failing("await import(key)")),
+      });
+      const twin = result.twin();
+      expect(twin.record).toEqual({ failed: refused.refusal, evaluations: 0, hooked: ["<dir>/v.mjs"] });
+      expect(unhandled(twin)).toEqual({ exitCode: 0, rejections: [] });
+      const cap = result.cap();
+      const { evaluations, asked, hooked, ...got } = cap.record;
+      expect(got).toEqual({ failed: refused.refusal });
+      expect(unhandled(cap)).toEqual(unhandled(twin));
+      expect(evaluations).toBe(0);
+      expect(asked).toEqual([]);
+      expect(hooked).toEqual(twin.record.hooked);
+    },
+  );
+  test.concurrent(
+    `${unmade}, imported first, with a user onLoad hook of its file that answers ${refused.answered}: a require of the key fails as Bun's own require of the file fails`,
+    async () => {
+      const result = await pair({
+        "v.mjs": V_MJS,
+        "twin.mjs": droppedTwin("v.mjs", "await import(KEY);", hook, failing("require(KEY)"), "failed"),
+        "cap.mjs": unmadeCap("v.mjs", "await import(key);", hook, failing("require(key)")),
+      });
+      const twin = result.twin();
+      expect(twin.record).toEqual({
+        failed: requireRefusal("<dir>/v.mjs", refused),
+        evaluations: 1,
+        hooked: ["<dir>/v.mjs"],
+      });
+      expect(unhandled(twin)).toEqual(requireUnhandled(refused));
+      const cap = result.cap();
+      const { evaluations, asked, hooked, ...got } = cap.record;
+      expect(got).toEqual({ failed: requireRefusal("<dir>/v.mjs", refused) });
+      expect(unhandled(cap)).toEqual(unhandled(twin));
+      expect(evaluations).toBe(1);
+      expect(asked).toEqual([`first load <dir>/v.mjs?${Q}`]);
+      expect(hooked).toEqual(twin.record.hooked);
+    },
+  );
+  test.concurrent(
+    `${unmade}, with no record, with a user onLoad hook of its file that answers ${refused.answered}: a require of the key fails as Bun's own require of the file fails`,
+    async () => {
+      const result = await pair({
+        "v.cjs": V_CJS,
+        "twin.mjs": droppedTwin("v.cjs", "", hook, failing("require(KEY)"), "failed"),
+        "cap.mjs": unmadeCap("v.cjs", "", hook, failing("require(key)")),
+      });
+      const twin = result.twin();
+      expect(twin.record).toEqual({
+        failed: requireRefusal("<dir>/v.cjs", refused),
+        evaluations: 0,
+        hooked: ["<dir>/v.cjs"],
+      });
+      expect(unhandled(twin)).toEqual(requireUnhandled(refused));
+      const cap = result.cap();
+      const { evaluations, asked, hooked, ...got } = cap.record;
+      expect(got).toEqual({ failed: requireRefusal(`<dir>/v.cjs?${Q}`, refused) });
+      expect(unhandled(cap)).toEqual(unhandled(twin));
+      expect(evaluations).toBe(0);
+      expect(asked).toEqual([]);
+      expect(hooked).toEqual(twin.record.hooked);
+    },
+  );
+}
 
 test.concurrent(
   "a user onResolve hook of namespace node sees, from a module under the key, what it sees on Bun's own import",
