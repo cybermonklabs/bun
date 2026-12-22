@@ -365,12 +365,13 @@ declare module "bun:loader" {
   /**
    * Bun's own `require` of the key's plain path, served under `key` from the step that `requireStep` gave, running no
    * hook. An ES module is the key's ES record, and the result is its `module.exports ?? namespace`, with `__esModule`
-   * set, as Bun's `require` gives it; an ES record of the key that already exists serves the require. A decision's
-   * text is one ES record of what Bun printed, whatever its kind, as Bun's `require` serves a hook's text, so a
-   * CommonJS body in it never runs. A file's own CommonJS body is refused before it runs. Any other loader's result is
-   * what Bun's `require` gives. Each JavaScript-family text it compiles goes to `table.compiled` with `by` `"require"`
-   * first. A step with both `decision` and `loader`, or neither, throws a TypeError, also for a key whose ES record
-   * exists.
+   * set, as Bun's `require` gives it; an ES record of the key that already exists serves the require, but for a key that
+   * no load made a decision first goes to Bun's own handling of a hook's answer, as with Bun's `require`: a refusal or
+   * a compile error is thrown, and an object answer's `__esModule` default is the result. A decision's text is one ES
+   * record of what Bun printed, whatever its kind, as Bun's `require` serves a hook's text, so a CommonJS body in it
+   * never runs. A file's own CommonJS body is refused before it runs. Any other loader's result is what Bun's `require`
+   * gives. Each JavaScript-family text it compiles goes to `table.compiled` with `by` `"require"` first. A step with
+   * both `decision` and `loader`, or neither, throws a TypeError, also for a key whose ES record exists.
    */
   export function requireUnderKey(
     key: string,

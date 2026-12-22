@@ -5,6 +5,7 @@
 #include "BunClientData.h"
 #include "BunLoaderKeyedLoad.h"
 #include "helpers.h"
+#include "JSCommonJSModule.h"
 #include "ModuleLoader.h"
 #include "ObjectModule.h"
 #include "ZigGlobalObject.h"
@@ -14,6 +15,7 @@
 #include <JavaScriptCore/JSModuleLoader.h>
 #include <JavaScriptCore/JSONObject.h>
 #include <JavaScriptCore/JSPromise.h>
+#include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/JSSourceCode.h>
 #include <JavaScriptCore/ModuleRegistryEntry.h>
 #include <JavaScriptCore/ScriptFetchParameters.h>
@@ -270,6 +272,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalG
         return throwVMTypeError(globalObject, scope, "requireUnderKey expects a key and the step that requireStep gave"_s);
     String key = keyValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
+    bool made = globalObject->m_loadTables.isOwnedKey(key);
     globalObject->m_loadTables.recordMadeKey(key);
     uint64_t tableId = globalObject->m_loadTables.idOfKey(key);
     if (!tableId)
@@ -293,10 +296,33 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalG
         return throwVMTypeError(globalObject, scope, "requireUnderKey expects a { decision } or { loader } step"_s);
 
     // An ES record of the key that the module loader already fetched serves the require, as Bun's own require
-    // returns at its registry check (fetchCommonJSModule).
+    // returns at its registry check (fetchCommonJSModule). Bun's own require gives a decision of its hooks to its own
+    // handling of a hook's answer before that check, which throws a refusal or a compile error and makes an object
+    // answer's __esModule default the require's exports. A key that a load made sets the decision aside, as for every
+    // later request of it (requireImportedRecord).
     auto* entry = globalObject->moduleLoader()->registryEntry(Identifier::fromString(vm, key));
-    if (entry && entry->status() >= ModuleRegistryEntry::Status::Fetched)
+    if (entry && entry->status() >= ModuleRegistryEntry::Status::Fetched) {
+        if (hasDecision && !made) {
+            String plainPathString = globalObject->m_loadTables.plainPathOfKey(key);
+            BunString plainPath = Bun::toString(plainPathString);
+            // requireUnderKey is not given the requiring module, which Bun's own `require` passes.
+            BunString referrer = Zig::BunStringEmpty;
+            auto* target = JSCommonJSModule::create(globalObject, key, constructEmptyObject(globalObject), false, jsUndefined());
+            RETURN_IF_EXCEPTION(scope, {});
+            ErrorableResolvedSource res;
+            JSValue handled = handleRequireVirtualModuleResult(globalObject, decision, &res, &plainPath, &referrer, target);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (handled == target)
+                RELEASE_AND_RETURN(scope, JSValue::encode(target->exportsObject()));
+            auto* settled = uncheckedDowncast<JSPromise>(handled);
+            if (settled->status() == JSPromise::Status::Rejected) {
+                settled->markAsHandled();
+                throwException(globalObject, scope, settled->result());
+                return {};
+            }
+        }
         RELEASE_AND_RETURN(scope, JSValue::encode(requireKeyedRecord(globalObject, key)));
+    }
 
     if (hasDecision)
         RELEASE_AND_RETURN(scope, JSValue::encode(serveDecision(globalObject, key, tableId, decision)));
