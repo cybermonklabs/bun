@@ -227,8 +227,9 @@ declare module "bun:loader" {
    * request of the key made, every later request of the key with no `type` attribute gets that record, and no table
    * is asked about it: neither the table that made it, nor a later table of the same query. A user's `file` `onLoad`
    * hooks still run where Bun's own load would run them, about the key's plain path while a live load holds its
-   * query and about the key itself with none, and their decision is set aside; a throw, a rejected answer, an answer
-   * that Bun refuses, or for a `require` any promise, fails the request as it fails Bun's own. A request with a `type`
+   * query and about the key itself with none, and their decision is set aside: a set-aside answer is checked as Bun
+   * checks a hook's answer, and its contents are not compiled. A throw, a rejected answer, an answer that Bun
+   * refuses, or for a `require` any promise, fails the request as it fails Bun's own. A request with a `type`
    * attribute gets its asset, as `table.load` says. Once the record is deleted, as from `require.cache`, the next
    * request of the key loads it again, through the table of its query or Bun's own load.
    */

@@ -741,10 +741,12 @@ static JSValue decisionForMadeKey(Zig::GlobalObject* globalObject, const String&
     return JSValue::decode(Bun__runVirtualModule(globalObject, &pathZ));
 }
 
-// Throws Bun's own error for a decision that Bun refuses, as Bun's own load fails with it.
+// Throws Bun's own error for a decision that Bun refuses, as Bun's own load fails with it. The empty value is no matching
+// hook (Bun__runVirtualModule). Any value that a hook gave goes to Bun's validator, also a pending answer's null or
+// undefined, as Bun's own load gives a pending answer's value to it (jsFunctionOnLoadObjectResultResolve).
 static void refuseDecision(Zig::GlobalObject* globalObject, JSValue decision, const String& path)
 {
-    if (!decision || decision.isUndefinedOrNull())
+    if (!decision)
         return;
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     BunString pathZ = Bun::toString(path);
@@ -786,6 +788,23 @@ JSValue fetchRequiredRecord(Zig::GlobalObject* globalObject, JSString* specifier
     return JSSourceCode::create(vm, WTF::move(*required));
 }
 
+void refusePendingRequire(Zig::GlobalObject* globalObject, JSPromise* answer, const String& path)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    // Nothing handles the promise that `then` gives, as nothing handles Bun's own (jsFunctionOnLoadObjectResultResolve).
+    auto* validate = JSNativeStdFunction::create(vm, globalObject, 1, String(), [path](JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame) -> EncodedJSValue {
+        auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+        auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+        refuseDecision(globalObject, callFrame->argument(0), path);
+        RETURN_IF_EXCEPTION(scope, {});
+        return JSValue::encode(jsUndefined());
+    });
+    answer->then(globalObject, validate, jsUndefined());
+    RETURN_IF_EXCEPTION(scope, );
+    throwTypeError(globalObject, scope, makeString("require() async module \""_s, path, "\" is unsupported. use \"await import()\" instead."_s));
+}
+
 bool requireImportedRecord(Zig::GlobalObject* globalObject, JSModuleLoader* loader, const String& key)
 {
     auto& vm = globalObject->vm();
@@ -797,8 +816,8 @@ bool requireImportedRecord(Zig::GlobalObject* globalObject, JSModuleLoader* load
     JSValue decision = decisionForMadeKey(globalObject, key, path);
     RETURN_IF_EXCEPTION(scope, false);
     if (auto* promise = decision ? dynamicDowncast<JSPromise>(decision) : nullptr) {
-        promise->markAsHandled();
-        throwTypeError(globalObject, scope, makeString("require() async module \""_s, path, "\" is unsupported. use \"await import()\" instead."_s));
+        scope.release();
+        refusePendingRequire(globalObject, promise, path);
         return false;
     }
     refuseDecision(globalObject, decision, path);

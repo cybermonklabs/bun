@@ -11,6 +11,7 @@
 
 namespace JSC {
 class JSModuleLoader;
+class JSPromise;
 class JSString;
 class ScriptFetchParameters;
 class SourceProvider;
@@ -240,16 +241,22 @@ bool servesVirtualModule(Zig::GlobalObject*, const WTF::String& key);
 // source that binds the request to that record, or a promise of it while a user hook's answer is pending; the empty
 // value when the cache holds no such record. No table is asked. The user's `file` `onLoad` hooks run where Bun's own
 // load of the key would run them, for its plain path while a live load holds its query and for the key itself with
-// none, and their decision is set aside; a throw, a rejected answer or one that Bun refuses fails the request, as it
-// fails Bun's own load.
+// none, and their decision is set aside; a throw, a rejected answer or one that Bun refuses, also as the value of a
+// pending answer, fails the request, as it fails Bun's own load.
 JSC::JSValue fetchRequiredRecord(Zig::GlobalObject*, JSC::JSString* specifier, const WTF::String& key);
 
 // fetchCommonJSModule, before any table, for an untyped `require` of `key`, a key that a load made: whether the module
 // loader holds the ES record that an import made for it, fetched or later, which the `require` then binds. No table is
 // asked. The user's `file` `onLoad` hooks run once where Bun's own `require` would run them, as for
-// fetchRequiredRecord, and their decision is set aside; a throw, an answer that Bun refuses or any promise (Bun's own
-// `require` refuses an async module) is thrown.
+// fetchRequiredRecord, and their decision is set aside; a throw, an answer that Bun refuses or any promise, which
+// refusePendingRequire refuses, is thrown.
 bool requireImportedRecord(Zig::GlobalObject*, JSC::JSModuleLoader*, const WTF::String& key);
+
+// For a `require` that met `answer`, a pending answer of the user's `file` `onLoad` hooks about `path`: throws Bun's own
+// TypeError for an async module, as Bun's own `require` refuses such an answer, and, as Bun's own `require` still does,
+// gives the answer's value to Bun's validator once it settles, so that a refused value, or the answer's rejection,
+// rejects a promise that nothing handles.
+void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF::String& path);
 
 // fetchESMSourceCode: the source of a module under a registered key or of a load's own `node:module` record, or the
 // empty value when `specifier` is neither, or is a key that Bun's own virtual-module path serves (servesVirtualModule;
