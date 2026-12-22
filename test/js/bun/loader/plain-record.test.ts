@@ -768,3 +768,5 @@ for (const mode of ["import", "require"] as const) {
     );
   }
 }
+
+require("./hook-answer-matrix").hookAnswerCells("plain-record");

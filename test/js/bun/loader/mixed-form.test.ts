@@ -1083,3 +1083,5 @@ describe.concurrent("a typed request of a key with a JavaScript type and no hook
     }
   }
 });
+
+require("./hook-answer-matrix").hookAnswerCells("mixed-form");

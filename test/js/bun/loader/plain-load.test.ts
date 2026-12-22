@@ -764,3 +764,5 @@ test.concurrent(
     }
   },
 );
+
+require("./hook-answer-matrix").hookAnswerCells("plain-load");

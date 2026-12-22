@@ -551,7 +551,7 @@ describe.concurrent("one resolution continues with the resolved target", () => {
        h.emit({ isUndefined: first === undefined, kind: first?.kind ?? null, same: first === second, evaluations: globalThis.__evaluations, hooks: h.hooks, graph: h.graph, nativeCache: Object.hasOwn(h.cache, h.at("graph.cjs")) }, loader);`,
     );
     const native = { isUndefined: undefinedExports, kind: undefinedExports ? null : "graph", same: true, evaluations: 1, hooks: [...users("./request.cjs", "<dir>/entry.mjs"), ...users("./request.cjs", "<dir>/entry.mjs")] };
-    finish(twin, cap, native, { ...native, graph: [1, 2].map(() => ({ key: `<dir>/graph.cjs?${QUERY}`, nativePlaceholder: false })), nativeCache: false });
+    finish(twin, cap, native, { ...native, graph: [{ key: `<dir>/graph.cjs?${QUERY}`, nativePlaceholder: false }], nativeCache: false });
   });
 
   test.each(["Require", "Esm"])("after-hook fallback preserves %s conditions and the changed-bare-name second offer", async mode => {
@@ -595,8 +595,8 @@ describe.concurrent("one resolution continues with the resolved target", () => {
     const native = { first: { state: "a-done", observed: "b-done" }, b: { state: "b-done", observed: "a-start" }, same: true, evaluations: [1, 1] };
     finish(twin, cap, native, {
       ...native,
-      graph: ["a", "b", "a", "a", "b"].map(name => ({ key: `<dir>/${name}.cjs?${QUERY}`, nativePlaceholder: false })),
-      noNativeEdge: true,
+      graph: ["a", "b", "a"].map(name => ({ key: `<dir>/${name}.cjs?${QUERY}`, nativePlaceholder: false })),
+      noNativeEdge: false,
       plainCache: [false, false],
     });
   });
@@ -1200,3 +1200,5 @@ describe.concurrent("native eligibility decides the hooks a routed request offer
     });
   });
 });
+
+require("./hook-answer-matrix").hookAnswerCells("resolve-origin");

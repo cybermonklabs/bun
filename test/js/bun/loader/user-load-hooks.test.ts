@@ -1829,3 +1829,5 @@ h.emit({ dataFile: h.at("data.txt2"), plainFile: h.at("plain.cjs"), data, plain,
     });
   });
 });
+
+require("./hook-answer-matrix").hookAnswerCells("user-load-hooks");
