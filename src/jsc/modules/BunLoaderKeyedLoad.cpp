@@ -442,7 +442,9 @@ static JSValue loadTyped(Zig::GlobalObject* globalObject, const KeyedFetch& fetc
     RELEASE_AND_RETURN(scope, JSSourceCode::create(vm, SourceCode(WTF::move(provider))));
 }
 
-// Loads the keyed module given the settled decision of the user's `file` hooks (empty or undefined: none matched).
+// Loads the keyed module given the settled decision of the user's `file` hooks (empty: none matched). A pending
+// answer's value is a decision, null and undefined included, as Bun's own load gives it to Bun's validator
+// (jsFunctionOnLoadObjectResultResolve).
 static JSValue loadUnderKey(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, JSValue decision)
 {
     auto& vm = globalObject->vm();
@@ -450,7 +452,7 @@ static JSValue loadUnderKey(Zig::GlobalObject* globalObject, const KeyedFetch& f
     BunString plainPath = Bun::toString(fetch.plainPath);
 
     JSValue user = jsNull();
-    if (decision && !decision.isUndefinedOrNull()) {
+    if (decision) {
         // A decision Bun refuses fails the load with Bun's own error, before the table is asked.
         OnLoadResult checked = handleOnLoadResultNotPromise(globalObject, decision, &plainPath, false);
         RETURN_IF_EXCEPTION(scope, {});
