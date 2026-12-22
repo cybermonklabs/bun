@@ -363,8 +363,8 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     JSValue decision = JSValue::decode(Bun__runVirtualModule(globalObject, &pathZ));
     RETURN_IF_EXCEPTION(scope, {});
     if (auto* promise = decision ? dynamicDowncast<JSPromise>(decision) : nullptr) {
-        promise->markAsHandled();
-        throwTypeError(globalObject, scope, makeString("require() async module \""_s, path, "\" is unsupported. use \"await import()\" instead."_s));
+        scope.release();
+        refusePendingRequire(globalObject, promise, path);
         return {};
     }
     if (decision && !decision.isUndefinedOrNull()) {
