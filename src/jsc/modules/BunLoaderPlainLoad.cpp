@@ -77,16 +77,17 @@ static bool asksAbout(Zig::GlobalObject* globalObject, const String& path)
     return !plugins.hasVirtualModules() || !plugins.virtualModules->contains(path);
 }
 
-// `table.load(path, user)` with the settled decision of the user's hooks (empty or undefined: none matched): the
-// answer Bun serves as it serves a hook's decision, or the empty value for the file. A decision Bun refuses fails the
-// load with Bun's own error before the table is asked. A table that a hook replaced or dropped leaves the decision to
-// Bun, as with no table.
+// `table.load(path, user)` with the settled decision of the user's hooks (empty: none matched): the answer Bun serves as
+// it serves a hook's decision, or the empty value for the file. A decision Bun refuses fails the load with Bun's own
+// error before the table is asked; a pending answer's value is a decision, null and undefined included, as Bun's own
+// load gives it to Bun's validator (jsFunctionOnLoadObjectResultResolve). A table that a hook replaced or dropped
+// leaves the decision to Bun, as with no table.
 static JSValue askLoad(Zig::GlobalObject* globalObject, const String& path, JSValue decision)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue user = jsNull();
-    if (decision && !decision.isUndefinedOrNull()) {
+    if (decision) {
         BunString pathZ = Bun::toString(path);
         OnLoadResult checked = handleOnLoadResultNotPromise(globalObject, decision, &pathZ, false);
         RETURN_IF_EXCEPTION(scope, {});
