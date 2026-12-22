@@ -169,9 +169,16 @@ const rows: Record<string, readonly Case[]> = {
     ["onLoad", "data"],
     ["replaced Module._extensions handlers"],
     ["replaced Module.prototype._compile"],
-    ...crossed(["user Module.wrapper", "Bun's own pair"], ["require", "import"]).map(([pair, reach]) => [pair, "reach", reach]),
+    ...crossed(["user Module.wrapper", "Bun's own pair"], ["require", "import"]).map(([pair, reach]) => [
+      pair,
+      "reach",
+      reach,
+    ]),
     ["body using import.meta"],
-    ...crossed(["import()", "process.getBuiltinModule"], ["compiled under a registered key", "content a user handler passes"]),
+    ...crossed(
+      ["import()", "process.getBuiltinModule"],
+      ["compiled under a registered key", "content a user handler passes"],
+    ),
     ["Module.prototype._compile", "makeModuleRecord"],
     ["record whose table was dropped"],
     ["saved original on a keyed record"],
@@ -324,10 +331,16 @@ const rows: Record<string, readonly Case[]> = {
     ["runText", "bun test --isolate realm"],
   ],
   "resolve-origin": [
-    ...crossed(["host source", "member source"], ["static import", "re-export", "own-source import()", "injected JSX runtime"]),
+    ...crossed(
+      ["host source", "member source"],
+      ["static import", "re-export", "own-source import()", "injected JSX runtime"],
+    ),
     ...["null", "file", "namespace"].map(answer => ["user answer", answer]),
     ...["host-first", "keyed-first"].map(order => ["same physical host file", order]),
-    ...["static import", "import()", "require", "createRequire"].map(reach => ["designated non-host plain routing", reach]),
+    ...["static import", "import()", "require", "createRequire"].map(reach => [
+      "designated non-host plain routing",
+      reach,
+    ]),
     ["source serving", "unlisted host", "keyed record"],
     ...["normal", "borrowed", "foreign base"].flatMap(reach => [
       ["effective base separate", reach],
@@ -360,7 +373,10 @@ const rows: Record<string, readonly Case[]> = {
     ["table namespace query"],
     ...["actual exports", "undefined exports"].map(kind => ["graph handoff", kind]),
     ["graph cycles", "consumer cache", "native placeholder"],
-    ...["Require", "Esm"].map(mode => [`after-hook fallback preserves ${mode} conditions`, "changed-bare-name second offer"]),
+    ...["Require", "Esm"].map(mode => [
+      `after-hook fallback preserves ${mode} conditions`,
+      "changed-bare-name second offer",
+    ]),
     ...[
       "cold",
       "cached",
@@ -377,7 +393,14 @@ const rows: Record<string, readonly Case[]> = {
     ...["drop", "replace query"].map(change => ["in-flight request survives table", change]),
     ...crossed(
       ["keyed own-source import()", "owned require"],
-      ["dot followed by a digit", "trailing dot", "directory-only dot", "colon arm", "absolute dotted path", "byte above 127"],
+      [
+        "dot followed by a digit",
+        "trailing dot",
+        "directory-only dot",
+        "colon arm",
+        "absolute dotted path",
+        "byte above 127",
+      ],
     ),
   ],
   "key-split": [
@@ -531,13 +554,23 @@ let listing: Promise<Map<string, string[][]>> | undefined;
 function listTests(): Promise<Map<string, string[][]>> {
   return (listing ??= (async () => {
     const names = new Map<string, string[][]>();
-    const files = Object.keys(rows).map(fileOf).filter(file => existsSync(join(import.meta.dir, file)));
+    const files = Object.keys(rows)
+      .map(fileOf)
+      .filter(file => existsSync(join(import.meta.dir, file)));
     // With no file named, `bun test` would run every test under its working directory.
     if (files.length === 0) return names;
     using dir = tempDir("loader-inventory", {});
     const report = join(String(dir), "junit.xml");
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "test", "--reporter=junit", `--reporter-outfile=${report}`, "-t", "(?!)", ...files.map(file => `./${file}`)],
+      cmd: [
+        bunExe(),
+        "test",
+        "--reporter=junit",
+        `--reporter-outfile=${report}`,
+        "-t",
+        "(?!)",
+        ...files.map(file => `./${file}`),
+      ],
       cwd: import.meta.dir,
       env: bunEnv,
       stdout: "pipe",

@@ -270,7 +270,9 @@ describe.concurrent("imports of node:module from a module under the key", () => 
 
   test("an import() and a static import of node:module from the module's text get the bound record", async () => {
     const result = await pair(
-      files(`import first from "node:module";\nconst second = (await import("node:module")).default;\nexport { first, second };\n`),
+      files(
+        `import first from "node:module";\nconst second = (await import("node:module")).default;\nexport { first, second };\n`,
+      ),
     );
     expect(result.twin().record).toEqual({ first: true, second: true, same: true });
     const cap = result.cap();
@@ -280,7 +282,9 @@ describe.concurrent("imports of node:module from a module under the key", () => 
 
   test("an import() from a direct eval inside the module gets Bun's own resolution", async () => {
     const result = await pair(
-      files(`import first from "node:module";\nconst second = (await eval('import("node:module")')).default;\nexport { first, second };\n`),
+      files(
+        `import first from "node:module";\nconst second = (await eval('import("node:module")')).default;\nexport { first, second };\n`,
+      ),
     );
     expect(result.twin().record).toEqual({ first: true, second: true, same: true });
     const cap = result.cap();
@@ -613,7 +617,10 @@ describe.concurrent("a registered load whose resolve answers each import kind fr
       const cap = result.cap();
       expect(unkeyed(cap.record[exported])).toEqual(twin.record[exported]);
       if (exported !== "data") expect(cap.record[exported]).toBe(`${twin.record[exported]}?${Q}`);
-      expect(cap.record.resolves).toHaveProperty([specifier], [{ specifier, referrer: "<dir>/m.mjs", type, user: null }]);
+      expect(cap.record.resolves).toHaveProperty(
+        [specifier],
+        [{ specifier, referrer: "<dir>/m.mjs", type, user: null }],
+      );
       expect(cap.exitCode).toBe(0);
     });
   }
