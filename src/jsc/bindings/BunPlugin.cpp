@@ -1111,7 +1111,7 @@ JSC::JSValue runVirtualModule(Zig::GlobalObject* globalObject, BunString* specif
     }
     auto& virtualModules = *globalObject->onLoadPlugins.virtualModules;
     WTF::String specifierString = specifier->toWTFString(BunString::ZeroCopy);
-    // A key that a load owns keeps the record that its first request made, which Bun's own load of the key reaches.
+    // A load made the key (BunLoaderKeyedLoad.h isOwnedKey), so Bun's own load serves it, never the module.
     if (!graph && globalObject->m_loadTables.isOwnedKey(specifierString))
         return fallback();
 

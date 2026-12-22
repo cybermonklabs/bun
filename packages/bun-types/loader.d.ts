@@ -157,13 +157,13 @@ declare module "bun:loader" {
      * counted from 1 per key. Bun asks only for a request with no `type` attribute: a typed request of a key gets what
      * Bun's own import of its plain path with that `type` gives, the hooks' decision first.
      *
-     * Bun does not ask about a key that is the name of a `build.module()` or `mock.module()` module, unless this load
+     * Bun does not ask about a key that is the name of a `build.module()` or `mock.module()` module, unless a load
      * made the key or `keyOf` gives it for its plain path: that module serves the key for every request, also where it
      * ends in one of `queries`, as in Bun's own load, and the module's own imports and `require` resolve as Bun's own
-     * do. A key that this load made or gives a file of its graph stays the load's, whatever module a user registered
-     * under that name. Bun decides once for such a key, at its first fetch or `require`, and keeps the decision for the
-     * realm, also once this table is dropped: a key that stayed the load's keeps the record that its first request
-     * made, through any later table of the same query or Bun's own load, and the module never serves it.
+     * do. A key that a load made or that this load gives a file of its graph stays the load's, whatever module a user
+     * registered under that name. Bun decides once for such a key, at its first fetch or `require`, and keeps the
+     * decision for the realm, also once this table is dropped. Nor does Bun ask again about a key that a load made
+     * while it keeps the record that a request of the key made (see {@link registerLoad}).
      */
     load(key: string, user: Contents | null, text: number): Contents | null;
 
@@ -221,6 +221,16 @@ declare module "bun:loader" {
    * dropped: in loading, in resolution, in `import.meta`, in `require.cache`, in stack traces and in messages. It
    * splits every other string at its first `?`, as its own loading does: a key whose final query no load of the realm
    * registered, and every specifier that a source writes and that equals no recorded key.
+   *
+   * A recorded key is a load's for the realm, also once its table is dropped, and a `build.module()` or
+   * `mock.module()` module never serves it. While Bun's require cache or its module loader keeps the record that a
+   * request of the key made, every later request of the key with no `type` attribute gets that record, and no table
+   * is asked about it: neither the table that made it, nor a later table of the same query. A user's `file` `onLoad`
+   * hooks still run where Bun's own load would run them, about the key's plain path while a live load holds its
+   * query and about the key itself with none, and their decision is set aside; a throw, a rejected answer, an answer
+   * that Bun refuses, or for a `require` any promise, fails the request as it fails Bun's own. A request with a `type`
+   * attribute gets its asset, as `table.load` says. Once the record is deleted, as from `require.cache`, the next
+   * request of the key loads it again, through the table of its query or Bun's own load.
    */
   export function registerLoad(table: LoadTable): () => void;
 

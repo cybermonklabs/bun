@@ -673,6 +673,15 @@ JSValue fetchCommonJSModule(
     if (globalObject->m_loadTables.tableOfBoundModuleKey(specifierWtfString))
         RELEASE_AND_RETURN(scope, jsNumber(-1));
 
+    // A key that a load made keeps the ES record that an import made: a table's answer could give the `require` another
+    // module (BunLoaderKeyedLoad.h requireImportedRecord).
+    if (!typeAttribute && !target->moduleGraph() && globalObject->m_loadTables.hasOwnedKeys() && globalObject->m_loadTables.isOwnedKey(specifierWtfString)) {
+        bool imported = Bun::requireImportedRecord(globalObject, loader, specifierWtfString);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (imported)
+            RELEASE_AND_RETURN(scope, jsNumber(-1));
+    }
+
     // A key of a registered load, such as the one the plain table's `record` named for a plain path, is made through
     // the load's table (BunLoaderPlainLoad.h).
     if (!typeAttribute && !target->moduleGraph() && globalObject->m_loadTables.hasTables()) {
@@ -1020,6 +1029,24 @@ static JSValue fetchESMSourceCode(
     };
 
     bool wasModuleMock = false;
+
+    // A key that a load made keeps the CommonJS record that a `require` made: a table's answer, or a read of the file,
+    // could give the import another module (BunLoaderKeyedLoad.h fetchRequiredRecord).
+    if (globalObject->m_loadTables.hasOwnedKeys() && !graph && !typeAttribute) {
+        WTF::String key = specifier->toWTFString();
+        if (globalObject->m_loadTables.isOwnedKey(key)) {
+            JSValue required = Bun::fetchRequiredRecord(globalObject, specifierJS, key);
+            if (auto* exception = scope.exception()) {
+                (void)scope.tryClearException();
+                RELEASE_AND_RETURN(scope, reject(exception));
+            }
+            if (required) {
+                if (auto* promise = dynamicDowncast<JSC::JSPromise>(required))
+                    RELEASE_AND_RETURN(scope, promise);
+                RELEASE_AND_RETURN(scope, rejectOrResolve(required));
+            }
+        }
+    }
 
     // A module under a registered key is loaded through its load's table (BunLoaderKeyedLoad.h).
     if (globalObject->m_loadTables.hasTables() && !graph) {

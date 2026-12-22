@@ -11,6 +11,7 @@
 
 namespace JSC {
 class JSModuleLoader;
+class JSString;
 class ScriptFetchParameters;
 class SourceProvider;
 struct LineColumn;
@@ -50,8 +51,8 @@ public:
     bool splitsEveryKeyAtFirst() const { return m_madeKeys.isEmpty() && m_pathArgument.isNull(); }
     // Records `key`, which Bun received as a table's answer or as a key given to a `bun:loader` function, as made by a
     // load when the text after its final `?` is a query that a load of this realm registered: its path ends at that
-    // `?`, and the live load of that query keeps it as a key it made (servesVirtualModule). A key that ends in no such
-    // query carries no load's query, so it keeps Bun's own split at its first `?`.
+    // `?`, and the key is a load's for the realm (isOwnedKey). A key that ends in no such query carries no load's
+    // query, so it keeps Bun's own split at its first `?`.
     void recordMadeKey(const WTF::String& key);
     // Where the query of `key` starts: where its record puts it for a key that a load made, also once the load is
     // dropped, nowhere for the path argument that requireStep is reading, and at its first `?` for any other string, as
@@ -110,10 +111,12 @@ public:
     // this record, as the key's text names the load.
     void recordVirtualKey(const WTF::String& key) { m_virtualKeys.add(key); }
     bool isVirtualKey(const WTF::String& key) const { return m_virtualKeys.contains(key); }
-    // The names of build.module() or mock.module() modules that servesVirtualModule gave a load. Bun's own
-    // virtual-module path never serves such a key, also once no live load holds its query, so a later request gets
-    // the record that the first one made, which JSC or Bun's require cache keeps.
-    void recordOwnedKey(const WTF::String& key) { m_ownedKeys.add(key); }
+    // Every key that a load made (recordMadeKey), but one that Bun's own virtual-module path already serves, kept for
+    // the realm, also once no live load holds its query: Bun's own virtual-module path never serves such a key, and
+    // while Bun's require cache or the module loader holds the record that a request of the key made, every later
+    // untyped request gets that record and no table is asked about it (fetchRequiredRecord, requireImportedRecord),
+    // since a table's answer could make a second module of the key.
+    bool hasOwnedKeys() const { return !m_ownedKeys.isEmpty(); }
     bool isOwnedKey(const WTF::String& key) const { return m_ownedKeys.contains(key); }
 
     template<typename Visitor> void visit(Visitor&);
@@ -225,12 +228,28 @@ private:
 };
 
 // Whether Bun's own virtual-module path serves `key`, a key whose query a live load holds: `key` is the name of a
-// build.module() or mock.module() module, and the load did not make it and gives no file of its graph that key
-// (`table.keyOf` of its plain path answers another key or null). A key that the load made or gives a file of its graph
-// is the load's, whatever module a user registered under that name. Either decision is kept for the key for the realm
-// (LoadTables::recordVirtualKey, recordOwnedKey), also once the load's table is dropped, so the key gets one module. A
-// throw of `keyOf`, or a TypeError for an answer that is neither a string nor null, is left pending.
+// build.module() or mock.module() module, and a load did not make it and the load gives no file of its graph that key
+// (`table.keyOf` of its plain path answers another key or null). A key that a load made or that the load gives a file
+// of its graph is the load's, whatever module a user registered under that name. Either decision is kept for the key
+// for the realm (LoadTables::recordVirtualKey, recordMadeKey), also once the load's table is dropped, so the key gets
+// one module. A throw of `keyOf`, or a TypeError for an answer that is neither a string nor null, is left pending.
 bool servesVirtualModule(Zig::GlobalObject*, const WTF::String& key);
+
+// fetchESMSourceCode, before any table, for an untyped request of `key`, a key that a load made
+// (LoadTables::isOwnedKey): while Bun's require cache holds the CommonJS record that a `require` made for it, the
+// source that binds the request to that record, or a promise of it while a user hook's answer is pending; the empty
+// value when the cache holds no such record. No table is asked. The user's `file` `onLoad` hooks run where Bun's own
+// load of the key would run them, for its plain path while a live load holds its query and for the key itself with
+// none, and their decision is set aside; a throw, a rejected answer or one that Bun refuses fails the request, as it
+// fails Bun's own load.
+JSC::JSValue fetchRequiredRecord(Zig::GlobalObject*, JSC::JSString* specifier, const WTF::String& key);
+
+// fetchCommonJSModule, before any table, for an untyped `require` of `key`, a key that a load made: whether the module
+// loader holds the ES record that an import made for it, fetched or later, which the `require` then binds. No table is
+// asked. The user's `file` `onLoad` hooks run once where Bun's own `require` would run them, as for
+// fetchRequiredRecord, and their decision is set aside; a throw, an answer that Bun refuses or any promise (Bun's own
+// `require` refuses an async module) is thrown.
+bool requireImportedRecord(Zig::GlobalObject*, JSC::JSModuleLoader*, const WTF::String& key);
 
 // fetchESMSourceCode: the source of a module under a registered key or of a load's own `node:module` record, or the
 // empty value when `specifier` is neither, or is a key that Bun's own virtual-module path serves (servesVirtualModule;

@@ -333,7 +333,8 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
         }
         // A CommonJS text went into `target` (createCommonJSModule), which the user's hooks did not decide on, and is
         // evaluated there, as Bun's own `require` evaluates a CommonJS file: the module loader never holds it, and a
-        // later import reads the key again, as Bun's own import of the file does.
+        // later import reads the key again, as Bun's own import of the file does, unless a load made the key
+        // (fetchRequiredRecord).
         if (!target->hasEvaluated && !target->sourceCode.isNull()) {
             target->load(vm, globalObject);
             RETURN_IF_EXCEPTION(scope, {});

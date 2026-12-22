@@ -71,9 +71,6 @@ public:
     // type, specifier and the user hooks' answer. JSC resolves a static import again on later walks of the graph,
     // up to once per module of it for a builtin, and must get the same module each time.
     HashMap<String, HashMap<String, String>> staticAnswers;
-    // Every key that this load made: one that it answered or that `keyOf` gave, or one given to a `bun:loader`
-    // function with its query.
-    HashSet<String> madeKeys;
 
     unsigned nextText(const String& key) { return ++texts.add(key, 0).iterator->value; }
 };
@@ -537,8 +534,8 @@ void LoadTables::recordMadeKey(const String& key)
         return;
     if (last != key.find('?'))
         m_madeKeys.add(key, static_cast<unsigned>(last));
-    if (auto* table = tableOfKey(key))
-        table->madeKeys.add(key);
+    if (!m_virtualKeys.contains(key))
+        m_ownedKeys.add(key);
 }
 
 size_t LoadTables::queryStart(const String& key) const
@@ -709,10 +706,6 @@ bool servesVirtualModule(Zig::GlobalObject* globalObject, const String& key)
     auto* table = tables.tableOfKey(key);
     if (!table)
         return false;
-    if (table->madeKeys.contains(key)) {
-        tables.recordOwnedKey(key);
-        return false;
-    }
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     String path = tables.plainPathOfKey(key);
@@ -730,11 +723,86 @@ bool servesVirtualModule(Zig::GlobalObject* globalObject, const String& key)
         RETURN_IF_EXCEPTION(scope, false);
         if (given == key) {
             tables.recordMadeKey(key);
-            tables.recordOwnedKey(key);
             return false;
         }
     }
     tables.recordVirtualKey(key);
+    return true;
+}
+
+// The decision of the user's `file` hooks about a later request of `key`, a key that a load made, asked where Bun's own
+// load of the key would ask it: about its plain path while a live load holds its query (fetchKeyedSource,
+// requireLoadRecord), about the key itself with none (runVirtualModule). `path` is set to what they were asked about.
+static JSValue decisionForMadeKey(Zig::GlobalObject* globalObject, const String& key, String& path)
+{
+    auto& tables = globalObject->m_loadTables;
+    path = tables.tableOfKey(key) ? tables.plainPathOfKey(key) : key;
+    BunString pathZ = Bun::toString(path);
+    return JSValue::decode(Bun__runVirtualModule(globalObject, &pathZ));
+}
+
+// Throws Bun's own error for a decision that Bun refuses, as Bun's own load fails with it.
+static void refuseDecision(Zig::GlobalObject* globalObject, JSValue decision, const String& path)
+{
+    if (!decision || decision.isUndefinedOrNull())
+        return;
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    BunString pathZ = Bun::toString(path);
+    OnLoadResult checked = handleOnLoadResultNotPromise(globalObject, decision, &pathZ, false);
+    RETURN_IF_EXCEPTION(scope, );
+    if (checked.type == OnLoadResultTypeError)
+        throwException(globalObject, scope, checked.value.error);
+}
+
+JSValue fetchRequiredRecord(Zig::GlobalObject* globalObject, JSString* specifier, const String& key)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto required = requiredCommonJSModuleSource(globalObject, specifier, key);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (!required)
+        return {};
+    String path;
+    JSValue decision = decisionForMadeKey(globalObject, key, path);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (auto* promise = decision ? dynamicDowncast<JSPromise>(decision) : nullptr) {
+        // A pending or rejected answer of the user's hook is awaited, as Bun's own import awaits it.
+        auto* continuation = JSNativeStdFunction::create(vm, globalObject, 1, String(), [path, record = WTF::move(*required)](JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame) -> EncodedJSValue {
+            auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+            auto& vm = globalObject->vm();
+            auto scope = DECLARE_THROW_SCOPE(vm);
+            refuseDecision(globalObject, callFrame->argument(0), path);
+            RETURN_IF_EXCEPTION(scope, {});
+            return JSValue::encode(JSSourceCode::create(vm, SourceCode(record)));
+        });
+        JSObject* loaded = promise->then(globalObject, continuation, jsUndefined());
+        RETURN_IF_EXCEPTION(scope, {});
+        if (auto* loadedPromise = dynamicDowncast<JSPromise>(loaded))
+            return loadedPromise;
+        RELEASE_AND_RETURN(scope, JSPromise::resolvedPromise(globalObject, loaded));
+    }
+    refuseDecision(globalObject, decision, path);
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSSourceCode::create(vm, WTF::move(*required));
+}
+
+bool requireImportedRecord(Zig::GlobalObject* globalObject, JSModuleLoader* loader, const String& key)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* entry = loader->registryEntry(Identifier::fromString(vm, key));
+    if (!entry || entry->status() < ModuleRegistryEntry::Status::Fetched)
+        return false;
+    String path;
+    JSValue decision = decisionForMadeKey(globalObject, key, path);
+    RETURN_IF_EXCEPTION(scope, false);
+    if (auto* promise = decision ? dynamicDowncast<JSPromise>(decision) : nullptr) {
+        promise->markAsHandled();
+        throwTypeError(globalObject, scope, makeString("require() async module \""_s, path, "\" is unsupported. use \"await import()\" instead."_s));
+        return false;
+    }
+    refuseDecision(globalObject, decision, path);
+    RETURN_IF_EXCEPTION(scope, false);
     return true;
 }
 

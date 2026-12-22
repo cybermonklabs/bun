@@ -1732,6 +1732,19 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
             sourceURL));
 }
 
+std::optional<JSC::SourceCode> requiredCommonJSModuleSource(Zig::GlobalObject* globalObject, JSString* requireMapKey, const WTF::String& key)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue entry = globalObject->requireMap()->get(globalObject, requireMapKey);
+    RETURN_IF_EXCEPTION(scope, std::nullopt);
+    JSCommonJSModule* moduleObject = entry ? dynamicDowncast<JSCommonJSModule>(entry) : nullptr;
+    // Such a record gets its text from the fetch that its `require` makes (createCommonJSModule's `requirePlaced`).
+    if (!moduleObject || (!moduleObject->hasEvaluated && moduleObject->sourceCode.isNull()))
+        return std::nullopt;
+    return commonJSModuleSyntheticSourceCode(Zig::toSourceOrigin(key, false), key, nullptr);
+}
+
 std::optional<JSC::SourceCode> createCommonJSModule(
     Zig::GlobalObject* globalObject,
     JSModuleGraph* graph,
