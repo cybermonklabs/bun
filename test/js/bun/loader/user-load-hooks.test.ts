@@ -230,10 +230,25 @@ h.emit({ file: h.at("target.js"), key: h.key("target.js"), hookCalls, result, lo
 }
 
 const ANSWERS: [string, Record<string, unknown>][] = [
-  ["contents with each loader: js", { contents: `export const value = "js";\nexport function f(a) { return a + 1; }\n`, loader: "js" }],
-  ["contents with each loader: jsx", { contents: `${CLASSIC}const h = (t, p, ...c) => ({ t, c });\nexport const value = <b>jsx</b>;\n`, loader: "jsx" }],
-  ["contents with each loader: ts", { contents: `const typed: string = "ts";\nexport const value = typed;\n`, loader: "ts" }],
-  ["contents with each loader: tsx", { contents: `${CLASSIC}const h = (t: string, p: unknown, ...c: unknown[]) => ({ t, c });\nexport const value = <b>tsx</b>;\n`, loader: "tsx" }],
+  [
+    "contents with each loader: js",
+    { contents: `export const value = "js";\nexport function f(a) { return a + 1; }\n`, loader: "js" },
+  ],
+  [
+    "contents with each loader: jsx",
+    { contents: `${CLASSIC}const h = (t, p, ...c) => ({ t, c });\nexport const value = <b>jsx</b>;\n`, loader: "jsx" },
+  ],
+  [
+    "contents with each loader: ts",
+    { contents: `const typed: string = "ts";\nexport const value = typed;\n`, loader: "ts" },
+  ],
+  [
+    "contents with each loader: tsx",
+    {
+      contents: `${CLASSIC}const h = (t: string, p: unknown, ...c: unknown[]) => ({ t, c });\nexport const value = <b>tsx</b>;\n`,
+      loader: "tsx",
+    },
+  ],
   ["an object answer with exports", { exports: { value: "object", default: "the default" }, loader: "object" }],
   ["json answers", { contents: `{ "value": "json", "list": [1, 2] }`, loader: "json" }],
   ["toml answers", { contents: `value = "toml"\n[table]\nkey = 1\n`, loader: "toml" }],
@@ -335,7 +350,12 @@ h.emit({
 // A hook that decides `name`'s load (none when `decision` is null), requireStep for its plain path, then
 // requireUnderKey under its key; twin.mjs requires the plain path. With `importAfter`, each side then
 // imports the module under the key or the plain path, to see whether the record is the one require made.
-function underKey(side: Side, name: string, decision: unknown, options: { setup?: string; importAfter?: boolean } = {}) {
+function underKey(
+  side: Side,
+  name: string,
+  decision: unknown,
+  options: { setup?: string; importAfter?: boolean } = {},
+) {
   const hook =
     decision === null
       ? ""
@@ -1018,13 +1038,19 @@ h.emit({ failed });
     "requireUnderKey for %s: module.exports ?? namespace and __esModule as natively, from the key's ES record",
     async (_, name, body, loaderName) => {
       const options = { importAfter: true };
-      const { cap, twin } = await run({ [name]: body }, underKey("cap", name, null, options), underKey("twin", name, null, options));
+      const { cap, twin } = await run(
+        { [name]: body },
+        underKey("cap", name, null, options),
+        underKey("twin", name, null, options),
+      );
       expect(cap.step).toEqual({ loader: loaderName });
       expectServedAsNatively(cap, twin);
       expect(twin.sameAsImport).toBe(true);
       expect(cap.sameAsImport).toBe(true);
       expect(cap.hooksAfterImport).toBe(twin.hooksAfterImport);
-      expect(cap.compiled).toEqual([{ fn: "compiled", key: cap.key, text: 1, source: body, reach: ["require", loaderName] }]);
+      expect(cap.compiled).toEqual([
+        { fn: "compiled", key: cap.key, text: 1, source: body, reach: ["require", loaderName] },
+      ]);
     },
   );
 
@@ -1035,7 +1061,9 @@ h.emit({ failed });
     expect(cap.step).toEqual({ decision });
     expectServedAsNatively(cap, twin);
     expect(cap.hookCalls).toEqual([cap.file]);
-    expect(cap.compiled).toEqual([{ fn: "compiled", key: cap.key, text: 1, source: decision.contents, reach: ["require", "ts"] }]);
+    expect(cap.compiled).toEqual([
+      { fn: "compiled", key: cap.key, text: 1, source: decision.contents, reach: ["require", "ts"] },
+    ]);
   });
 
   test.each(["js", "jsx", "ts", "tsx"])(
@@ -1054,28 +1082,36 @@ h.emit({ failed });
       const files = { "es.js": TARGET };
       const { cap, twin } = await run(files, underKey("cap", "es.js", decision), underKey("twin", "es.js", decision));
       expectServedAsNatively(cap, twin);
-      expect(cap.compiled).toEqual([{ fn: "compiled", key: cap.key, text: 1, source: contents, reach: ["require", loaderName] }]);
+      expect(cap.compiled).toEqual([
+        { fn: "compiled", key: cap.key, text: 1, source: contents, reach: ["require", loaderName] },
+      ]);
     },
   );
 
   test.each([
     ["a .js", "marked.js"],
     ["a .ts", "marked.ts"],
-  ])("requireUnderKey for %s that starts with a byte-order mark and a shebang serves what Bun's own require serves", async (_, name) => {
-    const files = { [name]: `\uFEFF#!/usr/bin/env node\nexport const value = "marked";\n` };
-    const { cap, twin } = await run(files, underKey("cap", name, null), underKey("twin", name, null));
-    expectServedAsNatively(cap, twin);
-  });
+  ])(
+    "requireUnderKey for %s that starts with a byte-order mark and a shebang serves what Bun's own require serves",
+    async (_, name) => {
+      const files = { [name]: `\uFEFF#!/usr/bin/env node\nexport const value = "marked";\n` };
+      const { cap, twin } = await run(files, underKey("cap", name, null), underKey("twin", name, null));
+      expectServedAsNatively(cap, twin);
+    },
+  );
 
   test.each([
     ["a .js", "marked.js"],
     ["a .ts", "marked.ts"],
-  ])("requireUnderKey for %s that starts with a byte-order mark gives the stack positions of Bun's own require", async (_, name) => {
-    const files = { [name]: `\uFEFFexport const stack = new Error("here").stack;\n` };
-    const { cap, twin } = await run(files, underKey("cap", name, null), underKey("twin", name, null));
-    expect(twin.result).toHaveProperty("value.stack.0.line", 1);
-    expectServedAsNatively(cap, twin);
-  });
+  ])(
+    "requireUnderKey for %s that starts with a byte-order mark gives the stack positions of Bun's own require",
+    async (_, name) => {
+      const files = { [name]: `\uFEFFexport const stack = new Error("here").stack;\n` };
+      const { cap, twin } = await run(files, underKey("cap", name, null), underKey("twin", name, null));
+      expect(twin.result).toHaveProperty("value.stack.0.line", 1);
+      expectServedAsNatively(cap, twin);
+    },
+  );
 
   test("requireUnderKey for a file whose read fails throws the error of Bun's own require", async () => {
     // Bun resolves the file and it is then removed: the read fails for every user, where a file without read
@@ -1141,7 +1177,11 @@ h.emit({ result, evals: globalThis.__evals ?? 0 });
   });
 
   test("requireUnderKey for a hook decision of a neutral text for a .cjs file serves what Bun's own require serves", async () => {
-    const { cap, twin } = await run(ON_DISK, underKey("cap", "plain.cjs", NEUTRAL), underKey("twin", "plain.cjs", NEUTRAL));
+    const { cap, twin } = await run(
+      ON_DISK,
+      underKey("cap", "plain.cjs", NEUTRAL),
+      underKey("twin", "plain.cjs", NEUTRAL),
+    );
     expect(cap.step).toEqual({ decision: NEUTRAL });
     expect(twin.evals).toBe(1);
     expectServedAsNatively(cap, twin);
@@ -1228,8 +1268,12 @@ globalThis.__sites = h.watchBuiltinCalls(h.at("owned.js"));
     expect(twin.siteLine).toBe(1);
     expect(twin.siteColumn).toEqual(expect.any(Number));
     expect(cap.result).toEqual({ value: { isBound: true, isBun: false } });
-    expect(cap.compiled).toEqual([{ fn: "compiled", key: cap.key, text: 1, source: contents, reach: ["require", "js"] }]);
-    expect(cap.builtin).toEqual([{ fn: "builtin", key: cap.key, text: 1, line: twin.siteLine, column: twin.siteColumn }]);
+    expect(cap.compiled).toEqual([
+      { fn: "compiled", key: cap.key, text: 1, source: contents, reach: ["require", "js"] },
+    ]);
+    expect(cap.builtin).toEqual([
+      { fn: "builtin", key: cap.key, text: 1, line: twin.siteLine, column: twin.siteColumn },
+    ]);
   });
 
   test("requireUnderKey for a tsx hook decision whose @jsx list no table has probed: compiled calls compileCommonJS on a key no table holds", async () => {
@@ -1254,10 +1298,16 @@ globalThis.__tableOptions = {
 };
 `;
     const files = { "el.js": TARGET };
-    const { cap, twin } = await run(files, underKey("cap", "el.js", decision, { setup: probe }), underKey("twin", "el.js", decision));
+    const { cap, twin } = await run(
+      files,
+      underKey("cap", "el.js", decision, { setup: probe }),
+      underKey("twin", "el.js", decision),
+    );
     expectServedAsNatively(cap, twin);
     expect(cap.probe).toEqual({ fn: "function", argumentCount: 5, text: null, classic: true });
-    expect(cap.compiled).toEqual([{ fn: "compiled", key: cap.key, text: 1, source: contents, reach: ["require", "tsx"] }]);
+    expect(cap.compiled).toEqual([
+      { fn: "compiled", key: cap.key, text: 1, source: contents, reach: ["require", "tsx"] },
+    ]);
   });
 
   // What a require gave, as JSON cannot carry it whole: a namespace prints as {} whatever its keys. globalThis.__evals
@@ -1396,7 +1446,9 @@ h.emit({ same: h.nodeRequire(h.at("es.mjs")) === ns, evals: globalThis.__evals ?
     expect(cap.requireIs).toEqual([cap.bodyKey]);
     expect(cap.evals).toEqual(twin.evals);
     expect(cap.plainInBunsMap).toBe(false);
-    expect(cap.compiled).toEqual([{ fn: "compiled", key: cap.bodyKey, text: 1, reach: ["require", "js"], sourceIsFile: true }]);
+    expect(cap.compiled).toEqual([
+      { fn: "compiled", key: cap.bodyKey, text: 1, reach: ["require", "js"], sourceIsFile: true },
+    ]);
     expect(cap.keyOf).toEqual([]);
     expect(cap.load).toBe(0);
   });
@@ -1415,7 +1467,9 @@ h.emit({ same: h.nodeRequire(h.at("es.mjs")) === ns, evals: globalThis.__evals ?
     expect(cap.keyedFrames).toBeGreaterThan(0);
     expect(cap.unkeyedFrames).toBe(0);
     expect(cap.requireIs).toEqual([cap.otherKey]);
-    expect(cap.compiled).toEqual([{ fn: "compiled", key: cap.otherKey, text: 1, reach: ["require", "js"], sourceIsFile: true }]);
+    expect(cap.compiled).toEqual([
+      { fn: "compiled", key: cap.otherKey, text: 1, reach: ["require", "js"], sourceIsFile: true },
+    ]);
     expect(cap.load).toBe(0);
   });
 
@@ -1594,7 +1648,12 @@ h.emit({ dataFile: h.at("data.txt2"), plainFile: h.at("plain.cjs"), data, plain,
       "plain2.cjs": `module.exports = "plain2";\n`,
     };
     const result = await run(files, cap, twin);
-    const afterData = [`resolve:${result.twin.plainFile}`, "wrapper:plain.cjs", "resolve:virtual-x", "wrapper:lain2.cjs"];
+    const afterData = [
+      `resolve:${result.twin.plainFile}`,
+      "wrapper:plain.cjs",
+      "resolve:virtual-x",
+      "wrapper:lain2.cjs",
+    ];
     expect(result.twin).toEqual({
       dataFile: result.twin.dataFile,
       plainFile: result.twin.plainFile,

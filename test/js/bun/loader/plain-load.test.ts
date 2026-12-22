@@ -450,103 +450,105 @@ for (const [answer, name, load] of [
   );
 }
 
-test.concurrent("resolves a host-served import from a plain path through the plain table after user hooks", async () => {
-  const reaches = ["static", "dynamic", "esm-require", "cjs-require", "create-require"] as const;
-  const cases = [
-    { name: "bare-host", specifier: "plain-host", native: "disk host", host: "namespace", hooks: [] },
-    {
-      name: "eligible-host",
-      specifier: "./host-request.mjs",
-      native: "native request",
-      host: "file",
-      hooks: ["first", "second", "third"],
-    },
-    {
-      name: "file-host",
-      specifier: "./file-request.mjs",
-      native: "user answer",
-      host: "namespace",
-      hooks: ["first", "second"],
-      user: "<dir>/user-answer.mjs",
-    },
-    { name: "numeric-host", specifier: "plain-host.a.1", native: "numeric package", host: "file", hooks: [] },
-    {
-      name: "unicode-host",
-      specifier: "plain-host.é",
-      native: "unicode package",
-      host: "namespace",
-      hooks: ["first", "second", "third"],
-    },
-    { name: "null-native", specifier: "plain-mode", native: "mode", host: null, hooks: [] },
-    {
-      name: "null-file",
-      specifier: "./mode-request.mjs",
-      native: "mode",
-      host: null,
-      hooks: ["first", "second"],
-      user: "plain-mode.pkg",
-      after: ["first", "second", "third"],
-    },
-    {
-      name: "other-namespace",
-      specifier: "./other-request.mjs",
-      native: "other namespace",
-      host: null,
-      hooks: ["first", "second"],
-      other: true,
-    },
-  ] as const;
-  const moduleText = (label: string, commonJS = false) => {
-    const body = `
+test.concurrent(
+  "resolves a host-served import from a plain path through the plain table after user hooks",
+  async () => {
+    const reaches = ["static", "dynamic", "esm-require", "cjs-require", "create-require"] as const;
+    const cases = [
+      { name: "bare-host", specifier: "plain-host", native: "disk host", host: "namespace", hooks: [] },
+      {
+        name: "eligible-host",
+        specifier: "./host-request.mjs",
+        native: "native request",
+        host: "file",
+        hooks: ["first", "second", "third"],
+      },
+      {
+        name: "file-host",
+        specifier: "./file-request.mjs",
+        native: "user answer",
+        host: "namespace",
+        hooks: ["first", "second"],
+        user: "<dir>/user-answer.mjs",
+      },
+      { name: "numeric-host", specifier: "plain-host.a.1", native: "numeric package", host: "file", hooks: [] },
+      {
+        name: "unicode-host",
+        specifier: "plain-host.é",
+        native: "unicode package",
+        host: "namespace",
+        hooks: ["first", "second", "third"],
+      },
+      { name: "null-native", specifier: "plain-mode", native: "mode", host: null, hooks: [] },
+      {
+        name: "null-file",
+        specifier: "./mode-request.mjs",
+        native: "mode",
+        host: null,
+        hooks: ["first", "second"],
+        user: "plain-mode.pkg",
+        after: ["first", "second", "third"],
+      },
+      {
+        name: "other-namespace",
+        specifier: "./other-request.mjs",
+        native: "other namespace",
+        host: null,
+        hooks: ["first", "second"],
+        other: true,
+      },
+    ] as const;
+    const moduleText = (label: string, commonJS = false) => {
+      const body = `
       const counts = (globalThis.plainResolverEvaluations ??= {});
       const label = ${JSON.stringify(label)};
       const evaluation = counts[label] = (counts[label] ?? 0) + 1;
     `;
-    return body + (commonJS ? `module.exports = { label, evaluation };` : `export { label, evaluation };`);
-  };
-  const fixtureFiles: Record<string, string> = {
-    "observe.mjs": observe,
-    "canonical-host.mjs": moduleText("canonical file"),
-    "canonical-namespace.mjs": moduleText("canonical namespace"),
-    "other-namespace.mjs": moduleText("other namespace"),
-    "host-request.mjs": moduleText("native request"),
-    "user-answer.mjs": moduleText("user answer"),
-    "host-outside.mjs": `import * as value from "plain-host"; export { value };`,
-    "boundaries.mjs": `
+      return body + (commonJS ? `module.exports = { label, evaluation };` : `export { label, evaluation };`);
+    };
+    const fixtureFiles: Record<string, string> = {
+      "observe.mjs": observe,
+      "canonical-host.mjs": moduleText("canonical file"),
+      "canonical-namespace.mjs": moduleText("canonical namespace"),
+      "other-namespace.mjs": moduleText("other namespace"),
+      "host-request.mjs": moduleText("native request"),
+      "user-answer.mjs": moduleText("user answer"),
+      "host-outside.mjs": `import * as value from "plain-host"; export { value };`,
+      "boundaries.mjs": `
       export const generated = () => eval('import("plain-host")');
       export const resolved = () => [import.meta.resolve("plain-mode"), require.resolve("plain-mode")];
     `,
-  };
-  for (const [name, label] of [
-    ["plain-host", "disk host"],
-    ["plain-host.a.1", "numeric package"],
-    ["plain-host.é", "unicode package"],
-  ]) {
-    fixtureFiles[`node_modules/${name}/package.json`] = JSON.stringify({ name, exports: "./index.mjs" });
-    fixtureFiles[`node_modules/${name}/index.mjs`] = moduleText(label);
-  }
-  for (const name of ["plain-mode", "plain-mode.pkg"]) {
-    fixtureFiles[`node_modules/${name}/package.json`] = JSON.stringify({
-      name,
-      exports: { import: "./import.mjs", require: "./require.cjs" },
-    });
-    fixtureFiles[`node_modules/${name}/import.mjs`] = moduleText(`${name} import`);
-    fixtureFiles[`node_modules/${name}/require.cjs`] = moduleText(`${name} require`, true);
-  }
-  for (const reach of reaches) {
-    for (const row of cases) {
-      const specifier = JSON.stringify(row.specifier);
-      const path = `${reach}-${row.name}.${reach === "cjs-require" ? "cjs" : "mjs"}`;
-      fixtureFiles[path] =
-        reach === "static"
-          ? `import * as value from ${specifier}; export { value };`
-          : reach === "cjs-require"
-            ? `module.exports = { load: () => require(${specifier}) };`
-            : `export const load = () => ${reach === "dynamic" ? "import" : "require"}(${specifier});`;
+    };
+    for (const [name, label] of [
+      ["plain-host", "disk host"],
+      ["plain-host.a.1", "numeric package"],
+      ["plain-host.é", "unicode package"],
+    ]) {
+      fixtureFiles[`node_modules/${name}/package.json`] = JSON.stringify({ name, exports: "./index.mjs" });
+      fixtureFiles[`node_modules/${name}/index.mjs`] = moduleText(label);
     }
-  }
-  // Runtime imports keep hook and table installation ahead of the resolver reach under test.
-  const driver = String.raw`
+    for (const name of ["plain-mode", "plain-mode.pkg"]) {
+      fixtureFiles[`node_modules/${name}/package.json`] = JSON.stringify({
+        name,
+        exports: { import: "./import.mjs", require: "./require.cjs" },
+      });
+      fixtureFiles[`node_modules/${name}/import.mjs`] = moduleText(`${name} import`);
+      fixtureFiles[`node_modules/${name}/require.cjs`] = moduleText(`${name} require`, true);
+    }
+    for (const reach of reaches) {
+      for (const row of cases) {
+        const specifier = JSON.stringify(row.specifier);
+        const path = `${reach}-${row.name}.${reach === "cjs-require" ? "cjs" : "mjs"}`;
+        fixtureFiles[path] =
+          reach === "static"
+            ? `import * as value from ${specifier}; export { value };`
+            : reach === "cjs-require"
+              ? `module.exports = { load: () => require(${specifier}) };`
+              : `export const load = () => ${reach === "dynamic" ? "import" : "require"}(${specifier});`;
+      }
+    }
+    // Runtime imports keep hook and table installation ahead of the resolver reach under test.
+    const driver = String.raw`
     import { createRequire } from "node:module";
     import { readFileSync } from "node:fs";
     import { report } from "./observe.mjs";
@@ -672,81 +674,93 @@ test.concurrent("resolves a host-served import from a plain path through the pla
       }
     }
   `;
-  using dir = tempDir("plain-resolver", {
-    ...fixtureFiles,
-    "resolver-driver.mjs": driver,
-    "twin.mjs": `import { main } from "./resolver-driver.mjs"; await main(null, "before");`,
-    "cap-before.mjs": `
+    using dir = tempDir("plain-resolver", {
+      ...fixtureFiles,
+      "resolver-driver.mjs": driver,
+      "twin.mjs": `import { main } from "./resolver-driver.mjs"; await main(null, "before");`,
+      "cap-before.mjs": `
       import { registerLoad, setPlainTable } from "bun:loader";
       import { main } from "./resolver-driver.mjs";
       await main({ registerLoad, setPlainTable }, "before");
     `,
-    "cap-after.mjs": `
+      "cap-after.mjs": `
       import { registerLoad, setPlainTable } from "bun:loader";
       import { main } from "./resolver-driver.mjs";
       await main({ registerLoad, setPlainTable }, "after");
     `,
-  });
-  const expected = (capability: boolean) => ({
-    rows: reaches.flatMap(reach =>
-      cases.map(row => {
-        const referrer = `<dir>/${reach}-${row.name}.${reach === "cjs-require" ? "cjs" : "mjs"}`;
-        const hooks = (names: readonly string[], path: string) =>
-          names.map(name => ({ fn: "hook", name, args: { path, importer: referrer } }));
-        const mode = reach === "static" || reach === "dynamic" ? "import" : "require";
-        const label = row.native === "mode" ? `${row.name === "null-native" ? "plain-mode" : "plain-mode.pkg"} ${mode}` : row.native;
-        const host = capability ? row.host : null;
-        return {
-          reach,
-          answer: row.name,
-          label: host ? `canonical ${host}` : label,
-          evaluation: 1,
-          sameNative: !host,
-          sameFileHost: host === "file",
-          sameNamespaceHost: host === "namespace",
-          sameOther: row.name === "other-namespace",
-          trace: [
-            ...hooks(row.hooks, row.specifier),
-            ...(capability && !("other" in row)
-              ? [{ fn: "resolve", specifier: row.specifier, referrer, type: null, user: "user" in row ? row.user : null }]
-              : []),
-            ...("after" in row ? hooks(row.after, "plain-mode.pkg") : []),
-          ],
-          loads: capability && reach !== "create-require" ? [{ path: referrer, user: null }] : [],
-        };
-      }),
-    ),
-    outside: {
-      sameNative: true,
-      label: "disk host",
-      trace: [],
-      loads: [],
-    },
-    boundary: {
-      sameNative: true,
-      resolved: ["file://<dir>/node_modules/plain-mode/import.mjs", "<dir>/node_modules/plain-mode/require.cjs"],
-      trace: [],
-      loads: capability ? [{ path: "<dir>/boundaries.mjs", user: null }] : [],
-    },
-    evaluations: {
-      "canonical file": 1,
-      "canonical namespace": 1,
-      "other namespace": 1,
-      "disk host": 1,
-      "native request": 1,
-      "user answer": 1,
-      "numeric package": 1,
-      "unicode package": 1,
-      "plain-mode import": 1,
-      "plain-mode require": 1,
-      "plain-mode.pkg import": 1,
-      "plain-mode.pkg require": 1,
-    },
-  });
-  const twin = await run(String(dir), "twin.mjs");
-  expect(twin).toEqual({ record: expected(false), stderr: "", exitCode: 0 });
-  for (const order of ["before", "after"]) {
-    const cap = await run(String(dir), `cap-${order}.mjs`);
-    expect(cap).toEqual({ record: expected(true), stderr: "", exitCode: 0 });
-  }
-});
+    });
+    const expected = (capability: boolean) => ({
+      rows: reaches.flatMap(reach =>
+        cases.map(row => {
+          const referrer = `<dir>/${reach}-${row.name}.${reach === "cjs-require" ? "cjs" : "mjs"}`;
+          const hooks = (names: readonly string[], path: string) =>
+            names.map(name => ({ fn: "hook", name, args: { path, importer: referrer } }));
+          const mode = reach === "static" || reach === "dynamic" ? "import" : "require";
+          const label =
+            row.native === "mode"
+              ? `${row.name === "null-native" ? "plain-mode" : "plain-mode.pkg"} ${mode}`
+              : row.native;
+          const host = capability ? row.host : null;
+          return {
+            reach,
+            answer: row.name,
+            label: host ? `canonical ${host}` : label,
+            evaluation: 1,
+            sameNative: !host,
+            sameFileHost: host === "file",
+            sameNamespaceHost: host === "namespace",
+            sameOther: row.name === "other-namespace",
+            trace: [
+              ...hooks(row.hooks, row.specifier),
+              ...(capability && !("other" in row)
+                ? [
+                    {
+                      fn: "resolve",
+                      specifier: row.specifier,
+                      referrer,
+                      type: null,
+                      user: "user" in row ? row.user : null,
+                    },
+                  ]
+                : []),
+              ...("after" in row ? hooks(row.after, "plain-mode.pkg") : []),
+            ],
+            loads: capability && reach !== "create-require" ? [{ path: referrer, user: null }] : [],
+          };
+        }),
+      ),
+      outside: {
+        sameNative: true,
+        label: "disk host",
+        trace: [],
+        loads: [],
+      },
+      boundary: {
+        sameNative: true,
+        resolved: ["file://<dir>/node_modules/plain-mode/import.mjs", "<dir>/node_modules/plain-mode/require.cjs"],
+        trace: [],
+        loads: capability ? [{ path: "<dir>/boundaries.mjs", user: null }] : [],
+      },
+      evaluations: {
+        "canonical file": 1,
+        "canonical namespace": 1,
+        "other namespace": 1,
+        "disk host": 1,
+        "native request": 1,
+        "user answer": 1,
+        "numeric package": 1,
+        "unicode package": 1,
+        "plain-mode import": 1,
+        "plain-mode require": 1,
+        "plain-mode.pkg import": 1,
+        "plain-mode.pkg require": 1,
+      },
+    });
+    const twin = await run(String(dir), "twin.mjs");
+    expect(twin).toEqual({ record: expected(false), stderr: "", exitCode: 0 });
+    for (const order of ["before", "after"]) {
+      const cap = await run(String(dir), `cap-${order}.mjs`);
+      expect(cap).toEqual({ record: expected(true), stderr: "", exitCode: 0 });
+    }
+  },
+);
