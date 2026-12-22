@@ -232,8 +232,10 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireStep, (JSGlobalObject * lexicalGloba
     RETURN_IF_EXCEPTION(scope, {});
     if (decision && !decision.isUndefinedOrNull()) {
         if (auto* promise = dynamicDowncast<JSPromise>(decision)) {
+            // requireStep is not given the requiring module, which Bun's own `require` passes.
+            BunString referrer = Zig::BunStringEmpty;
             scope.release();
-            refusePendingRequire(globalObject, promise, path);
+            refusePendingRequire(globalObject, promise, path, &referrer);
             return {};
         }
         OnLoadResult checked = handleOnLoadResultNotPromise(globalObject, decision, &pathZ, false);

@@ -350,6 +350,29 @@ static OnLoadResult handleOnLoadResult(Zig::GlobalObject* globalObject, JSC::JSV
     return handleOnLoadResultNotPromise(globalObject, objectValue, specifier, wasModuleMock);
 }
 
+JSC::JSPromise* handlePendingVirtualModuleResult(Zig::GlobalObject* globalObject, JSC::JSPromise* promise, BunString* specifier, BunString* referrer, bool wasModuleMock)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSFunction* performPromiseThenFunction = globalObject->performPromiseThenFunction();
+    auto callData = JSC::getCallData(performPromiseThenFunction);
+    ASSERT(callData.type != CallData::Type::None);
+    auto specifierString = specifier->toWTFString(BunString::ZeroCopy);
+    auto referrerString = referrer->toWTFString(BunString::ZeroCopy);
+    PendingVirtualModuleResult* pendingModule = PendingVirtualModuleResult::create(globalObject, specifierString, referrerString, wasModuleMock);
+    JSC::JSPromise* internalPromise = pendingModule->internalPromise();
+    MarkedArgumentBuffer arguments;
+    arguments.append(promise);
+    arguments.append(globalObject->thenable(jsFunctionOnLoadObjectResultResolve));
+    arguments.append(globalObject->thenable(jsFunctionOnLoadObjectResultReject));
+    arguments.append(jsUndefined());
+    arguments.append(pendingModule);
+    ASSERT(!arguments.hasOverflowed());
+    JSC::profiledCall(globalObject, ProfilingReason::Microtask, performPromiseThenFunction, callData, jsUndefined(), arguments);
+    RETURN_IF_EXCEPTION(scope, {});
+    return internalPromise;
+}
+
 template<bool allowPromise>
 static JSValue handleVirtualModuleResult(
     Zig::GlobalObject* globalObject,
@@ -443,24 +466,7 @@ static JSValue handleVirtualModuleResult(
     }
 
     case OnLoadResultTypePromise: {
-        JSC::JSPromise* promise = uncheckedDowncast<JSC::JSPromise>(onLoadResult.value.promise);
-        JSFunction* performPromiseThenFunction = globalObject->performPromiseThenFunction();
-        auto callData = JSC::getCallData(performPromiseThenFunction);
-        ASSERT(callData.type != CallData::Type::None);
-        auto specifierString = specifier->toWTFString(BunString::ZeroCopy);
-        auto referrerString = referrer->toWTFString(BunString::ZeroCopy);
-        PendingVirtualModuleResult* pendingModule = PendingVirtualModuleResult::create(globalObject, specifierString, referrerString, wasModuleMock);
-        JSC::JSPromise* internalPromise = pendingModule->internalPromise();
-        MarkedArgumentBuffer arguments;
-        arguments.append(promise);
-        arguments.append(globalObject->thenable(jsFunctionOnLoadObjectResultResolve));
-        arguments.append(globalObject->thenable(jsFunctionOnLoadObjectResultReject));
-        arguments.append(jsUndefined());
-        arguments.append(pendingModule);
-        ASSERT(!arguments.hasOverflowed());
-        JSC::profiledCall(globalObject, ProfilingReason::Microtask, performPromiseThenFunction, callData, jsUndefined(), arguments);
-        RETURN_IF_EXCEPTION(scope, {});
-        return internalPromise;
+        RELEASE_AND_RETURN(scope, handlePendingVirtualModuleResult(globalObject, uncheckedDowncast<JSC::JSPromise>(onLoadResult.value.promise), specifier, referrer, wasModuleMock));
     }
     default: {
         __builtin_unreachable();

@@ -248,15 +248,18 @@ JSC::JSValue fetchRequiredRecord(Zig::GlobalObject*, JSC::JSString* specifier, c
 // fetchCommonJSModule, before any table, for an untyped `require` of `key`, a key that a load made: whether the module
 // loader holds the ES record that an import made for it, fetched or later, which the `require` then binds. No table is
 // asked. The user's `file` `onLoad` hooks run once where Bun's own `require` would run them, as for
-// fetchRequiredRecord, and their decision is set aside; a throw, an answer that Bun refuses or any promise, which
-// refusePendingRequire refuses, is thrown.
+// fetchRequiredRecord, and their decision is set aside; a throw, an answer that Bun refuses or any promise is thrown. A
+// promise is refused as refusePendingRequire refuses it, but, set aside, its value goes to Bun's validator alone, and
+// its contents are not compiled.
 bool requireImportedRecord(Zig::GlobalObject*, JSC::JSModuleLoader*, const WTF::String& key);
 
 // For a `require` that met `answer`, a pending answer of the user's `file` `onLoad` hooks about `path`: throws Bun's own
 // TypeError for an async module, as Bun's own `require` refuses such an answer, and, as Bun's own `require` still does,
-// gives the answer's value to Bun's validator once it settles, so that a refused value, or the answer's rejection,
-// rejects a promise that nothing handles.
-void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF::String& path);
+// gives the answer to Bun's own handling of it (handlePendingVirtualModuleResult), with `referrer` as Bun's own
+// `require` passes it. Once the answer settles, that handling validates its value and compiles its contents, and runs
+// nothing; a refused value, contents that do not compile or the answer's rejection reject a promise that nothing
+// handles. No table is asked.
+void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF::String& path, BunString* referrer);
 
 // fetchESMSourceCode: the source of a module under a registered key or of a load's own `node:module` record, or the
 // empty value when `specifier` is neither, or is a key that Bun's own virtual-module path serves (servesVirtualModule;

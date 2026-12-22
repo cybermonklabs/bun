@@ -329,7 +329,7 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
         RETURN_IF_EXCEPTION(scope, {});
         if (auto* promise = dynamicDowncast<JSPromise>(source)) {
             scope.release();
-            refusePendingRequire(globalObject, promise, key);
+            refusePendingRequire(globalObject, promise, key, referrer);
             return {};
         }
         // A CommonJS text went into `target` (createCommonJSModule), which the user's hooks did not decide on, and is
@@ -364,7 +364,7 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     RETURN_IF_EXCEPTION(scope, {});
     if (auto* promise = decision ? dynamicDowncast<JSPromise>(decision) : nullptr) {
         scope.release();
-        refusePendingRequire(globalObject, promise, path);
+        refusePendingRequire(globalObject, promise, path, referrer);
         return {};
     }
     if (decision && !decision.isUndefinedOrNull()) {

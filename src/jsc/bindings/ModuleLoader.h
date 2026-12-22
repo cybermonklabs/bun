@@ -57,6 +57,11 @@ struct OnLoadResult {
 // refuses the answer with.
 OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject*, JSC::JSValue, BunString* specifier, bool wasModuleMock);
 
+// What Bun makes of a pending `onLoad` answer for `specifier` (handleVirtualModuleResult): a promise that, once the answer
+// settles, takes what Bun makes of its value, which is validated and, for contents, compiled, but not run
+// (jsFunctionOnLoadObjectResultResolve), or the answer's rejection.
+JSC::JSPromise* handlePendingVirtualModuleResult(Zig::GlobalObject*, JSC::JSPromise* answer, BunString* specifier, BunString* referrer, bool wasModuleMock);
+
 extern "C" bool isBunTest;
 
 class PendingVirtualModuleResult : public JSC::JSInternalFieldObjectImpl<3> {

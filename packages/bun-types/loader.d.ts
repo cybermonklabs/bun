@@ -348,12 +348,12 @@ declare module "bun:loader" {
   /**
    * What Bun's own `require` of the plain path `path` does next, from Bun's own state: the settled decision of the
    * user's `file` `onLoad` hooks, which run here, once (a pending answer throws Bun's own error, as does an answer Bun
-   * refuses, and, as with Bun's own `require`, the refusal of its value or its rejection is then a rejection that
-   * nothing handles); else the function that user code assigned to `Module._extensions`, which Bun's `require` would
-   * call; else the loader Bun's `require` would compile the file with, from its extension registry, its loader map
-   * (bunfig `[loader]`, `--loader`) and the path's default. `path` is all path in this call: a `?` in it is part of the
-   * path. Nothing is recorded for it, so Bun splits the same string elsewhere as it splits any other (see
-   * {@link registerLoad}).
+   * refuses, and, as with Bun's own `require`, its value is then validated and its contents compiled, but not run, so
+   * that a refused value, contents that do not compile or its rejection is a rejection that nothing handles); else the
+   * function that user code assigned to `Module._extensions`, which Bun's `require` would call; else the loader Bun's
+   * `require` would compile the file with, from its extension registry, its loader map (bunfig `[loader]`, `--loader`)
+   * and the path's default. `path` is all path in this call: a `?` in it is part of the path. Nothing is recorded for
+   * it, so Bun splits the same string elsewhere as it splits any other (see {@link registerLoad}).
    */
   export function requireStep(
     path: string,

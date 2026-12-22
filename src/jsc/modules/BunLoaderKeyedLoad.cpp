@@ -790,7 +790,24 @@ JSValue fetchRequiredRecord(Zig::GlobalObject* globalObject, JSString* specifier
     return JSSourceCode::create(vm, WTF::move(*required));
 }
 
-void refusePendingRequire(Zig::GlobalObject* globalObject, JSPromise* answer, const String& path)
+static void throwAsyncModuleRequire(Zig::GlobalObject* globalObject, ThrowScope& scope, const String& path)
+{
+    throwTypeError(globalObject, scope, makeString("require() async module \""_s, path, "\" is unsupported. use \"await import()\" instead."_s));
+}
+
+void refusePendingRequire(Zig::GlobalObject* globalObject, JSPromise* answer, const String& path, BunString* referrer)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    BunString pathZ = Bun::toString(path);
+    // Nothing handles the promise this gives, as nothing handles the one Bun's own `require` gets (fetchCommonJSModule).
+    handlePendingVirtualModuleResult(globalObject, answer, &pathZ, referrer, false);
+    RETURN_IF_EXCEPTION(scope, );
+    throwAsyncModuleRequire(globalObject, scope, path);
+}
+
+// As refusePendingRequire, for a `require` of a made key whose ES record lives (requireImportedRecord): the answer is set
+// aside, so its value goes to Bun's validator alone, and its contents are not compiled.
+static void refuseSetAsideRequire(Zig::GlobalObject* globalObject, JSPromise* answer, const String& path)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -804,7 +821,7 @@ void refusePendingRequire(Zig::GlobalObject* globalObject, JSPromise* answer, co
     });
     answer->then(globalObject, validate, jsUndefined());
     RETURN_IF_EXCEPTION(scope, );
-    throwTypeError(globalObject, scope, makeString("require() async module \""_s, path, "\" is unsupported. use \"await import()\" instead."_s));
+    throwAsyncModuleRequire(globalObject, scope, path);
 }
 
 bool requireImportedRecord(Zig::GlobalObject* globalObject, JSModuleLoader* loader, const String& key)
@@ -819,7 +836,7 @@ bool requireImportedRecord(Zig::GlobalObject* globalObject, JSModuleLoader* load
     RETURN_IF_EXCEPTION(scope, false);
     if (auto* promise = decision ? dynamicDowncast<JSPromise>(decision) : nullptr) {
         scope.release();
-        refusePendingRequire(globalObject, promise, path);
+        refuseSetAsideRequire(globalObject, promise, path);
         return false;
     }
     refuseDecision(globalObject, decision, path);
