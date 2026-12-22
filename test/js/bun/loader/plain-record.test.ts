@@ -564,8 +564,10 @@ for (const by of ["require", "computed import()"] as const) {
 }
 
 // A require that reaches target.cjs first, by its key CK or by record naming CK, evaluates the load's text into the
-// record that Bun's require placed, as Bun's own require evaluates the file, and an import then reads CK through its
-// load again and gets that record, as Bun's own import of a CommonJS file that a require loaded reads the file again.
+// record that Bun's require placed, as Bun's own require evaluates the file, and an import then gets that record. By
+// CK, which host code reaches by its own string, the import reads CK through its load again, as Bun's own import of a
+// CommonJS file that a require loaded reads the file again. By record naming CK, which makes CK a key of the load, no
+// table is asked about CK while that record lives.
 const loadOfCK = { table: "omp-context=1 load", key: "<dir>/target.cjs?omp-context=1" };
 type Reach = { require: string; import: string };
 
@@ -587,7 +589,9 @@ for (const route of ["by K", "by record naming K"] as const) {
   /** What the capability child's tables are asked for each reach, in order. */
   const asked = (...modes: ("import" | "require")[]) =>
     modes.flatMap(mode =>
-      byKey ? [loadOfCK] : [{ table: "record", path: "<dir>/target.cjs", mode, type: null }, loadOfCK],
+      byKey
+        ? [loadOfCK]
+        : [{ table: "record", path: "<dir>/target.cjs", mode, type: null }, ...(mode === "require" ? [loadOfCK] : [])],
     );
 
   test.concurrent(

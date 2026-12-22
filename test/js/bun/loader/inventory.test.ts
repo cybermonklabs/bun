@@ -100,13 +100,48 @@ const rows: Record<string, readonly Case[]> = {
         gets,
       ]),
     ),
-    ...["a new table under the same query whose keyOf gives null", "no table"].map(after => [
+    ...[
+      "a new table under the same query whose keyOf gives null",
+      "a new table under the same query whose load answers an object module",
+      "no table",
+      "no table and a user onLoad hook of its file that answers an object module",
+    ].map(after => [
       "build.module() name",
       "require of its CommonJS file",
       "table is dropped",
       after,
       "import of the key gets the require's one record",
     ]),
+    ...[
+      "a new table under the same query whose load answers an object module",
+      "no table and a user onLoad hook of its file that answers an object module",
+    ].map(after => [
+      "key that the load's resolve answers",
+      "owned require of its CommonJS file",
+      "table is dropped",
+      after,
+      "import of the key gets the require's one record",
+    ]),
+    ...crossed(
+      ["build.module() name", "key that the load's resolve answers"],
+      [
+        "a new table under the same query whose load answers an object module, and a user onLoad hook of its file that answers one",
+        "no table and a user onLoad hook of its file that answers an object module",
+      ],
+    ).map(([key, after]) => [
+      key,
+      "import of its ES file",
+      "table is dropped",
+      after,
+      "require of the key gets the import's one record",
+    ]),
+    [
+      "build.module() name",
+      "require of its CommonJS file",
+      "table is dropped",
+      "import of the key with a type attribute gets the file's own text",
+      "load is not asked",
+    ],
   ],
   "load-require": [
     ["free require"],

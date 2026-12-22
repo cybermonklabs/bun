@@ -1483,56 +1483,235 @@ for (const [name, keyOf, from, gets] of [
   }
 }
 
-// The load owns a key that it gives a file of its graph from the first request of it, and that request's record keeps
-// the key for as long as JSC and Bun's require cache keep it, also once the load's table is dropped. Here the first
-// request is a require of the CommonJS file v.cjs under the key, which a user also registered as a build.module() name;
-// the table is dropped, and an import of the key follows, under a new table of the same query whose keyOf gives null
-// or under no table. The twin requires and then imports v.cjs by its plain path, which Bun's require map keeps as one
-// record.
-for (const [after, again] of [
-  ["a new table under the same query whose keyOf gives null", true],
-  ["no table", false],
-] as const) {
-  test.concurrent(
-    `a key of the load that is a build.module() name, reached first by a require of its CommonJS file: once the table is dropped, with ${after}, an import of the key gets the require's one record`,
-    async () => {
-      const report = `report({ exports: required, requiredIsDefault: required === imported.default, from: imported.default?.from ?? null, evaluations: globalThis.evaluations`;
-      const result = await pair({
-        "v.cjs": `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\nmodule.exports = { from: "disk" };\n`,
-        "twin.mjs": `
-          import { report } from "./observe.mjs";
-          const required = require(import.meta.dir + "/v.cjs");
-          const imported = await import(import.meta.dir + "/v.cjs");
-          ${report} });
-        `,
-        "cap.mjs": `${capPrelude}
-          import { calls, makeTable, report } from "./observe.mjs";
-          const key = import.meta.dir + "/v.cjs?omp-context=1";
+// A key that a load made, as its table's answer or as the key its keyOf gives a file of its graph, is the load's for
+// the realm, and the record that a request of it made keeps the key for as long as JSC and Bun's require cache keep
+// it, also once the load's table is dropped: every later untyped request of the key gets that record, no table is
+// asked about it, and a user onLoad hook runs where Bun's own load would run it, its answer set aside. A case's key is
+// either a build.module() name that the load's keyOf gives ("virtual") or the answer of the load's resolve for a
+// request ("resolved"). Once the table is dropped, `setup` registers a new table under the same query, installs a
+// user onLoad hook, both or neither. The twin reaches the key's file by its plain path in the same order, with the same
+// hook, whose answer Bun's own load serves.
+const V_CJS = `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\nmodule.exports = { from: "disk" };\n`;
+const V_MJS = `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\nexport default { from: "disk" };\n`;
+const keyOfNullTable = `registerLoad(makeTable({ name: "second", keyOf: () => null }));`;
+const objectTable = `registerLoad(makeTable({ name: "second", load: () => ({ exports: { __esModule: true, default: { from: "second" } }, loader: "object" }) }));`;
+const lateHook = `
           Bun.plugin({
-            name: "virtual key",
+            name: "late hook",
             setup(build) {
-              build.module(key, () => ({ exports: { default: { from: "virtual" } }, loader: "object" }));
+              build.onLoad({ filter: /\\/v\\.[cm]js/ }, args => {
+                hooked.push(args.path);
+                return { exports: { __esModule: true, default: { from: "hook" } }, loader: "object" };
+              });
             },
-          });
-          const drop = registerLoad(makeTable({ name: "first", keyOf: path => path + "?omp-context=1" }));
-          const required = require(key);
+          });`;
+const keyKinds = {
+  virtual: {
+    name: "a key of the load that is a build.module() name",
+    table: `keyOf: path => path + "?omp-context=1"`,
+    requireFirst: "const required = require(key);",
+    importFirst: "const imported = await import(key);",
+  },
+  resolved: {
+    name: "a key that the load's resolve answers",
+    table: `resolve: specifier => (specifier === "./v.cjs" || specifier === "./v.mjs" ? { key: import.meta.dir + specifier.slice(1) + "?omp-context=1" } : null)`,
+    requireFirst: `const required = requireWithOwner(import.meta.dir + "/cap.mjs?omp-context=1", createRequire(import.meta.dir + "/cap.mjs"), "./v.cjs", made => require(made));`,
+    importFirst: `const imported = (await import(import.meta.dir + "/m.mjs?omp-context=1")).v;`,
+  },
+} as const;
+/** What the tables are asked when each kind's key is first reached. */
+const firstAsks = {
+  "virtual v.cjs": ["first keyOf <dir>/v.cjs", `first load <dir>/v.cjs?${Q}`],
+  "resolved v.cjs": ["first resolve ./v.cjs", `first load <dir>/v.cjs?${Q}`],
+  "virtual v.mjs": ["first keyOf <dir>/v.mjs", `first load <dir>/v.mjs?${Q}`],
+  "resolved v.mjs": [`first load <dir>/m.mjs?${Q}`, "first resolve ./v.mjs", `first load <dir>/v.mjs?${Q}`],
+} as const;
+/**
+ * The capability child: `first` reaches the key of `file` of `kind` under the load "first", whose table is dropped;
+ * `setup` runs and `next` reaches the key again. It reports `fields`, the evaluations of the file's body, each path
+ * that the hook got, and what the tables were asked: each keyOf, resolve and load call and each call of the table
+ * "second".
+ */
+function droppedCap(
+  file: string,
+  kind: keyof typeof keyKinds,
+  first: string,
+  setup: string,
+  next: string,
+  fields: string,
+) {
+  return `
+          import { registerLoad, requireWithOwner } from "bun:loader";
+          import { createRequire } from "node:module";
+          import { calls, makeTable, report } from "./observe.mjs";
+          const key = import.meta.dir + "/${file}?omp-context=1";
+          const hooked = [];
+          ${kind === "virtual" ? `Bun.plugin({ name: "virtual key", setup(build) { build.module(key, () => ({ exports: { default: { from: "virtual" } }, loader: "object" })); } });` : ""}
+          const drop = registerLoad(makeTable({ name: "first", ${keyKinds[kind].table} }));
+          ${first}
           drop();
-          ${again ? `registerLoad(makeTable({ name: "second", keyOf: () => null }));` : ""}
-          const imported = await import(key);
-          ${report}, asked: calls.filter(call => call.fn === "keyOf" || call.fn === "load").map(call => call.table + " " + call.fn) });
-        `,
+          ${setup}
+          ${next}
+          report({ ${fields}, evaluations: globalThis.evaluations, hooked, asked: calls
+            .filter(call => call.table === "second" || ["keyOf", "resolve", "load"].includes(call.fn))
+            .map(call => [call.table, call.fn, call.key ?? call.path ?? call.specifier].join(" ")) });
+        `;
+}
+/** The twin: `first` and `next` reach `file` by its plain path, with the late hook installed between them when `hook`. */
+function droppedTwin(file: string, first: string, hook: boolean, next: string, fields: string) {
+  const reach = (text: string) => text.replaceAll("KEY", `import.meta.dir + "/${file}"`);
+  return `
+          import { report } from "./observe.mjs";
+          const hooked = [];
+          ${reach(first)}
+          ${hook ? lateHook : ""}
+          ${reach(next)}
+          report({ ${fields}, evaluations: globalThis.evaluations, hooked });
+        `;
+}
+
+// The first request is a require of the CommonJS file v.cjs under the key, and an import of the key follows. The twin
+// requires and then imports v.cjs, which Bun's require map keeps as one record unless the hook answers the import.
+for (const [kind, after, setup, table, hook] of [
+  ["virtual", "a new table under the same query whose keyOf gives null", keyOfNullTable, true, false],
+  ["virtual", "a new table under the same query whose load answers an object module", objectTable, true, false],
+  ["virtual", "no table", "", false, false],
+  ["virtual", "no table and a user onLoad hook of its file that answers an object module", lateHook, false, true],
+  ["resolved", "a new table under the same query whose load answers an object module", objectTable, true, false],
+  ["resolved", "no table and a user onLoad hook of its file that answers an object module", lateHook, false, true],
+] as const) {
+  const reached = kind === "virtual" ? "a require" : "an owned require";
+  test.concurrent(
+    `${keyKinds[kind].name}, reached first by ${reached} of its CommonJS file: once the table is dropped, with ${after}, an import of the key gets the require's one record`,
+    async () => {
+      const fields = `exports: required, requiredIsDefault: required === imported.default, from: imported.default?.from ?? null`;
+      const result = await pair({
+        "v.cjs": V_CJS,
+        "twin.mjs": droppedTwin(
+          "v.cjs",
+          "const required = require(KEY);",
+          hook,
+          "const imported = await import(KEY);",
+          fields,
+        ),
+        "cap.mjs": droppedCap(
+          "v.cjs",
+          kind,
+          keyKinds[kind].requireFirst,
+          setup,
+          "const imported = await import(key);",
+          fields,
+        ),
       });
       const twin = result.twin();
-      expect(twin.record).toEqual({ exports: { from: "disk" }, requiredIsDefault: true, from: "disk", evaluations: 1 });
-      const cap = result.cap();
-      expect(cap.record).toEqual({
-        ...twin.record,
-        asked: ["first keyOf", "first load", ...(again ? ["second load"] : [])],
+      expect(twin.record).toEqual({
+        exports: { from: "disk" },
+        requiredIsDefault: !hook,
+        from: hook ? "hook" : "disk",
+        evaluations: 1,
+        hooked: hook ? ["<dir>/v.cjs"] : [],
       });
+      const cap = result.cap();
+      const { evaluations, asked, hooked, ...got } = cap.record;
+      expect(got).toEqual({ exports: { from: "disk" }, requiredIsDefault: true, from: "disk" });
+      expect(evaluations).toBe(1);
+      expect(asked).toEqual(firstAsks[`${kind} v.cjs`]);
+      expect(hooked).toEqual((twin.record.hooked as string[]).map(path => (table ? path : `${path}?${Q}`)));
       expect(cap.exitCode).toBe(0);
     },
   );
 }
+
+// The first request is an import of the ES file v.mjs under the key, whose record the module loader keeps, and a
+// require of the key follows. The twin imports and then requires v.mjs, whose require gets the import's namespace
+// unless the hook answers the require.
+for (const [kind, after, setup, table] of [
+  [
+    "virtual",
+    "a new table under the same query whose load answers an object module, and a user onLoad hook of its file that answers one",
+    objectTable + lateHook,
+    true,
+  ],
+  ["virtual", "no table and a user onLoad hook of its file that answers an object module", lateHook, false],
+  [
+    "resolved",
+    "a new table under the same query whose load answers an object module, and a user onLoad hook of its file that answers one",
+    objectTable + lateHook,
+    true,
+  ],
+  ["resolved", "no table and a user onLoad hook of its file that answers an object module", lateHook, false],
+] as const) {
+  test.concurrent(
+    `${keyKinds[kind].name}, reached first by an import of its ES file: once the table is dropped, with ${after}, a require of the key gets the import's one record`,
+    async () => {
+      const fields = `requiredIsImported: required === imported, from: (required.default ?? required).from ?? null`;
+      const result = await pair({
+        "v.mjs": V_MJS,
+        "m.mjs": `import * as v from "./v.mjs";\nexport { v };\n`,
+        "twin.mjs": droppedTwin(
+          "v.mjs",
+          "const imported = await import(KEY);",
+          true,
+          "const required = require(KEY);",
+          fields,
+        ),
+        "cap.mjs": droppedCap(
+          "v.mjs",
+          kind,
+          keyKinds[kind].importFirst,
+          setup,
+          "const required = require(key);",
+          fields,
+        ),
+      });
+      const twin = result.twin();
+      expect(twin.record).toEqual({ requiredIsImported: false, from: "hook", evaluations: 1, hooked: ["<dir>/v.mjs"] });
+      const cap = result.cap();
+      const { evaluations, asked, hooked, ...got } = cap.record;
+      expect(got).toEqual({ requiredIsImported: true, from: "disk" });
+      expect(evaluations).toBe(1);
+      expect(asked).toEqual(firstAsks[`${kind} v.mjs`]);
+      expect(hooked).toEqual((twin.record.hooked as string[]).map(path => (table ? path : `${path}?${Q}`)));
+      expect(cap.exitCode).toBe(0);
+    },
+  );
+}
+
+// A request of the key with a type attribute is no untyped request: it gets the file's own asset, as Bun's own import
+// of the plain path with that type gives it, and load is not asked about it.
+test.concurrent(
+  "a key of the load that is a build.module() name, reached first by a require of its CommonJS file: once the table is dropped, with a new table under the same query whose load answers an object module, an import of the key with a type attribute gets the file's own text, and load is not asked",
+  async () => {
+    const fields = `exports: required, text`;
+    const typed = `const { default: text } = await import(KEY, { with: { type: "text" } });`;
+    const result = await pair({
+      "v.cjs": V_CJS,
+      "twin.mjs": `
+        import { report } from "./observe.mjs";
+        const required = require(import.meta.dir + "/v.cjs");
+        ${typed.replace("KEY", `import.meta.dir + "/v.cjs"`)}
+        report({ ${fields}, evaluations: globalThis.evaluations });
+      `,
+      "cap.mjs": droppedCap(
+        "v.cjs",
+        "virtual",
+        keyKinds.virtual.requireFirst,
+        objectTable,
+        typed.replace("KEY", "key"),
+        fields,
+      ),
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ exports: { from: "disk" }, text: V_CJS, evaluations: 1 });
+    const cap = result.cap();
+    const { evaluations, asked, hooked, ...got } = cap.record;
+    expect(got).toEqual({ exports: { from: "disk" }, text: V_CJS });
+    expect(evaluations).toBe(1);
+    expect(asked).toEqual(firstAsks["virtual v.cjs"]);
+    expect(hooked).toEqual([]);
+    expect(cap.exitCode).toBe(0);
+  },
+);
 
 test.concurrent(
   "a user onResolve hook of namespace node sees, from a module under the key, what it sees on Bun's own import",
