@@ -356,8 +356,10 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     }
     if (!entry->record())
         return jsNumber(-1);
-    // Bun's own `require` keeps an ES module that an import loaded and sets aside its hooks' decision, but refuses a
-    // pending one and one it cannot serve.
+    // Bun's own `require` gives its hooks' answer to its own handling of a hook's answer before its registry check binds
+    // an ES module that an import loaded (fetchCommonJSModule): it refuses a pending answer, throws a refusal or a
+    // compile error, makes an object answer's __esModule default the require's exports, and leaves the import's record
+    // for any other answer.
     String path = globalObject->m_loadTables.plainPathOfKey(key);
     BunString pathZ = Bun::toString(path);
     JSValue decision = JSValue::decode(Bun__runVirtualModule(globalObject, &pathZ));
@@ -368,10 +370,15 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
         return {};
     }
     if (decision && !decision.isUndefinedOrNull()) {
-        OnLoadResult checked = handleOnLoadResultNotPromise(globalObject, decision, &pathZ, false);
+        ErrorableResolvedSource res;
+        JSValue handled = handleRequireVirtualModuleResult(globalObject, decision, &res, &pathZ, referrer, target);
         RETURN_IF_EXCEPTION(scope, {});
-        if (checked.type == OnLoadResultTypeError) {
-            throwException(globalObject, scope, checked.value.error);
+        if (handled == target)
+            return target;
+        auto* settled = uncheckedDowncast<JSPromise>(handled);
+        if (settled->status() == JSPromise::Status::Rejected) {
+            settled->markAsHandled();
+            throwException(globalObject, scope, settled->result());
             return {};
         }
     }

@@ -91,7 +91,10 @@ JSC::JSValue plainRequireDecision(Zig::GlobalObject*, JSCommonJSModule* target, 
 // loader as well, as Bun's own `require` hands it a hook's text, and gives -1; a pending answer of theirs is refused
 // (refusePendingRequire), and nothing is loaded. When the module loader holds the key, -1 binds the `require` to it;
 // when it holds its record, the user's hooks run for the key's plain path once first, as Bun's own `require` of an ES
-// module that an `import` loaded runs them, and a pending answer of theirs is refused (refusePendingRequire).
+// module that an `import` loaded runs them: a pending answer of theirs is refused (refusePendingRequire), and a settled
+// one goes to Bun's own handling of a hook's answer (handleRequireVirtualModuleResult), so a refusal or a compile error
+// is thrown, an object answer with an __esModule default gives `target` its exports and returns it, and any other
+// answer gives -1.
 JSC::JSValue requireLoadRecord(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& key, BunString* referrer);
 
 // `$resolveSync` for an unowned `require` once Bun's own resolution gave `resolved`, a build.module() or mock.module()

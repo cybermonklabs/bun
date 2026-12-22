@@ -62,6 +62,11 @@ OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject*, JSC::JSValue, BunS
 // (jsFunctionOnLoadObjectResultResolve), or the answer's rejection.
 JSC::JSPromise* handlePendingVirtualModuleResult(Zig::GlobalObject*, JSC::JSPromise* answer, BunString* specifier, BunString* referrer, bool wasModuleMock);
 
+// What Bun's own `require` makes of a user hook's answer for `specifier` (fetchCommonJSModule, handleVirtualModuleResult):
+// `target` itself when an object answer gives it its __esModule default as its exports, else an internal promise that a
+// refusal or a compile error rejects, that the module's source fulfils, and that a pending answer leaves pending.
+JSC::JSValue handleRequireVirtualModuleResult(Zig::GlobalObject*, JSC::JSValue answer, ErrorableResolvedSource* res, BunString* specifier, BunString* referrer, JSCommonJSModule* target);
+
 extern "C" bool isBunTest;
 
 class PendingVirtualModuleResult : public JSC::JSInternalFieldObjectImpl<3> {

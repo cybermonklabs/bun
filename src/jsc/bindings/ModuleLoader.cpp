@@ -474,6 +474,11 @@ static JSValue handleVirtualModuleResult(
     }
 }
 
+JSValue handleRequireVirtualModuleResult(Zig::GlobalObject* globalObject, JSValue answer, ErrorableResolvedSource* res, BunString* specifier, BunString* referrer, JSCommonJSModule* target)
+{
+    return handleVirtualModuleResult<true>(globalObject, answer, res, specifier, referrer, false, target);
+}
+
 extern "C" void Bun__onFulfillAsyncModule(
     Zig::GlobalObject* globalObject,
     JSC::EncodedJSValue encodedPromiseValue,
