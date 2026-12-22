@@ -232,9 +232,9 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireStep, (JSGlobalObject * lexicalGloba
     RETURN_IF_EXCEPTION(scope, {});
     if (decision && !decision.isUndefinedOrNull()) {
         if (auto* promise = dynamicDowncast<JSPromise>(decision)) {
-            // Bun's require hands a pending answer to its module loader, which handles a rejection, then refuses it.
-            promise->markAsHandled();
-            return throwVMTypeError(globalObject, scope, makeString("require() async module \""_s, path, "\" is unsupported. use \"await import()\" instead."_s));
+            scope.release();
+            refusePendingRequire(globalObject, promise, path);
+            return {};
         }
         OnLoadResult checked = handleOnLoadResultNotPromise(globalObject, decision, &pathZ, false);
         RETURN_IF_EXCEPTION(scope, {});
