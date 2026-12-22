@@ -261,9 +261,9 @@ void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF:
 // fetchESMSourceCode: the source of a module under a registered key or of a load's own `node:module` record, or the
 // empty value when `specifier` is neither, or is a key that Bun's own virtual-module path serves (servesVirtualModule;
 // a `require`'s caller, requireLoadRecord, has decided that). A pending answer of the user's `onLoad` hook gives a
-// promise of the source. A given `decided` is set to whether the user's `file` `onLoad` hooks answered for the key's
-// plain path. `require`: a `require` makes the fetch, which Bun's own `require` compiles as it compiles a file it
-// requires.
+// promise of the source, or, for a `require`, the answer itself, which the `require` refuses (refusePendingRequire). A
+// given `decided` is set to whether the user's `file` `onLoad` hooks answered for the key's plain path. `require`: a
+// `require` makes the fetch, which Bun's own `require` compiles as it compiles a file it requires.
 JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, bool* decided = nullptr, bool require = false);
 
 namespace KeyedLoad {

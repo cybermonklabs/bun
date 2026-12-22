@@ -1116,6 +1116,9 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
     if (decided)
         *decided = decision && !decision.isUndefinedOrNull();
     if (auto* promise = decision ? dynamicDowncast<JSPromise>(decision) : nullptr) {
+        // A `require` refuses the answer, so nothing is loaded under the key once it settles (refusePendingRequire).
+        if (require)
+            return promise;
         // A pending or rejected answer of the user's hook is awaited, as Bun's own import awaits it.
         auto* continuation = JSNativeStdFunction::create(vm, globalObject, 1, String(), [fetch = WTF::move(fetch)](JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame) -> EncodedJSValue {
             return JSValue::encode(loadUnderKey(defaultGlobalObject(lexicalGlobalObject), fetch, callFrame->argument(0)));

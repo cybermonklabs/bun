@@ -328,8 +328,8 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
         JSValue source = fetchKeyedSource(globalObject, &keyZ, referrer, nullptr, &decided, true);
         RETURN_IF_EXCEPTION(scope, {});
         if (auto* promise = dynamicDowncast<JSPromise>(source)) {
-            promise->markAsHandled();
-            throwTypeError(globalObject, scope, makeString("require() async module \""_s, key, "\" is unsupported. use \"await import()\" instead."_s));
+            scope.release();
+            refusePendingRequire(globalObject, promise, key);
             return {};
         }
         // A CommonJS text went into `target` (createCommonJSModule), which the user's hooks did not decide on, and is
