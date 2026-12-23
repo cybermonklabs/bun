@@ -4192,41 +4192,29 @@ const OWN_KEYS: Record<string, Ref[]> = {
   "O19-owned-cycle-own-module/no-hook/settled/no-hook": ["K:a.cjs", "K:b.cjs", "K:a.cjs"],
   "O19-owned-cycle-own-module-throw/no-hook/settled/no-hook": ["K:a.cjs", "K:b.cjs", "K:a.cjs", "K:a.cjs"],
 };
-/** The steps after which the requiring module's children are compared (observations.md §2). */
-const CHILDREN_AFTER: Record<string, string[]> = {
+/**
+ * The steps after which the requiring module's children are compared with the twin's (observations.md §2). In the
+ * cycle cells that is every step from step[host] on: the owned route's first load adds the edges that Bun's own require
+ * adds, also in the cycle whose body throws, as the twin's records give them step by step (31478697).
+ */
+const CHILDREN_AFTER: Record<string, string[] | "every"> = {
   "O19-owned-first-again/hook/settled/code-es": ["step[again]"],
   "O19-owned-first-again/hook/settled/obj-esm-default": ["step[again]"],
-  "O19-owned-cycle/no-hook/settled/no-hook": ["step[again]", "step[b]"],
-  "O19-owned-cycle-own-module/no-hook/settled/no-hook": ["step[again]", "step[b]"],
+  "O19-owned-cycle/no-hook/settled/no-hook": "every",
+  "O19-owned-cycle-own-module/no-hook/settled/no-hook": "every",
+  "O19-owned-cycle-own-module-throw/no-hook/settled/no-hook": "every",
 };
-const THROW_CELL = "O19-owned-cycle-own-module-throw/no-hook/settled/no-hook";
-type Difference = { field: string; cap: unknown; twin: unknown };
 
-function checkWitness(cell: Cell, cap: ChildRecord, twin: ChildRecord, capRaw: ChildRecord, differences: Difference[]) {
-  const edgesOf = (record: ChildRecord, name: string) => stepOf(record, name).children as { id: string }[];
-  const ids = (edges: { id: string }[]) => edges.map(edge => edge.id);
-  const throwSteps = cell.id === THROW_CELL ? ["step[host]", "step[first]", "step[again]", "step[b]"] : [];
-  // Envoy 2a282aba: an edge the twin has and the cap lacks is a native difference, reported whatever the verdict.
-  for (const name of throwSteps) {
-    const capEdges = edgesOf(cap, name);
-    const twinEdges = edgesOf(twin, name);
-    if (twinEdges.some(edge => !ids(capEdges).includes(edge.id)))
-      differences.push({ field: `${name}.children`, cap: capEdges, twin: twinEdges });
-  }
+function checkWitness(cell: Cell, cap: ChildRecord, twin: ChildRecord, capRaw: ChildRecord) {
   const keys = OWN_KEYS[cell.id];
   if (keys) same("cap", "loadKey calls", capRaw.loadKeyCalls, keys.map(refPath), "expected");
-  for (const name of CHILDREN_AFTER[cell.id] ?? [])
-    same("cap", `${name}.children`, stepOf(cap, name).children, stepOf(twin, name).children);
-  for (const name of throwSteps) {
-    const twinIds = ids(edgesOf(twin, name));
-    const extra = edgesOf(cap, name).filter(edge => !twinIds.includes(edge.id));
-    same("cap", `${name}.children (edges the twin lacks)`, extra, [], "expected");
-  }
-  if (throwSteps.length && !ids(edgesOf(cap, "step[b]")).includes("<dir>/b.cjs"))
-    throw new Unequal("cap", "step[b].children", edgesOf(cap, "step[b]"), "K_b's module", "expected");
+  const after = CHILDREN_AFTER[cell.id] ?? [];
+  const names =
+    after === "every" ? twin.steps.filter(step => step.children !== undefined).map(step => step.name) : after;
+  for (const name of names) same("cap", `${name}.children`, stepOf(cap, name).children, stepOf(twin, name).children);
 }
 
-function judge(cell: Cell, program: Program, runs: Runs, differences: Difference[]) {
+function judge(cell: Cell, program: Program, runs: Runs) {
   twinSelfChecks(cell, program, runs.twin);
   const twin = program.twinKeyString ? unkeyedRecord(runs.twin.record!) : runs.twin.record!;
   setupProof(cell, program, twin, "setup");
@@ -4329,7 +4317,7 @@ function judge(cell: Cell, program: Program, runs: Runs, differences: Difference
     }
     case "witness":
       allSteps();
-      checkWitness(cell, cap, twin, capRaw, differences);
+      checkWitness(cell, cap, twin, capRaw);
       break;
   }
   checkTables(cell, program, capRaw);
@@ -4361,10 +4349,9 @@ async function runCell(cell: Cell) {
   else (await Promise.all(jobs.map(([, job]) => job()))).forEach((run, n) => (runs[jobs[n][0]] = run));
   const records = process.env.HOOK_MATRIX_RECORDS;
   if (records) for (const [name] of jobs) writeRecord(records, cell, name, runs[name]);
-  const differences: Difference[] = [];
   let failure: Unequal | null = null;
   try {
-    judge(cell, program, runs, differences);
+    judge(cell, program, runs);
   } catch (error) {
     if (!(error instanceof Unequal)) throw error;
     failure = error;
@@ -4382,7 +4369,6 @@ async function runCell(cell: Cell) {
             message: failure.message,
           }
         : {}),
-      nativeDifferences: differences,
     });
   if (failure) throw failure;
 }
