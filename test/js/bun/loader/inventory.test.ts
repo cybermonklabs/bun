@@ -185,7 +185,6 @@ const rows: Record<string, readonly Case[]> = {
       "owned require of its CommonJS file",
       "table is dropped",
       "user onLoad hook of its file whose contents do not parse",
-      "import of the key gets the require's one record",
       "Bun's own import of the file fails to parse them",
     ],
     ...refusedAnswers.flatMap(answer => [

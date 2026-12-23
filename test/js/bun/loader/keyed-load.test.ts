@@ -1488,11 +1488,11 @@ for (const [name, keyOf, from, gets] of [
 // A key that a load made, as its table's answer or as the key its keyOf gives a file of its graph, is the load's for
 // the realm, and the record that a request of it made keeps the key for as long as JSC and Bun's require cache keep
 // it, also once the load's table is dropped: every later untyped request of the key gets that record, no table is
-// asked about it, and a user onLoad hook runs where Bun's own load would run it, its answer set aside. A case's key is
-// either a build.module() name that the load's keyOf gives ("virtual") or the answer of the load's resolve for a
-// request ("resolved"). Once the table is dropped, `setup` registers a new table under the same query, installs a
-// user onLoad hook, both or neither. The twin reaches the key's file by its plain path in the same order, with the same
-// hook, whose answer Bun's own load serves.
+// asked about it, and a user onLoad hook runs where Bun's own load would run it, its answer handled for its errors
+// alone. A case's key is either a build.module() name that the load's keyOf gives ("virtual") or the answer of the
+// load's resolve for a request ("resolved"). Once the table is dropped, `setup` registers a new table under the same
+// query, installs a user onLoad hook, both or neither. The twin reaches the key's file by its plain path in the same
+// order, with the same hook, whose answer Bun's own load serves.
 const V_CJS = `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\nmodule.exports = { from: "disk" };\n`;
 const V_MJS = `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\nexport default { from: "disk" };\n`;
 const keyOfNullTable = `registerLoad(makeTable({ name: "second", keyOf: () => null }));`;
@@ -1938,11 +1938,10 @@ for (const kind of ["virtual", "resolved"] as const) {
   }
 }
 
-// A set-aside answer is checked as Bun checks a hook's answer, and its contents are not compiled. Bun's own import of
-// the file uses the hook's contents and fails to parse them; the load sets them aside for a key whose record lives, so
-// the import gets that record.
+// A hook's answer for a key whose record lives goes through Bun's own handling, as any answer does; only its value is
+// set aside.
 test.concurrent(
-  "a key that the load's resolve answers, reached first by an owned require of its CommonJS file: once the table is dropped, with no table and a user onLoad hook of its file whose contents do not parse, an import of the key gets the require's one record, where Bun's own import of the file fails to parse them",
+  "a key that the load's resolve answers, reached first by an owned require of its CommonJS file: once the table is dropped, with no table and a user onLoad hook of its file whose contents do not parse, an import of the key fails as Bun's own import of the file fails to parse them",
   async () => {
     const hook = hookAnswering(`{ contents: "module.exports = (;", loader: "js" }`);
     const importing = `let imported = null;${failing("imported = await import(KEY)")}`;
@@ -1969,7 +1968,7 @@ test.concurrent(
     expect(unhandled(twin)).toEqual({ exitCode: 0, rejections: [] });
     const cap = result.cap();
     const { evaluations, asked, hooked, ...got } = cap.record;
-    expect(got).toEqual({ failed: null, gotRecord: true });
+    expect(got).toEqual({ failed: { name: "BuildMessage", message: "Unexpected ;" }, gotRecord: false });
     expect(unhandled(cap)).toEqual(unhandled(twin));
     expect(evaluations).toBe(1);
     expect(asked).toEqual(firstAsks["resolved v.cjs"]);
