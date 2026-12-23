@@ -455,7 +455,9 @@ static JSValue serveTypedRequest(Zig::GlobalObject* globalObject, const KeyedFet
 // asked with that answer and the text's number, and Bun serves its answer as it serves a hook's answer for the request's
 // target, or for null the decision, or with none either its own read of the key's plain path (loadPlainPath). A load's
 // text with no decision gets the module type that Bun's own load of the plain path gives (keyedModuleTypeOf); with a
-// decision, a text is a hook's text, whose contents decide. `load` is told of no text it answered (callCompiled).
+// decision, a text is a hook's text, whose contents decide. `table.compiled` is told of no text that `load` answered,
+// and of a decision that `load` forwards, unchanged or by a null answer, with `by` naming Bun's path that compiles it:
+// `require`'s, which a request with a CommonJS target takes, or else import's.
 template<bool allowPromise>
 static JSValue loadUnderTable(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, LoadTables::Table* table, const CheckedAnswer* decision, JSCommonJSModule* target)
 {
@@ -481,7 +483,10 @@ static JSValue loadUnderTable(Zig::GlobalObject* globalObject, const KeyedFetch&
         served = checkTableAnswer(globalObject, fetch.plainPath, answer, decision, owned);
         RETURN_IF_EXCEPTION(scope, {});
     }
-    KeyedText keyed { fetch.key, fetch.tableId, text, ASCIILiteral(), decision ? KeyedModuleType::Text : keyedModuleTypeOf(globalObject, fetch), fetch.referrer };
+    bool forwarded = served == decision;
+    ASCIILiteral report = forwarded ? (fetch.require ? "require"_s : "import"_s) : ASCIILiteral();
+    bool entryTakes = !forwarded || !fetch.require || requireEntryTakes(globalObject, fetch.key);
+    KeyedText keyed { fetch.key, fetch.tableId, text, report, decision ? KeyedModuleType::Text : keyedModuleTypeOf(globalObject, fetch), fetch.referrer, entryTakes };
     BunString key = Bun::toString(fetch.key);
     BunString referrer = Bun::toString(fetch.referrer);
     JSValue result = serveAnswer<allowPromise>(globalObject, *served, { &key, &referrer, target, &keyed });

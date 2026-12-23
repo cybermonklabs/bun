@@ -201,7 +201,12 @@ declare module "bun:loader" {
      * `import` reports the text Bun's own read of the plain path gives after a null `load` answer, under that load's
      * number, and the JavaScript-family text that a request with a `type` attribute, which `load` is not asked about,
      * runs under the next number: the code that a user `file` hook decided for it, or else the text Bun's own read of
-     * the plain path gives with the loader of Bun's own import with that `type`. A `require` reports each
+     * the plain path gives with the loader of Bun's own import with that `type`. A user hook's decision that `load`
+     * returns unchanged, as that same object, or leaves standing with a null answer is reported when its text is
+     * JavaScript-family, from Bun's one read of the answer, under `load`'s number, with `by` naming Bun's path that
+     * compiles it: `"require"` where Bun's own `require` of the key compiles it for its CommonJS module, which it does
+     * when the module loader holds nothing for the key, and `"import"` everywhere else, also where the module loader
+     * fetches an ES module that a `require` loads, or one of that module's imports. A `require` reports each
      * JavaScript-family text from `requireUnderKey` or a saved builtin extension handler, with its loader and next text
      * number. Bun's own `_compile` reports its untranspiled content with `"compile"` and no loader.
      */
