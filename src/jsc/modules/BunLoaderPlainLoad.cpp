@@ -309,17 +309,12 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
         BunString keyZ = Bun::toString(key);
         JSValue source = fetchKeyedSource<true>(globalObject, &keyZ, referrer, typeAttribute, target);
         RETURN_IF_EXCEPTION(scope, {});
+        // `target` holds a CommonJS body's, a data value's or an extension handler's exports as Bun's own `require`
+        // gives them (requireTranspiledSource), which the module loader never holds, so a later import reads the key
+        // again, as Bun's own import of the file does, unless a load made the key (fetchRequiredRecord); -1 binds an ES
+        // module that the module loader took.
         if (!source || source == JSValue(target) || source.isNumber())
             return source;
-        // A CommonJS text went into `target` (createCommonJSModule), which the user's hooks did not decide on, and is
-        // evaluated there, as Bun's own `require` evaluates a CommonJS file: the module loader never holds it, and a
-        // later import reads the key again, as Bun's own import of the file does, unless a load made the key
-        // (fetchRequiredRecord).
-        if (!target->hasEvaluated && !target->sourceCode.isNull()) {
-            target->load(vm, globalObject);
-            RETURN_IF_EXCEPTION(scope, {});
-            return target;
-        }
         // Any other module goes to the module loader, as Bun's own `require` hands it a hook's text. A CommonJS text
         // that the hooks decided on is an ES module there (fetchKeyedSource), which never calls its wrapper, so its
         // body does not run, as natively, and a later import gets it without asking the hooks again.

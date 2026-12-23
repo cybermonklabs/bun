@@ -406,35 +406,39 @@ static JSValue loadPlainPath(Zig::GlobalObject* globalObject, const KeyedFetch& 
     RELEASE_AND_RETURN(scope, compileReadText(globalObject, fetch, table, text, read, loader, target));
 }
 
-// Bun's own read of the plain path of `fetch.key` with the request's type attribute: the module source of a
-// JavaScript-family file, compiled under the key as a text of the load of `table` (compileReadText), so that its
-// import() calls carry a site; the empty value for a file of another loader, which is not read here.
-static JSValue compileTypedFile(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, JSObject* table)
+// Bun's own read of the plain path of `fetch.key` with the request's type attribute, as its own import, or given
+// `target` its own `require`, of the plain path picks the loader: a JavaScript-family file compiled under the key as a
+// text of the load of `table` (compileReadText), so that its import() calls carry a site, or the handler that user code
+// assigned to `Module._extensions` called for `target`; the empty value for a file of another loader, which is not read
+// here.
+static JSValue compileTypedFile(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, JSObject* table, JSCommonJSModule* target)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     BunString key = Bun::toString(fetch.key);
     BunString type = Bun::toString(fetch.type);
     BunLoaderType loader = BunLoaderTypeNone;
     BunString read = Zig::BunStringEmpty;
-    ErrorableResolvedSource readError;
-    int32_t outcome = BunLoader__readKeyedFile(globalObject, &key, &type, false, &loader, &read, &readError);
+    ErrorableResolvedSource readResult;
+    int32_t outcome = BunLoader__readKeyedFile(globalObject, &key, &type, !!target, &loader, &read, &readResult);
     RETURN_IF_EXCEPTION(scope, {});
     if (outcome == readFailed) {
-        Zig::throwException(scope, readError.result.err, globalObject);
+        Zig::throwException(scope, readResult.result.err, globalObject);
         return {};
     }
+    if (outcome == requireHandler)
+        RELEASE_AND_RETURN(scope, continueRequire(globalObject, fetch, readResult, 0, target));
     if (outcome != readJavaScript)
         return {};
-    RELEASE_AND_RETURN(scope, compileReadText(globalObject, fetch, table, 0, read, loader, nullptr));
+    RELEASE_AND_RETURN(scope, compileReadText(globalObject, fetch, table, 0, read, loader, target));
 }
 
 // A typed request of a key of a live table gets, under the key, what Bun's own import, or given `target` its own
 // `require`, of the key's plain path with that type gives. `load` is not asked, since what it answers is the module of
 // the key's untyped request. The user's hooks' decision is served in full, before any registry check; its
-// JavaScript-family code is a text of the load, told to `table.compiled` with `by` "import" once the entry that gets it
-// takes it, which a `require`'s entry, the key's JavaScript one, does only while New. With none, a `require` meets Bun's
-// registry check first, and the file is read with the type: a JavaScript-family one compiled under the key, any other
-// delivered as Bun delivers a typed file to its import or its `require`.
+// JavaScript-family code is a text of the load, told to `table.compiled` with `by` naming the request once the entry
+// that gets it takes it, which a `require`'s entry, the key's JavaScript one, does only while New. With none, a
+// `require` meets Bun's registry check first, and the file is read with the type: a JavaScript-family one compiled
+// under the key, any other delivered as Bun delivers a typed file to its import or its `require`.
 template<bool allowPromise>
 static JSValue serveTypedRequest(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, LoadTables::Table* table, const CheckedAnswer* decision, JSCommonJSModule* target)
 {
@@ -445,7 +449,7 @@ static JSValue serveTypedRequest(Zig::GlobalObject* globalObject, const KeyedFet
     auto* loader = globalObject->moduleLoader();
     Identifier keyIdentifier = Identifier::fromString(vm, fetch.key);
     if (decision) {
-        KeyedText keyed { fetch.key, fetch.tableId, 0, "import"_s, KeyedModuleType::Text, fetch.referrer, !target || requireEntryTakes(globalObject, fetch.key) };
+        KeyedText keyed { fetch.key, fetch.tableId, 0, target ? "require"_s : "import"_s, KeyedModuleType::Text, fetch.referrer, !target || requireEntryTakes(globalObject, fetch.key) };
         // A text of another loader is no text of the load: it leaves the key's written specifiers alone.
         bool javaScript = decision->checked.type == OnLoadResultTypeCode && isJavaScriptLoader(decision->checked.value.sourceText.loader);
         JSValue served = serveAnswer<allowPromise>(globalObject, *decision, { &key, &referrer, target, javaScript ? &keyed : nullptr });
@@ -457,7 +461,7 @@ static JSValue serveTypedRequest(Zig::GlobalObject* globalObject, const KeyedFet
         if (entry && entry->status() >= ModuleRegistryEntry::Status::Fetched)
             return jsNumber(-1);
     }
-    JSValue compiled = compileTypedFile(globalObject, fetch, table->object.get());
+    JSValue compiled = compileTypedFile(globalObject, fetch, table->object.get(), target);
     RETURN_IF_EXCEPTION(scope, {});
     if (compiled)
         return compiled;
