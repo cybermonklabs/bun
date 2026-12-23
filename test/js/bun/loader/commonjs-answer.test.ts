@@ -1,0 +1,778 @@
+// commonjs-answer: a table's `load` answers `{ loader: "commonjs", exports, namespace }` for a key whose CommonJS body
+// the loader on top of Bun has already run. The key's record is then a CommonJS record whose `module.exports` is
+// `exports`, which Bun does not evaluate, and an import of it gets the namespace of `namespace`'s own enumerable
+// names, as an object answer does. Each case runs a native twin and the capability child, each in its own process,
+// and compares what they print: the twin requires and imports the CommonJS file r.cjs in the cap's order, and where
+// the namespace is one the loader hands Bun, its namespace is that of n.js, whose user onLoad hook answers the same
+// names as an object module. A commonjs answer with no namespace object, which no native request can give, runs the
+// capability child alone.
+import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+
+const Q = "omp-context=1";
+
+// Shared by both children: prints one JSON line with the temporary directory replaced by "<dir>".
+const observe = String.raw`
+const dir = import.meta.dir;
+export function rel(value) {
+  return JSON.parse(JSON.stringify(value ?? null, (_, v) => (typeof v === "string" ? v.replaceAll(dir, "<dir>") : v)));
+}
+export function report(record) {
+  console.log(JSON.stringify(rel(record)));
+}
+export function describe(value) {
+  if (value === undefined) return { type: "undefined" };
+  if (typeof value === "function") return { type: "function", name: value.name };
+  if (value === null || typeof value !== "object") return { type: typeof value, value };
+  return { type: "object", json: JSON.stringify(value) };
+}
+// Each export of a namespace: its name, its value, and whether it is the value that the require gave.
+export function namespaceOf(ns, required) {
+  return Object.keys(ns).map(name => [name, describe(ns[name]), ns[name] === required]);
+}
+export function cacheEntryOf(cache, id, required) {
+  const entry = cache[id];
+  if (!entry) return null;
+  return {
+    id: entry.id,
+    filename: entry.filename,
+    loaded: entry.loaded,
+    exportsAreRequired: entry.exports === required,
+    children: entry.children.length,
+  };
+}
+export async function failure(fn) {
+  try {
+    await fn();
+    return null;
+  } catch (error) {
+    return { name: error?.name ?? null, message: error?.message ?? String(error) };
+  }
+}
+`;
+
+// The cap's load table: its load answers each key with what answer(key, text) gives, and each call of each of its
+// functions is noted, so a case's `calls` shows every table call that the request made.
+const capTable = String.raw`
+import { registerLoad } from "bun:loader";
+import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
+export const calls = [];
+// The loader on top of Bun runs the file's CommonJS body itself, once per answer.
+export function evaluate(path) {
+  const module = { exports: {} };
+  new Function("module", "exports", readFileSync(path, "utf8"))(module, module.exports);
+  return module.exports;
+}
+export function register(answer) {
+  registerLoad({
+    queries: ["omp-context=1"],
+    boundModule: { default: {} },
+    resolve(specifier) {
+      calls.push({ fn: "resolve", specifier });
+      return null;
+    },
+    load(key, user, text) {
+      calls.push({ fn: "load", key, text });
+      return answer(key, text);
+    },
+    require(key) {
+      calls.push({ fn: "require", key });
+      return createRequire(key.split("?")[0]);
+    },
+    compiled(key, text) {
+      calls.push({ fn: "compiled", key, text });
+    },
+    keyOf(path) {
+      calls.push({ fn: "keyOf", path });
+      return null;
+    },
+    builtin(key, text) {
+      calls.push({ fn: "builtin", key, text });
+      return false;
+    },
+  });
+}
+`;
+
+type Rec = { readonly [key: string]: unknown };
+type Run = { record: Rec; stderr: string; exitCode: number | null };
+
+async function run(cwd: string, file: string): Promise<Run> {
+  await using proc = Bun.spawn({ cmd: [bunExe(), file], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const records = stdout
+    .split("\n")
+    .filter(line => line.startsWith("{"))
+    .map((line): Rec => JSON.parse(line));
+  if (records.length === 0) throw new Error(`${file} wrote no record (exit code ${exitCode}):\n${stderr}`);
+  return { record: records[records.length - 1], stderr, exitCode };
+}
+
+/** Runs twin.mjs and cap.mjs at once, each in its own copy of the files; each getter throws what its child threw. */
+async function pair(files: Record<string, string>) {
+  using twinDir = tempDir("commonjs-answer", { "observe.mjs": observe, "table.mjs": capTable, ...files });
+  using capDir = tempDir("commonjs-answer", { "observe.mjs": observe, "table.mjs": capTable, ...files });
+  const [t, c] = await Promise.allSettled([run(String(twinDir), "twin.mjs"), run(String(capDir), "cap.mjs")]);
+  const settled = (result: PromiseSettledResult<Run>) => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  };
+  return { twin: () => settled(t), cap: () => settled(c) };
+}
+
+/** The capability child's values with the registered query taken off every key, to compare with the twin's paths. */
+function unkeyed<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value).replaceAll("?" + Q, ""));
+}
+
+const body = (exports: string) =>
+  `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\nmodule.exports = ${exports};\n`;
+
+const orders = {
+  "require first": (request: { require: string; import: string }, between = "") =>
+    `const required = ${request.require};\n${between}\nconst ns = ${request.import};`,
+  "import first": (request: { require: string; import: string }, between = "") =>
+    `const ns = ${request.import};\n${between}\nconst required = ${request.require};`,
+};
+
+const values = {
+  "an object": `{ a: 1, b: "two" }`,
+  "a function": `function f() { return "called"; }`,
+  "null": `null`,
+  "undefined": `undefined`,
+  "a primitive": `42`,
+};
+
+// The namespace the loader hands Bun is the one Bun's own import of the file gives: copy.cjs, the same body less its
+// count, gives Bun's own names, whose values the cap reads from its own module.exports.
+describe.concurrent("commonjs answer of table.load, with the namespace of Bun's own import of the file", () => {
+  for (const [valueName, exports] of Object.entries(values)) {
+    for (const [order, sequence] of Object.entries(orders)) {
+      test(`module.exports ${valueName}, ${order}: a require of the key gives module.exports, an import gives that namespace, one record, and Bun evaluates nothing, as Bun's own require and import of the file give`, async () => {
+        const result = await pair({
+          "r.cjs": body(exports),
+          "copy.cjs": `module.exports = ${exports};\n`,
+          "twin.mjs": `
+            import { cacheEntryOf, describe, namespaceOf, report } from "./observe.mjs";
+            const path = import.meta.dir + "/r.cjs";
+            // As the cap does: Bun names the first module that an import puts in an empty require map ".", so both
+            // maps hold copy.cjs's module when r.cjs's record is made.
+            await import(import.meta.dir + "/copy.cjs");
+            ${sequence({ require: "require(path)", import: "await import(path)" })}
+            report({
+              required: describe(required),
+              namespace: namespaceOf(ns, required),
+              again: require(path) === required,
+              cache: cacheEntryOf(require.cache, path, required),
+              evaluations: globalThis.evaluations ?? 0,
+            });
+          `,
+          "cap.mjs": `
+            import { cacheEntryOf, describe, namespaceOf, report } from "./observe.mjs";
+            import { calls, evaluate, register } from "./table.mjs";
+            const path = import.meta.dir + "/r.cjs";
+            const key = path + "?${Q}";
+            const native = await import(import.meta.dir + "/copy.cjs");
+            register(() => {
+              const exports = evaluate(path);
+              const names = Object.fromEntries(Object.keys(native).map(name => [name, name === "default" ? exports : exports[name]]));
+              return { loader: "commonjs", exports, namespace: names };
+            });
+            ${sequence({ require: "require(key)", import: "await import(key)" })}
+            report({
+              required: describe(required),
+              namespace: namespaceOf(ns, required),
+              again: require(key) === required,
+              cache: cacheEntryOf(require.cache, key, required),
+              evaluations: globalThis.evaluations ?? 0,
+              calls,
+            });
+          `,
+        });
+        const twin = result.twin();
+        expect(twin.record.evaluations).toBe(1);
+        expect(twin.record.again).toBe(true);
+        expect(twin.exitCode).toBe(0);
+        const cap = result.cap();
+        const { calls, ...got } = cap.record;
+        expect(unkeyed(got)).toEqual(twin.record);
+        expect(calls).toEqual([{ fn: "load", key: `<dir>/r.cjs?${Q}`, text: 1 }]);
+        expect(cap.exitCode).toBe(0);
+      });
+    }
+  }
+});
+
+// The names the loader hands Bun: an import gets each own enumerable property of the names object, read when the
+// module record is made, as an object answer's exports give them; the twin imports n.js, whose user onLoad hook answers
+// the same names object as an object module.
+const names = {
+  "__esModule true": { build: `{ __esModule: true, default: { from: "names" }, a: 1 }`, between: "" },
+  "a getter": {
+    build: `{ default: { from: "names" }, get g() { globalThis.reads = (globalThis.reads ?? 0) + 1; return "got"; } }`,
+    between: "",
+  },
+  "a non-enumerable property": {
+    build: `Object.defineProperty({ default: { from: "names" } }, "hidden", { value: 1, enumerable: false })`,
+    between: "",
+  },
+  "a property added later": { build: `{ default: { from: "names" } }`, between: `names.late = "late";` },
+};
+
+describe.concurrent("commonjs answer of table.load, with a names object", () => {
+  for (const [shape, { build, between }] of Object.entries(names)) {
+    for (const [order, sequence] of Object.entries(orders)) {
+      test(`a names object with ${shape}, ${order}: an import gets the names that Bun's object answer of that object gives, and a require gets module.exports, one record`, async () => {
+        const result = await pair({
+          "r.cjs": body(`{ a: 1 }`),
+          "n.js": `throw new Error("n.js runs only through its hook");\n`,
+          "twin.mjs": `
+            import { cacheEntryOf, describe, namespaceOf, report } from "./observe.mjs";
+            const path = import.meta.dir + "/r.cjs";
+            const names = ${build};
+            Bun.plugin({
+              name: "names",
+              setup(build) {
+                build.onLoad({ filter: /\\/n\\.js$/ }, () => ({ loader: "object", exports: names }));
+              },
+            });
+            ${sequence({ require: "require(path)", import: '(await import(path), await import(import.meta.dir + "/n.js"))' }, between)}
+            report({
+              required: describe(required),
+              namespace: namespaceOf(ns, required),
+              again: require(path) === required,
+              cache: cacheEntryOf(require.cache, path, required),
+              evaluations: globalThis.evaluations ?? 0,
+              reads: globalThis.reads ?? 0,
+            });
+          `,
+          "cap.mjs": `
+            import { cacheEntryOf, describe, namespaceOf, report } from "./observe.mjs";
+            import { calls, evaluate, register } from "./table.mjs";
+            const path = import.meta.dir + "/r.cjs";
+            const key = path + "?${Q}";
+            const names = ${build};
+            register(() => ({ loader: "commonjs", exports: evaluate(path), namespace: names }));
+            ${sequence({ require: "require(key)", import: "await import(key)" }, between)}
+            report({
+              required: describe(required),
+              namespace: namespaceOf(ns, required),
+              again: require(key) === required,
+              cache: cacheEntryOf(require.cache, key, required),
+              evaluations: globalThis.evaluations ?? 0,
+              reads: globalThis.reads ?? 0,
+              calls,
+            });
+          `,
+        });
+        const twin = result.twin();
+        expect(twin.record.evaluations).toBe(1);
+        expect(twin.exitCode).toBe(0);
+        const cap = result.cap();
+        const { calls, ...got } = cap.record;
+        expect(unkeyed(got)).toEqual(twin.record);
+        expect(calls).toEqual([{ fn: "load", key: `<dir>/r.cjs?${Q}`, text: 1 }]);
+        expect(cap.exitCode).toBe(0);
+      });
+    }
+  }
+});
+
+// Bun's own import of a CommonJS file drops a non-enumerable getter of module.exports from its namespace; a names
+// object that holds it as its own enumerable property keeps it, as the object answer does.
+test.concurrent(
+  "a commonjs answer whose namespace the native derivation would drop a name of: the import keeps that name of the names object",
+  async () => {
+    const exports = `Object.defineProperty({ a: 1 }, "g", { get: () => "got", enumerable: false })`;
+    const result = await pair({
+      "r.cjs": body(exports),
+      "twin.mjs": `
+      import { namespaceOf, report } from "./observe.mjs";
+      const ns = await import(import.meta.dir + "/r.cjs");
+      report({ namespace: namespaceOf(ns, require(import.meta.dir + "/r.cjs")) });
+    `,
+      "cap.mjs": `
+      import { namespaceOf, report } from "./observe.mjs";
+      import { evaluate, register } from "./table.mjs";
+      const path = import.meta.dir + "/r.cjs";
+      register(() => {
+        const exports = evaluate(path);
+        return { loader: "commonjs", exports, namespace: { default: exports, a: exports.a, g: exports.g } };
+      });
+      const ns = await import(path + "?${Q}");
+      report({ namespace: namespaceOf(ns, require(path + "?${Q}")) });
+    `,
+    });
+    const twin = result.twin();
+    expect(twin.record.namespace).toEqual([
+      ["a", { type: "number", value: 1 }, false],
+      ["default", { type: "object", json: `{"a":1}` }, true],
+    ]);
+    const cap = result.cap();
+    expect(cap.record.namespace).toEqual([
+      ["a", { type: "number", value: 1 }, false],
+      ["default", { type: "object", json: `{"a":1}` }, true],
+      ["g", { type: "string", value: "got" }, false],
+    ]);
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
+// The key's one record: where Bun's require map already holds a module of the key, as one the loader published under
+// the key or one that a require in progress placed, the answer fills that module, as Bun's own load of a CommonJS file
+// fills the module its require map holds, and the answered value becomes its module.exports.
+describe.concurrent("a commonjs answer for a key whose module Bun's require map holds", () => {
+  const twinAfterRequire = `
+    import { cacheEntryOf, describe, namespaceOf, report } from "./observe.mjs";
+    const path = import.meta.dir + "/r.cjs";
+    const required = require(path);
+    const ns = await import(path);
+    report({
+      required: describe(required),
+      namespace: namespaceOf(ns, required),
+      cache: cacheEntryOf(require.cache, path, required),
+      evaluations: globalThis.evaluations ?? 0,
+    });
+  `;
+  // The loader's own module of the key, as it publishes it under the key: once the body ran (loaded), or before.
+  const published = (exports: string, loaded = true) => `
+    import Module from "node:module";
+    import { cacheEntryOf, describe, namespaceOf, report } from "./observe.mjs";
+    import { calls, evaluate, register } from "./table.mjs";
+    const path = import.meta.dir + "/r.cjs";
+    const key = path + "?${Q}";
+    const native = await import(import.meta.dir + "/copy.cjs");
+    const answered = evaluate(path);
+    const module = new Module(key);
+    module.filename = path;
+    module.id = path;
+    ${loaded ? "module.loaded = true;" : ""}
+    module.exports = ${exports};
+    require.cache[key] = module;
+    register(() => ({
+      loader: "commonjs",
+      exports: answered,
+      namespace: Object.fromEntries(Object.keys(native).map(name => [name, name === "default" ? answered : answered[name]])),
+    }));
+    const ns = await import(key);
+    const required = require(key);
+    report({
+      required: describe(required),
+      namespace: namespaceOf(ns, required),
+      cache: cacheEntryOf(require.cache, key, required),
+      evaluations: globalThis.evaluations ?? 0,
+      calls,
+      same: require.cache[key] === module,
+      answeredIsRequired: answered === required,
+    });
+  `;
+  const files = { "r.cjs": body(`{ a: 1 }`), "copy.cjs": `module.exports = { a: 1 };\n`, "twin.mjs": twinAfterRequire };
+
+  test("a module that the loader published under the key, whose exports is the answered value: an import keeps that module as the key's one record and gets the handed names, and a require gets module.exports, as Bun's own import of the file after its require gives", async () => {
+    const result = await pair({ ...files, "cap.mjs": published("answered") });
+    const twin = result.twin();
+    expect(twin.record.evaluations).toBe(1);
+    const cap = result.cap();
+    const { calls, same, answeredIsRequired, ...got } = cap.record;
+    expect(unkeyed(got)).toEqual(twin.record);
+    expect({ calls, same, answeredIsRequired }).toEqual({
+      calls: [{ fn: "load", key: `<dir>/r.cjs?${Q}`, text: 1 }],
+      same: true,
+      answeredIsRequired: true,
+    });
+  });
+
+  test("a module that the loader published under the key, whose exports is another value: the answered value becomes that module's module.exports, as an assignment to module.exports does, and it stays the key's one record", async () => {
+    const result = await pair({ ...files, "cap.mjs": published(`{ from: "before the answer" }`) });
+    const twin = result.twin();
+    const cap = result.cap();
+    const { calls, same, answeredIsRequired, ...got } = cap.record;
+    expect(unkeyed(got)).toEqual(twin.record);
+    expect({ calls, same, answeredIsRequired }).toEqual({
+      calls: [{ fn: "load", key: `<dir>/r.cjs?${Q}`, text: 1 }],
+      same: true,
+      answeredIsRequired: true,
+    });
+  });
+
+  test("a module that the loader published under the key before the body ran, not loaded yet: the answer fills that module and loads it, and it stays the key's one record, as Bun's own import of the file after its require gives", async () => {
+    const result = await pair({ ...files, "cap.mjs": published("{}", false) });
+    const twin = result.twin();
+    const cap = result.cap();
+    const { calls, same, answeredIsRequired, ...got } = cap.record;
+    expect(unkeyed(got)).toEqual(twin.record);
+    expect({ calls, same, answeredIsRequired }).toEqual({
+      calls: [{ fn: "load", key: `<dir>/r.cjs?${Q}`, text: 1 }],
+      same: true,
+      answeredIsRequired: true,
+    });
+  });
+
+  test("a require in progress: the record that the require placed in Bun's require map is filled in place and loaded, as Bun's own require of the file fills the module it placed", async () => {
+    const result = await pair({
+      "r.cjs": `globalThis.placed = module;\n${body(`{ a: 1 }`)}`,
+      "twin.mjs": `
+        import { cacheEntryOf, describe, report } from "./observe.mjs";
+        const path = import.meta.dir + "/r.cjs";
+        const required = require(path);
+        report({
+          required: describe(required),
+          same: require.cache[path] === globalThis.placed,
+          cache: cacheEntryOf(require.cache, path, required),
+          evaluations: globalThis.evaluations ?? 0,
+        });
+      `,
+      "cap.mjs": `
+        import { cacheEntryOf, describe, report } from "./observe.mjs";
+        import { calls, evaluate, register } from "./table.mjs";
+        const path = import.meta.dir + "/r.cjs";
+        const key = path + "?${Q}";
+        let placed;
+        register(() => {
+          placed = require.cache[key];
+          const exports = evaluate(path);
+          return { loader: "commonjs", exports, namespace: { default: exports } };
+        });
+        const required = require(key);
+        report({
+          required: describe(required),
+          same: require.cache[key] === placed,
+          cache: cacheEntryOf(require.cache, key, required),
+          evaluations: globalThis.evaluations ?? 0,
+          calls,
+        });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record.same).toBe(true);
+    const cap = result.cap();
+    const { calls, ...got } = cap.record;
+    expect(unkeyed(got)).toEqual(twin.record);
+    expect(calls).toEqual([{ fn: "load", key: `<dir>/r.cjs?${Q}`, text: 1 }]);
+  });
+});
+
+// With no namespace, or an undefined one, an import of the record gets the namespace Bun's own import of the file gives
+// for that module.exports: `default` is the value, with the named exports Bun derives from it.
+describe.concurrent("a commonjs answer of table.load with no namespace", () => {
+  const cases = [
+    ...Object.entries(values).map(([valueName, exports]) => ({ valueName, exports, given: "absent", namespace: "" })),
+    { valueName: "an object", exports: values["an object"], given: "undefined", namespace: ", namespace: undefined" },
+  ];
+  for (const { valueName, exports, given, namespace } of cases) {
+    for (const [order, sequence] of Object.entries(orders)) {
+      test(`namespace ${given}, module.exports ${valueName}, ${order}: an import gets the namespace Bun's own import of the file gives, a require gets module.exports, one record, and Bun evaluates nothing`, async () => {
+        const result = await pair({
+          "r.cjs": body(exports),
+          "copy.cjs": `module.exports = ${exports};\n`,
+          "twin.mjs": `
+            import { cacheEntryOf, describe, namespaceOf, report } from "./observe.mjs";
+            const path = import.meta.dir + "/r.cjs";
+            // As the cap does: Bun names the first module that an import puts in an empty require map ".".
+            await import(import.meta.dir + "/copy.cjs");
+            ${sequence({ require: "require(path)", import: "await import(path)" })}
+            report({
+              required: describe(required),
+              namespace: namespaceOf(ns, required),
+              again: require(path) === required,
+              cache: cacheEntryOf(require.cache, path, required),
+              evaluations: globalThis.evaluations ?? 0,
+            });
+          `,
+          "cap.mjs": `
+            import { cacheEntryOf, describe, namespaceOf, report } from "./observe.mjs";
+            import { calls, evaluate, register } from "./table.mjs";
+            const path = import.meta.dir + "/r.cjs";
+            const key = path + "?${Q}";
+            await import(import.meta.dir + "/copy.cjs");
+            register(() => ({ loader: "commonjs", exports: evaluate(path)${namespace} }));
+            ${sequence({ require: "require(key)", import: "await import(key)" })}
+            report({
+              required: describe(required),
+              namespace: namespaceOf(ns, required),
+              again: require(key) === required,
+              cache: cacheEntryOf(require.cache, key, required),
+              evaluations: globalThis.evaluations ?? 0,
+              calls,
+            });
+          `,
+        });
+        const twin = result.twin();
+        expect(twin.record.evaluations).toBe(1);
+        expect(twin.exitCode).toBe(0);
+        const cap = result.cap();
+        const { calls, ...got } = cap.record;
+        expect(unkeyed(got)).toEqual(twin.record);
+        expect(calls).toEqual([{ fn: "load", key: `<dir>/r.cjs?${Q}`, text: 1 }]);
+        expect(cap.exitCode).toBe(0);
+      });
+    }
+  }
+});
+
+// A names object may derive its names on its first read, so Bun reads it only when it makes an import's record: not
+// when load answers, which a microtask that load queues marks, nor at a require, and once. Each trap of a Proxy over the
+// names logs its read; a run of reads shows as one "read".
+describe.concurrent("a commonjs answer's namespace read", () => {
+  const expected = {
+    "require first": ["require", "answer", "import", "microtask after the answer", "read", "import again", "end"],
+    "import first": ["import", "answer", "microtask after the answer", "read", "require", "import again", "end"],
+  };
+  for (const [order, sequence] of Object.entries(orders)) {
+    test(`${order}: Bun reads the namespace when it makes the import's record, not at the answer or at a require, and once, and the import gets its names`, async () => {
+      using dir = tempDir("commonjs-answer", {
+        "observe.mjs": observe,
+        "table.mjs": capTable,
+        "r.cjs": body(`{ a: 1 }`),
+        "cap.mjs": `
+          import { report } from "./observe.mjs";
+          import { calls, evaluate, register } from "./table.mjs";
+          const path = import.meta.dir + "/r.cjs";
+          const key = path + "?${Q}";
+          const log = [];
+          const names = new Proxy(
+            { default: "the default", a: 1, b: "two" },
+            Object.fromEntries(
+              ["ownKeys", "get", "getOwnPropertyDescriptor", "has"].map(trap => [
+                trap,
+                (...args) => (log.push("read"), Reflect[trap](...args)),
+              ]),
+            ),
+          );
+          register(() => {
+            const exports = evaluate(path);
+            log.push("answer");
+            queueMicrotask(() => log.push("microtask after the answer"));
+            return { loader: "commonjs", exports, namespace: names };
+          });
+          ${sequence({ require: `(log.push("require"), require(key))`, import: `(log.push("import"), await import(key))` })}
+          log.push("import again");
+          const again = await import(key);
+          log.push("end");
+          report({
+            log: log.filter((entry, i) => entry !== "read" || log[i - 1] !== "read"),
+            names: Object.keys(ns).sort(),
+            values: [ns.default, ns.a, ns.b],
+            same: again === ns,
+            loads: calls.filter(call => call.fn === "load").length,
+          });
+        `,
+      });
+      const cap = await run(String(dir), "cap.mjs");
+      expect(cap.record).toEqual({
+        log: expected[order as keyof typeof expected],
+        names: ["a", "b", "default"],
+        values: ["the default", 1, "two"],
+        same: true,
+        loads: 1,
+      });
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+});
+
+// A namespace that is neither an object nor undefined is no namespace a commonjs answer may hand Bun: the answer is
+// refused with a TypeError, and nothing is loaded.
+describe.concurrent("a commonjs answer of table.load whose namespace is not an object", () => {
+  for (const [given, namespace] of [
+    ["a number", ", namespace: 42"],
+    ["null", ", namespace: null"],
+  ] as const) {
+    test(`namespace ${given}: an import and a require of the key throw a TypeError, and nothing is loaded`, async () => {
+      using dir = tempDir("commonjs-answer", {
+        "observe.mjs": observe,
+        "table.mjs": capTable,
+        "r.cjs": body(`{ a: 1 }`),
+        "cap.mjs": `
+          import { failure, report } from "./observe.mjs";
+          import { calls, register } from "./table.mjs";
+          const key = import.meta.dir + "/r.cjs?${Q}";
+          register(() => ({ loader: "commonjs", exports: { a: 1 }${namespace} }));
+          const imported = await failure(async () => await import(key));
+          const required = await failure(async () => require(key));
+          report({ imported, required, cached: Object.hasOwn(require.cache, key), evaluations: globalThis.evaluations ?? 0, calls });
+        `,
+      });
+      const cap = await run(String(dir), "cap.mjs");
+      const refusal = {
+        name: "TypeError",
+        message: "table.load's commonjs answer has a namespace that is not an object",
+      };
+      expect(cap.record).toEqual({
+        imported: refusal,
+        required: refusal,
+        cached: false,
+        evaluations: 0,
+        calls: [
+          { fn: "load", key: `<dir>/r.cjs?${Q}`, text: 1 },
+          { fn: "load", key: `<dir>/r.cjs?${Q}`, text: 2 },
+        ],
+      });
+    });
+  }
+});
+
+// The record keeps the handed names: with no other reference to the names object, a collection between the require
+// and the import leaves them to the import.
+test.concurrent(
+  "a commonjs answer whose names object only the record holds, require first, with a collection before the import: the import gets those names, as Bun's own require and import of the file give",
+  async () => {
+    const result = await pair({
+      "r.cjs": body(`{ a: 1, b: "two" }`),
+      "copy.cjs": `module.exports = { a: 1, b: "two" };\n`,
+      "twin.mjs": `
+        import { describe, namespaceOf, report } from "./observe.mjs";
+        const path = import.meta.dir + "/r.cjs";
+        await import(import.meta.dir + "/copy.cjs");
+        const required = require(path);
+        Bun.gc(true);
+        const ns = await import(path);
+        report({ required: describe(required), namespace: namespaceOf(ns, required) });
+      `,
+      "cap.mjs": `
+        import { describe, namespaceOf, report } from "./observe.mjs";
+        import { calls, evaluate, register } from "./table.mjs";
+        const path = import.meta.dir + "/r.cjs";
+        const key = path + "?${Q}";
+        const names = Object.keys(await import(import.meta.dir + "/copy.cjs"));
+        register(() => {
+          const exports = evaluate(path);
+          const namespace = Object.fromEntries(names.map(name => [name, name === "default" ? exports : exports[name]]));
+          return { loader: "commonjs", exports, namespace };
+        });
+        const required = require(key);
+        Bun.gc(true);
+        const ns = await import(key);
+        report({ required: describe(required), namespace: namespaceOf(ns, required), calls });
+      `,
+    });
+    const twin = result.twin();
+    const cap = result.cap();
+    const { calls, ...got } = cap.record;
+    expect(got).toEqual(twin.record);
+    expect(calls).toEqual([{ fn: "load", key: `<dir>/r.cjs?${Q}`, text: 1 }]);
+  },
+);
+
+// Bun's own handling that replaces the record's module.exports, as mock.module() does, ends the handed names: an import
+// after it gets the names that Bun derives from module.exports. The twin's table answers the file's text, so its key is
+// a key that a load made, whose CommonJS record Bun made itself and an import gets as that record, mock or not.
+test.concurrent(
+  "a commonjs answer, then mock.module() of the key: an import gets the names Bun derives from the mock's exports, as for the key's record that Bun made from the table's code answer",
+  async () => {
+    const child = (answer: string) => `
+      import { mock } from "bun:test";
+      import { readFileSync } from "node:fs";
+      import { describe, namespaceOf, report } from "./observe.mjs";
+      import { evaluate, register } from "./table.mjs";
+      const path = import.meta.dir + "/r.cjs";
+      const key = path + "?${Q}";
+      register(() => ${answer});
+      const required = require(key);
+      mock.module(key, () => ({ mocked: 1 }));
+      const ns = await import(key);
+      report({ required: describe(required), namespace: namespaceOf(ns, require(key)) });
+    `;
+    const result = await pair({
+      "r.cjs": body(`{ a: 1 }`),
+      "twin.mjs": child(`({ contents: readFileSync(path, "utf8"), loader: "js" })`),
+      "cap.mjs": child(`{
+        const exports = evaluate(path);
+        return { loader: "commonjs", exports, namespace: { from: "names", default: exports } };
+      }`),
+    });
+    const twin = result.twin();
+    expect(twin.record.namespace).toEqual([
+      ["default", { type: "object", json: `{"mocked":1}` }, true],
+      ["mocked", { type: "number", value: 1 }, false],
+    ]);
+    expect(result.cap().record).toEqual(twin.record);
+  },
+);
+
+// A run of a body in the record ends the handed names too: once user code marks the answered record not loaded, the
+// next import asks load again, and the code it answers runs in that record.
+test.concurrent(
+  "a commonjs answer, then module.loaded = false and an import that load answers with code: the body runs in the key's record and the import gets the names Bun derives from its module.exports",
+  async () => {
+    using dir = tempDir("commonjs-answer", {
+      "observe.mjs": observe,
+      "table.mjs": capTable,
+      "r.cjs": body(`{ a: 1 }`),
+      "cap.mjs": `
+        import { namespaceOf, report } from "./observe.mjs";
+        import { calls, evaluate, register } from "./table.mjs";
+        const path = import.meta.dir + "/r.cjs";
+        const key = path + "?${Q}";
+        register((_, text) =>
+          text === 1
+            ? { loader: "commonjs", exports: evaluate(path), namespace: { from: "names" } }
+            : { contents: "module.exports = { second: 2 };", loader: "js" },
+        );
+        require(key);
+        const record = require.cache[key];
+        record.loaded = false;
+        const ns = await import(key);
+        report({ namespace: namespaceOf(ns, require(key)), same: require.cache[key] === record, loaded: record.loaded, calls });
+      `,
+    });
+    const cap = await run(String(dir), "cap.mjs");
+    expect(cap.record).toEqual({
+      namespace: [
+        ["default", { type: "object", json: `{"second":2}` }, true],
+        ["second", { type: "number", value: 2 }, false],
+      ],
+      same: true,
+      loaded: true,
+      calls: [
+        { fn: "load", key: `<dir>/r.cjs?${Q}`, text: 1 },
+        { fn: "load", key: `<dir>/r.cjs?${Q}`, text: 2 },
+        { fn: "require", key: `<dir>/r.cjs?${Q}` },
+      ],
+    });
+  },
+);
+
+// The shape is a load table's only: the plain table's answer of it is refused as Bun refuses a loader it does not know.
+describe.concurrent("the plain table's load that answers a commonjs answer", () => {
+  for (const reach of ["import", "require"] as const) {
+    test(`for ${reach === "import" ? "an import" : "a require"} of a path of the plain table: it is refused as Bun's own ${reach} of the file refuses a user onLoad hook's answer of it`, async () => {
+      const reaching = reach === "import" ? "await import(path)" : "require(path)";
+      const result = await pair({
+        "r.cjs": body(`{ a: 1 }`),
+        "twin.mjs": `
+          import { failure, report } from "./observe.mjs";
+          const path = import.meta.dir + "/r.cjs";
+          Bun.plugin({
+            name: "commonjs hook",
+            setup(build) {
+              build.onLoad({ filter: /\\/r\\.cjs$/ }, () => ({ loader: "commonjs", exports: { from: "hook" }, namespace: {} }));
+            },
+          });
+          const failed = await failure(async () => ${reaching});
+          report({ failed, evaluations: globalThis.evaluations ?? 0, asked: 1 });
+        `,
+        "cap.mjs": `
+          import { setPlainTable } from "bun:loader";
+          import { failure, report } from "./observe.mjs";
+          const path = import.meta.dir + "/r.cjs";
+          let asked = 0;
+          setPlainTable({
+            paths: new Set([path]),
+            load: () => {
+              asked++;
+              return { loader: "commonjs", exports: { from: "table" }, namespace: {} };
+            },
+            resolve: () => null,
+          });
+          const failed = await failure(async () => ${reaching});
+          report({ failed, evaluations: globalThis.evaluations ?? 0, asked });
+        `,
+      });
+      const twin = result.twin();
+      expect(twin.record.failed).not.toBeNull();
+      expect(result.cap().record).toEqual(twin.record);
+    });
+  }
+});

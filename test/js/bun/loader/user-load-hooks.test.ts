@@ -1408,6 +1408,170 @@ h.emit({ key: h.key("target.js"), hookCalls, reads, result, calls });
     );
   }
 
+  // Bun's own error for a hook's answer whose loader it does not know, as official Bun 1.4.5 (a7733435c) gives it to
+  // an import and to a require of the file.
+  const UNKNOWN_LOADER = {
+    name: "Error",
+    message: 'Expected loader to be one of "js", "jsx", "object", "ts", "tsx", "toml", "yaml", "json", "xml", or "md"',
+  };
+
+  type Route = "forward" | "null" | "dropped" | "step" | "reuse";
+  const routeNames: Record<Route, string> = {
+    forward: "under a table whose load returns the hook's answer unchanged",
+    null: "under a table whose load answers null after the hook decided",
+    dropped: "with no table holding the key, which the hook dropped",
+    step: "through requireStep and requireUnderKey",
+    reuse: "on record reuse, after an import with no hook made the key's record",
+  };
+  /**
+   * A user file hook of target.js that answers what the expression `answer` gives, then a request of target.js: under
+   * the load's key by `route` in cap.mjs, and of its plain path in twin.mjs. On record reuse the hook is installed
+   * after the first import, so it runs for the later require, whose record answers.
+   */
+  function hookRoute(side: Side, route: Route, reach: "import" | "require", answer: string, pending = false) {
+    const common = String.raw`
+const reads = [];
+const hookCalls = [];
+let drop = () => {};
+const answerOf = () => ${answer};
+const installHook = () =>
+  Bun.plugin({
+    name: "user",
+    setup(build) {
+      build.onLoad({ filter: /target\.js$/ }, args => {
+        hookCalls.push(args.path);
+        ${route === "dropped" ? "drop();" : ""}
+        const answer = answerOf();
+        return ${pending ? "h.later(answer)" : "answer"};
+      });
+    },
+  });
+`;
+    const request = (target: string) =>
+      route === "step" && side === "cap"
+        ? `loader.requireUnderKey(${target}, loader.requireStep(h.at("target.js")))`
+        : reach === "import"
+          ? `await import(${target})`
+          : `h.nodeRequire(${target})`;
+    const reached = (target: string) =>
+      (route === "reuse" ? `await import(${target});\ninstallHook();\n` : "installHook();\n") +
+      `const result = await h.attempt(async () => h.view(${request(target)}));\n`;
+    if (side === "twin")
+      return TWIN + common + reached(`h.at("target.js")`) + "h.emit({ hookCalls, reads, result });\n";
+    return (
+      CAP +
+      common +
+      String.raw`
+const loads = [];
+const file = h.read(h.at("target.js"));
+drop = loader.registerLoad({
+  queries: [h.QUERY],
+  boundModule: {},
+  resolve: () => null,
+  load(key, user, text) {
+    loads.push({ key, user: user === null ? null : "the hook's answer", text });
+    return ${route === "forward" ? "user" : route === "reuse" ? `{ contents: file, loader: "js" }` : "null"};
+  },
+  require: () => h.nodeRequire,
+  compiled() {},
+  keyOf: () => null,
+  builtin: () => false,
+});
+` +
+      reached(`h.key("target.js")`) +
+      "h.emit({ hookCalls, reads, result, loads });\n"
+    );
+  }
+
+  for (const route of ["forward", "null", "dropped"] as const) {
+    for (const reach of ["import", "require"] as const) {
+      test(`a user hook that answers a commonjs answer, ${routeNames[route]}, reached by ${reach}: it is refused as Bun's own ${reach} of the file refuses it, and table.load is not called`, async () => {
+        const answer = `({ loader: "commonjs", exports: { from: "hook" } })`;
+        const { cap, twin } = await run(
+          { "target.js": TARGET },
+          hookRoute("cap", route, reach, answer),
+          hookRoute("twin", route, reach, answer),
+        );
+        expect(twin.result).toEqual({ error: UNKNOWN_LOADER });
+        expect({ result: cap.result, hookCalls: cap.hookCalls, loads: cap.loads }).toEqual({
+          result: twin.result,
+          hookCalls: twin.hookCalls,
+          loads: [],
+        });
+      });
+    }
+  }
+
+  // An answer whose `loader` reads "js" once and "commonjs" after, and whose `contents` counts its reads: Bun reads a
+  // hook's answer once, so a second read of it is refused where Bun's own load serves it.
+  const SHIFTING = String.raw`(() => {
+  const count = { loader: 0, contents: 0 };
+  reads.push(count);
+  return {
+    get loader() {
+      count.loader++;
+      return count.loader === 1 ? "js" : "commonjs";
+    },
+    get contents() {
+      count.contents++;
+      return ${JSON.stringify(COUNTED)};
+    },
+  };
+})()`;
+  const shifting: [Route, "import" | "require", boolean][] = [
+    ...(["forward", "null", "dropped"] as const).flatMap(route => [
+      [route, "import", false] as [Route, "import" | "require", boolean],
+      [route, "import", true] as [Route, "import" | "require", boolean],
+      [route, "require", false] as [Route, "import" | "require", boolean],
+    ]),
+    ["step", "require", false],
+    ["reuse", "require", false],
+  ];
+  for (const [route, reach, pending] of shifting) {
+    test(`a user hook whose answer's loader reads "js" first and "commonjs" after, ${pending ? "pending" : "settled"}, ${routeNames[route]}, reached by ${reach}: Bun reads the answer once, with the outcome and reads of Bun's own ${reach} of the file`, async () => {
+      const { cap, twin } = await run(
+        { "target.js": TARGET },
+        hookRoute("cap", route, reach, SHIFTING, pending),
+        hookRoute("twin", route, reach, SHIFTING, pending),
+      );
+      // Bun's own require serves the hook's answer, and on record reuse the record the import made answers.
+      expect(twin.result).toHaveProperty("value.value", route === "reuse" ? "file" : "hook");
+      expect({ result: cap.result, hookCalls: cap.hookCalls, reads: cap.reads }).toEqual({
+        result: twin.result,
+        hookCalls: twin.hookCalls,
+        reads: twin.reads,
+      });
+    });
+  }
+
+  test("requireUnderKey of a hand-built decision step with a commonjs answer: it is refused as Bun's own require of the file refuses a hook's commonjs answer", async () => {
+    const exports = `{ from: "step" }`;
+    const capScript =
+      CAP +
+      String.raw`
+const t = h.recordingTable(loader);
+const result = await h.attempt(() =>
+  h.view(loader.requireUnderKey(h.key("target.js"), { decision: { loader: "commonjs", exports: ${exports} } })),
+);
+h.emit({ result, load: t.of("load"), compiled: t.of("compiled") });
+`;
+    const twinScript =
+      TWIN +
+      String.raw`
+Bun.plugin({
+  name: "user",
+  setup(build) {
+    build.onLoad({ filter: /target\.js$/ }, () => ({ loader: "commonjs", exports: ${exports} }));
+  },
+});
+const result = await h.attempt(() => h.view(h.nodeRequire(h.at("target.js"))));
+h.emit({ result });
+`;
+    const { cap, twin } = await run({ "target.js": TARGET }, capScript, twinScript);
+    expect(twin.result).toEqual({ error: UNKNOWN_LOADER });
+    expect(cap).toEqual({ result: twin.result, load: [], compiled: [] });
+  });
+
   test.each([
     ["a .js", "marked.js"],
     ["a .ts", "marked.ts"],

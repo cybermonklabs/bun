@@ -630,14 +630,14 @@ describe("@types/bun integration test", () => {
       await mkdir(checkDir, { recursive: true });
       await makeTree(checkDir, {
         "tsconfig.json": JSON.stringify(tsconfig, null, 2),
-        "bun-loader.ts": `import { capabilities, nativeOnlyResolveHook, requireWithOwner, runText, type BunLoaderName, type ImportSite, type LoadTable, type PlainTable } from "bun:loader";
+        "bun-loader.ts": `import { capabilities, nativeOnlyResolveHook, requireWithOwner, runText, type BunLoaderName, type ImportSite, type LoadTable, type PlainTable, type TableAnswer } from "bun:loader";
            import type { OnResolveArgs } from "bun";
            import { createRequire } from "node:module";
 
            const names: BunLoaderName[] = ["js", "jsx", "ts", "tsx", "css", "html", "json", "jsonc", "json5", "toml", "yaml", "md", "xml", "text", "file", "napi", "wasm", "base64", "dataurl", "bunsh", "sqlite", "sqlite_embedded"];
            // @ts-expect-error - a misspelled loader name is not a BunLoaderName
            const misspelled: BunLoaderName = "jsonn";
-           const advertised: boolean = capabilities.includes("resolve-origin") && capabilities.includes("plain-record") && capabilities.includes("key-split") && capabilities.includes("mixed-form");
+           const advertised: boolean = capabilities.includes("resolve-origin") && capabilities.includes("plain-record") && capabilities.includes("key-split") && capabilities.includes("mixed-form") && capabilities.includes("commonjs-answer");
 
            const callback = Object.assign(function (this: { root: string }, path: string, depth: number) {
              return { path: this.root + path, depth };
@@ -718,6 +718,13 @@ describe("@types/bun integration test", () => {
            loadTable.resolve("./dep.mjs", "/project/entry.mjs", null, null, "import");
            // @ts-expect-error - a site's line is a number
            loadTable.resolve("./dep.mjs", "/project/entry.mjs", null, null, "import", { text: 1, line: "2", column: 3 });
+           const answering: LoadTable = { ...loadTable, load: key => ({ loader: "commonjs", exports: key.length, namespace: { default: key.length } }) };
+           answering.load("/project/entry.mjs?owner=one", null, 1);
+           const unnamed: LoadTable = { ...loadTable, load: () => ({ loader: "commonjs", exports: 1 }) };
+           const derived: TableAnswer = { loader: "commonjs", exports: null };
+           const named: TableAnswer = { loader: "commonjs", exports: () => 1, namespace: { default: 1 } };
+           // @ts-expect-error - a commonjs answer's namespace is a names object
+           const numbered: TableAnswer = { loader: "commonjs", exports: 1, namespace: 42 };
            const plainTable: PlainTable = {
              paths: new Set(["/project/plain.mjs"]),
              load: () => null,

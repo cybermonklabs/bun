@@ -1,6 +1,6 @@
 // The BUN-CAP inventory: every case of the BUN-CAP table is a test of its capability's file, no test of
 // those files or of the answer boundary's lint is skipped, and `bun:loader`'s `capabilities` names exactly
-// the eleven capabilities, each with its own file here.
+// the twelve capabilities, each with its own file here.
 //
 // A case is held when one test's full name (its describe path, then its name) holds every term of the
 // case. Names and terms are compared as words: lowercased, split at every character other than a
@@ -308,6 +308,49 @@ const rows: Record<string, readonly Case[]> = {
       `with by ${reach}`,
       "nothing reads the answer beyond Bun's one parse",
     ]),
+    ...crossed(
+      [
+        "load returns the hook's answer unchanged",
+        "load answers null after the hook decided",
+        "no table holding the key",
+      ],
+      ["import", "require"],
+    ).map(([route, reach]) => [
+      "user hook that answers a commonjs answer",
+      route,
+      `reached by ${reach}`,
+      `refused as Bun's own ${reach} of the file refuses it`,
+      "table.load is not called",
+    ]),
+    ...[
+      ...crossed(
+        [
+          "load returns the hook's answer unchanged",
+          "load answers null after the hook decided",
+          "no table holding the key",
+        ],
+        ["settled", "reached by import"],
+      ),
+      ...crossed(
+        [
+          "load returns the hook's answer unchanged",
+          "load answers null after the hook decided",
+          "no table holding the key",
+        ],
+        ["pending", "reached by import"],
+      ),
+      ...crossed(
+        [
+          "load returns the hook's answer unchanged",
+          "load answers null after the hook decided",
+          "no table holding the key",
+          "requireStep and requireUnderKey",
+          "record reuse",
+        ],
+        ["settled", "reached by require"],
+      ),
+    ].map(terms => [`loader reads "js" first and "commonjs" after`, ...terms, "Bun reads the answer once"]),
+    ["requireUnderKey", "hand-built decision step", "commonjs answer", "refused as Bun's own require"],
   ],
   "compile-commonjs": [
     ...loaders.map(loader => ["each loader", loader]),
@@ -680,6 +723,78 @@ const rows: Record<string, readonly Case[]> = {
       ["package with no type", "package of type module", "package of type commonjs"],
     ).map(([file, scope]) => ["typed import with type", file, scope, "module type of Bun's own import with that type"]),
   ],
+  "commonjs-answer": [
+    ...crossed(
+      ["an object", "a function", "null", "undefined", "a primitive"].map(value => `module.exports ${value}`),
+      ["require first", "import first"],
+    ).map(([value, order]) => [
+      "commonjs answer of table.load",
+      "namespace of Bun's own import",
+      value,
+      order,
+      "one record",
+      "Bun evaluates nothing",
+    ]),
+    ...crossed(
+      ["__esModule true", "a getter", "a non-enumerable property", "a property added later"],
+      ["require first", "import first"],
+    ).map(([shape, order]) => [
+      "commonjs answer of table.load",
+      `names object with ${shape}`,
+      order,
+      "names that Bun's object answer",
+      "one record",
+    ]),
+    ["commonjs answer", "native derivation would drop a name", "keeps that name of the names object"],
+    ["require map holds", "published under the key", "exports is the answered value", "key's one record"],
+    [
+      "require map holds",
+      "published under the key",
+      "exports is another value",
+      "answered value becomes that module's module.exports",
+    ],
+    ["require map holds", "require in progress", "filled in place"],
+    [
+      "require map holds",
+      "published under the key before the body ran",
+      "not loaded yet",
+      "fills that module and loads it",
+    ],
+    ["names object only the record holds", "collection before the import", "gets those names"],
+    ["mock.module() of the key", "names Bun derives from the mock's exports"],
+    ["module.loaded = false", "body runs in the key's record", "names Bun derives from its module.exports"],
+    ...["import", "require"].map(reach => [
+      "plain table's load",
+      "commonjs answer",
+      `Bun's own ${reach} of the file refuses`,
+    ]),
+    ...[
+      ...crossed(
+        ["an object", "a function", "null", "undefined", "a primitive"].map(value => `module.exports ${value}`),
+        ["require first", "import first"],
+      ).map(([value, order]) => ["namespace absent", value, order]),
+      ...["require first", "import first"].map(order => ["namespace undefined", "module.exports an object", order]),
+    ].map(terms => [
+      "commonjs answer of table.load with no namespace",
+      ...terms,
+      "namespace Bun's own import of the file gives",
+      "one record",
+      "Bun evaluates nothing",
+    ]),
+    ...["a number", "null"].map(given => [
+      "namespace is not an object",
+      `namespace ${given}`,
+      "throw a TypeError",
+      "nothing is loaded",
+    ]),
+    ...["require first", "import first"].map(order => [
+      "commonjs answer's namespace read",
+      order,
+      "when it makes the import's record",
+      "not at the answer or at a require",
+      "once",
+    ]),
+  ],
 };
 
 function words(text: string): string[] {
@@ -770,7 +885,7 @@ for (const [capability, cases] of Object.entries(rows)) {
   });
 }
 
-test.concurrent("capabilities names exactly the eleven capabilities, each with its own test file", async () => {
+test.concurrent("capabilities names exactly the twelve capabilities, each with its own test file", async () => {
   await using proc = Bun.spawn({
     cmd: [bunExe(), "-e", `console.log(JSON.stringify(require("bun:loader").capabilities));`],
     env: bunEnv,
