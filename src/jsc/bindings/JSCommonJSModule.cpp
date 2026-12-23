@@ -1535,26 +1535,38 @@ void JSCommonJSModule::evaluate(
     Zig::GlobalObject* globalObject,
     const WTF::String& key,
     ResolvedSource& source,
-    bool isBuiltIn)
+    bool isBuiltIn,
+    const LoadTextIdentity* keyed)
 {
     auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
 
     if (globalObject->hasOverriddenModuleWrapper) [[unlikely]] {
         wrapCommonJSForRequire(source, globalObject->m_moduleWrapperStart, globalObject->m_moduleWrapperEnd);
     }
 
     auto sourceProvider = Zig::SourceProvider::create(globalObject, source, JSC::SourceProviderSourceType::Program, isBuiltIn);
+    if (keyed)
+        sourceProvider->setLoadIdentity(keyed->tableId, keyed->text);
     this->ignoreESModuleAnnotation = source.tag == ResolvedSourceTagPackageJSONTypeModule;
-    if (!isBuiltIn && !globalObject->hasOverriddenModuleWrapper && Bun::IsolatedModuleCache::canUse(vm, globalObject->bunVM())) {
+    if (!keyed && !isBuiltIn && !globalObject->hasOverriddenModuleWrapper && Bun::IsolatedModuleCache::canUse(vm, globalObject->bunVM())) {
         Bun::IsolatedModuleCache::insert(vm, key, sourceProvider.get());
     }
     if (this->hasEvaluated)
         return;
 
     this->sourceCode = JSC::SourceCode(WTF::move(sourceProvider));
-    this->fromOwnRead = true;
+    this->fromOwnRead = !keyed || keyed->ownRead;
+    JSValue keyedRequire;
+    if (keyed) {
+        m_keyedTextTableId = keyed->tableId;
+        m_keyedTextKey = key;
+        keyedRequire = Bun::keyedTextRequire(globalObject, this);
+        RETURN_IF_EXCEPTION(scope, );
+    }
 
-    evaluateCommonJSModuleOnce(vm, globalObject, this, this->m_dirname.get(), this->m_filename.get());
+    scope.release();
+    evaluateCommonJSModuleOnce(vm, globalObject, this, this->m_dirname.get(), this->m_filename.get(), keyedRequire);
 }
 
 void JSCommonJSModule::evaluate(

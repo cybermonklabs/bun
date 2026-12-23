@@ -15,6 +15,7 @@ class GlobalObject;
 }
 
 namespace JSC {
+class JSModuleLoader;
 class JSPromise;
 }
 
@@ -150,6 +151,32 @@ JSValue fetchCommonJSModuleNonBuiltin(
     JSCommonJSModule* target,
     String specifierWtfString,
     BunLoaderType forceLoaderType,
+    JSC::ThrowScope& scope);
+
+// A `bun:loader` load's text under its key: the load's table, the number that load gave the text, and whether the text
+// is Bun's own read of the key's file (JSCommonJSModule::fromOwnRead).
+struct LoadTextIdentity {
+    uint64_t tableId;
+    unsigned text;
+    bool ownRead;
+};
+
+// What Bun's own `require` makes of `res`, its transpile for `target` (fetchCommonJSModuleNonBuiltin): `target` once a
+// CommonJS body ran in it or a data value, file value or extension handler gave its exports, else -1 once `loader` holds
+// the module. `keyed` gives a load's source its number under the key, keeps it out of the --isolate cache, and makes a
+// CommonJS body's `require` the table's.
+template<bool isExtension>
+JSValue requireTranspiledSource(
+    void* bunVM,
+    JSC::VM& vm,
+    Zig::GlobalObject* globalObject,
+    JSC::JSModuleLoader* loader,
+    ErrorableResolvedSource* res,
+    JSCommonJSModule* target,
+    const String& specifierWtfString,
+    JSC::JSValue specifierValue,
+    BunString* typeAttribute,
+    const LoadTextIdentity* keyed,
     JSC::ThrowScope& scope);
 
 JSValue resolveAndFetchBuiltinModule(

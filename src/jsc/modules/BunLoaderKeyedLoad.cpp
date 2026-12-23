@@ -46,7 +46,7 @@ extern "C" bool Bun__hasUserPlugins(Zig::GlobalObject*);
 // src/runtime/bun_loader.rs
 extern "C" int32_t BunLoader__runOnResolve(JSC::JSGlobalObject*, const BunString* specifier, const BunString* importer, BunString* answer);
 extern "C" void BunLoader__resolveAfterOnResolve(ErrorableString*, JSC::JSGlobalObject*, const BunString* specifier, const BunString* source, BunString* query, const BunString* answer, bool require, const BunString* paths, size_t pathsLength);
-extern "C" int32_t BunLoader__readKeyedFile(JSC::JSGlobalObject*, const BunString* key, const BunString* typeAttribute, BunLoaderType* loader, BunString* source, ErrorableResolvedSource*);
+extern "C" int32_t BunLoader__readKeyedFile(JSC::JSGlobalObject*, const BunString* key, const BunString* typeAttribute, bool require, BunLoaderType* loader, BunString* source, ErrorableResolvedSource*);
 extern "C" void BunLoader__transpileKeyed(JSC::JSGlobalObject*, const BunString* key, const BunString* referrer, const EncodedSlice* source, BunLoaderType loader, int32_t moduleType, const BunString* typeAttribute, ErrorableResolvedSource*, BunString* written);
 
 namespace Bun {
@@ -197,6 +197,7 @@ static constexpr int32_t otherNamespaceAnswer = 2;
 // BunLoader__readKeyedFile's answers.
 static constexpr int32_t readJavaScript = 1;
 static constexpr int32_t readFailed = -1;
+static constexpr int32_t requireHandler = 2;
 
 static constexpr ASCIILiteral boundModulePrefix = "bun:loader/bound-module/"_s;
 
@@ -334,11 +335,22 @@ static bool requireEntryTakes(Zig::GlobalObject* globalObject, const String& key
     return !entry || entry->status() == ModuleRegistryEntry::Status::New;
 }
 
+// What Bun's own `require` of the key's file makes of `res` for `target` (requireTranspiledSource), under the key, as
+// text number `text` of Bun's own read of the file.
+static JSValue continueRequire(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, ErrorableResolvedSource& res, unsigned text, JSCommonJSModule* target)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    LoadTextIdentity identity { fetch.tableId, text, true };
+    return requireTranspiledSource<false>(globalObject->bunVM(), vm, globalObject, globalObject->moduleLoader(), &res, target, fetch.key, jsString(vm, fetch.key), nullptr, &identity, scope);
+}
+
 // Compiles `read`, the JavaScript-family text that Bun's own read of the plain path of `fetch.key` gave with `loader`,
 // under the key as its text number `text` (0: the key's next number, which it takes once it compiled), and tells
-// `table.compiled` of it once it compiled and its entry takes it: a fetch's own entry, a `require`'s record for a
-// CommonJS module, or the key's JavaScript entry for a `require`'s ES module (requireEntryTakes).
-static JSValue compileReadText(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, JSObject* table, unsigned text, BunString& read, BunLoaderType loader)
+// `table.compiled` of it, by the request's path, once it compiled and its entry takes it: a fetch's own entry, a
+// `require`'s record for a CommonJS module, or the key's JavaScript entry for a `require`'s ES module (requireEntryTakes).
+// Given `target`, the `require` goes on with the text as Bun's own `require` of the file does.
+static JSValue compileReadText(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, JSObject* table, unsigned text, BunString& read, BunLoaderType loader, JSCommonJSModule* target)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -352,17 +364,20 @@ static JSValue compileReadText(Zig::GlobalObject* globalObject, const KeyedFetch
     if (res.success && (!fetch.require || res.result.value.isCommonJSModule || requireEntryTakes(globalObject, fetch.key))) {
         if (!text)
             text = globalObject->m_loadTables.nextText(fetch.tableId, fetch.key);
-        callCompiled(globalObject, table, fetch.key, text, jsString(vm, source), "import"_s, loader);
+        callCompiled(globalObject, table, fetch.key, text, jsString(vm, source), target ? "require"_s : "import"_s, loader);
         RETURN_IF_EXCEPTION(scope, {});
         keepWrittenSpecifiers(globalObject, fetch.key, fetch.tableId, WTF::move(written));
     }
+    if (target)
+        RELEASE_AND_RETURN(scope, continueRequire(globalObject, fetch, res, text, target));
     RELEASE_AND_RETURN(scope, sourceCodeOf(globalObject, fetch, res, text));
 }
 
-// A null answer of `table.load` for an untyped request: Bun reads the key's plain path. A JavaScript-family text goes
-// to `table.compiled` once Bun compiled it under the key; any other file Bun loads as its own import of the key loads
-// it.
-static JSValue loadPlainPath(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, JSObject* table, unsigned text)
+// A null answer of `table.load` for an untyped request: Bun reads the key's plain path as its own import of the key
+// reads it, or given `target`, as its own `require` of the key does. A JavaScript-family text goes to `table.compiled`
+// once Bun compiled it under the key; any other file, or a function that user code assigned to `Module._extensions`,
+// Bun loads as that request of the key loads it.
+static JSValue loadPlainPath(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, JSObject* table, unsigned text, JSCommonJSModule* target)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -371,20 +386,24 @@ static JSValue loadPlainPath(Zig::GlobalObject* globalObject, const KeyedFetch& 
 
     BunLoaderType loader = BunLoaderTypeNone;
     BunString read = Zig::BunStringEmpty;
-    ErrorableResolvedSource readError;
-    int32_t outcome = BunLoader__readKeyedFile(globalObject, &key, nullptr, &loader, &read, &readError);
+    ErrorableResolvedSource readResult;
+    int32_t outcome = BunLoader__readKeyedFile(globalObject, &key, nullptr, !!target, &loader, &read, &readResult);
     RETURN_IF_EXCEPTION(scope, {});
     if (outcome == readFailed) {
-        Zig::throwException(scope, readError.result.err, globalObject);
+        Zig::throwException(scope, readResult.result.err, globalObject);
         return {};
     }
+    if (outcome == requireHandler)
+        RELEASE_AND_RETURN(scope, continueRequire(globalObject, fetch, readResult, text, target));
     if (outcome != readJavaScript) {
         ErrorableResolvedSource res;
-        Bun__transpileFile(globalObject->bunVM(), globalObject, &key, &referrer, nullptr, &res, false, false, BunLoaderTypeNone);
+        Bun__transpileFile(globalObject->bunVM(), globalObject, &key, &referrer, nullptr, &res, false, false, target ? loader : BunLoaderTypeNone);
         RETURN_IF_EXCEPTION(scope, {});
+        if (target)
+            RELEASE_AND_RETURN(scope, continueRequire(globalObject, fetch, res, text, target));
         RELEASE_AND_RETURN(scope, sourceCodeOf(globalObject, fetch, res, text));
     }
-    RELEASE_AND_RETURN(scope, compileReadText(globalObject, fetch, table, text, read, loader));
+    RELEASE_AND_RETURN(scope, compileReadText(globalObject, fetch, table, text, read, loader, target));
 }
 
 // Bun's own read of the plain path of `fetch.key` with the request's type attribute: the module source of a
@@ -398,7 +417,7 @@ static JSValue compileTypedFile(Zig::GlobalObject* globalObject, const KeyedFetc
     BunLoaderType loader = BunLoaderTypeNone;
     BunString read = Zig::BunStringEmpty;
     ErrorableResolvedSource readError;
-    int32_t outcome = BunLoader__readKeyedFile(globalObject, &key, &type, &loader, &read, &readError);
+    int32_t outcome = BunLoader__readKeyedFile(globalObject, &key, &type, false, &loader, &read, &readError);
     RETURN_IF_EXCEPTION(scope, {});
     if (outcome == readFailed) {
         Zig::throwException(scope, readError.result.err, globalObject);
@@ -406,7 +425,7 @@ static JSValue compileTypedFile(Zig::GlobalObject* globalObject, const KeyedFetc
     }
     if (outcome != readJavaScript)
         return {};
-    RELEASE_AND_RETURN(scope, compileReadText(globalObject, fetch, table, 0, read, loader));
+    RELEASE_AND_RETURN(scope, compileReadText(globalObject, fetch, table, 0, read, loader, nullptr));
 }
 
 // A typed request of a key of a live table gets, under the key, what Bun's own import, or given `target` its own
@@ -475,7 +494,7 @@ static JSValue loadUnderTable(Zig::GlobalObject* globalObject, const KeyedFetch&
     JSValue answer = callLoadTable(globalObject, tableObject, "load"_s, arguments);
     RETURN_IF_EXCEPTION(scope, {});
     if (answer.isUndefinedOrNull() && !decision)
-        RELEASE_AND_RETURN(scope, loadPlainPath(globalObject, fetch, tableObject, text));
+        RELEASE_AND_RETURN(scope, loadPlainPath(globalObject, fetch, tableObject, text, target));
 
     std::optional<CheckedAnswer> owned;
     const CheckedAnswer* served = decision;

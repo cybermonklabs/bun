@@ -952,9 +952,28 @@ JSValue fetchCommonJSModuleNonBuiltin(
     JSC::JSModuleLoader* loader = Bun::moduleLoaderOf(globalObject, scope, target->moduleGraph());
     RETURN_IF_EXCEPTION(scope, {});
     Bun__transpileFile(bunVM, globalObject, specifier, referrer, typeAttribute, res, false, !isExtension, forceLoaderType);
+    return requireTranspiledSource<isExtension>(bunVM, vm, globalObject, loader, res, target, specifierWtfString, specifierValue, typeAttribute, nullptr, scope);
+}
+
+template<bool isExtension>
+JSValue requireTranspiledSource(
+    void* bunVM,
+    JSC::VM& vm,
+    Zig::GlobalObject* globalObject,
+    JSC::JSModuleLoader* loader,
+    ErrorableResolvedSource* res,
+    JSCommonJSModule* target,
+    const String& specifierWtfString,
+    JSC::JSValue specifierValue,
+    BunString* typeAttribute,
+    const LoadTextIdentity* keyed,
+    JSC::ThrowScope& scope)
+{
     if (res->success && res->result.value.isCommonJSModule) {
         if constexpr (isExtension) {
             target->evaluateWithPotentiallyOverriddenCompile(globalObject, specifierWtfString, specifierValue, res->result.value);
+        } else if (keyed) {
+            target->evaluate(globalObject, specifierWtfString, res->result.value, false, keyed);
         } else {
             target->evaluate(globalObject, specifierWtfString, res->result.value);
         }
@@ -1005,13 +1024,21 @@ JSValue fetchCommonJSModuleNonBuiltin(
             JSC::throwException(globalObject, scope, JSC::createSyntaxError(globalObject, "Recursive extension. This is a bug in Bun"_s));
             RELEASE_AND_RETURN(scope, {});
         }
-        evaluateCommonJSCustomExtension(globalObject, target, specifierWtfString, specifierValue, JSC::JSValue::decode(res->result.value.cjsCustomExtension));
+        if (keyed) {
+            target->m_loadTableId = keyed->tableId;
+            target->m_loadKey = specifierWtfString;
+            String path = globalObject->m_loadTables.plainPathOfKey(specifierWtfString);
+            evaluateCommonJSCustomExtension(globalObject, target, path, jsString(vm, path), JSC::JSValue::decode(res->result.value.cjsCustomExtension));
+        } else
+            evaluateCommonJSCustomExtension(globalObject, target, specifierWtfString, specifierValue, JSC::JSValue::decode(res->result.value.cjsCustomExtension));
         RETURN_IF_EXCEPTION(scope, {});
         RELEASE_AND_RETURN(scope, target);
     }
 
     auto&& provider = Zig::SourceProvider::create(globalObject, res->result.value);
-    if (Bun::IsolatedModuleCache::canUse(vm, bunVM, typeAttribute))
+    if (keyed)
+        provider->setLoadIdentity(keyed->tableId, keyed->text);
+    else if (Bun::IsolatedModuleCache::canUse(vm, bunVM, typeAttribute))
         Bun::IsolatedModuleCache::insert(vm, specifierWtfString, provider.get());
     // provideFetch() now drives the C++ loader pipeline (parse -> module record)
     // via internal microtasks. We're about to hand this entry to require(esm)'s
@@ -1070,6 +1097,8 @@ template JSValue fetchCommonJSModuleNonBuiltin<false>(
     String specifierWtfString,
     BunLoaderType forceLoaderType,
     JSC::ThrowScope& scope);
+template JSValue requireTranspiledSource<false>(void*, JSC::VM&, Zig::GlobalObject*, JSC::JSModuleLoader*, ErrorableResolvedSource*, JSCommonJSModule*, const String&, JSC::JSValue, BunString*, const LoadTextIdentity*, JSC::ThrowScope&);
+template JSValue requireTranspiledSource<true>(void*, JSC::VM&, Zig::GlobalObject*, JSC::JSModuleLoader*, ErrorableResolvedSource*, JSCommonJSModule*, const String&, JSC::JSValue, BunString*, const LoadTextIdentity*, JSC::ThrowScope&);
 
 extern "C" bool isBunTest;
 

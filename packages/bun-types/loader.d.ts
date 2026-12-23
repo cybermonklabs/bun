@@ -205,16 +205,19 @@ declare module "bun:loader" {
      * unchanged (`user`; null when none matched): Bun runs those hooks once, in registration order, and the first
      * match decides. Bun serves the answer as it serves a hook's answer for the request's target. Null is no answer:
      * Bun does what it does with no table, so a hook's decision stands, served as Bun serves it, and with none Bun
-     * reads the key's plain path. Bun asks synchronously: an answer that is a promise is refused with a TypeError, and
-     * nothing is loaded. Text that `load` answers while no hook decided gets the module type that Bun's own load of the
-     * key's plain path gives it, so a CommonJS text is a CommonJS module whose body runs; with a decision, Bun serves
-     * the text as it serves a hook's text: one ES record of what Bun printed, whose CommonJS body does not run. Bun
-     * reads a hook's answer once: `user` is that answer object, and when `load` answers that same object Bun serves it
-     * from that read. `text` is the number Bun gives the text this call settles, counted from 1 per key. Bun asks only
-     * for a request with no `type` attribute: a typed request of a key gets what Bun's own import of its plain path
-     * with that `type` gives, the hooks' decision first. A `require` given a `type` is a typed request of its key too:
-     * it gets what Bun's own `require` gives for that asset, one asset per key and type. For a key whose CommonJS body
-     * the loader has run itself, `load` may answer the commonjs shape of {@link TableAnswer}.
+     * reads the key's plain path as its own request of that path reads it: for a `require`, a function that user code
+     * assigned to `Module._extensions` runs in its place, a file of an extension Bun has no loader for compiles as
+     * TypeScript, a CommonJS body runs in the `require`'s module inside an overriding `Module.wrapper`, and a data file's
+     * value is the `require`'s `module.exports`. Bun asks synchronously: an answer that is a promise is refused with a
+     * TypeError, and nothing is loaded. Text that `load` answers while no hook decided gets the module type that Bun's
+     * own load of the key's plain path gives it, so a CommonJS text is a CommonJS module whose body runs; with a
+     * decision, Bun serves the text as it serves a hook's text: one ES record of what Bun printed, whose CommonJS body
+     * does not run. Bun reads a hook's answer once: `user` is that answer object, and when `load` answers that same
+     * object Bun serves it from that read. `text` is the number Bun gives the text this call settles, counted from 1
+     * per key. Bun asks only for a request with no `type` attribute: a typed request of a key gets what Bun's own
+     * import of its plain path with that `type` gives, the hooks' decision first. A `require` given a `type` is a typed
+     * request of its key too: it gets what Bun's own `require` gives for that asset, one asset per key and type. For a
+     * key whose CommonJS body the loader has run itself, `load` may answer the commonjs shape of {@link TableAnswer}.
      *
      * Bun does not ask about a key that is the name of a `build.module()` or `mock.module()` module, unless a load
      * made the key or `keyOf` gives it for its plain path: that module serves the key for every request, also where it
@@ -239,17 +242,18 @@ declare module "bun:loader" {
      * reports it before that module runs. A text that no entry takes, because it does not compile or because the entry
      * it goes to is still loading or already holds a record, is not reported and changes no written-specifier answer of
      * the key; one that `load` answered keeps the number that `load` was asked with, and any other takes none. An
-     * `import` reports the text Bun's own read of the plain path gives after a null `load` answer, under that load's
-     * number, and the JavaScript-family text that a request with a `type` attribute, which `load` is not asked about,
-     * runs under the next number: the code that a user `file` hook decided for it, or else the text Bun's own read of
-     * the plain path gives with the loader of Bun's own import with that `type`. A user hook's decision that `load`
-     * returns unchanged, as that same object, or leaves standing with a null answer is reported when its text is
-     * JavaScript-family, from Bun's one read of the answer, under `load`'s number, with `by` naming Bun's path that
-     * compiles it: `"require"` where Bun's own `require` of the key compiles it for its CommonJS module, which it does
-     * when the module loader holds nothing for the key, and `"import"` everywhere else, also where the module loader
-     * fetches an ES module that a `require` loads, or one of that module's imports. A `require` reports each
-     * JavaScript-family text from `requireUnderKey` or a saved builtin extension handler, with its loader and next text
-     * number. Bun's own `_compile` reports its untranspiled content with `"compile"` and no loader.
+     * `import` or a `require` reports the text Bun's own read of the plain path gives after a null `load` answer, under
+     * that load's number, with `by` naming the request, and an `import` reports the JavaScript-family text that a
+     * request with a `type` attribute, which `load` is not asked about, runs under the next number: the code that a
+     * user `file` hook decided for it, or else the text Bun's own read of the plain path gives with the loader of Bun's
+     * own import with that `type`. A user hook's decision that `load` returns unchanged, as that same object, or
+     * leaves standing with a null answer is reported when its text is JavaScript-family, from Bun's one read of the
+     * answer, under `load`'s number, with `by` naming Bun's path that compiles it: `"require"` where Bun's own
+     * `require` of the key compiles it for its CommonJS module, which it does when the module loader holds nothing for
+     * the key, and `"import"` everywhere else, also where the module loader fetches an ES module that a `require`
+     * loads, or one of that module's imports. A `require` reports each JavaScript-family text from `requireUnderKey`
+     * or a saved builtin extension handler, with its loader and next text number. Bun's own `_compile` reports its
+     * untranspiled content with `"compile"` and no loader.
      */
     compiled(
       key: string,

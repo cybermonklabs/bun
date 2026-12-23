@@ -11,8 +11,12 @@ use bun_bundler::options::ModuleType;
 use bun_bundler::transpiler::{MAX_EMPTY_LEN, parses_empty};
 use bun_collections::HashMap;
 use bun_core::strings;
+use bun_jsc::resolved_source::Tag as ResolvedSourceTag;
 use bun_jsc::virtual_machine::{ResolveMode, VirtualMachine};
-use bun_jsc::{ErrorableResolvedSource, ErrorableString, JSGlobalObject, JSValue, ResolveMessage};
+use bun_jsc::{
+    ErrorableResolvedSource, ErrorableString, JSGlobalObject, JSValue, ResolveMessage,
+    ResolvedSource,
+};
 use bun_options_types::LoaderExt as _;
 use bun_options_types::schema::api;
 use bun_sourcemap::ParsedSourceMap;
@@ -123,20 +127,26 @@ unsafe extern "C" fn BunLoader__resolveAfterOnResolve(
     }
 }
 
-/// Bun's own `import` of `key` reads the key's plain path with a JavaScript-family loader.
+/// Bun's own `import` or `require` of `key` reads the key's plain path with a JavaScript-family loader.
 const READ_JS: i32 = 1;
-/// Bun's own `import` of `key` uses another loader; `BunLoaderKeyedLoad.cpp` hands the key to it.
+/// Bun's own `import` or `require` of `key` uses another loader, written into `loader`.
 const OTHER_LOADER: i32 = 0;
 /// The read failed; `ret` holds the error.
 const READ_FAILED: i32 = -1;
+/// Bun's own `require` of `key` calls the handler that user code assigned to `Module._extensions`; `ret` holds it as
+/// `Bun__transpileFile` gives it.
+const REQUIRE_HANDLER: i32 = 2;
 
-/// The loader Bun's own `import` of `key` with `type_attribute`, the request's `type` attribute (none for an untyped
-/// request), uses, and, when it is a JavaScript-family loader, the text Bun's own read of the key's plain path gives.
+/// The loader Bun's own `import`, or with `require` its own `require`, of `key` with `type_attribute`, the request's
+/// `type` attribute (none for an untyped request), uses, and, when it is a JavaScript-family loader, the text Bun's own
+/// read of the key's plain path gives. A `require` picks as Bun's own `require` of the plain path does
+/// ([`require_loader`]).
 #[unsafe(no_mangle)]
 extern "C" fn BunLoader__readKeyedFile(
     global: &JSGlobalObject,
     key: &bun_core::String,
     type_attribute: Option<&bun_core::String>,
+    require: bool,
     loader: &mut api::Loader,
     source: &mut bun_core::String,
     ret: &mut ErrorableResolvedSource,
@@ -162,16 +172,32 @@ extern "C" fn BunLoader__readKeyedFile(
     if lr.virtual_source.is_some() {
         return OTHER_LOADER;
     }
-    // The synchronous pick of `Bun__transpileFile` for an `import`.
-    let picked = lr.loader.unwrap_or_else(|| {
-        // SAFETY: `jsc_vm` is the live per-thread VM.
-        let vm = unsafe { &*jsc_vm };
-        if !(vm.has_loaded || vm.is_in_preload) || lr.path.name().ext.is_empty() {
-            Loader::Tsx
-        } else {
-            Loader::File
+    // SAFETY: `jsc_vm` is the live per-thread VM.
+    let vm = unsafe { &*jsc_vm };
+    let picked = if require {
+        // The registry matches the plain path's extension, which the key's query would hide.
+        match require_loader(vm, lr.path.text, &lr) {
+            RequireLoader::Loader(picked) => picked,
+            RequireLoader::Handler(handler) => {
+                *ret = ErrorableResolvedSource::ok(ResolvedSource {
+                    cjs_custom_extension_index: handler.get(),
+                    tag: ResolvedSourceTag::CommonJsCustomExtension,
+                    ..Default::default()
+                });
+                return REQUIRE_HANDLER;
+            }
         }
-    });
+    } else {
+        // The synchronous pick of `Bun__transpileFile` for an `import`.
+        lr.loader.unwrap_or_else(|| {
+            if !(vm.has_loaded || vm.is_in_preload) || lr.path.name().ext.is_empty() {
+                Loader::Tsx
+            } else {
+                Loader::File
+            }
+        })
+    };
+    *loader = forced_loader(picked);
     if !picked.is_java_script_like() {
         return OTHER_LOADER;
     }
@@ -179,8 +205,18 @@ extern "C" fn BunLoader__readKeyedFile(
         return READ_FAILED;
     };
     *source = text;
-    *loader = picked.to_api();
     READ_JS
+}
+
+/// `loader` as `Bun__transpileFile` takes a loader it is to use: `to_api` would give jsonc as json, bunsh as file and
+/// sqlite_embedded as sqlite.
+fn forced_loader(loader: Loader) -> api::Loader {
+    match loader {
+        Loader::Jsonc => api::Loader::jsonc,
+        Loader::Bunsh => api::Loader::bunsh,
+        Loader::SqliteEmbedded => api::Loader::sqlite_embedded,
+        loader => loader.to_api(),
+    }
 }
 
 /// `requireUnderKey`'s read of the plain path of a key whose text it compiles as JavaScript.

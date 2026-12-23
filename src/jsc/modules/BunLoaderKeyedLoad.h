@@ -286,8 +286,10 @@ void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF:
 // a `require`'s caller, requireLoadRecord, has decided that). The user's `file` `onLoad` hooks answer through
 // askUserHooks, and the answer is served through serveAnswer in the fetch's mode (`allowPromise`); a pending answer
 // gives a promise of the source. Given `target`, a `require` of the key makes the fetch: a pending answer is refused
-// (refusePendingRequire), and the result is `target` when an object answer gave it its exports or a table's commonjs
-// answer filled it, else the source to provide (requireResultOf).
+// (refusePendingRequire), and the result is `target` when an object answer gave it its exports, a table's commonjs
+// answer filled it, or a CommonJS body, a data value or an extension handler's exports went into it as Bun's own
+// `require` gives them (requireTranspiledSource), -1 once that `require` handed the module loader an ES module, else the
+// source to provide (requireResultOf).
 template<bool allowPromise>
 JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, JSCommonJSModule* target = nullptr);
 
