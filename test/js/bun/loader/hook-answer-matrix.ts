@@ -1,4 +1,4 @@
-// The hook-answer matrix of INFRA-8096's rv11 design: every cell of `expected-results.json`, which
+// The hook-answer matrix of the rv11 design: every cell of `expected-results.json`, which
 // `/legion/scratch/tmp/rv11-design-gen.zGF7Gi/gen.mjs` writes, as one test named `hook answer [<cell id>]`. The kinds,
 // sets and slots below are that generator's tables, ported so that each expectation is data a test can check rather
 // than the generator's prose; `hookAnswerCells(capability)` registers the cells of one capability file. Each cell runs
@@ -82,7 +82,8 @@ const sets: Record<string, KindSet> = {
     ],
     pending: ["code-es", "code-bad", "obj-esm-default", "null", "rejection"],
   },
-  // A set-aside object's __esModule and default getters must stay unread, so they are kept on imports too.
+  // On record reuse Bun's own handling of an object answer reads its __esModule and default getters, so the getter
+  // kinds are kept on imports too.
   reuse: {
     allForms: true,
     settled: [
@@ -171,13 +172,19 @@ const resolveCall = (specifier: string, referrer: Ref, mode: "import" | "require
 /** How a cap's hook calls are judged: against the twin's, step by step; per phase; none; producer-aware. */
 type Phased = { as: "phased"; setup: number; request: number; settlement: number; twin?: boolean };
 type Hooks =
-  { as: "twin" } | { as: "none" } | { as: "producer-aware" } | { as: "over-hook" } | { as: "user-hooks" } | Phased;
+  | { as: "twin" }
+  | { as: "none" }
+  | { as: "producer-aware" }
+  | { as: "over-hook" }
+  | { as: "user-hooks" }
+  | { as: "step-own" }
+  | Phased;
 
 /** `label` in the value's `field`; with `path`, in that field of the export the path names (a parent's re-export). */
 type Rel = { label: string; field: "value.is" | "value.defaultIs" | "error.is"; path?: string[] };
 /**
  * `keyed-rule`: judged by the cell's decided rule (U3: each reach asks the table again and gets its refusal). `asks`:
- * how many times a reach of a table's own record asks the table for the key (the route rule, 2e2a139b).
+ * how many times a reach of a table's own record asks the table for the key (the route's rule).
  */
 type Reach =
   | {
@@ -201,6 +208,7 @@ type Family =
   | "M2"
   | "set-aside"
   | "set-aside-direct"
+  | "map-first"
   | "witness";
 
 interface Expected {
@@ -250,10 +258,12 @@ const cells: Cell[] = [];
 const accepted = (kind: string) => KINDS[kind].accepted;
 const formOf = (slot: Slot): "import" | "require" => (slot.form === "import" ? "import" : "require");
 
-// The generator's answer for a key that no load made: the made key's CommonJS record rule (3c312474 (c)) is not for it.
 // Routes whose code reads an accepted answer twice: U6 decides them as read once, as natively.
 const DOUBLE_READ = new Set(["5", "9", "7", "2P", "5s", "7s", "10+12", "10+11 (unmade)", "19 → 10+12"]);
 const GETTER_KINDS = new Set(["obj-esm-getter-throws", "obj-default-getter-throws"]);
+// On record reuse the hook's answer gets Bun's own handling for the request's target, which these accepted answers
+// fail as natively: code that does not parse, and an object whose __esModule or default getter throws.
+const HANDLING_FAILS = new Set(["code-bad", ...GETTER_KINDS]);
 // Kinds whose in-flight request ends at the binder, whose synchronous re-fetch makes the record.
 const BINDS = new Set([
   "code-es",
@@ -279,16 +289,24 @@ type State = {
   byStep?: boolean;
   mapTyped?: boolean;
   typedFirst?: boolean;
+  /** An import of K's CommonJS record failed at its object module's evaluation, and K's ES entry keeps that error. */
+  esFailed?: boolean;
+  /** The relation label of the CommonJS module's exports where it is no step's value: an import's default. */
+  exports?: string;
 };
 
 function nativeLeaves(form: "import" | "require", kind: string, mode: Mode, step: string): State {
   if (!accepted(kind)) return { record: "none" };
+  // Bun parses a hook's JSON text as JavaScript on both builds, so the record keeps its SyntaxError.
+  const json: State = { record: "es-error", label: step, mapped: false };
   if (form === "require") {
     if (mode === "pending" || kind === "code-bad" || GETTER_KINDS.has(kind)) return { record: "none" };
+    if (kind === "code-json") return json;
     if (kind === "obj-esm-default") return { record: "cjs", label: step, mapped: true };
     return { record: "es", label: step, mapped: true };
   }
   if (kind === "code-bad" || GETTER_KINDS.has(kind)) return { record: "observed" };
+  if (kind === "code-json") return json;
   return { record: "es", label: step, mapped: false };
 }
 function stepLeaves(kind: string, step: string): State {
@@ -300,14 +318,15 @@ function stepLeaves(kind: string, step: string): State {
   return { record: "es", label: step, mapped: true, byStep: true };
 }
 function inFlightBinds(mode: Mode, kind: string, result: Result) {
-  return mode === "settled" && accepted(kind) && (result === "set-aside" || BINDS.has(kind));
+  return (
+    mode === "settled" && accepted(kind) && !HANDLING_FAILS.has(kind) && (result === "set-aside" || BINDS.has(kind))
+  );
 }
 function stateAfterCell(slot: Slot, mode: Mode, kind: string, result: Result): State {
   const settledAccepted = mode === "settled" && accepted(kind);
   const hostRequire = slot.form === "require";
   const stepForm = slot.form === "requireStep+requireUnderKey" || slot.form === "requireWithOwner";
-  const stepReturned =
-    stepForm && settledAccepted && (result === "set-aside" || !(kind === "code-bad" || GETTER_KINDS.has(kind)));
+  const stepReturned = stepForm && settledAccepted && !HANDLING_FAILS.has(kind);
   if (/^es-entry-no-record/.test(slot.state)) {
     if (inFlightBinds(mode, kind, result))
       return { record: "es", label: "step[require]", mapped: hostRequire || stepReturned, byStep: stepReturned };
@@ -328,12 +347,15 @@ function stateAfterCell(slot: Slot, mode: Mode, kind: string, result: Result): S
     (hostRequire || stepForm) &&
     result === "set-aside" &&
     settledAccepted &&
+    !HANDLING_FAILS.has(kind) &&
     !/record keeps its error/.test(slot.state);
   if (/^cjs-record/.test(slot.state)) {
     const cjs: State = { record: "cjs", label: "step[0]", mapped: true };
-    return slot.form === "import" && !slot.typed && result === "set-aside" && accepted(kind)
-      ? { ...cjs, record: "cjs+es", esLabel: "step[request]" }
-      : cjs;
+    if (slot.form !== "import" || slot.typed || result !== "set-aside" || !accepted(kind)) return cjs;
+    // A getter's error fails the bridge where the twin's import fails, at the object module's evaluation, and K's ES
+    // entry keeps it as P's does.
+    if (GETTER_KINDS.has(kind)) return { ...cjs, esFailed: true };
+    return HANDLING_FAILS.has(kind) ? cjs : { ...cjs, record: "cjs+es", esLabel: "step[request]" };
   }
   if (/record keeps its error/.test(slot.state)) return { record: "es-error", label: "step[0]", mapped: false };
   if (/^es-record/.test(slot.state)) {
@@ -354,8 +376,11 @@ function stateAfterCell(slot: Slot, mode: Mode, kind: string, result: Result): S
   return nativeLeaves(hostRequire ? "require" : "import", kind, mode, "step[request]");
 }
 const rel = (label: string, field: Rel["field"]): Rel => ({ label, field });
-function reuseOf(form: "import" | "require", state: State, kind: string, mode: Mode) {
-  const refused = !accepted(kind) || (mode === "pending" && form === "require");
+/** A hook gives the reach's answer: a table forwards it, or answers null and leaves the hook's decision standing. */
+const hookAnswers = (producer: Producer) => producer === "hook" || producer === "hook-then-table-null";
+/** `hooked`: the reach's answer is the cell's hook's, whose handling can fail (a table's own answer has no hook). */
+function reuseOf(form: "import" | "require", state: State, kind: string, mode: Mode, hooked: boolean) {
+  const refused = !accepted(kind) || (mode === "pending" && form === "require") || (hooked && HANDLING_FAILS.has(kind));
   const route4 = form === "require" && !state.mapped;
   const L = state.label!;
   let gets: Rel[] | "refusal";
@@ -379,9 +404,9 @@ function reuseOf(form: "import" | "require", state: State, kind: string, mode: M
         form === "import"
           ? [
               ...(state.esLabel ? [rel(`${state.esLabel}.value`, "value.is")] : []),
-              rel(`${L}.value`, "value.defaultIs"),
+              rel(state.exports ?? `${L}.value`, "value.defaultIs"),
             ]
-          : [rel(`${L}.value`, "value.is")];
+          : [rel(state.exports ?? `${L}.value`, "value.is")];
       break;
     case "es+map":
       gets = form === "import" ? [rel(`${L}.value`, "value.is")] : [rel(`${state.mapLabel}.value`, "value.is")];
@@ -401,7 +426,15 @@ function reuseOf(form: "import" | "require", state: State, kind: string, mode: M
       : state;
   return { entry, next };
 }
-function nextReaches(slot: Slot, mode: Mode, kind: string, result: Result, decision: string | null): Reach[] {
+function nextReaches(
+  slot: Slot,
+  mode: Mode,
+  kind: string,
+  result: Result,
+  decision: string | null,
+  hooked: boolean,
+  leaves?: State,
+): Reach[] {
   const other = slot.form === "import" ? "require" : "import";
   const order: ("import" | "require")[] = [other, other === "import" ? "require" : "import"];
   if (decision === "U2") return order.map(form => ({ form, expected: "recorded" }));
@@ -409,12 +442,13 @@ function nextReaches(slot: Slot, mode: Mode, kind: string, result: Result, decis
   const stepRan = slot.form === "requireStep+requireUnderKey" && mode === "settled" && accepted(kind);
   const made = slot.key === "made" || !!slot.madeBy || stepRan;
   if (!made) return order.map(form => ({ form, expected: "native-twin" }));
-  let state = stateAfterCell(slot, mode, kind, result);
+  let state = leaves ?? stateAfterCell(slot, mode, kind, result);
   return order.map((form): Reach => {
     if (state.record === "observed") return { form, expected: "observed" };
     if (state.record === "es+map" && state.mapTyped && form === "require") return { form, expected: "native-twin" };
+    if (state.esFailed && form === "import") return { form, expected: "native-twin" };
     if (state.record !== "none") {
-      const { entry, next } = reuseOf(form, state, kind, mode);
+      const { entry, next } = reuseOf(form, state, kind, mode, hooked);
       state = next;
       return entry;
     }
@@ -460,9 +494,11 @@ function twinRule(rule: (kind: string, mode: Mode, form: "import" | "require") =
 
 function setAside(slot: Slot, form: "import" | "require") {
   return (kind: string, mode: Mode): Expected => {
-    // A synchronous dependency's request is the require of its parent, which a pending answer refuses (2e2a139b).
+    // A synchronous dependency's request is the require of its parent, which a pending answer refuses.
     const pendingRequire = (form === "require" || slot.fetch === "sync-dependency") && mode === "pending";
-    const refused = !accepted(kind) || pendingRequire;
+    // Where Bun's require map holds K's module, requireUnderKey returns it and serves no decision.
+    const mapHit = slot.form === "requireStep+requireUnderKey" && !!slot.setupMapByStep;
+    const refused = !accepted(kind) || pendingRequire || (!mapHit && HANDLING_FAILS.has(kind));
     const gets =
       slot.setAside?.gets ??
       (form === "import" ? [rel("step[0].value", "value.defaultIs")] : [rel("step[0].value", "value.is")]);
@@ -507,7 +543,10 @@ function add(
     decision = expected.undecided;
     expected = decide(decision, slot, mode, kind, expected.native);
   }
-  const reaches = extra.reaches ?? expected.reaches ?? nextReaches(slot, mode, kind, expected.result, decision);
+  const reaches =
+    extra.reaches ??
+    expected.reaches ??
+    nextReaches(slot, mode, kind, expected.result, decision, hookAnswers(producer));
   const untaken = UNTAKEN_REACHES[id];
   // A synchronous-dependency cell's request is the require of the parent, whose module re-exports the record that its
   // static import of the key made as `dep`: the design's "step[request].value" for the key's record is that export.
@@ -539,7 +578,7 @@ function cross(slot: Slot, set: SetRef, fn: (kind: string, mode: Mode) => Expect
     for (const kind of ks[mode]) add(slot, producer, mode, kind, fn(kind, mode));
 }
 
-// aaccc459: a text that no entry takes takes no number; these reaches show the number through their own load.
+// A text that no entry takes takes no number; these reaches show the number through their own load.
 const UNTAKEN_REACHES: Record<string, Partial<Record<"import" | "require", Spec[]>>> = {
   "S12-step-underkey/hook/settled/code-bad": { import: [load("K:v.mjs", "step", 1)] },
   "O19-owned-first/hook/settled/code-bad": { import: [load("K:v.cjs", "step", 1)] },
@@ -611,13 +650,14 @@ function decide(q: string, slot: Slot, mode: Mode, kind: string, native?: Expect
           tables: phasedCalls(slot.setupCalls ?? [], owner, false, ownFns),
           hooks: phasedHooks(false),
         };
-      const binds = !(promise || refused);
+      // An answer whose handling fails ends the require where native's ends, before the binder.
+      const binds = !(promise || refused || HANDLING_FAILS.has(kind));
       return {
         result: "set-aside",
         family: "set-aside",
         tables: phasedCalls(slot.setupCalls ?? [], owner, binds, ownFns),
         hooks: { ...phasedHooks(binds), twin: false },
-        setAside: { refused: promise || refused, pendingRequire: promise, inFlight: true },
+        setAside: { refused: !binds, pendingRequire: promise, inFlight: true },
       };
     }
     case "U6":
@@ -656,18 +696,30 @@ function decide(q: string, slot: Slot, mode: Mode, kind: string, native?: Expect
   throw new Error(`no decision ${q}`);
 }
 
-// 2e2a139b and 3cc00585: the table's own answer installs the key's record, so each later reach meets it as a made key's
-// reach does (observations.md §6): one that meets it asks no table, one that meets none asks it once.
-function ownRecordReaches(slot: Slot, kind: string): Reach[] {
-  const reaches = nextReaches({ ...slot, key: "made" }, "settled", kind, "native-twin", null);
-  // The design keeps a JSON text's reaches native; on both builds its evaluation fails and the record keeps the
-  // error, so the reaches ask no table.
-  if (kind === "code-json") return reaches.map(reach => ({ form: reach.form, expected: "native-twin", asks: 0 }));
+// The table's own answer installs the key's record, so each later reach meets it as a made key's reach does
+// (observations.md §6): one that meets it asks no table, one that meets none asks it once. No answer that such a reach
+// meets can fail Bun's handling: a table's own answer has no hook, and over a hook the hook answers ES code.
+function ownRecordReaches(slot: Slot, kind: string, leaves?: State): Reach[] {
+  const reaches = nextReaches({ ...slot, key: "made" }, "settled", kind, "native-twin", null, false, leaves);
   return reaches.map(reach => (reach.expected === "native-twin" ? { ...reach, asks: 1 } : reach));
 }
 // U9's twin is Bun's own load of a file holding the table's CommonJS text; a `.mjs` file is always an ES module, so an
 // import slot's target is a `.js` file in a package whose type makes it CommonJS.
 const u9File = (slot: Slot) => (slot.file!.endsWith(".mjs") ? "commonjs/v.js" : slot.file!);
+// The record a U9 request installs where Bun's own load of the path gives CommonJS; an ES kind leaves what nativeLeaves
+// gives. Bun's import of a CommonJS file puts its module in Bun's require map too (Bun 1.4.5, tag bun-v1.4.5:
+// ModuleLoader.cpp:508-509 and :1144-1145 -> JSCommonJSModule.cpp:1630-1639), so a later require gets that module's
+// exports, the import's default.
+const u9Leaves = (form: "import" | "require"): State =>
+  form === "require"
+    ? { record: "cjs", label: "step[request]", mapped: true }
+    : {
+        record: "cjs+es",
+        label: "step[request]",
+        esLabel: "step[request]",
+        exports: "step[request].default",
+        mapped: true,
+      };
 
 function tableOwn(slot: Slot, form: "import" | "require") {
   const K = (slot.key === "plain" ? "P:" : "K:") + slot.file;
@@ -694,7 +746,15 @@ function tableOwn(slot: Slot, form: "import" | "require") {
     if (form === "import" && KINDS[kind].requireOnly) continue;
     if (kind === "table-promise") add(slot, "table-own", "settled", kind, { undecided: "U2" });
     else if (kind === "table-number") add(slot, "table-own", "settled", kind, { undecided: "U3" });
-    else if (kind === "code-cjs" && slot.key !== "plain") add(slot, "table-own", "settled", kind, { undecided: "U9" });
+    else if (kind === "code-cjs" && slot.key !== "plain")
+      add(
+        slot,
+        "table-own",
+        "settled",
+        kind,
+        { undecided: "U9" },
+        slot.key === "unmade" ? { reaches: ownRecordReaches(slot, kind, u9Leaves(form)) } : {},
+      );
     else
       add(
         slot,
@@ -1089,7 +1149,7 @@ const isU9Text = (cell: CellBase) => cell.producer === "table-own" && cell.kind 
 // table holds the query, so the twin uses the key string at every step, as on route 17. After a replacement the next
 // reaches are keyed requests of the new table, compared with the plain path, so they must meet the record the twin's
 // request made, as the cap's meet K's: a request under the key string leaves no record of the plain path. The twin's
-// request therefore uses the plain path too, which its object answer allows, as that answer names no path (fd6ac32c).
+// request therefore uses the plain path too, which its object answer allows, as that answer names no path.
 for (const [variant, kind] of [
   ["dropped", "code-es"],
   ["replaced", "obj-esm-default"],
@@ -1557,7 +1617,7 @@ for (const [id, typeName, file, state, order] of [
   ] as const)
     add(slot, "hook", mode, kind, { undecided: "U4" });
 }
-// c1683289 on 3: a typed require of a made key whose untyped record lives is never set aside.
+// A typed require of a made key whose untyped record lives is never set aside.
 {
   const typedRequire = request("require", "K:v.mjs", { type: "text" });
   // The base cells' step[0] is the import of K itself, made by resolve; the witness reaches K through m.mjs.
@@ -1727,7 +1787,14 @@ for (const [form, route, first] of [
       hookAtFirstReach: false,
       form,
       file,
-      program: record ? recordProgram(file, ops) : keyedProgram(file, ops, { resolves: { [`./${file}`]: file } }),
+      // With the table dropped a require of K is Bun's own request under the key, whose refusal of a pending answer
+      // names the key, so those cells' twin requests the key string, as route 17's does.
+      program: record
+        ? cell =>
+            recordProgram(file, ops, {
+              twinKeyString: table === "dropped" && form === "require" && cell.mode === "pending",
+            })()
+        : keyedProgram(file, ops, { resolves: { [`./${file}`]: file } }),
     });
     cross(slot, set as SetRef, setAside(slot, form));
   }
@@ -1971,8 +2038,10 @@ for (const form of ["import", "require"] as const) {
           : [HOOK, request("step", "K:v.mjs", { tw: fresh })],
       )(),
   });
+  // The key's New entry takes a JavaScript-family decision text that compiles, read-once's included, and that text is
+  // reported (seam-design.md §6).
   const sRule = (kind: string, mode: Mode): Calls[] =>
-    mode === "pending" || !accepted(kind) || kind === "code-bad" || !kind.startsWith("code-") || kind === "code-json"
+    mode === "pending" || !JS_FAMILY.has(kind)
       ? [exact("request", NONE, [], "K:v.mjs")]
       : [exact("request", NONE, [compiled("K:v.mjs", 1, "require", loaderOf(kind))], "K:v.mjs")];
   cross(slot, "full", (kind, mode) => ({ ...twinRule(() => [], slot)(kind, mode), tables: sRule(kind, mode) }));
@@ -2031,11 +2100,13 @@ for (const form of ["import", "require"] as const) {
     form: "requireStep+requireUnderKey",
     file: "v.mjs",
     setupMapByStep: true,
-    program: keyedProgram("v.mjs", [
-      before("underKeyLoader", "step[0]", "K:v.mjs", "v.mjs"),
-      HOOK,
-      request("step", "K:v.mjs"),
-    ]),
+    // The map-first witness's twin requires P first, so that its request is a hit of Bun's require map, as the cap's.
+    program: cell =>
+      keyedProgram("v.mjs", [
+        before(cell.variant ? "step" : "underKeyLoader", "step[0]", "K:v.mjs", "v.mjs"),
+        HOOK,
+        request("step", "K:v.mjs"),
+      ])(),
   });
   cross(slot, "reuse", (kind, mode) =>
     mode === "pending" || !accepted(kind)
@@ -2046,6 +2117,21 @@ for (const form of ["import", "require"] as const) {
           hooks: { as: "twin" },
         }
       : setAside(slot, "require")(kind, "settled"),
+  );
+  // Bun's require map holds K's module, so requireUnderKey returns it and ignores the decision, here code that does
+  // not parse: nothing is compiled, and the request's one hook call is requireStep's own.
+  add(
+    slot,
+    "hook",
+    "settled",
+    "code-bad",
+    {
+      result: "keyed-rule",
+      family: "map-first",
+      tables: [exact("request", NONE, [], "K:v.mjs")],
+      hooks: { as: "step-own" },
+    },
+    { variant: "map-first" },
   );
 }
 // The in-flight subroute of requireUnderKey, and of the owned require.
@@ -2222,7 +2308,9 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
     { variant: "self-require" },
   );
 }
-// f4697122 and bda76d70 in a cycle: host.cjs requires ./a.cjs and ./b.cjs through owned requires.
+// The cycle checks the two rules for an owned require of a key whose module is evaluating: a module of the key in Bun's
+// require map answers it before loadKey is called, with no hook call; and a loadKey that keeps its own module is
+// called again, each return writing the key's map entry, the outermost last, and a throw removing only its own key's.
 const cycleOps: Op[] = [
   { op: "host", s: "step[host]", phase: "setup" },
   { op: "owned", s: "step[first]", x: "K:a.cjs", spec: "./a.cjs", owner: "host", loadKey: "table", phase: "request" },
@@ -2398,7 +2486,7 @@ for (const [id, route, key, table, capability, set, rule, more] of [
     });
   if (route !== "1s") add(slot, "table-own", "settled", "table-promise", { undecided: "U2" });
   // A pending answer refuses the require of the parent, natively too, so the request installs no record of its own
-  // and the import that follows is a first reach, compared with the twin's (2e2a139b, observations.md §6).
+  // and the import that follows is a first reach, compared with the twin's (observations.md §6).
   for (const cell of cells)
     if (cell.slot === slot && cell.mode === "pending")
       cell.expected.reaches = cell.expected.reaches?.map(reach =>
@@ -2451,9 +2539,10 @@ for (const [id, typeName, file] of [
       ],
     }),
   );
-  // 384b5b73 B (Envoy 3ba8a7a9): after the typed request the untyped reaches are first reaches, compared with the twin's.
+  // require(X) installs the untyped record that the import meets, except with no hook, where Bun's own require gets
+  // the typed request's entry, so the import is the first untyped request.
   for (const cell of cells)
-    if (cell.slot === slot)
+    if (cell.slot === slot && cell.kind === "no-hook")
       cell.expected.reaches = cell.expected.reaches?.map(reach =>
         reach.form === "import" && reach.expected === "record-reuse"
           ? { form: "import", expected: "native-twin" }
@@ -2506,7 +2595,17 @@ for (const file of [
         keyed: true,
       }),
     });
-    add(slot, "table-own", "settled", "code-neutral", { undecided: "U9" });
+    // Where Bun's own load of the path gives CommonJS: an async import with no plugin goes by the package's type, a
+    // require or a plugin's import by the extension too (KL:321-334).
+    const cjs = file.startsWith("commonjs/") || (reach !== "import" && /\.c[jt]s$/.test(file));
+    add(
+      slot,
+      "table-own",
+      "settled",
+      "code-neutral",
+      { undecided: "U9" },
+      { reaches: ownRecordReaches(slot, "code-neutral", cjs ? u9Leaves(form) : undefined) },
+    );
   }
 }
 {
@@ -2539,14 +2638,19 @@ for (const file of [
     }),
   });
   cross(slot, { name: "min", extra: { settled: ["code-bad"], pending: ["code-es"] } }, setAside(slot, "import"));
-  // A pending answer refuses the require of the parent (2e2a139b), so the request has no value for a reach to name:
-  // the import meets step[0]'s live record, which the parent's import bridged, and asks no hook.
+  // A pending answer refuses the require of the parent, so the request has no value for a reach to name: the import
+  // meets step[0]'s live record, which the parent's import bridged, and asks no hook. Code that does not parse fails
+  // that bridge when the answer settles, as natively, so the import meets dep's failed entry, as the twin's does.
   for (const cell of cells)
     if (cell.slot === slot && cell.mode === "pending")
       cell.expected.reaches = cell.expected.reaches?.map(reach =>
-        reach.expected === "record-reuse" && reach.gets !== "refusal"
-          ? { ...reach, gets: reach.gets.filter(r => !r.label.startsWith("step[request]")), hooks: 0 }
-          : reach,
+        reach.expected !== "record-reuse"
+          ? reach
+          : reach.form === "import" && HANDLING_FAILS.has(cell.kind)
+            ? { form: "import", expected: "native-twin" }
+            : reach.gets === "refusal"
+              ? reach
+              : { ...reach, gets: reach.gets.filter(r => !r.label.startsWith("step[request]")), hooks: 0 },
       );
 }
 
@@ -3170,8 +3274,8 @@ function startImport(name, ref) {
 function make(by, key) {
   state.step = null;
   if (by === "resolve") {
-    // The resolve's answer makes the key (KL:215). A loadKey that returns writes the key's map entry with its result
-    // (bda76d70), so this one throws: the key is made with no map entry, the state the slot needs.
+    // The resolve's answer makes the key (KL:215). A loadKey that returns writes the key's map entry with its result,
+    // so this one throws: the key is made with no map entry, the state the slot needs.
     const made = new Error("made by resolve");
     const asked = [];
     try {
@@ -3434,7 +3538,7 @@ type Runs = Record<"twin" | "cap", ChildRun> & Partial<Record<"twin-uninstrument
 
 const Q = "omp-context=1";
 const unkeyed = <T>(value: T): T => JSON.parse(JSON.stringify(value).replaceAll("?" + Q, ""));
-/** Keys become plain paths in every field but a message, which names a file as Bun's own message does (2e2a139b). */
+/** Keys become plain paths in every field but a message, which names a file as Bun's own message does. */
 function unkeyedRecord(record: ChildRecord): ChildRecord {
   const plain = unkeyed(record);
   plain.steps.forEach((step, n) => {
@@ -3612,13 +3716,22 @@ function compareHooks(where: string, c: StepRec, t: StepRec, hooks: Hooks, progr
         standIns,
       );
     }
-    // An over-hook cell's reach of its table's own record (2e2a139b): the cap's real hook calls against the twin's.
+    // An over-hook cell's reach of its table's own record: the cap's real hook calls against the twin's.
     case "user-hooks":
       return same(
         "cap",
         `${where}.hookCalls (the real hook's against the twin's)`,
         c.hookCalls.filter(call => call.role === "producer").map(({ path, phase }) => ({ path, phase })),
         t.hookCalls.map(({ path, phase }) => ({ path, phase })),
+      );
+    // The request's one hook call is requireStep's own, about the plain path; the twin's map hit makes none.
+    case "step-own":
+      return same(
+        "cap",
+        `${where}.hookCalls (requireStep's own)`,
+        hooksOf(c.hookCalls).map(({ path, role }) => ({ path, role })),
+        [{ path: refPath(`P:${program.hookFile}`), role: "producer" }],
+        "expected",
       );
   }
 }
@@ -3727,8 +3840,19 @@ function holds(where: string, step: StepRec, rel: Rel) {
       "expected",
     );
 }
-/** The request's or reach's own answers must not run, nor their __esModule or default be read by Bun. */
-function nothingServed(where: string, step: StepRec, program: Program, ownAnswers = step.hookCalls, loads = true) {
+/**
+ * The request's or reach's own answers must not run nor reach the table. Where Bun's own handling fails an answer it
+ * reads its __esModule and default as the twin's same step does (`t`); elsewhere no such read counts: an answer whose
+ * handling succeeds has no accessor there, and a hit of Bun's require map serves no answer.
+ */
+function nothingServed(
+  where: string,
+  step: StepRec,
+  program: Program,
+  ownAnswers = step.hookCalls,
+  loads = true,
+  t?: StepRec,
+) {
   const answers = ownAnswers
     .filter(call => call.role === "producer" && call.i !== null)
     .map(call => `answer:${call.i}`);
@@ -3740,8 +3864,8 @@ function nothingServed(where: string, step: StepRec, program: Program, ownAnswer
     "cap",
     `${where}.reads.bun (__esModule, default)`,
     [step.reads.bun.__esModule ?? 0, step.reads.bun.default ?? 0],
-    [0, 0],
-    "expected",
+    t ? [t.reads.bun.__esModule ?? 0, t.reads.bun.default ?? 0] : [0, 0],
+    t ? "twin" : "expected",
   );
   // An in-flight request's step also holds the binder's re-fetch, whose load its phase's table rule asserts.
   if (loads) same("cap", `${where}.load calls of the key`, targetLoads(step, program).length, 0, "expected");
@@ -3918,11 +4042,12 @@ function reachTables(cell: Cell): Calls[] {
 /**
  * Judges each next reach by the state it meets (observations.md §6). Returns the reaches judged by their own rule,
  * each with the unhandled rejections that rule leaves the cap: a pending answer that a reach's require is refused goes
- * to Bun's validator alone, so a refused value or a rejection leaves one and other contents none (§3).
+ * on to Bun's own handling, as natively, so a refused value, a rejection or code that does not parse leaves
+ * one and other contents none (§3).
  */
 function checkReaches(cell: Cell, program: Program, cap: ChildRecord, twin: ChildRecord): Map<string, number> {
   const ruled = new Map<string, number>();
-  // A keyed table's own answer (2e2a139b): a reach's table calls follow the route rule, not the twin's stand-in.
+  // A keyed table's own answer: a reach's table calls follow the route rule, not the twin's stand-in.
   const ownTable =
     cell.slot.key !== "plain" && (cell.producer === "table-own" || cell.producer === "table-own-over-hook");
   const nativeHooks: Hooks = ownTable
@@ -3937,7 +4062,7 @@ function checkReaches(cell: Cell, program: Program, cap: ChildRecord, twin: Chil
   const reuse = (name: string, form: string, c: StepRec, t: StepRec, gets: Rel[] | "refusal", hooks: number) => {
     if (gets === "refusal") compareRefusal(name, c, t);
     else for (const r of gets) holds(name, c, r);
-    nothingServed(name, c, program);
+    nothingServed(name, c, program, c.hookCalls, true, gets === "refusal" ? t : undefined);
     same(
       "cap",
       `${name}.hookCalls (count)`,
@@ -3948,7 +4073,7 @@ function checkReaches(cell: Cell, program: Program, cap: ChildRecord, twin: Chil
     );
     const askedPending =
       form === "require" && cell.mode === "pending" && c.hookCalls.some(call => call.role === "producer");
-    ruled.set(name, askedPending && !accepted(cell.kind) ? 1 : 0);
+    ruled.set(name, askedPending && (!accepted(cell.kind) || HANDLING_FAILS.has(cell.kind)) ? 1 : 0);
   };
   for (const reach of cell.expected.reaches ?? []) {
     const name = `reach[${reach.form}]`;
@@ -3978,7 +4103,7 @@ function checkReaches(cell: Cell, program: Program, cap: ChildRecord, twin: Chil
           const state: State = keptError
             ? { record: "es-error", label: previous.name, mapped: false }
             : { record: previous.value?.kind === "exports" ? "cjs" : "es", label: previous.name, mapped: true };
-          const { entry } = reuseOf(reach.form, state, cell.kind, cell.mode);
+          const { entry } = reuseOf(reach.form, state, cell.kind, cell.mode, hookAnswers(cell.producer));
           if (entry.expected === "record-reuse") reuse(name, reach.form, c, t, entry.gets, entry.hooks);
         } else {
           compareStep(name, c, t, nativeHooks, program);
@@ -4091,7 +4216,7 @@ function madeProof(program: Program, capRaw: ChildRecord) {
   const made = program.ops.find(op => op.op === "make" && op.by === "resolve");
   if (made) same("setup", "setup.made", capRaw.setup.made, { asked: [refPath(made.x!)], mapEntry: false }, "expected");
 }
-/** A set-aside answer leaves no unhandled rejection, so the run with no listener ends as a clean run does. */
+/** A set-aside request other than a pending require leaves no unhandled rejection: a failure is the request's own. */
 function cleanRun(runs: Runs) {
   const capU = runs["cap-uninstrumented"];
   if (capU)
@@ -4112,32 +4237,9 @@ function checkSetAside(cell: Cell, program: Program, runs: Runs, cap: ChildRecor
   if (aside.refused) {
     compareRefusal(where, c, t);
     if (!aside.inFlight) compareHooks(where, c, t, { as: "twin" }, program);
-    nothingServed(where, c, program);
-    if (aside.pendingRequire) {
-      // The value goes to Bun's validator alone: a refused value or a rejection is one rejection nothing handles, for
-      // the request and for each later require that asks the hooks again; contents that do not parse leave none.
-      const asks = cap.steps.filter(
-        step =>
-          (step.name === where || step.name === "reach[require]") &&
-          step.hookCalls.some(call => call.role === "producer"),
-      ).length;
-      const rejections = accepted(cell.kind) ? 0 : asks;
-      same("cap", "unhandled (count)", cap.unhandled.length, rejections, "expected");
-      const capU = runs["cap-uninstrumented"];
-      if (capU)
-        // Bun ends the run at an unhandled rejection, so it prints at least one and at most every rejection.
-        same(
-          "cap",
-          "uninstrumented run",
-          {
-            failed: capU.exitCode !== 0,
-            printed: capU.errorLines.length > 0,
-            withinCount: capU.errorLines.length <= rejections,
-          },
-          { failed: rejections > 0, printed: rejections > 0, withinCount: true },
-          "expected",
-        );
-    } else {
+    nothingServed(where, c, program, c.hookCalls, true, t);
+    // A pending require's value goes on to Bun's own handling, so its aftermath is the twin's (compareAftermath).
+    if (!aside.pendingRequire) {
       same("cap", "unhandled", cap.unhandled, [], "expected");
       cleanRun(runs);
     }
@@ -4199,7 +4301,7 @@ const OWN_KEYS: Record<string, Ref[]> = {
 /**
  * The steps after which the requiring module's children are compared with the twin's (observations.md §2). In the
  * cycle cells that is every step from step[host] on: the owned route's first load adds the edges that Bun's own require
- * adds, also in the cycle whose body throws, as the twin's records give them step by step (31478697).
+ * adds, also in the cycle whose body throws, as the twin's records give them step by step.
  */
 const CHILDREN_AFTER: Record<string, string[] | "every"> = {
   "O19-owned-first-again/hook/settled/code-es": ["step[again]"],
@@ -4287,9 +4389,13 @@ function judge(cell: Cell, program: Program, runs: Runs) {
       break;
     }
     case "set-aside":
-      aftermath = false;
+      aftermath = !!e.setAside?.pendingRequire;
       checkPhases(cell, program, cap, twin);
       checkSetAside(cell, program, runs, cap, twin);
+      break;
+    case "map-first":
+      compareStep("step[0]", stepOf(cap, "step[0]"), stepOf(twin, "step[0]"), { as: "twin" }, program);
+      compareStep(program.request, ...request(), e.hooks, program);
       break;
     case "set-aside-direct": {
       aftermath = false;
