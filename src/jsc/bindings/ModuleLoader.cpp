@@ -721,8 +721,8 @@ JSValue fetchCommonJSModule(
 
     // A key of a registered load, such as the one the plain table's `record` named for a plain path, is made through
     // the load's table (BunLoaderPlainLoad.h).
-    if (!typeAttribute && !target->moduleGraph() && globalObject->m_loadTables.hasTables()) {
-        JSValue loadRecord = Bun::requireLoadRecord(globalObject, target, specifierWtfString, referrer);
+    if (!target->moduleGraph() && globalObject->m_loadTables.hasTables()) {
+        JSValue loadRecord = Bun::requireLoadRecord(globalObject, target, specifierWtfString, referrer, typeAttribute);
         RETURN_IF_EXCEPTION(scope, {});
         if (loadRecord)
             RELEASE_AND_RETURN(scope, loadRecord);

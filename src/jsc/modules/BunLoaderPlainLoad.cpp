@@ -281,7 +281,7 @@ bool plainRequireDecision(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     return true;
 }
 
-JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* target, const String& key, BunString* referrer)
+JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* target, const String& key, BunString* referrer, BunString* typeAttribute)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -291,12 +291,13 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
         return {};
     auto* loader = globalObject->moduleLoader();
     Identifier keyIdentifier = Identifier::fromString(vm, key);
-    auto* entry = loader->registryEntry(keyIdentifier);
+    // Bun's own typed `require` asks the user's hooks before its registry check (fetchKeyedSource).
+    auto* entry = typeAttribute ? nullptr : loader->registryEntry(keyIdentifier);
     if (!entry) {
         BunString keyZ = Bun::toString(key);
-        JSValue source = fetchKeyedSource<true>(globalObject, &keyZ, referrer, nullptr, target);
+        JSValue source = fetchKeyedSource<true>(globalObject, &keyZ, referrer, typeAttribute, target);
         RETURN_IF_EXCEPTION(scope, {});
-        if (!source || source == JSValue(target))
+        if (!source || source == JSValue(target) || source.isNumber())
             return source;
         // A CommonJS text went into `target` (createCommonJSModule), which the user's hooks did not decide on, and is
         // evaluated there, as Bun's own `require` evaluates a CommonJS file: the module loader never holds it, and a

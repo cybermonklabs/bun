@@ -95,8 +95,10 @@ bool plainRequireDecision(Zig::GlobalObject*, JSCommonJSModule* target, const WT
 // module that an `import` loaded runs them: a pending answer of theirs is refused (refusePendingRequire), and a settled
 // one goes to Bun's own handling of a hook's answer (handleRequireVirtualModuleResult), so a refusal or a compile error
 // is thrown, an object answer with an __esModule default gives `target` its exports and returns it, and any other
-// answer gives -1.
-JSC::JSValue requireLoadRecord(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& key, BunString* referrer);
+// answer gives -1. A typed `require` (`typeAttribute`) goes to the key's typed route whatever the module loader holds
+// (fetchKeyedSource): the user's hooks run first, and with no decision a module the module loader fetched for the key
+// gives -1, as Bun's own typed `require` of the plain path does.
+JSC::JSValue requireLoadRecord(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& key, BunString* referrer, BunString* typeAttribute);
 
 // `$resolveSync` for an unowned `require` once Bun's own resolution gave `resolved`, a build.module() or mock.module()
 // name among them: the key that `table.record` names when the plain table holds `resolved`, which the `require` loads

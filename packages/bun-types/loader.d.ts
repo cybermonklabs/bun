@@ -172,7 +172,8 @@ declare module "bun:loader" {
      * reads a hook's answer once: `user` is that answer object, and when `load` answers that same object Bun serves it
      * from that read. `text` is the number Bun gives the text this call settles, counted from 1 per key. Bun asks only
      * for a request with no `type` attribute: a typed request of a key gets what Bun's own import of its plain path
-     * with that `type` gives, the hooks' decision first.
+     * with that `type` gives, the hooks' decision first. A `require` given a `type` is a typed request of its key too:
+     * it gets what Bun's own `require` gives for that asset, one asset per key and type.
      *
      * Bun does not ask about a key that is the name of a `build.module()` or `mock.module()` module, unless a load
      * made the key or `keyOf` gives it for its plain path: that module serves the key for every request, also where it
