@@ -765,4 +765,61 @@ test.concurrent(
   },
 );
 
+describe("require-route plain controls", () => {
+  for (const answer of ["null", "CommonJS text"] as const) {
+    for (const reach of ["require", "import"] as const) {
+      for (const wrapper of [false, true]) {
+        for (const extension of [false, true]) {
+          test(`${answer}, ${reach}, ${wrapper ? "custom" : "default"} Module.wrapper, ${extension ? "replaced" : "native"} Module._extensions: plain load preserves native value and identity`, async () => {
+            const source = `globalThis.__plainBodies++;\nmodule.exports = globalThis.__plainValue;\n`;
+            const setup = `
+              import Module, { createRequire } from "node:module";
+              globalThis.__plainBodies = 0;
+              globalThis.__plainWrappers = 0;
+              globalThis.__plainValue = { x: 1 };
+              const require = createRequire(import.meta.url);
+              const path = import.meta.dir + "/c.cjs";
+              const handled = [];
+              ${wrapper ? `Module.wrapper = ["(function(exports,require,module,__filename,__dirname){globalThis.__plainWrappers++;\\n", "\\n})"];` : ""}
+              ${extension ? `Module._extensions[".cjs"] = function(module, filename) { handled.push(filename); module.exports = globalThis.__plainValue; };` : ""}
+            `;
+            const use = `
+              const first = ${reach === "require" ? "require(path)" : "(await import(path)).default"};
+              const second = ${reach === "require" ? "require(path)" : "(await import(path)).default"};
+              report({
+                value: first ?? null,
+                token: first === globalThis.__plainValue,
+                same: first === second,
+                bodies: globalThis.__plainBodies,
+                wrappers: globalThis.__plainWrappers,
+                handled,
+              });
+            `;
+            const tempFiles = {
+              ...files,
+              "c.cjs": source,
+              "twin.mjs":
+                `import { hook, report } from "./observe.mjs";\n` +
+                setup +
+                (answer === "null"
+                  ? ""
+                  : `hook("plain-twin", /c\\.cjs$/, { contents: ${JSON.stringify(source)}, loader: "js" });\n`) +
+                use,
+              "cap.mjs":
+                `import { setPlainTable } from "bun:loader";\nimport { plainTable, report } from "./observe.mjs";\n` +
+                setup +
+                `setPlainTable(plainTable("route", [path], () => (${answer === "null" ? "null" : `{ contents: ${JSON.stringify(source)}, loader: "js" }`})));\n` +
+                use,
+            };
+            using dir = tempDir("plain-require-route", tempFiles);
+            const [twin, cap] = await Promise.all([run(String(dir), "twin.mjs"), run(String(dir), "cap.mjs")]);
+            expect(twin.exitCode).toBe(0);
+            expect(cap).toEqual(twin);
+          });
+        }
+      }
+    }
+  }
+});
+
 require("./hook-answer-matrix").hookAnswerCells("plain-load");

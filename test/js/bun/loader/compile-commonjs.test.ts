@@ -1215,3 +1215,26 @@ Bun.plugin({
     expectKeyedFrames(result.cap);
   });
 });
+
+describe("require-route saved builtin controls", () => {
+  for (const wrapper of [false, true]) {
+    for (const extension of [false, true]) {
+      test(`${wrapper ? "custom" : "default"} Module.wrapper, ${extension ? "replaced" : "native"} Module._extensions: saved builtin compiles CommonJS with native wrapping and by require`, async () => {
+        const { cap, twin } = handlerCase({
+          file: "body.js",
+          setup: wrapper
+            ? `globalThis.__wrapped = 0; Module.wrapper = ["(function(exports,require,module,__filename,__dirname){globalThis.__wrapped++;\\n", "\\n})"];`
+            : `globalThis.__wrapped = 0;`,
+          handler: extension ? SAVED_JS : `const handler = Module._extensions[".js"];`,
+          after: `extra = globalThis.__wrapped;`,
+        });
+        const result = await run({ "body.js": CJS_BODY, ...DEP }, cap, twin);
+        expectKeyedRequire(result.cap, result.twin);
+        expect(result.cap.extra).toBe(result.twin.extra);
+        expect(result.cap.compiled).toEqual([
+          { fn: "compiled", key: result.cap.key, text: 1, source: CJS_BODY, reach: ["require", "js"] },
+        ]);
+      });
+    }
+  }
+});

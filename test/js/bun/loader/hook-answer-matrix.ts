@@ -719,7 +719,7 @@ function decide(q: string, slot: Slot, mode: Mode, kind: string, native?: Expect
         result: "keyed-rule",
         family: "U4",
         tables: [
-          exact("request", NONE, refused || !jsText ? [] : [compiled(K, 1, "import", loaderOf(kind), "decision")], K),
+          exact("request", NONE, refused || !jsText ? [] : [compiled(K, 1, form, loaderOf(kind), "decision")], K),
         ],
         hooks: noHook ? { as: "none" } : { as: "twin" },
       };
@@ -882,7 +882,7 @@ function tableNull(slot: Slot, form: "import" | "require", keyed: boolean) {
       exact(
         "request",
         keyed ? NONE : ["load"],
-        keyed ? [load(K, null, 1), compiled(K, 1, "import")] : [load(K, null, null)],
+        keyed ? [load(K, null, 1), compiled(K, 1, form)] : [load(K, null, null)],
         K,
       ),
     ],

@@ -2159,4 +2159,86 @@ h.emit({ dataFile: h.at("data.txt2"), plainFile: h.at("plain.cjs"), data, plain,
   });
 });
 
+describe("require-route requireUnderKey controls", () => {
+  for (const wrapper of [false, true]) {
+    for (const extension of [false, true]) {
+      for (const loaderName of ["js", "jsx", "ts", "tsx"] as const) {
+        for (const kind of ["ES file", "CommonJS decision"] as const) {
+          test(`${kind}, ${loaderName}, ${wrapper ? "custom" : "default"} Module.wrapper, ${extension ? "replaced" : "native"} Module._extensions: requireUnderKey keeps native value identity and compiled by require`, async () => {
+            const source =
+              kind === "ES file"
+                ? `globalThis.__underBodies++;\nexport default globalThis.__underValue;\n`
+                : `globalThis.__underBodies++;\nmodule.exports = globalThis.__underValue;\n`;
+            const setup = `
+              globalThis.__underBodies = 0;
+              globalThis.__underWrappers = 0;
+              globalThis.__underValue = { x: 1 };
+              const handled = [];
+              const hooks = [];
+              const file = h.at("subject.${loaderName}");
+              ${wrapper ? `Module.wrapper = ["(function(exports,require,module,__filename,__dirname){globalThis.__underWrappers++;\\n", "\\n})"];` : ""}
+              ${extension ? `Module._extensions[".${loaderName}"] = function(module, filename) { handled.push(filename); module.exports = { wrongHandler: true }; };` : ""}
+              ${
+                kind === "CommonJS decision"
+                  ? `
+                Bun.plugin({
+                  name: "under-key-hook",
+                  setup(build) {
+                    build.onLoad({ filter: /subject\\.${loaderName}$/ }, args => {
+                      hooks.push(args.path);
+                      return { contents: ${JSON.stringify(source)}, loader: ${JSON.stringify(loaderName)} };
+                    });
+                  },
+                });
+              `
+                  : ""
+              }
+            `;
+            const observe = `
+              const second = h.nodeRequire(id);
+              h.emit({
+                value: value?.default ?? value,
+                token: value?.default === globalThis.__underValue || value === globalThis.__underValue,
+                same: value === second,
+                cache: h.nodeRequire.cache[id].exports === value,
+                bodies: globalThis.__underBodies,
+                wrappers: globalThis.__underWrappers,
+                handled,
+                hooks,
+                ${"compiled: typeof t === 'undefined' ? null : t.of('compiled').map(({ source, reach }) => ({ source, reach }))"}
+              });
+            `;
+            const cap =
+              CAP +
+              setup +
+              `
+              const t = h.recordingTable(loader);
+              const id = h.key("subject.${loaderName}");
+              const step = ${kind === "ES file" ? `{ loader: "${loaderName}" }` : "loader.requireStep(file)"};
+              const value = loader.requireUnderKey(id, step);
+            ` +
+              observe;
+            const twin =
+              TWIN +
+              setup +
+              `
+              const id = file;
+              const saved = Module._extensions[".${loaderName}"];
+              ${kind === "ES file" && extension ? `delete Module._extensions[".${loaderName}"];` : ""}
+              const value = h.nodeRequire(id);
+              ${kind === "ES file" && extension ? `Module._extensions[".${loaderName}"] = saved;` : ""}
+            ` +
+              observe;
+            const result = await run({ [`subject.${loaderName}`]: source }, cap, twin);
+            const { compiled: _none, ...native } = result.twin;
+            const { compiled, ...observed } = result.cap;
+            expect(observed).toEqual(native);
+            expect(compiled).toEqual([{ source, reach: ["require", loaderName] }]);
+          });
+        }
+      }
+    }
+  }
+});
+
 require("./hook-answer-matrix").hookAnswerCells("user-load-hooks");

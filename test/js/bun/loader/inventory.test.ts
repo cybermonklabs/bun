@@ -37,6 +37,46 @@ const settledAnswers = [
 /** The cases of each row of the BUN-CAP table, by capability; each file is `<capability>.test.ts`. */
 const rows: Record<string, readonly Case[]> = {
   "keyed-load": [
+    ...["require", "import"].map(reach => ["require-route nonparsed file value", `null ${reach} of a CSS asset`]),
+    ...["null", "table text"].flatMap(route =>
+      ["require", "import"].flatMap(reach =>
+        ["js", "jsx", "ts", "tsx", "unknown"].flatMap(suffix =>
+          ["custom", "default"].flatMap(wrapper =>
+            ["replaced", "native"].map(extension => [
+              "require-route native continuation",
+              `${route}, ${reach}, ${suffix}, ${wrapper} Module.wrapper, ${extension} Module._extensions`,
+            ]),
+          ),
+        ),
+      ),
+    ),
+    ...[
+      ["json", "object"],
+      ["json", "array"],
+      ["json", "null"],
+      ["json", "number"],
+      ["json", "boolean"],
+      ["json", "string"],
+      ["jsonc", "object"],
+      ["jsonc", "array"],
+      ["json5", "object"],
+      ["json5", "array"],
+      ["toml", "object"],
+      ["toml", "nested array"],
+      ["yaml", "object"],
+      ["yaml", "array"],
+      ["yaml", "null"],
+      ["xml", "object"],
+    ].flatMap(([loader, shape]) =>
+      ["require", "import"].flatMap(reach =>
+        ["custom", "default"].flatMap(wrapper =>
+          ["replaced", "native"].map(extension => [
+            "require-route data values",
+            `null ${reach}, ${loader} ${shape}, ${wrapper} Module.wrapper, ${extension} Module._extensions`,
+          ]),
+        ),
+      ),
+    ),
     ["two queries", "dropped in one call"],
     ["static import", "node:module"],
     ["direct eval"],
@@ -249,6 +289,16 @@ const rows: Record<string, readonly Case[]> = {
     ["no registered key"],
   ],
   "user-load-hooks": [
+    ...["ES file", "CommonJS decision"].flatMap(kind =>
+      loaders.flatMap(loader =>
+        ["custom", "default"].flatMap(wrapper =>
+          ["replaced", "native"].map(extension => [
+            "require-route requireUnderKey controls",
+            `${kind}, ${loader}, ${wrapper} Module.wrapper, ${extension} Module._extensions`,
+          ]),
+        ),
+      ),
+    ),
     ...loaders.map(loader => ["contents", loader]),
     ["object", "exports"],
     ...["json", "toml", "yaml", "md", "xml"].map(format => [`${format} answers`]),
@@ -357,6 +407,12 @@ const rows: Record<string, readonly Case[]> = {
     ["requireUnderKey", "hand-built decision step", "commonjs answer", "refused as Bun's own require"],
   ],
   "compile-commonjs": [
+    ...["custom", "default"].flatMap(wrapper =>
+      ["replaced", "native"].map(extension => [
+        "require-route saved builtin controls",
+        `${wrapper} Module.wrapper, ${extension} Module._extensions`,
+      ]),
+    ),
     ...loaders.map(loader => ["each loader", loader]),
     ["bunfig", "factory"],
     ["bunfig", "fragment"],
@@ -418,6 +474,16 @@ const rows: Record<string, readonly Case[]> = {
     ["by require", "by import"],
   ),
   "plain-load": [
+    ...["null", "CommonJS text"].flatMap(answer =>
+      ["require", "import"].flatMap(reach =>
+        ["custom", "default"].flatMap(wrapper =>
+          ["replaced", "native"].map(extension => [
+            "require-route plain controls",
+            `${answer}, ${reach}, ${wrapper} Module.wrapper, ${extension} Module._extensions`,
+          ]),
+        ),
+      ),
+    ),
     ...crossed(
       ["by import", "by require"],
       [
@@ -689,6 +755,18 @@ const rows: Record<string, readonly Case[]> = {
     ["uncaught error", "source"],
   ],
   "mixed-form": [
+    ...["no hook", "hook ES text", "hook CommonJS text"].flatMap(route =>
+      ["require", "import"].flatMap(reach =>
+        loaders.flatMap(loader =>
+          ["custom", "default"].flatMap(wrapper =>
+            ["replaced", "native"].map(extension => [
+              "require-route typed native continuation",
+              `${route}, ${reach}, type ${loader}, ${wrapper} Module.wrapper, ${extension} Module._extensions`,
+            ]),
+          ),
+        ),
+      ),
+    ),
     ...[
       "typed import first",
       "untyped import first",

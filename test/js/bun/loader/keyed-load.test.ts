@@ -3230,4 +3230,208 @@ describe.concurrent("table.keyOf, asked by the keyed builtinLoader for another f
   });
 });
 
+describe("require-route native continuation", () => {
+  for (const route of ["null", "table text"] as const) {
+    for (const reach of ["require", "import"] as const) {
+      for (const wrapper of [false, true]) {
+        for (const extension of [false, true]) {
+          for (const [suffix, loader] of [
+            ["js", "js"],
+            ["jsx", "jsx"],
+            ["ts", "ts"],
+            ["tsx", "tsx"],
+            ["unknown", "ts"],
+          ] as const) {
+            test(`${route}, ${reach}, ${suffix}, ${wrapper ? "custom" : "default"} Module.wrapper, ${extension ? "replaced" : "native"} Module._extensions: body, identity, compiled by and invalid text match Bun`, async () => {
+              const body = suffix === "unknown"
+                ? `globalThis.__routeBodies++;\nconst value: { nested: { x: number } } = globalThis.__routeValue;\nmodule.exports = value;\n`
+                : `globalThis.__routeBodies++;\nmodule.exports = globalThis.__routeValue;\n`;
+              const broken = `module.exports = (;\n`;
+              const setup = `
+                import Module, { createRequire } from "node:module";
+                import { readFileSync } from "node:fs";
+                import { callsOf, makeTable, plainOf, report } from "./observe.mjs";
+                const require = createRequire(import.meta.url);
+                const file = import.meta.dir + "/subject.${suffix}";
+                const bad = import.meta.dir + "/broken.${suffix}";
+                const own = Module._extensions[${JSON.stringify("." + suffix)}] ?? Module._extensions[${JSON.stringify(suffix === "unknown" ? ".ts" : ".js")}];
+                globalThis.__routeBodies = 0;
+                globalThis.__routeWrappers = 0;
+                globalThis.__routeValue = { nested: { x: 1 } };
+                const handled = [];
+                ${wrapper ? `Module.wrapper = ["(function(exports,require,module,__filename,__dirname){globalThis.__routeWrappers++;\\n", "\\n})"];` : ""}
+                ${extension ? `Module._extensions[${JSON.stringify("." + suffix)}] = function(module, filename) { handled.push(filename); module.exports = globalThis.__routeValue; };` : ""}
+              `;
+              const use = (cap: boolean) => `
+                const id = file + ${JSON.stringify(cap ? "?" + Q : "")};
+                const badId = bad + ${JSON.stringify(cap ? "?" + Q : "")};
+                const load = async path => ${
+                  reach === "import"
+                    ? `(await import(path)).default`
+                    : cap || route === "null"
+                      ? "require(path)"
+                      : `(function() { if (require.cache[path]) return require.cache[path].exports; const module = new Module(path); module.filename = path; require.cache[path] = module; own(module, path); return module.exports; })()`
+                };
+                const first = await load(id);
+                const second = await load(id);
+                let wrong;
+                try { const value = await load(badId); wrong = { accepted: value === globalThis.__routeValue }; }
+                catch (error) { wrong = { name: error.name }; }
+                const outcome = {
+                  first,
+                  token: first === globalThis.__routeValue,
+                  nested: first?.nested === globalThis.__routeValue.nested,
+                  same: first === second,
+                  cache: ${reach === "require" ? "require.cache[id]?.exports === first" : "null"},
+                  bodies: globalThis.__routeBodies,
+                  wrappers: globalThis.__routeWrappers,
+                  handled,
+                  wrong,
+                };
+                report({ outcome${cap ? `, compiled: callsOf("compiled").map(({ source, reach }) => ({ source, reach }))` : ""} });
+              `;
+              const result = await pair({
+                "package.json": `{"type":"commonjs"}`,
+                [`subject.${suffix}`]: body,
+                [`broken.${suffix}`]: broken,
+                "subject.ts": body,
+                "broken.ts": broken,
+                "twin.mjs":
+                  route === "table text" && reach === "import" && suffix === "unknown"
+                    ? setup.replaceAll("subject.unknown", "subject.ts").replaceAll("broken.unknown", "broken.ts") +
+                      use(false)
+                    : setup + use(false),
+                "cap.mjs":
+                  capPrelude +
+                  setup +
+                  `
+                    registerLoad(makeTable({
+                      load: ${route === "null" ? "() => null" : `key => ({ contents: readFileSync(plainOf(key), "utf8"), loader: ${JSON.stringify(loader)} })`},
+                    }));
+                  ` +
+                  use(true),
+              });
+              const twin = result.twin();
+              expect(twin.exitCode).toBe(0);
+              const cap = result.cap();
+              expect(unkeyed(cap.record.outcome)).toEqual(twin.record.outcome);
+              const reports =
+                route === "null" && suffix !== "unknown" && !(reach === "require" && extension)
+                  ? [{ source: body, reach: [reach, suffix === "js" ? "jsx" : loader] }]
+                  : route === "null" && suffix === "unknown" && reach === "require" && !extension
+                    ? [{ source: body, reach: ["require", "ts"] }]
+                    : [];
+              expect(cap.record.compiled).toEqual(reports);
+              expect(cap.exitCode).toBe(0);
+            });
+          }
+        }
+      }
+    }
+  }
+});
+
+describe("require-route data values", () => {
+  const fixtures = [
+    ["json", "object", `{"x":1}`, { x: 1 }],
+    ["json", "array", `[1,{"x":2}]`, [1, { x: 2 }]],
+    ["json", "null", `null`, null],
+    ["json", "number", `42`, 42],
+    ["json", "boolean", `false`, false],
+    ["json", "string", `"value"`, "value"],
+    ["jsonc", "object", `{/*comment*/"x":1,}`, { x: 1 }],
+    ["jsonc", "array", `[1,{"x":2},]`, [1, { x: 2 }]],
+    ["json5", "object", `{x:1,}`, { x: 1 }],
+    ["json5", "array", `[1,{x:2},]`, [1, { x: 2 }]],
+    ["toml", "object", `x = 1\n`, { x: 1 }],
+    ["toml", "nested array", `x = [1, 2]\n`, { x: [1, 2] }],
+    ["yaml", "object", `x: 1\n`, { x: 1 }],
+    ["yaml", "array", `- 1\n- x: 2\n`, [1, { x: 2 }]],
+    ["yaml", "null", `null\n`, null],
+    ["xml", "object", `<root><x>1</x></root>`, undefined],
+  ] as const;
+  for (const [suffix, shape, source, value] of fixtures) {
+    for (const reach of ["require", "import"] as const) {
+      for (const wrapper of [false, true]) {
+        for (const extension of [false, true]) {
+          test(`null ${reach}, ${suffix} ${shape}, ${wrapper ? "custom" : "default"} Module.wrapper, ${extension ? "replaced" : "native"} Module._extensions: native value, shape and repeated object identity`, async () => {
+            const use = (cap: boolean) => `
+          import Module, { createRequire } from "node:module";
+          import { callsOf, makeTable, report } from "./observe.mjs";
+          const require = createRequire(import.meta.url);
+          const handled = [];
+          globalThis.__dataWrappers = 0;
+          ${wrapper ? `Module.wrapper = ["(function(exports,require,module,__filename,__dirname){globalThis.__dataWrappers++;\\n", "\\n})"];` : ""}
+          ${extension ? `Module._extensions[".${suffix}"] = function(module, filename) { handled.push(filename); module.exports = { fromHandler: true }; };` : ""}
+          ${cap ? "registerLoad(makeTable());" : ""}
+          const id = import.meta.dir + "/data.${suffix}" + ${JSON.stringify(cap ? "?" + Q : "")};
+          const first = ${reach === "require" ? "require(id)" : "(await import(id)).default"};
+          const second = ${reach === "require" ? "require(id)" : "(await import(id)).default"};
+          const object = first !== null && typeof first === "object";
+          const mutable = !object || Reflect.set(first, "__identity", { marker: true });
+          const record = {
+            value: object ? JSON.parse(JSON.stringify(first, (key, value) => key === "__identity" ? undefined : value)) : first,
+            array: Array.isArray(first),
+            same: first === second,
+            mutation: mutable && (!object || second.__identity === first.__identity),
+            cache: ${reach === "require" ? "require.cache[id].exports === first" : "null"},
+            handled,
+            wrappers: globalThis.__dataWrappers,
+          };
+          report({ record${cap ? ', compiled: callsOf("compiled")' : ""} });
+        `;
+            const result = await pair({
+              [`data.${suffix}`]: source,
+              "twin.mjs": use(false),
+              "cap.mjs": capPrelude + use(true),
+            });
+            const twin = result.twin();
+            if (value !== undefined && !(extension && reach === "require"))
+              expect((twin.record.record as Rec).value).toEqual(value);
+            expect(twin.record.record).toMatchObject({ same: true, mutation: true });
+            const cap = result.cap();
+            expect(cap.record).toEqual({ ...twin.record, compiled: [] });
+            expect(cap.exitCode).toBe(0);
+          });
+        }
+      }
+    }
+  }
+});
+
+describe("require-route nonparsed file value", () => {
+  for (const reach of ["require", "import"] as const) {
+    test(`null ${reach} of a CSS asset returns the native ExportDefaultObject value and identity`, async () => {
+      const script = (cap: boolean) => `
+        import { createRequire } from "node:module";
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        const require = createRequire(import.meta.url);
+        ${cap ? "registerLoad(makeTable());" : ""}
+        const id = import.meta.dir + "/style.css" + ${JSON.stringify(cap ? "?" + Q : "")};
+        const first = ${reach === "require" ? "require(id)" : "(await import(id)).default"};
+        const second = ${reach === "require" ? "require(id)" : "(await import(id)).default"};
+        const mutable = Reflect.set(first, "marker", { value: true });
+        report({
+          keys: Object.keys(first).filter(key => key !== "marker"),
+          same: first === second,
+          mutable,
+          marker: first.marker === second.marker,
+          cache: ${reach === "require" ? "require.cache[id].exports === first" : "null"},
+          ${cap ? 'compiled: callsOf("compiled"),' : ""}
+        });
+      `;
+      const result = await pair({
+        "style.css": "body { color: red; }\n",
+        "twin.mjs": script(false),
+        "cap.mjs": capPrelude + script(true),
+      });
+      const twin = result.twin();
+      expect(twin.record).toMatchObject({ keys: [], same: true, mutable: true, marker: true });
+      const cap = result.cap();
+      expect(cap.record).toEqual({ ...twin.record, compiled: [] });
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+});
+
 require("./hook-answer-matrix").hookAnswerCells("keyed-load");

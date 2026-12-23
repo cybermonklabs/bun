@@ -1084,4 +1084,96 @@ describe.concurrent("a typed request of a key with a JavaScript type and no hook
   }
 });
 
+describe("require-route typed native continuation", () => {
+  for (const route of ["no hook", "hook ES text", "hook CommonJS text"] as const) {
+    for (const reach of ["require", "import"] as const) {
+      for (const wrapper of [false, true]) {
+        for (const extension of [false, true]) {
+          for (const loader of ["js", "jsx", "ts", "tsx"] as const) {
+            test(`${route}, ${reach}, type ${loader}, ${wrapper ? "custom" : "default"} Module.wrapper, ${extension ? "replaced" : "native"} Module._extensions: native body, identity, compiled by and invalid text`, async () => {
+              const body =
+                route === "hook ES text"
+                  ? `globalThis.__typedBodies++;\nexport default globalThis.__typedValue;\n`
+                  : `globalThis.__typedBodies++;\nmodule.exports = globalThis.__typedValue;\n`;
+              const broken = `module.exports = (;\n`;
+              const scripts = (cap: boolean) => `
+                import Module, { createRequire } from "node:module";
+                import { callsOf, makeTable, report } from "./observe.mjs";
+                const require = createRequire(import.meta.url);
+                const file = import.meta.dir + "/subject.js";
+                const bad = import.meta.dir + "/broken.js";
+                const handled = [];
+                const hooks = [];
+                globalThis.__typedBodies = 0;
+                globalThis.__typedWrappers = 0;
+                globalThis.__typedValue = { nested: { x: 1 } };
+                ${wrapper ? `Module.wrapper = ["(function(exports,require,module,__filename,__dirname){globalThis.__typedWrappers++;\\n", "\\n})"];` : ""}
+                ${extension ? `Module._extensions[".js"] = function(module, filename) { handled.push(filename); module.exports = globalThis.__typedValue; };` : ""}
+                ${
+                  route === "no hook"
+                    ? ""
+                    : `
+                  Bun.plugin({
+                    name: "typed-route",
+                    setup(build) {
+                      build.onLoad({ filter: /(?:subject|broken)\\.js$/ }, args => {
+                        hooks.push(args.path);
+                        return { contents: args.path === bad ? ${JSON.stringify(broken)} : ${JSON.stringify(body)}, loader: ${JSON.stringify(loader)} };
+                      });
+                    },
+                  });
+                `
+                }
+                ${cap ? "registerLoad(makeTable());" : ""}
+                const id = file + ${JSON.stringify(cap ? "?" + Q : "")};
+                const badId = bad + ${JSON.stringify(cap ? "?" + Q : "")};
+                const load = async path => ${
+                  reach === "require"
+                    ? `require(path, { type: ${JSON.stringify(loader)} })`
+                    : `(await import(path, { with: { type: ${JSON.stringify(loader)} } })).default`
+                };
+                const first = await load(id);
+                const second = await load(id);
+                let wrong;
+                try { const value = await load(badId); wrong = { accepted: value === globalThis.__typedValue }; }
+                catch (error) { wrong = { name: error.name }; }
+                const outcome = {
+                  value: first ?? null,
+                  token: first === globalThis.__typedValue,
+                  nested: first?.nested === globalThis.__typedValue.nested,
+                  same: first === second,
+                  bodies: globalThis.__typedBodies,
+                  wrappers: globalThis.__typedWrappers,
+                  handled,
+                  hooks,
+                  wrong,
+                };
+                report({ outcome${cap ? ', loads: callsOf("load"), compiled: callsOf("compiled").map(({ source, reach }) => ({ source, reach }))' : ""} });
+              `;
+              const result = await pair({
+                "package.json": `{"type":"commonjs"}`,
+                "subject.js": body,
+                "broken.js": broken,
+                "twin.mjs": scripts(false),
+                "cap.mjs": capPrelude + scripts(true),
+              });
+              const twin = result.twin();
+              expect(twin.exitCode).toBe(0);
+              const cap = result.cap();
+              expect(cap.record.outcome).toEqual(twin.record.outcome);
+              expect(cap.record.loads).toEqual([]);
+              expect(cap.record.compiled).toEqual(
+                route === "no hook" && reach === "require" && extension
+                  ? []
+                  : [{ source: body, reach: [reach, loader] }],
+              );
+              expect(cap.exitCode).toBe(0);
+            });
+          }
+        }
+      }
+    }
+  }
+});
+
 require("./hook-answer-matrix").hookAnswerCells("mixed-form");
