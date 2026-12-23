@@ -210,14 +210,16 @@ declare module "bun:loader" {
      * TypeScript, a CommonJS body runs in the `require`'s module inside an overriding `Module.wrapper`, and a data file's
      * value is the `require`'s `module.exports`. Bun asks synchronously: an answer that is a promise is refused with a
      * TypeError, and nothing is loaded. Text that `load` answers while no hook decided gets the module type that Bun's
-     * own load of the key's plain path gives it, so a CommonJS text is a CommonJS module whose body runs; with a
-     * decision, Bun serves the text as it serves a hook's text: one ES record of what Bun printed, whose CommonJS body
-     * does not run. Bun reads a hook's answer once: `user` is that answer object, and when `load` answers that same
-     * object Bun serves it from that read. `text` is the number Bun gives the text this call settles, counted from 1
-     * per key. Bun asks only for a request with no `type` attribute: a typed request of a key gets what Bun's own
-     * import of its plain path with that `type` gives, the hooks' decision first. A `require` given a `type` is a typed
-     * request of its key too: it gets what Bun's own `require` gives for that asset, one asset per key and type. For a
-     * key whose CommonJS body the loader has run itself, `load` may answer the commonjs shape of {@link TableAnswer}.
+     * own load of the key's plain path gives it, so a CommonJS text is a CommonJS module whose body runs, for a
+     * `require` in the `require`'s module inside an overriding `Module.wrapper`, as Bun's own `require` runs a file's
+     * body; with a decision, Bun serves the text as it serves a hook's text: one ES record of what Bun printed, whose
+     * CommonJS body does not run. Bun reads a hook's answer once: `user` is that answer object, and when `load`
+     * answers that same object Bun serves it from that read. `text` is the number Bun gives the text this call
+     * settles, counted from 1 per key. Bun asks only for a request with no `type` attribute: a typed request of a key
+     * gets what Bun's own import of its plain path with that `type` gives, the hooks' decision first. A `require`
+     * given a `type` is a typed request of its key too: it gets what Bun's own `require` gives for that asset, one
+     * asset per key and type. For a key whose CommonJS body the loader has run itself, `load` may answer the commonjs
+     * shape of {@link TableAnswer}.
      *
      * Bun does not ask about a key that is the name of a `build.module()` or `mock.module()` module, unless a load
      * made the key or `keyOf` gives it for its plain path: that module serves the key for every request, also where it

@@ -5,10 +5,6 @@
 #include "ModuleLoader.h"
 #include <optional>
 
-namespace JSC {
-class JSSourceCode;
-}
-
 namespace Bun {
 
 // The one read of a settled answer of the user's `file` `onLoad` hooks or of a table's `load`, by Bun's validator
@@ -62,10 +58,11 @@ struct KeyedText {
     bool entryTakes { true };
 };
 
-// Bun's transpile of `code` as the keyed text `keyed` (transpileKeyedText): the module source of what Bun printed, a
-// CommonJS module of a CommonJS result where the text's module type is not Text, or null, with `res` holding the
-// transpiler's error, or with an exception pending.
-JSC::JSSourceCode* keyedTranspile(Zig::GlobalObject*, const KeyedText& keyed, const CodeString& code, ErrorableResolvedSource& res);
+// Bun's transpile of `code` as the keyed text `keyed` (transpileKeyedText): the module source of what Bun printed, or
+// null, with `res` holding the transpiler's error, or with an exception pending. A CommonJS result where the text's
+// module type is not Text is a CommonJS module; given `target`, a `require`'s module, its body runs there as Bun's own
+// `require` runs a file's body (requireTranspiledSource), which gives `target`.
+JSC::JSValue keyedTranspile(Zig::GlobalObject*, const KeyedText& keyed, const CodeString& code, ErrorableResolvedSource& res, JSCommonJSModule* target);
 
 struct ServeRequest {
     // The specifier Bun's own handling serves the answer under: the plain path, or the key.

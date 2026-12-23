@@ -1230,15 +1230,15 @@ JSValue serveAnswer(Zig::GlobalObject* globalObject, const CheckedAnswer& answer
 template JSValue serveAnswer<true>(Zig::GlobalObject*, const CheckedAnswer&, const ServeRequest&);
 template JSValue serveAnswer<false>(Zig::GlobalObject*, const CheckedAnswer&, const ServeRequest&);
 
-JSSourceCode* keyedTranspile(Zig::GlobalObject* globalObject, const KeyedText& keyed, const CodeString& code, ErrorableResolvedSource& res)
+JSValue keyedTranspile(Zig::GlobalObject* globalObject, const KeyedText& keyed, const CodeString& code, ErrorableResolvedSource& res, JSCommonJSModule* target)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     String written;
     transpileKeyedText(globalObject, keyed.key, keyed.tableId, keyed.referrer, code.string, code.loader, res, keyed.moduleType, String(), &written);
-    RETURN_IF_EXCEPTION(scope, nullptr);
+    RETURN_IF_EXCEPTION(scope, {});
     if (!res.success)
-        return nullptr;
+        return {};
     auto& source = res.result.value;
     if (!keyed.entryTakes) {
         auto provider = Zig::SourceProvider::create(globalObject, source);
@@ -1252,12 +1252,17 @@ JSSourceCode* keyedTranspile(Zig::GlobalObject* globalObject, const KeyedText& k
         text = table->nextText(keyed.key);
     if (!keyed.report.isNull() && table && javaScript) {
         callCompiled(globalObject, table->object.get(), keyed.key, text, code.value.isString() ? code.value : jsString(vm, Zig::toStringCopy(code.string)), keyed.report, code.loader);
-        RETURN_IF_EXCEPTION(scope, nullptr);
+        RETURN_IF_EXCEPTION(scope, {});
     }
     keepWrittenSpecifiers(globalObject, keyed.key, keyed.tableId, WTF::move(written));
     if (source.isCommonJSModule && keyed.moduleType != KeyedModuleType::Text) {
+        if (target) {
+            globalObject->m_loadTables.recordMadeKey(keyed.key);
+            LoadTextIdentity identity { keyed.tableId, text, false };
+            return requireTranspiledSource<false>(globalObject->bunVM(), vm, globalObject, globalObject->moduleLoader(), &res, target, keyed.key, jsString(vm, keyed.key), nullptr, &identity, scope);
+        }
         auto created = Bun::createCommonJSModule(globalObject, nullptr, jsString(vm, keyed.key), source, false, keyed.tableId, text);
-        RETURN_IF_EXCEPTION(scope, nullptr);
+        RETURN_IF_EXCEPTION(scope, {});
         RELEASE_AND_RETURN(scope, JSSourceCode::create(vm, WTF::move(created.value())));
     }
     // One provider of what Bun printed, whatever kind of module it is, as Bun makes of a user hook's text

@@ -463,7 +463,7 @@ JSValue serveOnLoadResult(
     switch (onLoadResult.type) {
     case OnLoadResultTypeCode: {
         if (keyed) {
-            JSSourceCode* code = keyedTranspile(globalObject, *keyed, onLoadResult.value.sourceText, *res);
+            JSValue code = keyedTranspile(globalObject, *keyed, onLoadResult.value.sourceText, *res, commonJSModule);
             if (!scope.exception() && !res->success) {
                 RELEASE_AND_RETURN(scope, reject(JSValue::decode(res->result.err)));
             }
