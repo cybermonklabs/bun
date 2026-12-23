@@ -887,6 +887,7 @@ JSC_DEFINE_HOST_FUNCTION(functionJSCommonJSModule_compile, (JSGlobalObject * glo
 
     String wrappedString = wrapCommonJSForCompile(zigGlobalObject, sourceString);
 
+    moduleObject->fromOwnRead = false;
     moduleObject->sourceCode = makeSource(
         WTF::move(wrappedString),
         SourceOrigin(URL::fileURLWithFileSystemPath(filenameString)),
@@ -1304,6 +1305,7 @@ void JSCommonJSModule::toSyntheticSource(JSC::JSGlobalObject* globalObject,
 void JSCommonJSModule::setExportsObject(JSC::JSValue exportsObject)
 {
     m_answerNamespace.clear();
+    fromOwnRead = false;
     this->putDirect(vm(), JSC::PropertyName(clientData(vm())->builtinNames().exportsPublicName()), exportsObject, 0);
 }
 
@@ -1550,6 +1552,7 @@ void JSCommonJSModule::evaluate(
         return;
 
     this->sourceCode = JSC::SourceCode(WTF::move(sourceProvider));
+    this->fromOwnRead = true;
 
     evaluateCommonJSModuleOnce(vm, globalObject, this, this->m_dirname.get(), this->m_filename.get());
 }
@@ -1564,6 +1567,7 @@ void JSCommonJSModule::evaluate(
     if (this->hasEvaluated)
         return;
     this->sourceCode = JSC::SourceCode(WTF::move(sourceProvider));
+    this->fromOwnRead = true;
     evaluateCommonJSModuleOnce(vm, globalObject, this, this->m_dirname.get(), this->m_filename.get());
 }
 
@@ -1647,7 +1651,8 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     ResolvedSource& source,
     bool isBuiltIn,
     uint64_t loadTableId,
-    unsigned loadText)
+    unsigned loadText,
+    bool ownRead)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1692,6 +1697,7 @@ std::optional<JSC::SourceCode> createCommonJSModule(
             moduleObject = createRequireMapModule(globalObject, graph, requireMap, requireMapKey, sourceURL, JSC::SourceCode(WTF::move(sourceProvider)));
             RETURN_IF_EXCEPTION(scope, {});
         }
+        moduleObject->fromOwnRead = ownRead;
         if (loadTableId) {
             moduleObject->m_keyedTextTableId = loadTableId;
             moduleObject->m_keyedTextKey = WTF::move(keyedTextKey);
@@ -1798,16 +1804,21 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
             sourceURL));
 }
 
-std::optional<JSC::SourceCode> requiredCommonJSModuleSource(Zig::GlobalObject* globalObject, JSString* requireMapKey, const WTF::String& key)
+JSCommonJSModule* requiredCommonJSModule(Zig::GlobalObject* globalObject, JSString* requireMapKey)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue entry = globalObject->requireMap()->get(globalObject, requireMapKey);
-    RETURN_IF_EXCEPTION(scope, std::nullopt);
+    RETURN_IF_EXCEPTION(scope, nullptr);
     JSCommonJSModule* moduleObject = entry ? dynamicDowncast<JSCommonJSModule>(entry) : nullptr;
     // Such a record gets its text from the fetch that its `require` makes (createCommonJSModule's `requirePlaced`).
     if (!moduleObject || (!moduleObject->hasEvaluated && moduleObject->sourceCode.isNull()))
-        return std::nullopt;
+        return nullptr;
+    return moduleObject;
+}
+
+JSC::SourceCode requiredCommonJSModuleSource(const WTF::String& key)
+{
     return commonJSModuleSyntheticSourceCode(Zig::toSourceOrigin(key, false), key, nullptr);
 }
 

@@ -1118,12 +1118,15 @@ static JSValue fetchESMSourceCode(
 
     bool wasModuleMock = false;
 
-    // A key that a load made keeps the CommonJS record that a `require` made: a table's answer, or a read of the file,
-    // could give the import another module (BunLoaderKeyedLoad.h fetchRequiredRecord).
+    // A key that a load made keeps the CommonJS record that a `require` made: a table's answer could give the import
+    // another module (BunLoaderKeyedLoad.h fetchRequiredRecord). Where nothing answered (`ownRead`), the import reads the
+    // file for itself, as Bun's own import of a file that a `require` loaded does: no table and no hook is asked again,
+    // and the transpile below gives that record (createCommonJSModule) or a module of the import's own.
+    bool ownRead = false;
     if (globalObject->m_loadTables.hasOwnedKeys() && !graph && !typeAttribute) {
         WTF::String key = specifier->toWTFString();
         if (globalObject->m_loadTables.isOwnedKey(key)) {
-            JSValue required = Bun::fetchRequiredRecord(globalObject, specifierJS, key, referrer);
+            JSValue required = Bun::fetchRequiredRecord(globalObject, specifierJS, key, referrer, ownRead);
             if (auto* exception = scope.exception()) {
                 (void)scope.tryClearException();
                 RELEASE_AND_RETURN(scope, reject(exception));
@@ -1137,7 +1140,7 @@ static JSValue fetchESMSourceCode(
     }
 
     // A module under a registered key is loaded through its load's table (BunLoaderKeyedLoad.h).
-    if (globalObject->m_loadTables.hasTables() && !graph) {
+    if (!ownRead && globalObject->m_loadTables.hasTables() && !graph) {
         JSValue keyed = Bun::fetchKeyedSource<allowPromise>(globalObject, specifier, referrer, typeAttribute);
         if (auto* exception = scope.exception()) {
             (void)scope.tryClearException();
@@ -1152,7 +1155,7 @@ static JSValue fetchESMSourceCode(
 
     // A plain path that the realm's plain table holds is loaded through it (BunLoaderPlainLoad.h).
     bool plainLoadsFile = false;
-    if (globalObject->m_loadTables.plainTable().isInstalled() && !graph) {
+    if (!ownRead && globalObject->m_loadTables.plainTable().isInstalled() && !graph) {
         JSValue plain = Bun::fetchPlainSource<allowPromise>(globalObject, specifier, referrer, typeAttribute, plainLoadsFile);
         if (auto* exception = scope.exception()) {
             (void)scope.tryClearException();
@@ -1167,7 +1170,7 @@ static JSValue fetchESMSourceCode(
 
     // When "bun test" is enabled, allow users to override builtin modules
     // This is important for being able to trivially mock things like the filesystem.
-    if (isBunTest && !plainLoadsFile) {
+    if (isBunTest && !plainLoadsFile && !ownRead) {
         JSC::JSValue virtualModuleResult = Bun::runVirtualModule(globalObject, specifier, wasModuleMock, graph);
         RETURN_IF_EXCEPTION(scope, {});
         if (virtualModuleResult) {
@@ -1259,7 +1262,7 @@ static JSValue fetchESMSourceCode(
     }
 
     // When "bun test" is NOT enabled, disable users from overriding builtin modules
-    if (!isBunTest && !plainLoadsFile) {
+    if (!isBunTest && !plainLoadsFile && !ownRead) {
         JSC::JSValue virtualModuleResult = Bun::runVirtualModule(globalObject, specifier, wasModuleMock, graph);
         RETURN_IF_EXCEPTION(scope, {});
         if (virtualModuleResult) {

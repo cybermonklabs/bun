@@ -116,7 +116,8 @@ public:
     // the realm, also once no live load holds its query: Bun's own virtual-module path never serves such a key, and
     // while Bun's require cache or the module loader holds the record that a request of the key made, every later
     // untyped request gets that record and no table is asked about it (fetchRequiredRecord, requireImportedRecord),
-    // since a table's answer could make a second module of the key.
+    // since a table's answer could make a second module of the key; an import that nothing answered reads the file for
+    // itself instead (fetchRequiredRecord's `ownRead`).
     bool hasOwnedKeys() const { return !m_ownedKeys.isEmpty(); }
     bool isOwnedKey(const WTF::String& key) const { return m_ownedKeys.contains(key); }
 
@@ -256,8 +257,12 @@ bool servesVirtualModule(Zig::GlobalObject*, const WTF::String& key);
 // rejected answer, one that Bun refuses or code that does not compile fails the request, as it fails Bun's own load;
 // otherwise the record answers. An object answer's exports are read when the request's module record is made, as Bun's
 // own import reads them, so a getter's error fails that record and the key keeps it, as natively
-// (requiredCommonJSModuleSourceReadingAnswer). `referrer` is the importer, as Bun's own import passes it.
-JSC::JSValue fetchRequiredRecord(Zig::GlobalObject*, JSC::JSString* specifier, const WTF::String& key, BunString* referrer);
+// (requiredCommonJSModuleSourceReadingAnswer). `referrer` is the importer, as Bun's own import passes it. Where nothing
+// answered, no hook deciding the import and the record being Bun's own read of the file (JSCommonJSModule::fromOwnRead),
+// `ownRead` is set and the empty value given: the import reads the file for itself and asks no table, so a CommonJS
+// result binds the record and any other result is the import's own module, as Bun's own import of a file that a
+// `require` loaded.
+JSC::JSValue fetchRequiredRecord(Zig::GlobalObject*, JSC::JSString* specifier, const WTF::String& key, BunString* referrer, bool& ownRead);
 
 // fetchCommonJSModule, before any table, for an untyped `require` of `key`, a key that a load made: whether the module
 // loader holds an entry of the key, the ES record that an import made or the entry that an import is still fetching,

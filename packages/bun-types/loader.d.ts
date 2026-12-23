@@ -302,7 +302,12 @@ declare module "bun:loader" {
    * that a `require` meets, or for a `require` any promise. Otherwise the answer's value is not used, and it gets no
    * text number, `compiled` report or table call. A request with a `type` attribute gets its asset, as `table.load`
    * says. Once the record is deleted, as from `require.cache`, the next request of the key loads it again, through the
-   * table of its query or Bun's own load.
+   * table of its query or Bun's own load. Where nothing answered, an import is the exception: when the record is a
+   * CommonJS record that Bun's own read of the file gave, through the load's null answer or Bun's own `require`, and
+   * no hook decides the import, the import reads the file for itself, still asking no table, as Bun's own import of a
+   * file that a `require` loaded does: a CommonJS result gets that record, and any other result is the import's own
+   * module. An answer that made the record, a hook's or a load's, and a later writer of it, such as `mock.module()` or
+   * `module._compile()`, leave the import that record.
    */
   export function registerLoad(table: LoadTable): () => void;
 
@@ -372,8 +377,9 @@ declare module "bun:loader" {
      * record, and once for a `require` of a record that exists or that an import is fetching, as Bun's own `require`
      * runs them before its registry check; a `require` gives what Bun's `require` of that record gives. When a
      * `require` makes the record and the load gives a CommonJS text with no decision of the user's `onLoad` hooks,
-     * the record is that CommonJS module, and an import of it gets that record while it lives, the user's hooks
-     * running as Bun's own import of the file runs them, their answer handled for its errors alone (see
+     * the record is that CommonJS module. While it lives, an import gets that record where a user hook decides it,
+     * the answer handled for its errors alone, and where the text was the load's; where the text was Bun's own read of
+     * the file, after the load's null answer, an import that no hook decides reads the file for itself (see
      * {@link registerLoad}). With a decision, the text goes to the module loader as an ES module, as Bun's own
      * `require` serves a hook's text, so a CommonJS body does not run and an import makes no further hook call. Any
      * other answer, or a key whose query no live load holds, throws a TypeError, and nothing is loaded. Null is Bun's

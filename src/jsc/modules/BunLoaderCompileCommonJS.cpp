@@ -120,6 +120,7 @@ EncodedJSValue compileUnderLoad(Zig::GlobalObject* globalObject, JSCommonJSModul
     auto provider = Zig::SourceProvider::create(globalObject, wrapped, SourceProviderSourceType::Program);
     provider->setLoadIdentity(tableId, text);
     provider->setCompileWrapper(wrapperStart, wrapperEnd);
+    record->fromOwnRead = false;
     record->sourceCode = SourceCode(WTF::move(provider));
     evaluateCommonJSModuleOnce(vm, globalObject, record, jsString(vm, dirnameString), jsString(vm, filenameString), require);
     RETURN_IF_EXCEPTION(scope, {});
@@ -205,6 +206,7 @@ BoundBuiltinLoad builtinLoaderUnderLoad(Zig::GlobalObject* globalObject, JSCommo
         return BoundBuiltinLoad::Served;
     JSValue require = requireOfKey(globalObject, tableId, key);
     RETURN_IF_EXCEPTION(scope, BoundBuiltinLoad::Served);
+    record->fromOwnRead = false;
     record->sourceCode = SourceCode(WTF::move(provider));
     scope.release();
     evaluateCommonJSModuleOnce(vm, globalObject, record, record->m_dirname.get(), record->m_filename.get(), require);

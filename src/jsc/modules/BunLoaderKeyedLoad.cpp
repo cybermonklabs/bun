@@ -272,7 +272,8 @@ static void keepWrittenSpecifiers(Zig::GlobalObject* globalObject, const String&
         table->writtenDynamicSpecifiers.set(key, WTF::move(dynamicForms));
 }
 
-// The module source of what Bun's transpiler made of a keyed text, as fetchESMSourceCode makes it.
+// The module source of what Bun's transpiler made of a keyed text that Bun's own read of the key's file gave, as
+// fetchESMSourceCode makes it.
 static JSValue sourceCodeOf(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, ErrorableResolvedSource& res, unsigned text)
 {
     auto& vm = globalObject->vm();
@@ -283,7 +284,7 @@ static JSValue sourceCodeOf(Zig::GlobalObject* globalObject, const KeyedFetch& f
     }
     auto& source = res.result.value;
     if (source.isCommonJSModule) {
-        auto created = Bun::createCommonJSModule(globalObject, nullptr, jsString(vm, fetch.key), source, false, fetch.tableId, text);
+        auto created = Bun::createCommonJSModule(globalObject, nullptr, jsString(vm, fetch.key), source, false, fetch.tableId, text, true);
         RETURN_IF_EXCEPTION(scope, {});
         if (!created.has_value())
             return {};
@@ -526,11 +527,11 @@ static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject,
     }
     if (!fetch.type.isNull() || !fetch.made)
         return std::nullopt;
-    auto required = requiredCommonJSModuleSource(globalObject, jsString(vm, fetch.key), fetch.key);
+    auto* required = requiredCommonJSModule(globalObject, jsString(vm, fetch.key));
     RETURN_IF_EXCEPTION(scope, std::nullopt);
     if (!required)
         return std::nullopt;
-    return JSValue(JSSourceCode::create(vm, WTF::move(*required)));
+    return JSValue(JSSourceCode::create(vm, requiredCommonJSModuleSource(fetch.key)));
 }
 
 // An import's fetch once the pending answer of the user's hooks settled with `value`. A fetch that another request's
@@ -808,20 +809,24 @@ static String madeKeyHookPath(Zig::GlobalObject* globalObject, const String& key
     return tables.tableOfKey(key) ? tables.plainPathOfKey(key) : key;
 }
 
-JSValue fetchRequiredRecord(Zig::GlobalObject* globalObject, JSString* specifier, const String& key, BunString* referrer)
+JSValue fetchRequiredRecord(Zig::GlobalObject* globalObject, JSString* specifier, const String& key, BunString* referrer, bool& ownRead)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto required = requiredCommonJSModuleSource(globalObject, specifier, key);
+    auto* record = requiredCommonJSModule(globalObject, specifier);
     RETURN_IF_EXCEPTION(scope, {});
-    if (!required)
+    if (!record)
         return {};
     String path = madeKeyHookPath(globalObject, key);
     UserHooksAnswer user = askUserHooks(globalObject, path);
     RETURN_IF_EXCEPTION(scope, {});
+    if (user.state == UserHooksAnswer::State::None && record->fromOwnRead) {
+        ownRead = true;
+        return {};
+    }
     if (user.state == UserHooksAnswer::State::Pending) {
         // A pending or rejected answer of the user's hook is awaited, as Bun's own import awaits it.
-        auto* continuation = JSNativeStdFunction::create(vm, globalObject, 1, String(), [path, key, referrer = referrer->toWTFString(), record = WTF::move(*required)](JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame) -> EncodedJSValue {
+        auto* continuation = JSNativeStdFunction::create(vm, globalObject, 1, String(), [path, key, referrer = referrer->toWTFString()](JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame) -> EncodedJSValue {
             auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
             auto& vm = globalObject->vm();
             auto scope = DECLARE_THROW_SCOPE(vm);
@@ -832,7 +837,7 @@ JSValue fetchRequiredRecord(Zig::GlobalObject* globalObject, JSString* specifier
             RETURN_IF_EXCEPTION(scope, {});
             if (answer.checked.type == OnLoadResultTypeObject)
                 return JSValue::encode(requiredCommonJSModuleSourceReadingAnswer(globalObject, key, answer.checked.value.object.getObject()));
-            return JSValue::encode(JSSourceCode::create(vm, SourceCode(record)));
+            return JSValue::encode(JSSourceCode::create(vm, requiredCommonJSModuleSource(key)));
         });
         JSObject* loaded = uncheckedDowncast<JSPromise>(user.promise)->then(globalObject, continuation, jsUndefined());
         RETURN_IF_EXCEPTION(scope, {});
@@ -848,7 +853,7 @@ JSValue fetchRequiredRecord(Zig::GlobalObject* globalObject, JSString* specifier
         if (user.settled->checked.type == OnLoadResultTypeObject)
             RELEASE_AND_RETURN(scope, requiredCommonJSModuleSourceReadingAnswer(globalObject, key, user.settled->checked.value.object.getObject()));
     }
-    return JSSourceCode::create(vm, WTF::move(*required));
+    return JSSourceCode::create(vm, requiredCommonJSModuleSource(key));
 }
 
 static void throwAsyncModuleRequire(Zig::GlobalObject* globalObject, ThrowScope& scope, const String& path)

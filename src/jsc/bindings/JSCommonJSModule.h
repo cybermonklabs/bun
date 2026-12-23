@@ -95,6 +95,11 @@ public:
     // (setExportsObject) or a run of the body clears it. An answer with no namespace leaves it null, so an import gets
     // the names Bun derives.
     JSC::WriteBarrier<JSC::JSObject> m_answerNamespace;
+    // The record's text is Bun's own read of its file, which no user hook or load answer decided: the keyed own read
+    // (createCommonJSModule's `ownRead`) or Bun's own `require` (evaluate). Where no hook decides an import of a key
+    // that a load made, the import then reads the file for itself (BunLoaderKeyedLoad.h fetchRequiredRecord). Every
+    // other writer of the record's text or `module.exports` clears it.
+    bool fromOwnRead { false };
 
     bool ignoreESModuleAnnotation { false };
     JSC::SourceCode sourceCode = JSC::SourceCode();
@@ -201,7 +206,9 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     bool isBuiltIn,
     // A text of a `bun:loader` load: its provider carries the text number, and no `--isolate` global may reuse it.
     uint64_t loadTableId = 0,
-    unsigned loadText = 0);
+    unsigned loadText = 0,
+    // The text is Bun's own read of the key's file, which no hook or load answer decided (fromOwnRead).
+    bool ownRead = false);
 
 std::optional<JSC::SourceCode> createCommonJSModule(
     Zig::GlobalObject* globalObject,
@@ -210,10 +217,12 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     Ref<JSC::SourceProvider>&& provider,
     bool ignoreESModuleAnnotation);
 
-// The module source that binds an import of `key` to the CommonJS record that the global require cache holds under
-// `requireMapKey`, as createCommonJSModule gives it once it finds that record; nullopt when the cache holds none, or
-// holds one that a `require` placed and whose text is still to come.
-std::optional<JSC::SourceCode> requiredCommonJSModuleSource(Zig::GlobalObject*, JSC::JSString* requireMapKey, const WTF::String& key);
+// The CommonJS record that the global require cache holds under `requireMapKey`, or null when it holds none, or holds
+// one that a `require` placed and whose text is still to come.
+JSCommonJSModule* requiredCommonJSModule(Zig::GlobalObject*, JSC::JSString* requireMapKey);
+// The module source that binds an import of `key` to the CommonJS record that the global require cache holds under that
+// key (requiredCommonJSModule), as createCommonJSModule gives it once it finds that record.
+JSC::SourceCode requiredCommonJSModuleSource(const WTF::String& key);
 // That source for `key`, whose generator first reads `answerExports`, a user hook's object answer for the import, as
 // the answer's own module reads it when its record is made (Zig::objectModuleExports), so that a getter's error fails
 // the making of the import's module record, which the module loader then keeps for the key.
