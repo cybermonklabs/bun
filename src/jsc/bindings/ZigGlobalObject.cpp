@@ -4353,12 +4353,13 @@ JSC::JSObject* GlobalObject::moduleLoaderCreateImportMetaProperties(JSGlobalObje
     JSModuleRecord* record,
     RefPtr<JSC::ScriptFetcher>)
 {
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     auto* importMeta = Zig::ImportMetaObject::create(globalObject, key);
+    RETURN_IF_EXCEPTION(scope, nullptr);
     auto* graph = Bun::moduleGraphOfLoader(globalObject, loader);
     importMeta->setModuleGraph(globalObject->vm(), graph);
     auto* zigGlobalObject = uncheckedDowncast<Zig::GlobalObject>(globalObject);
     if (zigGlobalObject->m_loadTables.hasTables() && !graph) {
-        auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
         Bun::setKeyedImportMetaRequire(zigGlobalObject, importMeta, key);
         RETURN_IF_EXCEPTION(scope, nullptr);
     }
