@@ -62,6 +62,15 @@ OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject*, JSC::JSValue, BunS
 // (jsFunctionOnLoadObjectResultResolve), or the answer's rejection.
 JSC::JSPromise* handlePendingVirtualModuleResult(Zig::GlobalObject*, JSC::JSPromise* answer, BunString* specifier, BunString* referrer, bool wasModuleMock);
 
+struct KeyedText;
+
+// What Bun makes of a validated `onLoad` answer for `specifier` (handleVirtualModuleResult): with `allowPromise`, an
+// internal promise that the module's source fulfils and that a refusal or a compile error rejects, or `commonJSModule`
+// itself when an object answer gives it its __esModule default as its exports; else the source, or a throw. `keyed`
+// compiles a code answer under a load's key (keyedTranspile) in place of Bun__transpileVirtualModule.
+template<bool allowPromise>
+JSC::JSValue serveOnLoadResult(Zig::GlobalObject*, const OnLoadResult&, ErrorableResolvedSource*, BunString* specifier, BunString* referrer, bool wasModuleMock, JSCommonJSModule* commonJSModule, const KeyedText* keyed = nullptr);
+
 // What Bun's own `require` makes of a user hook's answer for `specifier` (fetchCommonJSModule, handleVirtualModuleResult):
 // `target` itself when an object answer gives it its __esModule default as its exports, else an internal promise that a
 // refusal or a compile error rejects, that the module's source fulfils, and that a pending answer leaves pending.

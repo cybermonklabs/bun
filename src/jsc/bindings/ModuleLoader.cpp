@@ -35,6 +35,7 @@
 #include <JavaScriptCore/JSMapInlines.h>
 
 #include "../modules/ObjectModule.h"
+#include "BunLoaderAnswer.h"
 #include "JSCommonJSModule.h"
 #include "IsolatedModuleCache.h"
 #include "ModuleGraph.h"
@@ -374,14 +375,15 @@ JSC::JSPromise* handlePendingVirtualModuleResult(Zig::GlobalObject* globalObject
 }
 
 template<bool allowPromise>
-static JSValue serveOnLoadResult(
+JSValue serveOnLoadResult(
     Zig::GlobalObject* globalObject,
     const OnLoadResult& onLoadResult,
     ErrorableResolvedSource* res,
     BunString* specifier,
     BunString* referrer,
     bool wasModuleMock,
-    JSCommonJSModule* commonJSModule)
+    JSCommonJSModule* commonJSModule,
+    const KeyedText* keyed)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -427,6 +429,13 @@ static JSValue serveOnLoadResult(
 
     switch (onLoadResult.type) {
     case OnLoadResultTypeCode: {
+        if (keyed) {
+            JSSourceCode* code = keyedTranspile(globalObject, *keyed, onLoadResult.value.sourceText, *res);
+            if (!scope.exception() && !res->success) {
+                RELEASE_AND_RETURN(scope, reject(JSValue::decode(res->result.err)));
+            }
+            RELEASE_AND_RETURN(scope, rejectOrResolve(code));
+        }
         Bun__transpileVirtualModule(globalObject, specifier, referrer, &onLoadResult.value.sourceText.string, onLoadResult.value.sourceText.loader, res);
         if (!res->success) {
             RELEASE_AND_RETURN(scope, reject(JSValue::decode(res->result.err)));
@@ -471,6 +480,9 @@ static JSValue serveOnLoadResult(
     }
     }
 }
+
+template JSValue serveOnLoadResult<true>(Zig::GlobalObject*, const OnLoadResult&, ErrorableResolvedSource*, BunString*, BunString*, bool, JSCommonJSModule*, const KeyedText*);
+template JSValue serveOnLoadResult<false>(Zig::GlobalObject*, const OnLoadResult&, ErrorableResolvedSource*, BunString*, BunString*, bool, JSCommonJSModule*, const KeyedText*);
 
 template<bool allowPromise>
 static JSValue handleVirtualModuleResult(
@@ -741,7 +753,7 @@ JSValue fetchCommonJSModule(
                 RELEASE_AND_RETURN(scope, JSValue {});
             }
             case JSPromise::Status::Pending: {
-                JSC::throwTypeError(globalObject, scope, makeString("require() async module \""_s, specifierWtfString, "\" is unsupported. use \"await import()\" instead."_s));
+                JSC::throwTypeError(globalObject, scope, makeString("require() async module \""_s, globalObject->m_loadTables.fileNameOfKey(specifierWtfString), "\" is unsupported. use \"await import()\" instead."_s));
                 RELEASE_AND_RETURN(scope, JSValue {});
             }
             case JSPromise::Status::Fulfilled: {
@@ -812,7 +824,7 @@ JSValue fetchCommonJSModule(
                 RELEASE_AND_RETURN(scope, JSValue {});
             }
             case JSPromise::Status::Pending: {
-                JSC::throwTypeError(globalObject, scope, makeString("require() async module \""_s, specifierWtfString, "\" is unsupported. use \"await import()\" instead."_s));
+                JSC::throwTypeError(globalObject, scope, makeString("require() async module \""_s, globalObject->m_loadTables.fileNameOfKey(specifierWtfString), "\" is unsupported. use \"await import()\" instead."_s));
                 RELEASE_AND_RETURN(scope, JSValue {});
             }
             case JSPromise::Status::Fulfilled: {
@@ -1075,7 +1087,7 @@ static JSValue fetchESMSourceCode(
 
     // A module under a registered key is loaded through its load's table (BunLoaderKeyedLoad.h).
     if (globalObject->m_loadTables.hasTables() && !graph) {
-        JSValue keyed = Bun::fetchKeyedSource(globalObject, specifier, referrer, typeAttribute);
+        JSValue keyed = Bun::fetchKeyedSource<allowPromise>(globalObject, specifier, referrer, typeAttribute);
         if (auto* exception = scope.exception()) {
             (void)scope.tryClearException();
             RELEASE_AND_RETURN(scope, reject(exception));

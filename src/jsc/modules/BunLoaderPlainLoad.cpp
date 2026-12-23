@@ -324,14 +324,10 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     auto* entry = loader->registryEntry(keyIdentifier);
     if (!entry) {
         BunString keyZ = Bun::toString(key);
-        bool decided = false;
-        JSValue source = fetchKeyedSource(globalObject, &keyZ, referrer, nullptr, &decided, true);
+        JSValue source = fetchKeyedSource<true>(globalObject, &keyZ, referrer, nullptr, target);
         RETURN_IF_EXCEPTION(scope, {});
-        if (auto* promise = dynamicDowncast<JSPromise>(source)) {
-            scope.release();
-            refusePendingRequire(globalObject, promise, key, referrer);
-            return {};
-        }
+        if (!source || source == JSValue(target))
+            return source;
         // A CommonJS text went into `target` (createCommonJSModule), which the user's hooks did not decide on, and is
         // evaluated there, as Bun's own `require` evaluates a CommonJS file: the module loader never holds it, and a
         // later import reads the key again, as Bun's own import of the file does, unless a load made the key

@@ -1,0 +1,96 @@
+#pragma once
+
+#include "root.h"
+#include "BunLoaderKeyedLoad.h"
+#include "ModuleLoader.h"
+#include <optional>
+
+namespace JSC {
+class JSSourceCode;
+}
+
+namespace Bun {
+
+// The one read of a settled answer of the user's `file` `onLoad` hooks or of a table's `load`, by Bun's validator
+// (handleOnLoadResultNotPromise): its code and loader, its `exports`, or the error it refuses the answer with. It owns
+// the bytes of a typed-array `contents`, which OnLoadResult keeps with no inline capacity, so a move keeps the slice
+// valid; a copy would leave it pointing into the original.
+struct CheckedAnswer {
+    JSC::JSValue answer;
+    OnLoadResult checked;
+
+    CheckedAnswer(JSC::JSValue, OnLoadResult&&);
+    CheckedAnswer(CheckedAnswer&&) = default;
+    CheckedAnswer& operator=(CheckedAnswer&&) = default;
+    CheckedAnswer(const CheckedAnswer&) = delete;
+    CheckedAnswer& operator=(const CheckedAnswer&) = delete;
+};
+
+struct UserHooksAnswer {
+    enum class State : uint8_t { None,
+        Settled,
+        Pending };
+    State state { State::None };
+    // Pending: the hook's promise.
+    JSC::JSValue promise;
+    // Settled: the validator's read of the answer.
+    std::optional<CheckedAnswer> settled;
+};
+
+// Runs the user's `file` `onLoad` hooks about `path` once (Bun__runVirtualModule): no hook, a settled answer that Bun's
+// validator accepted, or a pending one. A throw of a hook and the runner's refusal propagate, and the validator's
+// refusal of a settled answer is thrown with Bun's own error.
+UserHooksAnswer askUserHooks(Zig::GlobalObject*, const WTF::String& path);
+// The validator's read of a pending answer's value, once it settled; its refusal is thrown.
+CheckedAnswer settleUserHooks(Zig::GlobalObject*, const WTF::String& path, JSC::JSValue value);
+// The validator's read of an answer of the user's hooks that Bun's own `require` asked for (fetchCommonJSModule); its
+// refusal is thrown.
+CheckedAnswer checkUserAnswer(Zig::GlobalObject*, const WTF::String& path, JSC::JSValue value);
+
+// A text that serveOnLoadResult compiles under a key in place of Bun__transpileVirtualModule (keyedTranspile).
+struct KeyedText {
+    WTF::String key;
+    uint64_t tableId;
+    // The number `load` was asked with; 0: the next number of the key's table, taken when an entry takes the text.
+    unsigned text;
+    // `by` of the `table.compiled` report of a JavaScript-family text that an entry takes; null for none.
+    ASCIILiteral report;
+    KeyedModuleType moduleType;
+    WTF::String referrer;
+    // Whether the entry that gets the compiled text takes it: only then does the text take its number, make its report
+    // and keep what its imports wrote, before its module runs. Any other text is compiled for its errors only.
+    bool entryTakes { true };
+};
+
+// Bun's transpile of `code` as the keyed text `keyed` (transpileKeyedText): the module source of what Bun printed, a
+// CommonJS module of a CommonJS result where the text's module type is not Text, or null, with `res` holding the
+// transpiler's error, or with an exception pending.
+JSC::JSSourceCode* keyedTranspile(Zig::GlobalObject*, const KeyedText& keyed, const CodeString& code, ErrorableResolvedSource& res);
+
+struct ServeRequest {
+    // The specifier Bun's own handling serves the answer under: the plain path, or the key.
+    BunString* path;
+    BunString* referrer;
+    // A `require`'s record, for which an object answer's __esModule default is the exports.
+    JSCommonJSModule* target = nullptr;
+    // A text served under a key; null: Bun__transpileVirtualModule.
+    const KeyedText* keyed = nullptr;
+};
+
+// Serves `answer` through Bun's own handling of a hook's answer (serveOnLoadResult), in the request's mode: with
+// `allowPromise`, an internal promise that the module source fulfils or that a compile error rejects, or the target;
+// else the source, or a throw.
+template<bool allowPromise>
+JSC::JSValue serveAnswer(Zig::GlobalObject*, const CheckedAnswer& answer, const ServeRequest&);
+
+// For a non-null answer of a table's `load` about `path`: refuses a promise with a TypeError, since `load` answers
+// synchronously; else the read to serve. That is `user`, the read of the user's hooks' answer, when the table answered
+// that object; otherwise the validator's read of the table's answer, which `owned` holds, with its refusal thrown. Null
+// with an exception pending.
+const CheckedAnswer* checkTableAnswer(Zig::GlobalObject*, const WTF::String& path, JSC::JSValue answer, const CheckedAnswer* user, std::optional<CheckedAnswer>& owned);
+
+// What Bun's own `require` makes of `served`, which serveAnswer<true> gave for `target` (fetchCommonJSModule): `target`
+// when an object answer gave it its exports, the module source to provide, or a refusal or a compile error thrown.
+JSC::JSValue requireResultOf(Zig::GlobalObject*, JSC::JSValue served, JSCommonJSModule* target);
+
+}

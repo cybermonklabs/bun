@@ -951,7 +951,7 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         // Any other Evaluating record (one with top-level await) must not
         // reach loadModuleSync: Link() and Evaluate() reject that status.
         if (isModuleEvaluating(entry->record()))
-            return throwVMTypeError(globalObject, scope, makeString("require() async module \""_s, keyString, "\" is unsupported. use \"await import()\" instead."_s));
+            return throwVMTypeError(globalObject, scope, makeString("require() async module \""_s, globalObject->m_loadTables.fileNameOfKey(keyString), "\" is unsupported. use \"await import()\" instead."_s));
     }
 
     JSPromise* promise = loader->loadModuleSync(globalObject, key, nullptr, nullptr);
@@ -994,7 +994,7 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         // second namespace object once that outer load completes.
         if (!entryExistedBefore)
             loader->removeEntry(key); // takes the loader's cellLock itself
-        return throwVMTypeError(globalObject, scope, makeString("require() async module \""_s, keyString, "\" is unsupported. use \"await import()\" instead."_s));
+        return throwVMTypeError(globalObject, scope, makeString("require() async module \""_s, globalObject->m_loadTables.fileNameOfKey(keyString), "\" is unsupported. use \"await import()\" instead."_s));
     }
     }
 

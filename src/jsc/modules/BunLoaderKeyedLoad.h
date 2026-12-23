@@ -61,6 +61,9 @@ public:
     size_t queryStart(const WTF::String& key) const;
     // The key without its query: the plain path that Bun reads and that the user's hooks are asked about.
     WTF::String plainPathOfKey(const WTF::String& key) const;
+    // The file a Bun message names for `key`, as Bun's own messages name a file: the plain path of a key whose query a
+    // live load holds; any other string, such as a key that Bun's own load serves with no table, as it is.
+    WTF::String fileNameOfKey(const WTF::String& key) const;
     Table* tableOfKey(const WTF::String& key) const;
     // The object that `registerLoad` registered for the table of `key`, or null.
     JSC::JSObject* objectOfKey(const WTF::String& key) const;
@@ -204,8 +207,9 @@ enum class KeyedModuleType : int32_t {
 
 // Bun's transpile of `source`, a text of `key` in the load `tableId`, with `loader`, under the key, with the module
 // type that `moduleType` names for the key's plain path imported with `typeAttribute`, the request's type attribute
-// (null: none). What the text's imports wrote is kept with the table for resolveKeyedImport.
-void transpileKeyedText(Zig::GlobalObject*, const WTF::String& key, uint64_t tableId, const WTF::String& referrer, const EncodedSlice& source, BunLoaderType, ErrorableResolvedSource&, KeyedModuleType moduleType = KeyedModuleType::Path, const WTF::String& typeAttribute = WTF::String());
+// (null: none). What the text's imports wrote is kept with the table for resolveKeyedImport, or, given `written`, set
+// there for the caller to keep once an entry takes the text.
+void transpileKeyedText(Zig::GlobalObject*, const WTF::String& key, uint64_t tableId, const WTF::String& referrer, const EncodedSlice& source, BunLoaderType, ErrorableResolvedSource&, KeyedModuleType moduleType = KeyedModuleType::Path, const WTF::String& typeAttribute = WTF::String(), WTF::String* written = nullptr);
 
 // GlobalObject::moduleLoaderResolve: the key that an import in the own text of a module under a registered key
 // resolves to, or nullopt for Bun's own resolution. A key that Bun's own virtual-module path serves
@@ -254,20 +258,22 @@ JSC::JSValue fetchRequiredRecord(Zig::GlobalObject*, JSC::JSString* specifier, c
 bool requireImportedRecord(Zig::GlobalObject*, JSC::JSModuleLoader*, const WTF::String& key);
 
 // For a `require` that met `answer`, a pending answer of the user's `file` `onLoad` hooks about `path`: throws Bun's own
-// TypeError for an async module, as Bun's own `require` refuses such an answer, and, as Bun's own `require` still does,
-// gives the answer to Bun's own handling of it (handlePendingVirtualModuleResult), with `referrer` as Bun's own
-// `require` passes it. Once the answer settles, that handling validates its value and compiles its contents, and runs
-// nothing; a refused value, contents that do not compile or the answer's rejection reject a promise that nothing
-// handles. No table is asked.
+// TypeError for an async module, which names `path`, as Bun's own `require` refuses such an answer, and, as Bun's own
+// `require` still does, gives the answer to Bun's own handling of it (handlePendingVirtualModuleResult), with `referrer`
+// as Bun's own `require` passes it. Once the answer settles, that handling validates its value and compiles its
+// contents, and runs nothing; a refused value, contents that do not compile or the answer's rejection reject a promise
+// that nothing handles. No table is asked.
 void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF::String& path, BunString* referrer);
 
 // fetchESMSourceCode: the source of a module under a registered key or of a load's own `node:module` record, or the
 // empty value when `specifier` is neither, or is a key that Bun's own virtual-module path serves (servesVirtualModule;
-// a `require`'s caller, requireLoadRecord, has decided that). A pending answer of the user's `onLoad` hook gives a
-// promise of the source, or, for a `require`, the answer itself, which the `require` refuses (refusePendingRequire). A
-// given `decided` is set to whether the user's `file` `onLoad` hooks answered for the key's plain path. `require`: a
-// `require` makes the fetch, which Bun's own `require` compiles as it compiles a file it requires.
-JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, bool* decided = nullptr, bool require = false);
+// a `require`'s caller, requireLoadRecord, has decided that). The user's `file` `onLoad` hooks answer through
+// askUserHooks, and the answer is served through serveAnswer in the fetch's mode (`allowPromise`); a pending answer
+// gives a promise of the source. Given `target`, a `require` of the key makes the fetch: a pending answer is refused
+// (refusePendingRequire), and the result is `target` when an object answer gave it its exports, else the source to
+// provide (requireResultOf).
+template<bool allowPromise>
+JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, JSCommonJSModule* target = nullptr);
 
 namespace KeyedLoad {
 // The module key of the load `tableId`'s own `node:module` record, which every `{ boundModule: true }` answer binds.
