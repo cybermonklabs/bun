@@ -15,25 +15,29 @@ static JSC::JSSourceCode* createSourceCode(GlobalObject* globalObject, JSC::JSVa
     return sourceCode;
 }
 
+void objectModuleExports(JSC::JSGlobalObject* globalObject, JSC::JSObject* object, Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto throwScope = DECLARE_THROW_SCOPE(vm);
+
+    PropertyNameArrayBuilder properties(vm, PropertyNameMode::Strings,
+        PrivateSymbolMode::Exclude);
+    object->methodTable()->getOwnPropertyNames(object, globalObject, properties, DontEnumPropertiesMode::Exclude);
+    RETURN_IF_EXCEPTION(throwScope, void());
+
+    for (auto& entry : properties.releaseData()->propertyNameVector()) {
+        JSValue value = object->get(globalObject, entry);
+        RETURN_IF_EXCEPTION(throwScope, void());
+        exportNames.append(entry);
+        exportValues.append(value);
+    }
+}
+
 JSC::JSSourceCode* createObjectModuleSourceCode(GlobalObject* globalObject, JSC::JSObject* object, WTF::String&& sourceURL)
 {
     JSC::SyntheticSourceProvider::SyntheticSourceGenerator generator = [object](JSC::JSGlobalObject* lexicalGlobalObject, JSC::Identifier moduleKey, Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues) -> void {
-        auto& vm = JSC::getVM(lexicalGlobalObject);
-        auto throwScope = DECLARE_THROW_SCOPE(vm);
-        GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
         JSC::EnsureStillAliveScope stillAlive(object);
-
-        PropertyNameArrayBuilder properties(vm, PropertyNameMode::Strings,
-            PrivateSymbolMode::Exclude);
-        object->methodTable()->getOwnPropertyNames(object, globalObject, properties, DontEnumPropertiesMode::Exclude);
-        RETURN_IF_EXCEPTION(throwScope, void());
-
-        for (auto& entry : properties.releaseData()->propertyNameVector()) {
-            JSValue value = object->get(globalObject, entry);
-            RETURN_IF_EXCEPTION(throwScope, void());
-            exportNames.append(entry);
-            exportValues.append(value);
-        }
+        objectModuleExports(defaultGlobalObject(lexicalGlobalObject), object, exportNames, exportValues);
     };
     return createSourceCode(globalObject, object, WTF::move(generator), WTF::move(sourceURL));
 }

@@ -1,6 +1,6 @@
 // The BUN-CAP inventory: every case of the BUN-CAP table is a test of its capability's file, no test of
-// those files is skipped, and `bun:loader`'s `capabilities` names exactly the eleven capabilities, each
-// with its own file here.
+// those files or of the answer boundary's lint is skipped, and `bun:loader`'s `capabilities` names exactly
+// the eleven capabilities, each with its own file here.
 //
 // A case is held when one test's full name (its describe path, then its name) holds every term of the
 // case. Names and terms are compared as words: lowercased, split at every character other than a
@@ -776,4 +776,11 @@ test.concurrent("capabilities names exactly the eleven capabilities, each with i
   expect(capabilities.toSorted()).toEqual(Object.keys(rows).toSorted());
   expect(capabilities.filter(capability => !existsSync(join(import.meta.dir, fileOf(capability))))).toEqual([]);
   expect(exitCode).toBe(0);
+});
+
+// The answer boundary's source lint (seam-design §8) belongs to no capability's row.
+test.concurrent("answer-boundary.test.ts exists and skips no test", () => {
+  const file = join(import.meta.dir, "answer-boundary.test.ts");
+  expect(existsSync(file), "answer-boundary.test.ts does not exist").toBe(true);
+  expect(readFileSync(file, "utf8").match(conditional) ?? []).toEqual([]);
 });

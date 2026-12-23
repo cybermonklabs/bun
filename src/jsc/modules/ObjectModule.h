@@ -6,6 +6,10 @@
 
 namespace Zig {
 
+// The names and values of an object answer's module: each own enumerable string-keyed property of `object`, read now.
+// Record reuse reads an import's object answer the same way (requiredCommonJSModuleSourceReadingAnswer).
+void objectModuleExports(JSC::JSGlobalObject*, JSC::JSObject* object, Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues);
+
 // These create the source for a synthetic module that exports a JS value. The loader can instantiate the
 // source zero or more times, so the value lives as long as the JSSourceCode.
 

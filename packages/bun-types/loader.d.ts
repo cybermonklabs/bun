@@ -250,11 +250,13 @@ declare module "bun:loader" {
    * request of the key made, every later request of the key with no `type` attribute gets that record, and no table
    * is asked about it: neither the table that made it, nor a later table of the same query. A user's `file` `onLoad`
    * hooks still run where Bun's own load would run them, about the key's plain path while a live load holds its
-   * query and about the key itself with none, and their decision is set aside: a set-aside answer is checked as Bun
-   * checks a hook's answer, and its contents are not compiled. A throw, a rejected answer, an answer that Bun
-   * refuses, or for a `require` any promise, fails the request as it fails Bun's own. A request with a `type`
-   * attribute gets its asset, as `table.load` says. Once the record is deleted, as from `require.cache`, the next
-   * request of the key loads it again, through the table of its query or Bun's own load.
+   * query and about the key itself with none, and their answer goes through Bun's own handling for that request, as
+   * any answer does. Any error of that handling fails the request as it fails Bun's own: a throw, a rejected answer,
+   * an answer that Bun refuses, code that does not compile, a throwing `__esModule` or `default` getter of an object
+   * that a `require` meets, or for a `require` any promise. Otherwise the answer's value is not used, and it gets no
+   * text number, `compiled` report or table call. A request with a `type` attribute gets its asset, as `table.load`
+   * says. Once the record is deleted, as from `require.cache`, the next request of the key loads it again, through the
+   * table of its query or Bun's own load.
    */
   export function registerLoad(table: LoadTable): () => void;
 
@@ -324,15 +326,15 @@ declare module "bun:loader" {
      * record, and once for a `require` of a record that exists or that an import is fetching, as Bun's own `require`
      * runs them before its registry check; a `require` gives what Bun's `require` of that record gives. When a
      * `require` makes the record and the load gives a CommonJS text with no decision of the user's `onLoad` hooks,
-     * the record is that CommonJS module, and an import of it reads the key through the load again, as Bun's own
-     * import of a CommonJS file that a `require` loaded reads the file again. With a decision, the text goes to the
-     * module loader as an ES module, as Bun's own `require` serves a hook's text, so a CommonJS body does not run
-     * and an import makes no further hook call. Any other answer, or a key whose query no live load holds,
-     * throws a TypeError, and nothing is loaded. Null is Bun's own load
-     * of `path`. A `path` that is also the name of a `build.module()` or `mock.module()` module is asked about too,
-     * whether the request names it or a user `onResolve` hook answers it: the table's routing of its `paths` comes
-     * first, and null leaves the request to that module, as in Bun's own resolution. An owned request, an import in the
-     * own text of a module under a registered key or a
+     * the record is that CommonJS module, and an import of it gets that record while it lives, the user's hooks
+     * running as Bun's own import of the file runs them, their answer handled for its errors alone (see
+     * {@link registerLoad}). With a decision, the text goes to the module loader as an ES module, as Bun's own
+     * `require` serves a hook's text, so a CommonJS body does not run and an import makes no further hook call. Any
+     * other answer, or a key whose query no live load holds, throws a TypeError, and nothing is loaded. Null is Bun's
+     * own load of `path`. A `path` that is also the name of a `build.module()` or `mock.module()` module is asked
+     * about too, whether the request names it or a user `onResolve` hook answers it: the table's routing of its
+     * `paths` comes first, and null leaves the request to that module, as in Bun's own resolution. An owned request,
+     * an import in the own text of a module under a registered key or a
      * {@link requireWithOwner} request, is not asked: when its owner's table leaves it to Bun, it too gets Bun's own load
      * of `path`.
      */
@@ -401,14 +403,15 @@ declare module "bun:loader" {
    * that entry's `exports`, as Bun's own `require` does, whatever the state of a load: it reads no decision and runs no
    * hook, a module whose body has not run yet runs it first, as Bun's `require` runs it, and the entry need not be a
    * module object; a falsy entry counts as none, as for Bun's `require`. With no such entry, a key whose query no live
-   * load holds throws a TypeError. Otherwise an ES record of the key that already exists serves the require, but for a
-   * key that no load made a decision first goes to Bun's own handling of a hook's answer, as with Bun's `require`: a
-   * refusal or a compile error is thrown, and an object answer's `__esModule` default is the result. A decision's text
-   * is one ES record of what Bun printed, whatever its kind, as Bun's `require` serves a hook's text, so a CommonJS
-   * body in it never runs. A file's own CommonJS body is refused before it runs. Any other loader's result is what
-   * Bun's `require` gives. Each JavaScript-family text that it compiles into the key's module goes to `table.compiled`
-   * with `by` `"require"`, before that module runs; a decision's text that does not compile, or that goes to an entry
-   * of the key still being loaded, goes nowhere.
+   * load holds throws a TypeError. Otherwise an ES record of the key that already exists serves the require, but a
+   * decision first goes to Bun's own handling of a hook's answer, as with Bun's `require`: a refusal, a compile error
+   * or a throwing getter is thrown, and for a key that no load made an object answer's `__esModule` default is the
+   * result; for a key that a load made, whose record an import still loading also serves, the decision is handled for
+   * its errors alone (see {@link registerLoad}). A decision's text is one ES record of what Bun printed, whatever its
+   * kind, as Bun's `require` serves a hook's text, so a CommonJS body in it never runs. A file's own CommonJS body is
+   * refused before it runs. Any other loader's result is what Bun's `require` gives. Each JavaScript-family text that
+   * it compiles into the key's module goes to `table.compiled` with `by` `"require"`, before that module runs; a
+   * decision's text that does not compile, or that goes to an entry of the key still being loaded, goes nowhere.
    */
   export function requireUnderKey(
     key: string,

@@ -366,12 +366,22 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalG
         // An ES record of the key that the module loader already fetched serves the require, as Bun's own require
         // returns at its registry check (fetchCommonJSModule). Bun's own require gives a decision of its hooks to its
         // own handling of a hook's answer before that check, which throws a refusal or a compile error and makes an
-        // object answer's __esModule default the require's exports. A key that a load made sets the decision aside, as
-        // for every later request of it (requireImportedRecord), and so does an entry of such a key that an import is
-        // still loading, which the binder's load of the key settles.
-        auto* entry = globalObject->moduleLoader()->registryEntry(Identifier::fromString(vm, key));
-        if (entry && entry->status() >= ModuleRegistryEntry::Status::Fetched) {
-            if (hasDecision && !made) {
+        // object answer's __esModule default the require's exports. For a key that a load made, whose entry answers
+        // every later request of it, also while an import still loads it, the decision gets that handling only for
+        // its errors (serveForLiveRecord).
+        auto* entry = globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(vm, key), ScriptFetchParameters::Type::JavaScript);
+        bool fetched = entry && entry->status() >= ModuleRegistryEntry::Status::Fetched;
+        if (made && (fetched || (entry && hasDecision))) {
+            if (hasDecision) {
+                const CheckedAnswer* read = readDecision();
+                RETURN_IF_EXCEPTION(exportsScope, {});
+                serveForLiveRecord(globalObject, *read, plainPathString, &referrer, true);
+                RETURN_IF_EXCEPTION(exportsScope, {});
+            }
+            RELEASE_AND_RETURN(exportsScope, requireKeyedRecord(globalObject, key, module));
+        }
+        if (fetched) {
+            if (hasDecision) {
                 const CheckedAnswer* read = readDecision();
                 RETURN_IF_EXCEPTION(exportsScope, {});
                 JSValue served = serveAnswer<true>(globalObject, *read, { &plainPath, &referrer, module });
@@ -385,8 +395,6 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalG
         }
         if (!hasDecision)
             RELEASE_AND_RETURN(exportsScope, serveLoader(globalObject, key, tableId, loader, module));
-        if (entry && made)
-            RELEASE_AND_RETURN(exportsScope, requireKeyedRecord(globalObject, key, module));
 
         const CheckedAnswer* read = readDecision();
         RETURN_IF_EXCEPTION(exportsScope, {});

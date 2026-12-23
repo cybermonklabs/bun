@@ -84,6 +84,7 @@
 #include "wtf/text/StringImpl.h"
 #include "JSCommonJSExtensions.h"
 #include "BunLoaderCompileCommonJS.h"
+#include "ObjectModule.h"
 
 #include "ErrorCode.h"
 #include "WebCoreJSBuiltins.h"
@@ -1587,7 +1588,7 @@ void JSCommonJSModule::evaluateWithPotentiallyOverriddenCompile(
     this->evaluate(globalObject, key, source, false);
 }
 
-static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph*);
+static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph*, JSC::JSObject* answerExports = nullptr);
 
 std::optional<JSC::SourceCode> createCommonJSModule(
     Zig::GlobalObject* globalObject,
@@ -1672,18 +1673,26 @@ std::optional<JSC::SourceCode> createCommonJSModule(
 }
 
 // The module is the entry for the record's key in the require cache of the loader that fetched
-// it: `graph`'s, or the global object's.
-static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph* graph)
+// it: `graph`'s, or the global object's. `answerExports`, an object answer's exports, is read first, as the object
+// answer's own module reads it when its record is made, so that a getter's error fails the making of this record.
+static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph* graph, JSC::JSObject* answerExports)
 {
     return JSC::SourceCode(
         JSC::SyntheticSourceProvider::create(
-            [graph = JSC::Weak<JSModuleGraph>(graph)](JSC::JSGlobalObject* lexicalGlobalObject,
+            [graph = JSC::Weak<JSModuleGraph>(graph), answerExports](JSC::JSGlobalObject* lexicalGlobalObject,
                 const JSC::Identifier& moduleKey,
                 Vector<JSC::Identifier, 4>& exportNames,
                 JSC::MarkedArgumentBuffer& exportValues) -> void {
                 auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
                 auto& vm = JSC::getVM(globalObject);
                 auto scope = DECLARE_THROW_SCOPE(vm);
+
+                if (answerExports) {
+                    Vector<JSC::Identifier, 4> answerNames;
+                    JSC::MarkedArgumentBuffer answerValues;
+                    Zig::objectModuleExports(globalObject, answerExports, answerNames, answerValues);
+                    RETURN_IF_EXCEPTION(scope, );
+                }
 
                 JSValue keyValue = identifierToJSValue(vm, moduleKey);
                 // Nothing evaluates in a disposed Bun.ModuleGraph: a module that had not run yet never does.
@@ -1743,6 +1752,16 @@ std::optional<JSC::SourceCode> requiredCommonJSModuleSource(Zig::GlobalObject* g
     if (!moduleObject || (!moduleObject->hasEvaluated && moduleObject->sourceCode.isNull()))
         return std::nullopt;
     return commonJSModuleSyntheticSourceCode(Zig::toSourceOrigin(key, false), key, nullptr);
+}
+
+JSC::JSSourceCode* requiredCommonJSModuleSourceReadingAnswer(Zig::GlobalObject* globalObject, const WTF::String& key, JSC::JSObject* answerExports)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto* sourceCode = JSC::JSSourceCode::create(vm, commonJSModuleSyntheticSourceCode(Zig::toSourceOrigin(key, false), key, nullptr, answerExports));
+    // The generator references the object without rooting it, as an object answer's module source does
+    // (ObjectModule.cpp createSourceCode): the weak map keeps it as long as the source.
+    globalObject->moduleSourceValueMap()->set(vm, sourceCode, answerExports);
+    return sourceCode;
 }
 
 std::optional<JSC::SourceCode> createCommonJSModule(

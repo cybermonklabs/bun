@@ -546,6 +546,10 @@ static JSValue loadSettled(Zig::GlobalObject* globalObject, const KeyedFetch& fe
         BunString plainPath = Bun::toString(fetch.plainPath);
         serveAnswer<false>(globalObject, decision, { &plainPath, &referrer });
         RETURN_IF_EXCEPTION(scope, {});
+        // Bun's own import reads an object answer's exports when it makes that answer's module record; where the made
+        // key's live CommonJS record supersedes the fetch, its bridge stands in for that record and reads them then.
+        if (decision.checked.type == OnLoadResultTypeObject && dynamicDowncast<JSSourceCode>(*superseding))
+            RELEASE_AND_RETURN(scope, requiredCommonJSModuleSourceReadingAnswer(globalObject, fetch.key, decision.checked.value.object.getObject()));
         return *superseding;
     }
     if (auto* table = globalObject->m_loadTables.tableOfId(fetch.tableId)) {
@@ -791,33 +795,16 @@ bool servesVirtualModule(Zig::GlobalObject* globalObject, const String& key)
     return true;
 }
 
-// The decision of the user's `file` hooks about a later request of `key`, a key that a load made, asked where Bun's own
-// load of the key would ask it: about its plain path while a live load holds its query (fetchKeyedSource,
-// requireLoadRecord), about the key itself with none (runVirtualModule). `path` is set to what they were asked about.
-static JSValue decisionForMadeKey(Zig::GlobalObject* globalObject, const String& key, String& path)
+// What the user's `file` hooks are asked about for a later request of `key`, a key that a load made, where Bun's own
+// load of the key would ask them: its plain path while a live load holds its query (fetchKeyedSource,
+// requireLoadRecord), the key itself with none (runVirtualModule).
+static String madeKeyHookPath(Zig::GlobalObject* globalObject, const String& key)
 {
     auto& tables = globalObject->m_loadTables;
-    path = tables.tableOfKey(key) ? tables.plainPathOfKey(key) : key;
-    BunString pathZ = Bun::toString(path);
-    return JSValue::decode(Bun__runVirtualModule(globalObject, &pathZ));
+    return tables.tableOfKey(key) ? tables.plainPathOfKey(key) : key;
 }
 
-// Throws Bun's own error for a decision that Bun refuses, as Bun's own load fails with it. The empty value is no matching
-// hook (Bun__runVirtualModule). Any value that a hook gave goes to Bun's validator, also a pending answer's null or
-// undefined, as Bun's own load gives a pending answer's value to it (jsFunctionOnLoadObjectResultResolve).
-static void refuseDecision(Zig::GlobalObject* globalObject, JSValue decision, const String& path)
-{
-    if (!decision)
-        return;
-    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    BunString pathZ = Bun::toString(path);
-    OnLoadResult checked = handleOnLoadResultNotPromise(globalObject, decision, &pathZ, false);
-    RETURN_IF_EXCEPTION(scope, );
-    if (checked.type == OnLoadResultTypeError)
-        throwException(globalObject, scope, checked.value.error);
-}
-
-JSValue fetchRequiredRecord(Zig::GlobalObject* globalObject, JSString* specifier, const String& key)
+JSValue fetchRequiredRecord(Zig::GlobalObject* globalObject, JSString* specifier, const String& key, BunString* referrer)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -825,27 +812,38 @@ JSValue fetchRequiredRecord(Zig::GlobalObject* globalObject, JSString* specifier
     RETURN_IF_EXCEPTION(scope, {});
     if (!required)
         return {};
-    String path;
-    JSValue decision = decisionForMadeKey(globalObject, key, path);
+    String path = madeKeyHookPath(globalObject, key);
+    UserHooksAnswer user = askUserHooks(globalObject, path);
     RETURN_IF_EXCEPTION(scope, {});
-    if (auto* promise = decision ? dynamicDowncast<JSPromise>(decision) : nullptr) {
+    if (user.state == UserHooksAnswer::State::Pending) {
         // A pending or rejected answer of the user's hook is awaited, as Bun's own import awaits it.
-        auto* continuation = JSNativeStdFunction::create(vm, globalObject, 1, String(), [path, record = WTF::move(*required)](JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame) -> EncodedJSValue {
+        auto* continuation = JSNativeStdFunction::create(vm, globalObject, 1, String(), [path, key, referrer = referrer->toWTFString(), record = WTF::move(*required)](JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame) -> EncodedJSValue {
             auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
             auto& vm = globalObject->vm();
             auto scope = DECLARE_THROW_SCOPE(vm);
-            refuseDecision(globalObject, callFrame->argument(0), path);
+            CheckedAnswer answer = settleUserHooks(globalObject, path, callFrame->argument(0));
             RETURN_IF_EXCEPTION(scope, {});
+            BunString referrerZ = Bun::toString(referrer);
+            serveForLiveRecord(globalObject, answer, path, &referrerZ, false);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (answer.checked.type == OnLoadResultTypeObject)
+                return JSValue::encode(requiredCommonJSModuleSourceReadingAnswer(globalObject, key, answer.checked.value.object.getObject()));
             return JSValue::encode(JSSourceCode::create(vm, SourceCode(record)));
         });
-        JSObject* loaded = promise->then(globalObject, continuation, jsUndefined());
+        JSObject* loaded = uncheckedDowncast<JSPromise>(user.promise)->then(globalObject, continuation, jsUndefined());
         RETURN_IF_EXCEPTION(scope, {});
         if (auto* loadedPromise = dynamicDowncast<JSPromise>(loaded))
             return loadedPromise;
         RELEASE_AND_RETURN(scope, JSPromise::resolvedPromise(globalObject, loaded));
     }
-    refuseDecision(globalObject, decision, path);
-    RETURN_IF_EXCEPTION(scope, {});
+    if (user.settled) {
+        serveForLiveRecord(globalObject, *user.settled, path, referrer, false);
+        RETURN_IF_EXCEPTION(scope, {});
+        // Bun's own import reads an object answer's exports when it makes that answer's module record; here the
+        // bridge's record stands in for it, so the bridge reads them when it is made.
+        if (user.settled->checked.type == OnLoadResultTypeObject)
+            RELEASE_AND_RETURN(scope, requiredCommonJSModuleSourceReadingAnswer(globalObject, key, user.settled->checked.value.object.getObject()));
+    }
     return JSSourceCode::create(vm, WTF::move(*required));
 }
 
@@ -864,42 +862,24 @@ void refusePendingRequire(Zig::GlobalObject* globalObject, JSPromise* answer, co
     throwAsyncModuleRequire(globalObject, scope, path);
 }
 
-// As refusePendingRequire, for a `require` of a made key whose ES record lives (requireImportedRecord): the answer is set
-// aside, so its value goes to Bun's validator alone, and its contents are not compiled.
-static void refuseSetAsideRequire(Zig::GlobalObject* globalObject, JSPromise* answer, const String& path)
+bool requireImportedRecord(Zig::GlobalObject* globalObject, JSModuleLoader* loader, const String& key, BunString* referrer)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    // Nothing handles the promise that `then` gives, as nothing handles Bun's own (jsFunctionOnLoadObjectResultResolve).
-    auto* validate = JSNativeStdFunction::create(vm, globalObject, 1, String(), [path](JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame) -> EncodedJSValue {
-        auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-        auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-        refuseDecision(globalObject, callFrame->argument(0), path);
-        RETURN_IF_EXCEPTION(scope, {});
-        return JSValue::encode(jsUndefined());
-    });
-    answer->then(globalObject, validate, jsUndefined());
-    RETURN_IF_EXCEPTION(scope, );
-    throwAsyncModuleRequire(globalObject, scope, path);
-}
-
-bool requireImportedRecord(Zig::GlobalObject* globalObject, JSModuleLoader* loader, const String& key)
-{
-    auto& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* entry = loader->registryEntry(Identifier::fromString(vm, key));
-    if (!entry || entry->status() < ModuleRegistryEntry::Status::Fetched)
+    if (!loader->getRegisteredMayBeNull(Identifier::fromString(vm, key), ScriptFetchParameters::Type::JavaScript))
         return false;
-    String path;
-    JSValue decision = decisionForMadeKey(globalObject, key, path);
+    String path = madeKeyHookPath(globalObject, key);
+    UserHooksAnswer user = askUserHooks(globalObject, path);
     RETURN_IF_EXCEPTION(scope, false);
-    if (auto* promise = decision ? dynamicDowncast<JSPromise>(decision) : nullptr) {
+    if (user.state == UserHooksAnswer::State::Pending) {
         scope.release();
-        refuseSetAsideRequire(globalObject, promise, path);
+        refusePendingRequire(globalObject, uncheckedDowncast<JSPromise>(user.promise), path, referrer);
         return false;
     }
-    refuseDecision(globalObject, decision, path);
-    RETURN_IF_EXCEPTION(scope, false);
+    if (user.settled) {
+        serveForLiveRecord(globalObject, *user.settled, path, referrer, true);
+        RETURN_IF_EXCEPTION(scope, false);
+    }
     return true;
 }
 
@@ -1273,6 +1253,23 @@ JSValue requireResultOf(Zig::GlobalObject* globalObject, JSValue served, JSCommo
         return {};
     }
     return promise->result();
+}
+
+void serveForLiveRecord(Zig::GlobalObject* globalObject, const CheckedAnswer& answer, const String& path, BunString* referrer, bool require)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    BunString pathZ = Bun::toString(path);
+    if (!require) {
+        scope.release();
+        serveAnswer<false>(globalObject, answer, { &pathZ, referrer });
+        return;
+    }
+    auto* record = JSCommonJSModule::create(globalObject, path, constructEmptyObject(globalObject), false, jsUndefined());
+    RETURN_IF_EXCEPTION(scope, );
+    JSValue served = serveAnswer<true>(globalObject, answer, { &pathZ, referrer, record });
+    RETURN_IF_EXCEPTION(scope, );
+    scope.release();
+    requireResultOf(globalObject, served, record);
 }
 
 template<bool allowPromise>

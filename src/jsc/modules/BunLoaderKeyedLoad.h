@@ -252,17 +252,21 @@ bool servesVirtualModule(Zig::GlobalObject*, const WTF::String& key);
 // source that binds the request to that record, or a promise of it while a user hook's answer is pending; the empty
 // value when the cache holds no such record. No table is asked. The user's `file` `onLoad` hooks run where Bun's own
 // load of the key would run them, for its plain path while a live load holds its query and for the key itself with
-// none, and their decision is set aside; a throw, a rejected answer or one that Bun refuses, also as the value of a
-// pending answer, fails the request, as it fails Bun's own load.
-JSC::JSValue fetchRequiredRecord(Zig::GlobalObject*, JSC::JSString* specifier, const WTF::String& key);
+// none, and their answer, once settled, goes through Bun's own handling for an import (serveForLiveRecord): a throw, a
+// rejected answer, one that Bun refuses or code that does not compile fails the request, as it fails Bun's own load;
+// otherwise the record answers. An object answer's exports are read when the request's module record is made, as Bun's
+// own import reads them, so a getter's error fails that record and the key keeps it, as natively
+// (requiredCommonJSModuleSourceReadingAnswer). `referrer` is the importer, as Bun's own import passes it.
+JSC::JSValue fetchRequiredRecord(Zig::GlobalObject*, JSC::JSString* specifier, const WTF::String& key, BunString* referrer);
 
 // fetchCommonJSModule, before any table, for an untyped `require` of `key`, a key that a load made: whether the module
-// loader holds the ES record that an import made for it, fetched or later, which the `require` then binds. No table is
-// asked. The user's `file` `onLoad` hooks run once where Bun's own `require` would run them, as for
-// fetchRequiredRecord, and their decision is set aside; a throw, an answer that Bun refuses or any promise is thrown. A
-// promise is refused as refusePendingRequire refuses it, but, set aside, its value goes to Bun's validator alone, and
-// its contents are not compiled.
-bool requireImportedRecord(Zig::GlobalObject*, JSC::JSModuleLoader*, const WTF::String& key);
+// loader holds an entry of the key, the ES record that an import made or the entry that an import is still fetching,
+// which the `require` then binds; an entry still fetching gets its record from the key's own fetch. No table is asked
+// here. The user's `file` `onLoad` hooks run once where Bun's own `require` would run them, as for
+// fetchRequiredRecord: a pending answer is refused (refusePendingRequire), and a settled one goes through Bun's own
+// handling for a `require` (serveForLiveRecord), whose error, a refusal, code that does not compile or a throwing
+// getter, is thrown; otherwise the entry answers. `referrer` is as Bun's own `require` passes it.
+bool requireImportedRecord(Zig::GlobalObject*, JSC::JSModuleLoader*, const WTF::String& key, BunString* referrer);
 
 // For a `require` that met `answer`, a pending answer of the user's `file` `onLoad` hooks about `path`: throws Bun's own
 // TypeError for an async module, which names `path`, as Bun's own `require` refuses such an answer, and, as Bun's own

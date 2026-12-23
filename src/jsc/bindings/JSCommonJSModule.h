@@ -201,6 +201,10 @@ std::optional<JSC::SourceCode> createCommonJSModule(
 // `requireMapKey`, as createCommonJSModule gives it once it finds that record; nullopt when the cache holds none, or
 // holds one that a `require` placed and whose text is still to come.
 std::optional<JSC::SourceCode> requiredCommonJSModuleSource(Zig::GlobalObject*, JSC::JSString* requireMapKey, const WTF::String& key);
+// That source for `key`, whose generator first reads `answerExports`, a user hook's object answer for the import, as
+// the answer's own module reads it when its record is made (Zig::objectModuleExports), so that a getter's error fails
+// the making of the import's module record, which the module loader then keeps for the key.
+JSC::JSSourceCode* requiredCommonJSModuleSourceReadingAnswer(Zig::GlobalObject*, const WTF::String& key, JSC::JSObject* answerExports);
 
 inline std::optional<JSC::SourceCode> createCommonJSModule(
     Zig::GlobalObject* globalObject,

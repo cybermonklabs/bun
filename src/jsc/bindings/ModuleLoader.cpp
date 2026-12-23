@@ -708,7 +708,7 @@ JSValue fetchCommonJSModule(
     // A key that a load made keeps the ES record that an import made: a table's answer could give the `require` another
     // module (BunLoaderKeyedLoad.h requireImportedRecord).
     if (!typeAttribute && !target->moduleGraph() && globalObject->m_loadTables.hasOwnedKeys() && globalObject->m_loadTables.isOwnedKey(specifierWtfString)) {
-        bool imported = Bun::requireImportedRecord(globalObject, loader, specifierWtfString);
+        bool imported = Bun::requireImportedRecord(globalObject, loader, specifierWtfString, referrer);
         RETURN_IF_EXCEPTION(scope, {});
         if (imported)
             RELEASE_AND_RETURN(scope, jsNumber(-1));
@@ -1075,7 +1075,7 @@ static JSValue fetchESMSourceCode(
     if (globalObject->m_loadTables.hasOwnedKeys() && !graph && !typeAttribute) {
         WTF::String key = specifier->toWTFString();
         if (globalObject->m_loadTables.isOwnedKey(key)) {
-            JSValue required = Bun::fetchRequiredRecord(globalObject, specifierJS, key);
+            JSValue required = Bun::fetchRequiredRecord(globalObject, specifierJS, key, referrer);
             if (auto* exception = scope.exception()) {
                 (void)scope.tryClearException();
                 RELEASE_AND_RETURN(scope, reject(exception));
