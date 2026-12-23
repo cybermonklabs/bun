@@ -1,6 +1,6 @@
 // The BUN-CAP inventory: every case of the BUN-CAP table is a test of its capability's file, no test of
 // those files or of the answer boundary's lint is skipped, and `bun:loader`'s `capabilities` names exactly
-// the twelve capabilities, each with its own file here.
+// the thirteen capabilities, each with its own file here.
 //
 // A case is held when one test's full name (its describe path, then its name) holds every term of the
 // case. Names and terms are compared as words: lowercased, split at every character other than a
@@ -799,6 +799,45 @@ const rows: Record<string, readonly Case[]> = {
       "once",
     ]),
   ],
+  "own-hooks": [
+    ...[
+      "ownHook onLoad registrations, in the file namespace and in another",
+      "an ownHook onResolve registration in a namespace other than file",
+      "an ownHook onResolve registration in the file namespace",
+      "a nativeOnlyResolveHook onResolve registration",
+    ].map(label => [
+      "only a load's own registrations held",
+      `with only ${label} held`,
+      "module type of Bun's own import with no registration",
+      ".cjs and .cts with no package type as ES modules",
+    ]),
+    [
+      "only a load's own registrations held",
+      "key whose load answers null",
+      "only ownHook registrations held",
+      "module type of Bun's own import with no registration",
+    ],
+    ...["a nativeOnlyResolveHook registration", "ownHook registrations"].map(label => [
+      "user registration held besides a load's own",
+      `with a user registration and ${label} held`,
+      "module type of Bun's own import with the user registration",
+      ".cjs and .cts as CommonJS",
+    ]),
+    [
+      "ownHook",
+      "marks runs as an unmarked one does for what its filter matches",
+      "onLoad hook in the file namespace and in another",
+      "onResolve hook in another",
+    ],
+    [
+      "file-namespace onResolve hook that ownHook marks serves a request that a load routes",
+      "an import in the text of a module under the load's key",
+      "as an unmarked hook serves the twin's import",
+      "module type of each neutral file as Bun's own import with no registration gives it",
+    ],
+    ["ownHook gives a distinct wrapper", "forwards its receiver and arguments", "callback's result or throw"],
+    ["ownHook throws a TypeError for a value that is not a function"],
+  ],
 };
 
 function words(text: string): string[] {
@@ -889,7 +928,7 @@ for (const [capability, cases] of Object.entries(rows)) {
   });
 }
 
-test.concurrent("capabilities names exactly the twelve capabilities, each with its own test file", async () => {
+test.concurrent("capabilities names exactly the thirteen capabilities, each with its own test file", async () => {
   await using proc = Bun.spawn({
     cmd: [bunExe(), "-e", `console.log(JSON.stringify(require("bun:loader").capabilities));`],
     env: bunEnv,

@@ -622,7 +622,7 @@ describe("@types/bun integration test", () => {
 
   // Runs on debug builds too, same as the Bun.mmap block above.
   describe("bun:loader", () => {
-    test("BunLoaderName, nativeOnlyResolveHook, requireWithOwner, runText and the tables' resolve mode and site check as declared", async () => {
+    test("BunLoaderName, nativeOnlyResolveHook, ownHook, requireWithOwner, runText and the tables' resolve mode and site check as declared", async () => {
       const checkDir = join(TEMP_DIR, "bun-loader-check");
       const tsconfig = structuredClone(sourceTsconfig);
       tsconfig.include = ["bun-loader.ts"];
@@ -630,14 +630,14 @@ describe("@types/bun integration test", () => {
       await mkdir(checkDir, { recursive: true });
       await makeTree(checkDir, {
         "tsconfig.json": JSON.stringify(tsconfig, null, 2),
-        "bun-loader.ts": `import { capabilities, nativeOnlyResolveHook, requireWithOwner, runText, type BunLoaderName, type ImportSite, type LoadTable, type PlainTable, type TableAnswer } from "bun:loader";
+        "bun-loader.ts": `import { capabilities, nativeOnlyResolveHook, ownHook, requireWithOwner, runText, type BunLoaderName, type ImportSite, type LoadTable, type PlainTable, type TableAnswer } from "bun:loader";
            import type { OnResolveArgs } from "bun";
            import { createRequire } from "node:module";
 
            const names: BunLoaderName[] = ["js", "jsx", "ts", "tsx", "css", "html", "json", "jsonc", "json5", "toml", "yaml", "md", "xml", "text", "file", "napi", "wasm", "base64", "dataurl", "bunsh", "sqlite", "sqlite_embedded"];
            // @ts-expect-error - a misspelled loader name is not a BunLoaderName
            const misspelled: BunLoaderName = "jsonn";
-           const advertised: boolean = capabilities.includes("resolve-origin") && capabilities.includes("plain-record") && capabilities.includes("key-split") && capabilities.includes("mixed-form") && capabilities.includes("commonjs-answer");
+           const advertised: boolean = capabilities.includes("resolve-origin") && capabilities.includes("plain-record") && capabilities.includes("key-split") && capabilities.includes("mixed-form") && capabilities.includes("commonjs-answer") && capabilities.includes("own-hooks");
 
            const callback = Object.assign(function (this: { root: string }, path: string, depth: number) {
              return { path: this.root + path, depth };
@@ -655,6 +655,21 @@ describe("@types/bun integration test", () => {
              name: "bun-loader-check",
              setup(build) {
                build.onResolve({ filter: /dep/ }, nativeOnlyResolveHook((resolving: OnResolveArgs) => ({ path: resolving.importer + resolving.path })));
+             },
+           });
+
+           const own = ownHook(callback);
+           const ownResult: ReturnType<typeof own> = own.call(receiver, ...args);
+           ownResult.depth satisfies number;
+           // @ts-expect-error - the wrapper takes the callback's argument types
+           own.call(receiver, "dep.mjs", "1");
+           // @ts-expect-error - the wrapper promises none of the callback's own properties
+           own.extra;
+           Bun.plugin({
+             name: "bun-loader-own",
+             setup(build) {
+               build.onLoad({ filter: /dep/ }, ownHook(() => undefined));
+               build.onResolve({ filter: /dep/, namespace: "own" }, ownHook((resolving: OnResolveArgs) => ({ path: resolving.path })));
              },
            });
 
