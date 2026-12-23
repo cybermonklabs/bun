@@ -374,19 +374,17 @@ JSC::JSPromise* handlePendingVirtualModuleResult(Zig::GlobalObject* globalObject
 }
 
 template<bool allowPromise>
-static JSValue handleVirtualModuleResult(
+static JSValue serveOnLoadResult(
     Zig::GlobalObject* globalObject,
-    JSValue virtualModuleResult,
+    const OnLoadResult& onLoadResult,
     ErrorableResolvedSource* res,
     BunString* specifier,
     BunString* referrer,
-    bool wasModuleMock = false,
-    JSCommonJSModule* commonJSModule = nullptr)
+    bool wasModuleMock,
+    JSCommonJSModule* commonJSModule)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto onLoadResult = handleOnLoadResult(globalObject, virtualModuleResult, specifier, wasModuleMock);
-    RETURN_IF_EXCEPTION(scope, {});
 
     const auto reject = [&](JSC::JSValue exception) -> JSValue {
         if constexpr (allowPromise) {
@@ -472,6 +470,22 @@ static JSValue handleVirtualModuleResult(
         __builtin_unreachable();
     }
     }
+}
+
+template<bool allowPromise>
+static JSValue handleVirtualModuleResult(
+    Zig::GlobalObject* globalObject,
+    JSValue virtualModuleResult,
+    ErrorableResolvedSource* res,
+    BunString* specifier,
+    BunString* referrer,
+    bool wasModuleMock = false,
+    JSCommonJSModule* commonJSModule = nullptr)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    auto onLoadResult = handleOnLoadResult(globalObject, virtualModuleResult, specifier, wasModuleMock);
+    RETURN_IF_EXCEPTION(scope, {});
+    RELEASE_AND_RETURN(scope, serveOnLoadResult<allowPromise>(globalObject, onLoadResult, res, specifier, referrer, wasModuleMock, commonJSModule));
 }
 
 JSValue handleRequireVirtualModuleResult(Zig::GlobalObject* globalObject, JSValue answer, ErrorableResolvedSource* res, BunString* specifier, BunString* referrer, JSCommonJSModule* target)
