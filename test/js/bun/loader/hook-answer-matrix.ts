@@ -293,6 +293,9 @@ function nativeLeaves(form: "import" | "require", kind: string, mode: Mode, step
 }
 function stepLeaves(kind: string, step: string): State {
   if (kind === "code-bad" || GETTER_KINDS.has(kind)) return { record: "none" };
+  // Bun gives a JSON text's loader-json source to a plain provider (ML:437-438) and parses it as JavaScript, so the
+  // record keeps its SyntaxError and no module is left in Bun's require map.
+  if (kind === "code-json") return { record: "es-error", label: step, mapped: false };
   if (kind === "obj-esm-default") return { record: "cjs", label: step, mapped: true, byStep: true };
   return { record: "es", label: step, mapped: true, byStep: true };
 }
