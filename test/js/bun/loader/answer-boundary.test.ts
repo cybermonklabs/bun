@@ -69,7 +69,7 @@ const boundaryCalls: BoundaryRule[] = [
       "ObjectModule.cpp: createJSValueModuleSourceCode",
       "ModuleLoader.cpp: serveOnLoadResult",
       "ModuleLoader.cpp: Bun__onFulfillAsyncModule",
-      "ModuleLoader.cpp: fetchCommonJSModuleNonBuiltin",
+      "ModuleLoader.cpp: requireTranspiledSource",
       "ModuleLoader.cpp: fetchESMSourceCode",
     ],
   },

@@ -2167,7 +2167,7 @@ for (const form of ["import", "require"] as const) {
   cross(slot, { name: "min", extra: { settled: ["obj"] } }, (kind, mode) => ({
     ...twinRule(() => [], slot)(kind, mode),
     tables: [
-      exact("step[0]", NONE, READ_FIRST("K:v.cjs"), "K:v.cjs"),
+      exact("step[0]", NONE, [load("K:v.cjs", null, 1), compiled("K:v.cjs", 1, "require")], "K:v.cjs"),
       ...typedCalls("K:v.cjs", kind, 2, "step[request]"),
     ],
   }));
@@ -2518,11 +2518,11 @@ const resolveFrom = (specifier: string, from: string) => resolveCall(specifier, 
       exact("step[first]", ALL_FNS, [
         resolveFrom("./a.cjs", "host.cjs"),
         load("K:a.cjs", null, 1),
-        compiled("K:a.cjs", 1, "import"),
+        compiled("K:a.cjs", 1, "require"),
         { fn: "require", key: "K:a.cjs" },
         resolveFrom("./b.cjs", "a.cjs"),
         load("K:b.cjs", null, 1),
-        compiled("K:b.cjs", 1, "import"),
+        compiled("K:b.cjs", 1, "require"),
         { fn: "require", key: "K:b.cjs" },
         resolveFrom("./a.cjs", "b.cjs"),
       ]),
