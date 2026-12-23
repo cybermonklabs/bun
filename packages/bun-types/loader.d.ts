@@ -58,8 +58,18 @@ declare module "bun:loader" {
    * `ownerKey`. `nativeRequire` must be a `require` function of this realm that Bun made: a module's own `require` or
    * one that `createRequire` made, with no bound argument; its module's `filename` is the base, read once. Bun runs
    * the user's `onResolve` hooks apart from {@link nativeOnlyResolveHook} registrations, then the owner's
-   * `table.resolve`, then its own resolution in its `require` mode, once. A key of a file in a load is given to
-   * `loadKey`, whose result, `undefined` included, is the result, before Bun's require map holds anything for it; any
+   * `table.resolve`, then its own resolution in its `require` mode, once. A key of a file in a load whose module Bun's
+   * require map holds is served from that module, as Bun's own `require` serves it: no hook runs, `loadKey` is not
+   * called, the result is the module's exports as they stand, and the module becomes a child of `nativeRequire`'s
+   * module. Any other key of a file in a load is given to `loadKey` before Bun's require map holds anything for it, and
+   * its result, `undefined` included, is the result. Where `loadKey`'s own load puts the key's module in the map when
+   * its evaluation starts, as {@link requireUnderKey} does, that module stays there. Otherwise each return of `loadKey`
+   * writes the key's map entry with its result, so in a cycle an inner `require` of the key reaches `loadKey` again,
+   * whose own cache gives the module in progress, and the outermost return writes last; a throw of `loadKey` removes
+   * its key's entry, whichever call of that key wrote it, and an entry of another key whose body completed stays. A
+   * later `require` of the key gets the entry from the map, running no hook, until `require.cache[key]` is deleted. The
+   * first load makes the key's module a child of `nativeRequire`'s module where Bun's own `require` makes it one: a
+   * CommonJS module or an object's `__esModule` default, also from a body that throws, and not an ES module. Any
    * other result continues as Bun's own `require` continues with it, with `options` and the number of arguments of
    * the call. A key that is the name of a `build.module()` or `mock.module()` module, and that its load neither made
    * nor gives a file of its graph (`keyOf`), is that module's, also where it ends in a load's query, and Bun's own

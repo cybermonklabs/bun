@@ -128,6 +128,9 @@ public:
     // structure, for requireUnderKey (BunLoaderUserLoadHooks.cpp).
     const JSC::PrivateName& stepReadName() const { return m_stepReadName; }
     JSC::WriteBarrier<JSC::Structure>& stepReadStructure() { return m_stepReadStructure; }
+    // An entry of Bun's require map that requireWithOwner wrote for a `loadKey` result carries this private name, so
+    // that it overwrites or removes only its own entries (BunLoaderResolveOrigin.cpp).
+    const JSC::PrivateName& ownedEntryName() const { return m_ownedEntryName; }
 
     template<typename Visitor> void visit(Visitor&);
 
@@ -154,6 +157,7 @@ private:
     WTF::HashSet<WTF::String> m_ownedKeys;
     JSC::PrivateName m_stepReadName { JSC::PrivateName::PrivateSymbol, "stepRead"_s };
     JSC::WriteBarrier<JSC::Structure> m_stepReadStructure;
+    JSC::PrivateName m_ownedEntryName { JSC::PrivateName::PrivateSymbol, "ownedEntry"_s };
 };
 
 // Calls the method `name` of the table object `table` with the table as `this`; a TypeError when it is not a function.

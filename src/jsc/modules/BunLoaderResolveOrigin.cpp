@@ -16,6 +16,10 @@
 #include <JavaScriptCore/FunctionPrototype.h>
 #include <JavaScriptCore/JSBoundFunction.h>
 #include <JavaScriptCore/JSCInlines.h>
+#include <JavaScriptCore/JSMap.h>
+#include <JavaScriptCore/JSMapInlines.h>
+#include <JavaScriptCore/JSModuleLoader.h>
+#include <JavaScriptCore/ScriptFetchParameters.h>
 
 // src/jsc/bindings/JSWrappingFunction.cpp
 extern "C" JSC::EncodedJSValue Bun__JSWrappingFunction__getWrappedFunction(JSC::EncodedJSValue, Zig::GlobalObject*);
@@ -212,31 +216,93 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
     String resolved = id.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
-    // A file of a load goes to the loader before Bun's require map holds anything for it. A key that Bun's own
-    // virtual-module path serves is that module's, which Bun's own require serves.
+    JSValue requireResolved = globalObject->get(globalObject, builtinNames.requireResolvedPrivateName());
+    RETURN_IF_EXCEPTION(scope, {});
+    // Bun's own `require` of the resolved id from `parent`: its require map, the child edge it adds, and its load.
+    auto requireAsBun = [&]() -> JSValue {
+        MarkedArgumentBuffer arguments;
+        arguments.append(id);
+        arguments.append(specifier);
+        arguments.append(parentFilename);
+        arguments.append(jsNumber(argumentCount));
+        arguments.append(options);
+        ASSERT(!arguments.hasOverflowed());
+        return JSC::call(globalObject, requireResolved, JSC::getCallData(requireResolved), parent, arguments);
+    };
+
+    // A file of a load goes to the loader, unless Bun's require map holds a module of its key, which answers as it
+    // answers Bun's own require. A key that Bun's own virtual-module path serves is that module's, which Bun's own
+    // require serves.
     bool fileOfLoad = owned.table && owned.isFileKey(globalObject, resolved);
     if (fileOfLoad) {
         bool virtualModule = servesVirtualModule(globalObject, resolved);
         RETURN_IF_EXCEPTION(scope, {});
         fileOfLoad = !virtualModule;
     }
-    if (fileOfLoad) {
-        MarkedArgumentBuffer arguments;
-        arguments.append(id);
-        ASSERT(!arguments.hasOverflowed());
-        RELEASE_AND_RETURN(scope, JSValue::encode(JSC::call(globalObject, loadKey, JSC::getCallData(loadKey), jsUndefined(), arguments)));
-    }
-
-    JSValue requireResolved = globalObject->get(globalObject, builtinNames.requireResolvedPrivateName());
+    if (!fileOfLoad)
+        RELEASE_AND_RETURN(scope, JSValue::encode(requireAsBun()));
+    JSMap* requireMap = globalObject->requireMap();
+    bool placed = requireMap->has(globalObject, id);
     RETURN_IF_EXCEPTION(scope, {});
+    if (placed)
+        RELEASE_AND_RETURN(scope, JSValue::encode(requireAsBun()));
+
+    // Nothing of the key goes in the map before `loadKey`: an entry that its own load puts there stays as that load
+    // leaves it. A `loadKey` that keeps its own module puts none there, so each return writes the key's entry with its
+    // result, the outermost last, and a throw removes it; only the entries written here are written or removed here.
+    Identifier ownedEntryName = Identifier::fromUid(tables.ownedEntryName());
+    auto ownedEntry = [&](JSValue entry) -> JSCommonJSModule* {
+        auto* module = dynamicDowncast<JSCommonJSModule>(entry);
+        return module && module->getDirect(vm, ownedEntryName) ? module : nullptr;
+    };
     MarkedArgumentBuffer arguments;
     arguments.append(id);
-    arguments.append(specifier);
-    arguments.append(parentFilename);
-    arguments.append(jsNumber(argumentCount));
-    arguments.append(options);
     ASSERT(!arguments.hasOverflowed());
-    RELEASE_AND_RETURN(scope, JSValue::encode(JSC::call(globalObject, requireResolved, JSC::getCallData(requireResolved), parent, arguments)));
+    JSValue result = JSC::call(globalObject, loadKey, JSC::getCallData(loadKey), jsUndefined(), arguments);
+    if (auto* exception = scope.exception()) {
+        if (vm.isTerminationException(exception))
+            return {};
+        (void)scope.tryClearException();
+        JSValue entry = requireMap->get(globalObject, id);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (ownedEntry(entry)) {
+            requireMap->remove(globalObject, id);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+        // Bun's own require adds the child edge of a CommonJS body before the body runs, so the edge stays when it
+        // throws, while its children are not read yet (jsFunctionEvaluateCommonJSModule); an ES module whose body
+        // threw keeps its registry entry and gets none.
+        auto* parentModule = dynamicDowncast<JSCommonJSModule>(parent);
+        if (parentModule && !parentModule->m_childrenValue && !globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(vm, resolved), ScriptFetchParameters::Type::JavaScript)) {
+            auto* child = JSCommonJSModule::create(globalObject, resolved, constructEmptyObject(globalObject), false, parent);
+            RETURN_IF_EXCEPTION(scope, {});
+            WTF::Locker locker { parentModule->cellLock() };
+            parentModule->m_children.append(WriteBarrier<Unknown>());
+            parentModule->m_children.last().set(vm, parentModule, child);
+        }
+        throwException(globalObject, scope, exception);
+        return {};
+    }
+    JSValue entry = requireMap->get(globalObject, id);
+    RETURN_IF_EXCEPTION(scope, {});
+    auto* module = dynamicDowncast<JSCommonJSModule>(entry);
+    if (auto* written = ownedEntry(entry))
+        written->setExportsObject(result);
+    else if (entry.isUndefined()) {
+        // Marked evaluated, so a map hit runs nothing (JSCommonJSModule::load).
+        module = JSCommonJSModule::create(globalObject, resolved, result, true, parent);
+        RETURN_IF_EXCEPTION(scope, {});
+        module->putDirect(vm, ownedEntryName, jsBoolean(true));
+        requireMap->set(globalObject, id, module);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    // The child edge that Bun's own require adds for a first load, which it adds for a CommonJS body or an object's
+    // __esModule default and not for an ES module (CommonJS.ts requireResolved): its map hit adds the same edge.
+    if (module && module->hasEvaluated) {
+        requireAsBun();
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    return JSValue::encode(result);
 }
 
 }
