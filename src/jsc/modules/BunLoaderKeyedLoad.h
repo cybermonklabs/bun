@@ -103,10 +103,6 @@ public:
     bool& routedResolve() { return m_routedResolve; }
     bool takeRoutedResolve() { return std::exchange(m_routedResolve, false); }
 
-    // The key whose fetch serves its text as Bun's own `require` serves a text that the user's hooks decided on: as an
-    // ES module, whatever its kind (fetchKeyedSource); null for none.
-    WTF::String& hookTextKey() { return m_hookTextKey; }
-
     // requireStep's argument while Bun reads it, which the contract names a path: it holds no query in that call alone,
     // and nothing is recorded for it, so a later import of the same string splits as any other string does.
     WTF::String& pathArgument() { return m_pathArgument; }
@@ -149,7 +145,6 @@ private:
     std::optional<PendingImport> m_pendingImport;
     PlainTable m_plainTable;
     bool m_routedResolve { false };
-    WTF::String m_hookTextKey;
     WTF::String m_pathArgument;
     // Kept for the realm, as JSC keeps the module that the key's first fetch gave and Bun's require cache the module
     // that its first require made.

@@ -293,6 +293,18 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     Identifier keyIdentifier = Identifier::fromString(vm, key);
     // Bun's own typed `require` asks the user's hooks before its registry check (fetchKeyedSource).
     auto* entry = typeAttribute ? nullptr : loader->registryEntry(keyIdentifier);
+    // The module loader takes a source only for a New entry of the key, as Bun's own `require` hands it one.
+    auto provide = [&](JSValue source) -> JSValue {
+        JSC::VM::SynchronousModuleQueue queue;
+        queue.prev = vm.m_synchronousModuleQueue;
+        vm.m_synchronousModuleQueue = &queue;
+        loader->provideFetch(globalObject, keyIdentifier, ScriptFetchParameters::Type::JavaScript, source);
+        if (!scope.exception())
+            JSModuleLoader::drainSynchronousModuleQueue(globalObject);
+        vm.m_synchronousModuleQueue = queue.prev;
+        RETURN_IF_EXCEPTION(scope, {});
+        return jsNumber(-1);
+    };
     if (!entry) {
         BunString keyZ = Bun::toString(key);
         JSValue source = fetchKeyedSource<true>(globalObject, &keyZ, referrer, typeAttribute, target);
@@ -311,43 +323,30 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
         // Any other module goes to the module loader, as Bun's own `require` hands it a hook's text. A CommonJS text
         // that the hooks decided on is an ES module there (fetchKeyedSource), which never calls its wrapper, so its
         // body does not run, as natively, and a later import gets it without asking the hooks again.
-        JSC::VM::SynchronousModuleQueue queue;
-        queue.prev = vm.m_synchronousModuleQueue;
-        vm.m_synchronousModuleQueue = &queue;
-        loader->provideFetch(globalObject, keyIdentifier, ScriptFetchParameters::Type::JavaScript, source);
-        if (!scope.exception())
-            JSModuleLoader::drainSynchronousModuleQueue(globalObject);
-        vm.m_synchronousModuleQueue = queue.prev;
-        RETURN_IF_EXCEPTION(scope, {});
-        return jsNumber(-1);
+        return provide(source);
     }
-    if (!entry->record())
-        return jsNumber(-1);
-    // Bun's own `require` gives its hooks' answer to its own handling of a hook's answer before its registry check binds
-    // an ES module that an import loaded (fetchCommonJSModule): it refuses a pending answer, throws a refusal or a
-    // compile error, makes an object answer's __esModule default the require's exports, and leaves the import's record
-    // for any other answer.
+    // Bun's own `require` asks its hooks before its registry check binds the module that an import fetched or is
+    // fetching (fetchCommonJSModule): a pending answer is refused, and a settled one is served for the require's
+    // record, so a refusal or a compile error is thrown, an object answer's __esModule default is the require's
+    // exports, and any other answer leaves the import's entry to bind.
     String path = globalObject->m_loadTables.plainPathOfKey(key);
-    BunString pathZ = Bun::toString(path);
-    JSValue decision = JSValue::decode(Bun__runVirtualModule(globalObject, &pathZ));
+    UserHooksAnswer user = askUserHooks(globalObject, path);
     RETURN_IF_EXCEPTION(scope, {});
-    if (auto* promise = decision ? dynamicDowncast<JSPromise>(decision) : nullptr) {
+    if (user.state == UserHooksAnswer::State::Pending) {
         scope.release();
-        refusePendingRequire(globalObject, promise, path, referrer);
+        refusePendingRequire(globalObject, uncheckedDowncast<JSPromise>(user.promise), path, referrer);
         return {};
     }
-    if (decision && !decision.isUndefinedOrNull()) {
-        ErrorableResolvedSource res;
-        JSValue handled = handleRequireVirtualModuleResult(globalObject, decision, &res, &pathZ, referrer, target);
+    if (user.settled) {
+        BunString pathZ = Bun::toString(path);
+        JSValue served = serveAnswer<true>(globalObject, *user.settled, { &pathZ, referrer, target });
         RETURN_IF_EXCEPTION(scope, {});
-        if (handled == target)
+        JSValue result = requireResultOf(globalObject, served, target);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (result == JSValue(target))
             return target;
-        auto* settled = uncheckedDowncast<JSPromise>(handled);
-        if (settled->status() == JSPromise::Status::Rejected) {
-            settled->markAsHandled();
-            throwException(globalObject, scope, settled->result());
-            return {};
-        }
+        // The key's JavaScript entry takes the decision only when the entry found was a typed asset of the key.
+        return provide(result);
     }
     return jsNumber(-1);
 }

@@ -281,7 +281,7 @@ static JSValue sourceCodeOf(Zig::GlobalObject* globalObject, const KeyedFetch& f
         return {};
     }
     auto& source = res.result.value;
-    if (source.isCommonJSModule && fetch.key != globalObject->m_loadTables.hookTextKey()) {
+    if (source.isCommonJSModule) {
         auto created = Bun::createCommonJSModule(globalObject, nullptr, jsString(vm, fetch.key), source, false, fetch.tableId, text);
         RETURN_IF_EXCEPTION(scope, {});
         if (!created.has_value())
@@ -345,10 +345,6 @@ static JSValue compileReadText(Zig::GlobalObject* globalObject, const KeyedFetch
     String source = read.transferToWTFString();
     EncodedSlice slice = Zig::toEncodedSlice(source.impl());
     KeyedModuleType type = keyedModuleTypeOf(globalObject, fetch);
-    // Bun's own require gives a text that the user's hooks decided on no module type, so its contents decide
-    // (Bun__transpileVirtualModule).
-    if (fetch.key == globalObject->m_loadTables.hookTextKey())
-        type = KeyedModuleType::Text;
     ErrorableResolvedSource res;
     String written;
     transpileKeyedText(globalObject, fetch.key, fetch.tableId, fetch.referrer, slice, loader, res, type, fetch.type, &written);
@@ -1349,7 +1345,6 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
     }
     if (!fetch.type.isNull())
         RELEASE_AND_RETURN(scope, serveTypedRequest<allowPromise>(globalObject, fetch, table, decision, target));
-    SetForScope hookText { tables.hookTextKey(), target && decision ? key : String() };
     JSValue loaded = loadUnderTable<allowPromise>(globalObject, fetch, table, decision, target);
     RETURN_IF_EXCEPTION(scope, {});
     RELEASE_AND_RETURN(scope, target ? requireResultOf(globalObject, loaded, target) : loaded);

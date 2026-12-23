@@ -321,13 +321,13 @@ declare module "bun:loader" {
      * with two types, as Bun cannot tell those requests apart. `{ key }` must name a key of a registered load: Bun
      * binds that key's record, for `import` and `require` alike, and makes it through that load's table, as a keyed
      * import does, when it does not exist yet. The user's `file` `onLoad` hooks run for `path` once when Bun makes the
-     * record, and once for a `require` of a record that exists, as Bun's own `require` of an ES module that an import
-     * loaded runs them; a `require` gives what Bun's `require` of that record gives. When a `require` makes the record
-     * and the load gives a CommonJS text with no decision of the user's `onLoad` hooks, the record is that CommonJS
-     * module, and an import of it reads the key through the load again, as Bun's own import of a CommonJS file that a
-     * `require` loaded reads the file again. With a decision, the text goes to the module loader as an ES module, as
-     * Bun's own `require` serves a hook's text, so a CommonJS body does not run and an import makes no further hook
-     * call. Any other answer, or a key whose query no live load holds,
+     * record, and once for a `require` of a record that exists or that an import is fetching, as Bun's own `require`
+     * runs them before its registry check; a `require` gives what Bun's `require` of that record gives. When a
+     * `require` makes the record and the load gives a CommonJS text with no decision of the user's `onLoad` hooks,
+     * the record is that CommonJS module, and an import of it reads the key through the load again, as Bun's own
+     * import of a CommonJS file that a `require` loaded reads the file again. With a decision, the text goes to the
+     * module loader as an ES module, as Bun's own `require` serves a hook's text, so a CommonJS body does not run
+     * and an import makes no further hook call. Any other answer, or a key whose query no live load holds,
      * throws a TypeError, and nothing is loaded. Null is Bun's own load
      * of `path`. A `path` that is also the name of a `build.module()` or `mock.module()` module is asked about too,
      * whether the request names it or a user `onResolve` hook answers it: the table's routing of its `paths` comes
