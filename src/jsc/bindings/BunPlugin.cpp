@@ -28,6 +28,7 @@
 #include <wtf/text/WTFString.h>
 
 #include "BunClientData.h"
+#include "BunLoaderOwnHooks.h"
 #include "BunLoaderResolveOrigin.h"
 #include "JSCommonJSModule.h"
 #include "isBuiltinModule.h"
@@ -92,7 +93,9 @@ static JSC::EncodedJSValue jsFunctionAppendOnLoadPluginBody(JSC::JSGlobalObject*
         return {};
     }
 
-    plugin.append(vm, filter->regExp(), func.getObject(), namespaceString);
+    JSObject* callback = func.getObject();
+    JSObject* ownCallback = Bun::ownHookCallback(callback);
+    plugin.append(vm, filter->regExp(), ownCallback ? ownCallback : callback, namespaceString, ownCallback ? BunPlugin::Holder::Own : BunPlugin::Holder::User);
 
     return JSValue::encode(callframe->thisValue().toThis(globalObject, JSC::ECMAMode::strict()));
 }
@@ -208,8 +211,15 @@ static JSC::EncodedJSValue jsFunctionAppendOnResolvePluginBody(JSC::JSGlobalObje
     }
 
     JSObject* callback = uncheckedDowncast<JSObject>(func);
-    JSObject* nativeOnlyCallback = Bun::nativeOnlyResolveCallback(callback);
-    plugin.append(vm, filter->regExp(), nativeOnlyCallback ? nativeOnlyCallback : callback, namespaceString, !!nativeOnlyCallback);
+    BunPlugin::Holder holder = BunPlugin::Holder::User;
+    if (JSObject* nativeOnlyCallback = Bun::nativeOnlyResolveCallback(callback)) {
+        callback = nativeOnlyCallback;
+        holder = BunPlugin::Holder::NativeOnly;
+    } else if (JSObject* ownCallback = Bun::ownHookCallback(callback)) {
+        callback = ownCallback;
+        holder = BunPlugin::Holder::Own;
+    }
+    plugin.append(vm, filter->regExp(), callback, namespaceString, holder);
 
     return JSValue::encode(callframe->thisValue().toThis(globalObject, JSC::ECMAMode::strict()));
 }
@@ -349,22 +359,22 @@ static inline JSC::EncodedJSValue setupBunPlugin(JSC::JSGlobalObject* globalObje
     RELEASE_AND_RETURN(throwScope, JSValue::encode(jsUndefined()));
 }
 
-void BunPlugin::Group::append(JSC::VM& vm, JSC::RegExp* filter, JSC::JSObject* func, bool isNativeOnly)
+void BunPlugin::Group::append(JSC::VM& vm, JSC::RegExp* filter, JSC::JSObject* func, Holder holder)
 {
     filters.append(JSC::Strong<JSC::RegExp> { vm, filter });
     callbacks.append(JSC::Strong<JSC::JSObject> { vm, func });
-    nativeOnly.append(isNativeOnly);
+    holders.append(holder);
 }
 
-void BunPlugin::Base::append(JSC::VM& vm, JSC::RegExp* filter, JSC::JSObject* func, String& namespaceString, bool isNativeOnly)
+void BunPlugin::Base::append(JSC::VM& vm, JSC::RegExp* filter, JSC::JSObject* func, String& namespaceString, Holder holder)
 {
     if (namespaceString.isEmpty() || namespaceString == "file"_s) {
-        this->fileNamespace.append(vm, filter, func, isNativeOnly);
+        this->fileNamespace.append(vm, filter, func, holder);
     } else if (auto found = this->group(namespaceString)) {
-        found->append(vm, filter, func, isNativeOnly);
+        found->append(vm, filter, func, holder);
     } else {
         Group newGroup;
-        newGroup.append(vm, filter, func, isNativeOnly);
+        newGroup.append(vm, filter, func, holder);
         this->groups.append(WTF::move(newGroup));
         this->namespaces.append(namespaceString);
     }
@@ -935,7 +945,7 @@ EncodedJSValue BunPlugin::OnResolve::run(JSC::JSGlobalObject* globalObject, cons
     }
     bool routed = defaultGlobalObject(globalObject)->m_loadTables.takeRoutedResolve();
     for (size_t i = 0; i < filters.size(); i++) {
-        if (routed && group.nativeOnly[i])
+        if (routed && group.holders[i] == Holder::NativeOnly)
             continue;
         auto matchResult = filters[i].get()->match(globalObject, pathString, 0);
         RETURN_IF_EXCEPTION(scope, {});
@@ -1067,6 +1077,14 @@ extern "C" JSC::EncodedJSValue Bun__runOnResolvePlugins(Zig::GlobalObject* globa
 extern "C" bool Bun__hasPlugins(Zig::GlobalObject* globalObject)
 {
     return !globalObject->onLoadPlugins.isEmpty() || !globalObject->onResolvePlugins.isEmpty();
+}
+
+// Whether a registration that user code made is held. While one is, Bun's own import compiles a file on the JS thread
+// with the module type of its extension (transpiles_concurrently in src/runtime/jsc_hooks.rs, keyedModuleTypeOf); a
+// load's own registrations do not count there, since Bun without the load holds none.
+extern "C" bool Bun__hasUserPlugins(Zig::GlobalObject* globalObject)
+{
+    return globalObject->onLoadPlugins.hasUserEntry() || globalObject->onResolvePlugins.hasUserEntry();
 }
 
 extern "C" BunString Bun__resolveVirtualModule(Zig::GlobalObject* globalObject, const BunString* specifier, const BunString* importer)

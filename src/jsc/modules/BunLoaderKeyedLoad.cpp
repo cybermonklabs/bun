@@ -42,6 +42,7 @@
 #endif
 
 extern "C" bool Bun__hasPlugins(Zig::GlobalObject*);
+extern "C" bool Bun__hasUserPlugins(Zig::GlobalObject*);
 // src/runtime/bun_loader.rs
 extern "C" int32_t BunLoader__runOnResolve(JSC::JSGlobalObject*, const BunString* specifier, const BunString* importer, BunString* answer);
 extern "C" void BunLoader__resolveAfterOnResolve(ErrorableString*, JSC::JSGlobalObject*, const BunString* specifier, const BunString* source, BunString* query, const BunString* answer, bool require, const BunString* paths, size_t pathsLength);
@@ -315,14 +316,12 @@ static JSValue sourceCodeOf(Zig::GlobalObject* globalObject, const KeyedFetch& f
 }
 
 // The module type of a key's text that no user hook decided on, as Bun's own load of its plain path gives it. Bun's own
-// require, and Bun's own import while a plugin is registered or in a synchronous load (a require of an ES module),
-// compile the file on the JS thread, which gives it the module type of its extension. A load's own
-// nativeOnlyResolveHook registrations do not count: Bun without the load holds none. Bun's own state decides the rest
-// (BunLoader__transpileKeyed).
+// require, and Bun's own import while user code holds a plugin registration (Bun__hasUserPlugins) or in a synchronous
+// load (a require of an ES module), compile the file on the JS thread, which gives it the module type of its
+// extension. Bun's own state decides the rest (BunLoader__transpileKeyed).
 static KeyedModuleType keyedModuleTypeOf(Zig::GlobalObject* globalObject, const KeyedFetch& fetch)
 {
-    bool userPlugin = globalObject->onLoadPlugins.hasEntryBesidesNativeOnly() || globalObject->onResolvePlugins.hasEntryBesidesNativeOnly();
-    bool onThread = fetch.require || globalObject->vm().m_synchronousModuleQueue || userPlugin;
+    bool onThread = fetch.require || globalObject->vm().m_synchronousModuleQueue || Bun__hasUserPlugins(globalObject);
     return onThread ? KeyedModuleType::Path : KeyedModuleType::Package;
 }
 

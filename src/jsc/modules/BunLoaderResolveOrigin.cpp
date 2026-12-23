@@ -4,16 +4,15 @@
 
 #include "BunClientData.h"
 #include "BunLoaderKeyedLoad.h"
+#include "BunLoaderOwnHooks.h"
 #include "helpers.h"
 #include "ImportMetaObject.h"
 #include "JSCommonJSModule.h"
-#include "JSWrappingFunction.h"
 #include "PathInlines.h"
 #include "WebCoreJSBuiltins.h"
 #include "ZigGlobalObject.h"
 
 #include <JavaScriptCore/FunctionExecutable.h>
-#include <JavaScriptCore/FunctionPrototype.h>
 #include <JavaScriptCore/JSBoundFunction.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSMap.h>
@@ -21,29 +20,16 @@
 #include <JavaScriptCore/JSModuleLoader.h>
 #include <JavaScriptCore/ScriptFetchParameters.h>
 
-// src/jsc/bindings/JSWrappingFunction.cpp
-extern "C" JSC::EncodedJSValue Bun__JSWrappingFunction__getWrappedFunction(JSC::EncodedJSValue, Zig::GlobalObject*);
-
 namespace Bun {
 
 using namespace JSC;
 
 namespace ResolveOrigin {
 
-// A nativeOnlyResolveHook wrapper's call: its callback's, with the same receiver, arguments, result and throw.
+// Its address marks the wrappers that nativeOnlyResolveHook made (wrappedHook).
 JSC_DEFINE_HOST_FUNCTION(callNativeOnlyResolveCallback, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    auto& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue callback = JSValue::decode(Bun__JSWrappingFunction__getWrappedFunction(JSValue::encode(callFrame->jsCallee()), defaultGlobalObject(globalObject)));
-    MarkedArgumentBuffer arguments;
-    for (size_t i = 0; i < callFrame->argumentCount(); ++i)
-        arguments.append(callFrame->uncheckedArgument(i));
-    if (arguments.hasOverflowed()) [[unlikely]] {
-        throwOutOfMemoryError(globalObject, scope);
-        return {};
-    }
-    RELEASE_AND_RETURN(scope, JSValue::encode(JSC::call(globalObject, callback, JSC::getCallData(callback), callFrame->thisValue(), arguments)));
+    return callWrappedHook(globalObject, callFrame);
 }
 
 // `value` when it is a native `require` of this realm with no bound argument (a module's `require` or the function
@@ -85,10 +71,7 @@ bool OwnedRequire::isFileKey(Zig::GlobalObject* globalObject, const String& key)
 
 JSObject* nativeOnlyResolveCallback(JSObject* callback)
 {
-    auto* wrapper = dynamicDowncast<Zig::JSWrappingFunction>(callback);
-    if (!wrapper || wrapper->nativeFunction() != toTagged(callNativeOnlyResolveCallback))
-        return nullptr;
-    return JSValue::decode(Bun__JSWrappingFunction__getWrappedFunction(JSValue::encode(wrapper), defaultGlobalObject(wrapper->globalObject()))).getObject();
+    return wrappedHook(callback, callNativeOnlyResolveCallback);
 }
 
 JSValue resolveOwnedRequire(Zig::GlobalObject* globalObject, OwnedRequire& owned, JSValue specifierValue, JSValue fromValue, std::span<const BunString> paths)
@@ -150,11 +133,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_nativeOnlyResolveHook, (JSGlobalObject * le
     JSValue callback = callFrame->argument(0);
     if (!callback.isCallable())
         return throwVMTypeError(globalObject, scope, "nativeOnlyResolveHook expects a function"_s);
-    BunString name = Zig::BunStringEmpty;
-    auto* wrapper = Zig::JSWrappingFunction::create(vm, globalObject, &name, callNativeOnlyResolveCallback, callback);
-    // JSWrappingFunction gives its functions Object.prototype; this one is called like any function.
-    wrapper->setPrototypeDirect(vm, globalObject->functionPrototype());
-    return JSValue::encode(wrapper);
+    RELEASE_AND_RETURN(scope, JSValue::encode(wrapHook(globalObject, callback.getObject(), callNativeOnlyResolveCallback)));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))

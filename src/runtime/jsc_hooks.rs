@@ -4167,13 +4167,14 @@ pub(crate) fn package_module_type(lr: &LoaderResult<'_>) -> ModuleType {
 
 /// Whether `Bun__transpileFile` hands the file of `lr` to the concurrent transpiler, which gives it
 /// [`package_module_type`]; on this thread it gets [`module_type_of`]. `had_blob`: the specifier names a blob;
-/// `allow_promise`: the fetch may settle later, which a `require` and a synchronous load may not.
+/// `allow_promise`: the fetch may settle later, which a `require` and a synchronous load may not;
+/// `has_user_plugins`: user code holds a plugin registration ([`JSGlobalObject::has_user_plugins`]).
 pub(crate) fn transpiles_concurrently(
     vm: &VirtualMachine,
     lr: &LoaderResult<'_>,
     had_blob: bool,
     allow_promise: bool,
-    has_plugins: bool,
+    has_user_plugins: bool,
 ) -> bool {
     // Node compile cache: lazily initialize from env on the first fetch.
     bun_jsc::node_compile_cache::init_from_env_once();
@@ -4184,7 +4185,7 @@ pub(crate) fn transpiles_concurrently(
         && !lr.is_main
         // Plugins make this complicated.
         // TODO: allow running concurrently when no onLoad handlers match a plugin.
-        && !has_plugins
+        && !has_user_plugins
         && vm.transpiler_store.enabled
         // With the Node compile cache enabled, transpile on-thread so the
         // fetch hook sees every module.
@@ -4409,15 +4410,17 @@ pub(crate) unsafe extern "C" fn Bun__transpileFile(
     // ── Concurrent-transpiler dispatch ──────────────────────────────────────
     // We only run the transpiler concurrently when we can — today that's import statements and
     // import expressions.
+    // A `bun:loader` load's own registrations do not count, so the module type stays what Bun without the load gives;
+    // the `onLoad` hooks were asked about this file before this call (`Bun::runVirtualModule`).
     // SAFETY: per fn contract — `jsc_vm` is the live per-thread VM.
-    let has_plugins = unsafe { (*jsc_vm).global().has_plugins() };
+    let has_user_plugins = unsafe { (*jsc_vm).global().has_user_plugins() };
     // SAFETY: per fn contract — `jsc_vm` is the live per-thread VM.
     if transpiles_concurrently(
         unsafe { &*jsc_vm },
         &lr,
         had_blob,
         allow_promise,
-        has_plugins,
+        has_user_plugins,
     ) {
         // SAFETY: per fn contract — `jsc_vm` is the live per-thread VM.
         // `lr.path` borrows `_specifier`, which the store immediately

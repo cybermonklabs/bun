@@ -19,6 +19,17 @@ class BunPlugin {
 public:
     using VirtualModuleMap = WTF::UncheckedKeyHashMap<String, JSC::Strong<JSC::JSObject>>;
 
+    // Who holds a registration: user code, or a `bun:loader` load, whose registrations Bun without that load would
+    // not hold.
+    enum class Holder : uint8_t {
+        User,
+        // A registration of an ownHook wrapper (BunLoaderOwnHooks.h).
+        Own,
+        // An `onResolve` registration of a nativeOnlyResolveHook wrapper, which a routed request skips
+        // (BunLoaderResolveOrigin.h).
+        NativeOnly,
+    };
+
     // This is a list of pairs of regexps and functions to match against
     class Group {
 
@@ -28,18 +39,16 @@ public:
         // TODO: evaluate if using JSInternalFieldImpl(2) is faster
         Vector<JSC::Strong<JSC::RegExp>> filters = {};
         Vector<JSC::Strong<JSC::JSObject>> callbacks = {};
-        // Per entry: an `onResolve` registration of a `bun:loader` nativeOnlyResolveHook wrapper, which a routed
-        // request skips (BunLoaderResolveOrigin.h).
-        Vector<bool> nativeOnly = {};
+        Vector<Holder> holders = {};
         BunPluginTarget target { BunPluginTargetBun };
 
-        void append(JSC::VM& vm, JSC::RegExp* filter, JSC::JSObject* func, bool isNativeOnly = false);
+        void append(JSC::VM& vm, JSC::RegExp* filter, JSC::JSObject* func, Holder holder = Holder::User);
         JSObject* find(JSC::JSGlobalObject* globalObj, String& path);
         void clear()
         {
             filters.clear();
             callbacks.clear();
-            nativeOnly.clear();
+            holders.clear();
         }
     };
 
@@ -64,17 +73,16 @@ public:
             return nullptr;
         }
 
-        void append(JSC::VM& vm, JSC::RegExp* filter, JSC::JSObject* func, String& namespaceString, bool isNativeOnly = false);
+        void append(JSC::VM& vm, JSC::RegExp* filter, JSC::JSObject* func, String& namespaceString, Holder holder = Holder::User);
 
         bool isEmpty() const { return fileNamespace.filters.isEmpty() && groups.isEmpty(); }
-        // Whether a registration is held other than one of a `bun:loader` nativeOnlyResolveHook wrapper, which Bun
-        // without that load would not hold.
-        bool hasEntryBesidesNativeOnly() const
+        // Whether a registration is held that user code made (Bun__hasUserPlugins).
+        bool hasUserEntry() const
         {
-            if (fileNamespace.nativeOnly.contains(false))
+            if (fileNamespace.holders.contains(Holder::User))
                 return true;
             for (const auto& group : groups) {
-                if (group.nativeOnly.contains(false))
+                if (group.holders.contains(Holder::User))
                     return true;
             }
             return false;

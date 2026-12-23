@@ -203,8 +203,8 @@ enum class KeyedModuleType : int32_t {
     // The key's plain path, as Bun's own require takes it, and Bun's own import on the JS thread: its extension, else
     // for .js and .ts its package.json.
     Path = 0,
-    // As Bun's own import with no plugin registered and outside a synchronous load takes it: the plain path's
-    // package.json alone on the concurrent transpiler, else as Path.
+    // As Bun's own import with no plugin registration of user code held and outside a synchronous load takes it: the
+    // plain path's package.json alone on the concurrent transpiler, else as Path.
     Package = 1,
     // As Path, and CommonJS where that gives none: the caller compiles the text as CommonJS.
     CommonJS = 2,

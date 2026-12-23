@@ -749,6 +749,12 @@ impl JSGlobalObject {
         Bun__hasPlugins(self)
     }
 
+    /// Whether an `onResolve` or `onLoad` that user code registered is held: one that no `bun:loader` load marked as
+    /// its own (`Bun__hasUserPlugins`).
+    pub fn has_user_plugins(&self) -> bool {
+        Bun__hasUserPlugins(self)
+    }
+
     /// The key of the `build.module()` or `mock.module()` module that `specifier` names.
     pub(crate) fn resolve_virtual_module(
         &self,
@@ -1433,6 +1439,7 @@ unsafe extern "C" {
         source: &BunString,
     ) -> JSValue;
     safe fn Bun__hasPlugins(global: &JSGlobalObject) -> bool;
+    safe fn Bun__hasUserPlugins(global: &JSGlobalObject) -> bool;
     safe fn Bun__resolveVirtualModule(
         global: &JSGlobalObject,
         specifier: &BunString,

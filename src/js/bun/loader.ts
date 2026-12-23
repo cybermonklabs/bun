@@ -43,6 +43,7 @@ const nativeOnlyResolveHook: (callback: Function) => Function = $newCppFunction(
   "jsBunLoader_nativeOnlyResolveHook",
   1,
 );
+const ownHook: (callback: Function) => Function = $newCppFunction("BunLoaderOwnHooks.cpp", "jsBunLoader_ownHook", 1);
 const requireWithOwner: (
   ownerKey: string,
   nativeRequire: Function,
@@ -87,6 +88,7 @@ export default {
     "key-split",
     "mixed-form",
     "commonjs-answer",
+    "own-hooks",
   ]),
   registerLoad,
   setPlainTable,
@@ -96,6 +98,7 @@ export default {
   makeModuleRecord,
   moduleWrapper,
   nativeOnlyResolveHook,
+  ownHook,
   requireWithOwner,
   runText,
 };
