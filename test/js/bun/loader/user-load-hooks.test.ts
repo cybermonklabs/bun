@@ -1312,6 +1312,102 @@ h.emit({ failed });
     },
   );
 
+  // A hook's answer whose fields count their reads, so that any read of it beyond Bun's own parse shows.
+  const COUNTED = `export const value = "hook";\n`;
+  function countedAnswer(side: Side, forward: boolean, reach: "import" | "require") {
+    const hook = String.raw`
+const reads = { contents: 0, loader: 0 };
+const answer = {
+  get contents() {
+    reads.contents++;
+    return ${JSON.stringify(COUNTED)};
+  },
+  get loader() {
+    reads.loader++;
+    return "js";
+  },
+};
+const hookCalls = [];
+Bun.plugin({
+  name: "user",
+  setup(build) {
+    build.onLoad({ filter: /target\.js$/ }, args => {
+      hookCalls.push(args.path);
+      return answer;
+    });
+  },
+});
+`;
+    const reached = (specifier: string) =>
+      reach === "import" ? `await import(${specifier})` : `h.nodeRequire(${specifier})`;
+    if (side === "twin")
+      return (
+        TWIN +
+        hook +
+        String.raw`
+const result = await h.attempt(async () => h.view(${reached(`h.at("target.js")`)}));
+h.emit({ hookCalls, reads, result });
+`
+      );
+    return (
+      CAP +
+      hook +
+      String.raw`
+const calls = [];
+loader.registerLoad({
+  queries: [h.QUERY],
+  boundModule: {},
+  resolve: () => null,
+  load(key, user, text) {
+    calls.push({ fn: "load", key, user: user === answer ? "the hook's answer" : user === null ? null : "another value", text });
+    return ${forward ? "user" : "null"};
+  },
+  require: () => h.nodeRequire,
+  compiled(key, text, source, ...reach) {
+    calls.push({ fn: "compiled", key, text, source, reach });
+  },
+  keyOf: () => null,
+  builtin: () => false,
+});
+const result = await h.attempt(async () => h.view(${reached(`h.key("target.js")`)}));
+h.emit({ key: h.key("target.js"), hookCalls, reads, result, calls });
+`
+    );
+  }
+
+  // `by` names the path that compiles the text. An import of the key is Bun's import path. A require of a key that the
+  // module loader holds nothing for is Bun's require path with a CommonJS target, whatever kind of module the text is.
+  const reaches = [
+    ["import, Bun's import path", "import"],
+    ["require of a key with no module loader entry, Bun's require path with a CommonJS target", "require"],
+  ] as const;
+  for (const [forward, route] of [
+    [true, "returns unchanged"],
+    [false, "answers null after"],
+  ] as const) {
+    test.each(reaches)(
+      `a user hook's decision with counting accessors that table.load ${route}, reached by %s: compiled gets its contents under load's number with by %s, and nothing reads the answer beyond Bun's one parse`,
+      async (_, reach) => {
+        const { cap, twin } = await run(
+          { "target.js": TARGET },
+          countedAnswer("cap", forward, reach),
+          countedAnswer("twin", forward, reach),
+        );
+        expect(twin.result).toHaveProperty("value.value", "hook");
+        // One comparison, so that its diff names every field that differs.
+        expect({ result: cap.result, hookCalls: cap.hookCalls, reads: cap.reads, calls: cap.calls }).toEqual({
+          result: twin.result,
+          hookCalls: twin.hookCalls,
+          reads: twin.reads,
+          calls: [
+            { fn: "load", key: cap.key, user: "the hook's answer", text: 1 },
+            { fn: "compiled", key: cap.key, text: 1, source: COUNTED, reach: [reach, "js"] },
+          ],
+        });
+      },
+    );
+  }
+
   test.each([
     ["a .js", "marked.js"],
     ["a .ts", "marked.ts"],

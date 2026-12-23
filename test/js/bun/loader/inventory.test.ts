@@ -301,6 +301,13 @@ const rows: Record<string, readonly Case[]> = {
       ["written back", "no loader"],
       ["both decision and loader", "neither"],
     ].map(terms => ["requireUnderKey", ...terms]),
+    ...crossed(["returns unchanged", "answers null after"], ["import", "require"]).map(([route, reach]) => [
+      "user hook's decision with counting accessors",
+      route,
+      `reached by ${reach}`,
+      `with by ${reach}`,
+      "nothing reads the answer beyond Bun's one parse",
+    ]),
   ],
   "compile-commonjs": [
     ...loaders.map(loader => ["each loader", loader]),
