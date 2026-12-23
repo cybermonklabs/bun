@@ -3,6 +3,7 @@
 #include "root.h"
 #include "headers-handwritten.h"
 #include "BunLoaderPlainLoad.h"
+#include <JavaScriptCore/PrivateName.h>
 #include <wtf/HashMap.h>
 #include <wtf/HashSet.h>
 #include <wtf/Lock.h>
@@ -15,7 +16,7 @@ class JSPromise;
 class JSString;
 class ScriptFetchParameters;
 class SourceProvider;
-struct LineColumn;
+class Structure;
 }
 
 namespace Zig {
@@ -123,6 +124,11 @@ public:
     bool hasOwnedKeys() const { return !m_ownedKeys.isEmpty(); }
     bool isOwnedKey(const WTF::String& key) const { return m_ownedKeys.contains(key); }
 
+    // requireStep keeps its read of a decision with the step it gives, under this private name, in a cell of this
+    // structure, for requireUnderKey (BunLoaderUserLoadHooks.cpp).
+    const JSC::PrivateName& stepReadName() const { return m_stepReadName; }
+    JSC::WriteBarrier<JSC::Structure>& stepReadStructure() { return m_stepReadStructure; }
+
     template<typename Visitor> void visit(Visitor&);
 
 private:
@@ -146,6 +152,8 @@ private:
     // that its first require made.
     WTF::HashSet<WTF::String> m_virtualKeys;
     WTF::HashSet<WTF::String> m_ownedKeys;
+    JSC::PrivateName m_stepReadName { JSC::PrivateName::PrivateSymbol, "stepRead"_s };
+    JSC::WriteBarrier<JSC::Structure> m_stepReadStructure;
 };
 
 // Calls the method `name` of the table object `table` with the table as `this`; a TypeError when it is not a function.

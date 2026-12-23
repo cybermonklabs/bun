@@ -719,6 +719,7 @@ template<typename Visitor>
 void LoadTables::visit(Visitor& visitor)
 {
     m_plainTable.visit(visitor);
+    visitor.append(m_stepReadStructure);
     Locker locker { m_lock };
     for (auto& table : m_tables)
         visitor.append(table->object);

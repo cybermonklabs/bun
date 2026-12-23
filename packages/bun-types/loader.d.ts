@@ -376,14 +376,20 @@ declare module "bun:loader" {
 
   /**
    * Bun's own `require` of the key's plain path, served under `key` from the step that `requireStep` gave, running no
-   * hook. An ES module is the key's ES record, and the result is its `module.exports ?? namespace`, with `__esModule`
-   * set, as Bun's `require` gives it; an ES record of the key that already exists serves the require, but for a key that
-   * no load made a decision first goes to Bun's own handling of a hook's answer, as with Bun's `require`: a refusal or
-   * a compile error is thrown, and an object answer's `__esModule` default is the result. A decision's text is one ES
-   * record of what Bun printed, whatever its kind, as Bun's `require` serves a hook's text, so a CommonJS body in it
-   * never runs. A file's own CommonJS body is refused before it runs. Any other loader's result is what Bun's `require`
-   * gives. Each JavaScript-family text it compiles goes to `table.compiled` with `by` `"require"` first. A step with
-   * both `decision` and `loader`, or neither, throws a TypeError, also for a key whose ES record exists.
+   * hook. A `decision` that `requireStep` gave is served from `requireStep`'s read of it. An ES module is the key's ES
+   * record, and the result is its `module.exports ?? namespace`, with `__esModule` set, as Bun's `require` gives it; it
+   * puts that module in Bun's require map under `key` when the module's evaluation starts, as Bun's own `require` does,
+   * so a `require` of the key during that evaluation gets the module as it stands and a later one gets it from there,
+   * running no hook; deleting `require.cache[key]` ends the record; a request that throws leaves nothing there. An ES
+   * record of the key that already exists serves the require, but for a key that no load made a decision first goes to
+   * Bun's own handling of a hook's answer, as with Bun's `require`: a refusal or a compile error is thrown, and an
+   * object answer's `__esModule` default is the result. A decision's text is one ES record of what Bun printed,
+   * whatever its kind, as Bun's `require` serves a hook's text, so a CommonJS body in it never runs. A file's own
+   * CommonJS body is refused before it runs. Any other loader's result is what Bun's `require` gives. Each
+   * JavaScript-family text that it compiles into the key's module goes to `table.compiled` with `by` `"require"`,
+   * before that module runs; a decision's text that does not compile, or that goes to an entry of the key still being
+   * loaded, goes nowhere. A step with both `decision` and `loader`, or neither, throws a TypeError, also for a key whose
+   * ES record exists.
    */
   export function requireUnderKey(
     key: string,
