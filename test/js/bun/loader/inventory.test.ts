@@ -92,6 +92,10 @@ const rows: Record<string, readonly Case[]> = {
     ["null load", "reflect-metadata"],
     ["null load", "Node's compile cache enabled"],
     ["null load", "async transpiler turned off"],
+    ...[
+      ["a require", "Bun's synthetic CommonJS module"],
+      ["an import", "ES module with no exports"],
+    ].map(([order, kind]) => ["null load", "empty .cjs or .cts", `reached first by ${order}`, kind]),
     ["key of the load", "build.module() name", "load's own import", "load's record"],
     ["host's import and require", "build.module() name that ends in the load's query", "load is not asked"],
     [

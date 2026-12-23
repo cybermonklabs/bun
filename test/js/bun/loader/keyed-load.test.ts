@@ -2457,6 +2457,57 @@ describe.concurrent("a key whose load returns null runs its file as Bun's own im
     expect(cap.exitCode).toBe(0);
   });
 
+  // Bun's own require of an empty .cjs or .cts gives the synthetic CommonJS module (function(){}): an empty
+  // module.exports, whose CommonJS namespace a later import gets. An import that comes first makes an ES module with no
+  // exports, whose namespace a later require gets.
+  const empties: Record<string, string> = {};
+  for (const [dir, , type] of packages.slice(0, 2)) {
+    empties[`${dir}/package.json`] = JSON.stringify({ name: dir, ...type });
+    for (const ext of [".cjs", ".cts"]) empties[`${dir}/empty${ext}`] = "";
+  }
+  const emptyNames = Object.keys(empties).filter(name => !name.endsWith("/package.json"));
+  const reachEmpties = (suffix: string, requireFirst: boolean) => `
+    const shape = value => ({
+      type: typeof value,
+      tag: Object.prototype.toString.call(value),
+      names: value && typeof value === "object" ? Object.keys(value) : null,
+    });
+    const out = {};
+    for (const name of ${JSON.stringify(emptyNames)}) {
+      const path = import.meta.dir + "/" + name + ${JSON.stringify(suffix)};
+      try {
+        ${requireFirst ? "const required = require(path);\nconst ns = await import(path);" : "const ns = await import(path);\nconst required = require(path);"}
+        const entry = require.cache[path];
+        out[name] = {
+          required: shape(required),
+          names: Object.keys(ns),
+          defaultIsRequired: ns.default === required,
+          cached: entry ? { loaded: entry.loaded, exportsIsRequired: entry.exports === required } : null,
+        };
+      } catch (error) {
+        out[name] = { error: thrown(error) };
+      }
+    }
+    report(out);
+  `;
+  for (const [order, requireFirst, kind, tag] of [
+    ["a require", true, "Bun's synthetic CommonJS module", "[object Object]"],
+    ["an import", false, "an ES module with no exports", "[object Module]"],
+  ] as const) {
+    test(`null load: an empty .cjs or .cts reached first by ${order} is ${kind}, as Bun's own require and import of it give`, async () => {
+      const result = await pair({
+        ...empties,
+        "twin.mjs": `import { report, thrown } from "./observe.mjs";\n${reachEmpties("", requireFirst)}`,
+        "cap.mjs": `${capPrelude}import { makeTable, report, thrown } from "./observe.mjs";\nregisterLoad(makeTable());\n${reachEmpties("?" + Q, requireFirst)}`,
+      });
+      const twin = result.twin();
+      expect(twin.record["untyped/empty.cjs"]).toMatchObject({ required: { tag, names: [] } });
+      const cap = result.cap();
+      expect(unkeyed(cap.record)).toEqual(twin.record);
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+
   test("null load: imported by an ES module that a require loads, a synchronous load, each neutral file gets the module type of Bun's own import there", async () => {
     const host = (suffix: string) =>
       Object.fromEntries(
