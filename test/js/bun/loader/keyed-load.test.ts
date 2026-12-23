@@ -3434,4 +3434,69 @@ describe("require-route nonparsed file value", () => {
   }
 });
 
+describe("require-route native handler delegation", () => {
+  for (const handler of ["saved builtin", "_compile"] as const) {
+    for (const wrapper of [false, true]) {
+      for (const typed of [false, true]) {
+        test(`${handler}, ${wrapper ? "custom" : "default"} Module.wrapper, ${typed ? "typed" : "untyped"} require: handler receives the plain filename and delegates on the keyed target`, async () => {
+          const source = `globalThis.__delegateBodies++;\nmodule.exports = { token: globalThis.__delegateToken, dependency: require("./dep.cjs") };\n`;
+          const script = (cap: boolean) => `
+            import Module, { createRequire } from "node:module";
+            import { readFileSync } from "node:fs";
+            import { callsOf, makeTable, report } from "./observe.mjs";
+            const require = createRequire(import.meta.url);
+            const file = import.meta.dir + "/subject.js";
+            const id = file + ${JSON.stringify(cap ? "?" + Q : "")};
+            globalThis.__delegateBodies = 0;
+            globalThis.__delegateWrappers = 0;
+            globalThis.__delegateToken = { marker: true };
+            const own = Module._extensions[".js"];
+            const seen = [];
+            Module._extensions[".js"] = function(module, filename) {
+              seen.push({
+                filename,
+                cache: require.cache[id] === module,
+                id: module.id,
+                thisIsModule: this === module,
+              });
+              ${handler === "saved builtin" ? "own(module, filename);" : 'module._compile(readFileSync(filename, "utf8"), filename);'}
+            };
+            ${wrapper ? `Module.wrapper = ["(function(exports,require,module,__filename,__dirname){globalThis.__delegateWrappers++;\\n", "\\n})"];` : ""}
+            ${cap ? "registerLoad(makeTable());" : ""}
+            const first = require(id${typed ? ', { type: "js" }' : ""});
+            const second = require(id);
+            report({
+              outcome: {
+                token: first.token === globalThis.__delegateToken,
+                dependency: first.dependency,
+                same: first === second,
+                cache: require.cache[id].exports === first,
+                bodies: globalThis.__delegateBodies,
+                wrappers: globalThis.__delegateWrappers,
+                seen,
+              },
+              ${cap ? 'compiled: callsOf("compiled").map(({ key, source, reach }) => ({ key, source, reach })), requires: callsOf("require"),' : ""}
+            });
+          `;
+          const result = await pair({
+            "subject.js": source,
+            "dep.cjs": `module.exports = "dependency";\n`,
+            "twin.mjs": script(false),
+            "cap.mjs": capPrelude + script(true),
+          });
+          const twin = result.twin();
+          expect(twin.record.outcome).toMatchObject({ token: true, dependency: "dependency", same: true, cache: true, bodies: 1 });
+          const cap = result.cap();
+          expect(unkeyed(cap.record.outcome)).toEqual(twin.record.outcome);
+          expect(cap.record.compiled).toEqual([
+            { key: `<dir>/subject.js?${Q}`, source, reach: handler === "_compile" ? ["compile"] : ["require", "js"] },
+          ]);
+          expect(cap.record.requires).toEqual([{ key: `<dir>/subject.js?${Q}` }]);
+          expect(cap.exitCode).toBe(0);
+        });
+      }
+    }
+  }
+});
+
 require("./hook-answer-matrix").hookAnswerCells("keyed-load");

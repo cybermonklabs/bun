@@ -37,6 +37,14 @@ const settledAnswers = [
 /** The cases of each row of the BUN-CAP table, by capability; each file is `<capability>.test.ts`. */
 const rows: Record<string, readonly Case[]> = {
   "keyed-load": [
+    ...["saved builtin", "_compile"].flatMap(handler =>
+      ["custom", "default"].flatMap(wrapper =>
+        ["typed", "untyped"].map(typed => [
+          "require-route native handler delegation",
+          `${handler}, ${wrapper} Module.wrapper, ${typed} require`,
+        ]),
+      ),
+    ),
     ...["require", "import"].map(reach => ["require-route nonparsed file value", `null ${reach} of a CSS asset`]),
     ...["null", "table text"].flatMap(route =>
       ["require", "import"].flatMap(reach =>
