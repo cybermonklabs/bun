@@ -2067,7 +2067,7 @@ for (const refused of refusedAnswers) {
       expect(unhandled(twin)).toEqual(requireUnhandled(refused));
       const cap = result.cap();
       const { evaluations, asked, hooked, ...got } = cap.record;
-      expect(got).toEqual({ failed: requireRefusal(`<dir>/v.cjs?${Q}`, refused) });
+      expect(got).toEqual({ failed: requireRefusal("<dir>/v.cjs", refused) });
       expect(unhandled(cap)).toEqual(unhandled(twin));
       expect(evaluations).toBe(0);
       expect(asked).toEqual([]);
@@ -2130,7 +2130,7 @@ for (const { answered, contents, exits } of pendingContents) {
       expect(unhandled(twin)).toEqual(exits);
       const cap = result.cap();
       const { evaluations, asked, hooked, ...got } = cap.record;
-      expect(got).toEqual({ failed: asyncModule(`<dir>/v.cjs?${Q}`) });
+      expect(got).toEqual({ failed: asyncModule("<dir>/v.cjs") });
       expect(unhandled(cap)).toEqual(unhandled(twin));
       expect(evaluations).toBe(0);
       expect(asked).toEqual([]);
