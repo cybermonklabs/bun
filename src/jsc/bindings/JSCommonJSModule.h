@@ -85,6 +85,10 @@ public:
     // `m_loadKey` while the table `m_loadTableId` is registered.
     uint64_t m_loadTableId { 0 };
     WTF::String m_loadKey;
+    // A load's CommonJS text that a fetch of `m_keyedTextKey` made (createCommonJSModule): its body's `require` is the
+    // load's `table.require(key)` at each evaluation while the table `m_keyedTextTableId` is registered.
+    uint64_t m_keyedTextTableId { 0 };
+    WTF::String m_keyedTextKey;
 
     bool ignoreESModuleAnnotation { false };
     JSC::SourceCode sourceCode = JSC::SourceCode();

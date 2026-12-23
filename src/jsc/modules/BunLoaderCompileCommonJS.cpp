@@ -82,6 +82,13 @@ JSObject* loadTableOfRecord(Zig::GlobalObject* globalObject, const JSCommonJSMod
     return record->m_loadTableId ? globalObject->m_loadTables.objectOfId(record->m_loadTableId) : nullptr;
 }
 
+JSValue keyedTextRequire(Zig::GlobalObject* globalObject, const JSCommonJSModule* record)
+{
+    if (!record->m_keyedTextTableId)
+        return {};
+    return requireOfKey(globalObject, record->m_keyedTextTableId, record->m_keyedTextKey);
+}
+
 EncodedJSValue compileUnderLoad(Zig::GlobalObject* globalObject, JSCommonJSModule* record, const String& content, JSValue filename, const String& filenameString)
 {
     auto& vm = globalObject->vm();

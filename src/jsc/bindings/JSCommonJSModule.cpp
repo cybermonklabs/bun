@@ -329,12 +329,16 @@ bool JSCommonJSModule::load(JSC::VM& vm, Zig::GlobalObject* globalObject)
         return true;
     }
 
-    evaluateCommonJSModuleOnce(
-        globalObject->vm(),
-        globalObject,
-        this,
-        this->m_dirname.get(),
-        this->m_filename.get());
+    JSValue keyedRequire = Bun::keyedTextRequire(globalObject, this);
+    if (!scope.exception()) {
+        evaluateCommonJSModuleOnce(
+            globalObject->vm(),
+            globalObject,
+            this,
+            this->m_dirname.get(),
+            this->m_filename.get(),
+            keyedRequire);
+    }
 
     if (auto exception = scope.exception()) {
         if (vm.hasPendingTerminationException()) [[unlikely]]
@@ -1618,6 +1622,8 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     // requireResolved) gets that text, as Bun's own `require` evaluates a file into the record it placed.
     bool requirePlaced = loadTableId && moduleObject && !moduleObject->hasEvaluated && moduleObject->sourceCode.isNull();
     if (!moduleObject || requirePlaced) {
+        String keyedTextKey = loadTableId ? requireMapKey->value(globalObject) : String();
+        RETURN_IF_EXCEPTION(scope, {});
         if (globalObject->hasOverriddenModuleWrapper) [[unlikely]] {
             auto concat = makeString(
                 globalObject->m_moduleWrapperStart,
@@ -1662,6 +1668,10 @@ std::optional<JSC::SourceCode> createCommonJSModule(
 
             requireMap->set(globalObject, filename, moduleObject);
             RETURN_IF_EXCEPTION(scope, {});
+        }
+        if (loadTableId) {
+            moduleObject->m_keyedTextTableId = loadTableId;
+            moduleObject->m_keyedTextKey = WTF::move(keyedTextKey);
         }
     } else {
         sourceOrigin = Zig::toSourceOrigin(sourceURL, isBuiltIn);
@@ -1709,12 +1719,16 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                 if (entry) {
                     if (auto* moduleObject = dynamicDowncast<JSCommonJSModule>(entry)) {
                         if (!moduleObject->hasEvaluated) {
-                            evaluateCommonJSModuleOnce(
-                                vm,
-                                globalObject,
-                                moduleObject,
-                                moduleObject->m_dirname.get(),
-                                moduleObject->m_filename.get());
+                            JSValue keyedRequire = Bun::keyedTextRequire(globalObject, moduleObject);
+                            if (!scope.exception()) {
+                                evaluateCommonJSModuleOnce(
+                                    vm,
+                                    globalObject,
+                                    moduleObject,
+                                    moduleObject->m_dirname.get(),
+                                    moduleObject->m_filename.get(),
+                                    keyedRequire);
+                            }
                             if (auto exception = scope.exception()) {
                                 if (vm.hasPendingTerminationException()) [[unlikely]]
                                     return;
