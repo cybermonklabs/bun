@@ -136,17 +136,26 @@ type Fn = "load" | "compiled" | "resolve" | "record" | "require";
 const ALL_FNS: Fn[] = ["load", "compiled", "resolve", "record", "require"];
 /** Whose answer a `load` call gets: none; the step's own producer answers, in order; the cap hook's answers a table overrides; one call's. */
 type User = null | "step" | "user-step" | { call: number };
+/**
+ * A report of a user decision names the answer whose text its source must be (`carries`): `handed`, the answer that the
+ * list's last `load` before it was handed; `decision`, the step's own hook answer, which no `load` was handed (a typed
+ * request's or `requireUnderKey`'s decision).
+ */
+type Carries = "handed" | "decision";
 type Spec =
   | { fn: "load"; key: Ref; user: User; text: number | "next" | null; table?: string }
-  | { fn: "compiled"; key: Ref; text: number | "next"; by: "import" | "require"; loader: string }
+  | { fn: "compiled"; key: Ref; text: number | "next"; by: "import" | "require"; loader: string; carries?: Carries }
   | { fn: "resolve"; specifier: string; referrer: Ref; mode: "import" | "require"; site?: number }
   | { fn: "record"; path: Ref; mode: "import" | "require"; type: string | null }
   | { fn: "require"; key: Ref };
 /**
  * The calls of `fns` that the cap's tables get at `at`, in order, filtered to one key where `key` is given. `handoff`
- * is a route's handoff rule: each producer hook answer handed to the table gives one `load` of it.
+ * is a route's handoff rule: each producer hook answer handed to the table gives one `load` of it, and on a keyed route
+ * a JavaScript-family answer that compiles gives one `compiled` report of its own text after it (`report`).
  */
-type Calls = { at: string; fns: Fn[]; calls: Spec[]; key?: Ref } | { at: string; handoff: "keyed" | "plain"; key: Ref };
+type Calls =
+  | { at: string; fns: Fn[]; calls: Spec[]; key?: Ref }
+  | { at: string; handoff: "keyed" | "plain"; key: Ref; report?: { by: "import" | "require"; loader: string } };
 const exact = (at: string, fns: Fn[], calls: Spec[], key?: Ref): Calls => ({ at, fns, calls, ...(key ? { key } : {}) });
 const load = (key: Ref, user: User, text: number | "next" | null, table?: string): Spec => ({
   fn: "load",
@@ -155,13 +164,24 @@ const load = (key: Ref, user: User, text: number | "next" | null, table?: string
   text,
   ...(table ? { table } : {}),
 });
-const compiled = (key: Ref, text: number | "next", by: "import" | "require", loader = "js"): Spec => ({
+const compiled = (
+  key: Ref,
+  text: number | "next",
+  by: "import" | "require",
+  loader = "js",
+  carries?: Carries,
+): Spec => ({
   fn: "compiled",
   key,
   text,
   by,
   loader,
+  ...(carries ? { carries } : {}),
 });
+const reportedLoad = (key: Ref, user: User, text: number, by: "import" | "require", loader = "js"): Spec[] => [
+  load(key, user, text),
+  compiled(key, text, by, loader, "handed"),
+];
 const resolveCall = (specifier: string, referrer: Ref, mode: "import" | "require", site?: number): Spec => ({
   fn: "resolve",
   specifier,
@@ -496,10 +516,21 @@ function nextReaches(
 const NONE: Fn[] = ["load", "compiled"];
 const refusedOrPendingRequire = (kind: string, mode: Mode, form: "import" | "require") =>
   !accepted(kind) || (mode === "pending" && form === "require");
+// A keyed table that returns the user's decision unchanged hands Bun that decision, and Bun reports its
+// JavaScript-family text under the number `load` got once an entry takes it. The slot's form names the native path that
+// compiles the text: a route-9 require compiles it for a CommonJS target, and an import, or a required module's static
+// import (5s, whose form is "import"), through the ES fetch.
 const keyedHandoff = (key: Ref) => (kind: string, mode: Mode, form: "import" | "require") =>
   refusedOrPendingRequire(kind, mode, form)
     ? [exact("hooked", NONE, [], key)]
-    : [{ at: "hooked", handoff: "keyed", key } as Calls, exact("hooked", ["compiled"], [], key)];
+    : [
+        {
+          at: "hooked",
+          handoff: "keyed",
+          key,
+          ...(JS_FAMILY.has(kind) ? { report: { by: form, loader: loaderOf(kind) } } : {}),
+        } as Calls,
+      ];
 const plainHandoff = (key: Ref) => (kind: string, mode: Mode, form: "import" | "require") =>
   refusedOrPendingRequire(kind, mode, form)
     ? [exact("hooked", ["load"], [], key)]
@@ -507,12 +538,19 @@ const plainHandoff = (key: Ref) => (kind: string, mode: Mode, form: "import" | "
 const noTable = (at: string) => () => [exact(at, ALL_FNS, [])];
 const noLoad = (key: Ref) => () => [exact("request", ["load"], [], key)];
 
-// An in-flight cell's calls by phase (setup, the request with the binder's re-fetch when it binds, settlement).
+// An in-flight cell's calls by phase (setup, the request with the binder's re-fetch when it binds, settlement). The
+// re-fetch's R and call 1's text are ES code that the entry takes; Bun compiles both through the import's ES fetch, with
+// no CommonJS target, so each report is by "import".
 function phasedCalls(setup: Calls[], own: Spec[], binds: boolean, ownFns: Fn[] = NONE): Calls[] {
   return [
     ...setup,
-    exact("phase:request", ownFns, [...own, ...(binds ? [load("K:v.mjs", { call: 3 }, 1)] : [])], "K:v.mjs"),
-    exact("phase:settlement", NONE, binds ? [] : [load("K:v.mjs", { call: 1 }, 1)], "K:v.mjs"),
+    exact(
+      "phase:request",
+      ownFns,
+      [...own, ...(binds ? reportedLoad("K:v.mjs", { call: 3 }, 1, "import") : [])],
+      "K:v.mjs",
+    ),
+    exact("phase:settlement", NONE, binds ? [] : reportedLoad("K:v.mjs", { call: 1 }, 1, "import"), "K:v.mjs"),
   ];
 }
 const phasedHooks = (binds: boolean): Phased => ({ as: "phased", setup: 1, request: binds ? 2 : 1, settlement: 0 });
@@ -631,7 +669,7 @@ function typedCalls(key: Ref, kind: string, n: number, at = "request"): Calls[] 
   if (!accepted(kind)) return [exact(at, NONE, [], key)];
   if (kind === "no-hook") return [exact(at, ["load"], [], key)];
   if (kind === "code-bad") return [exact(at, NONE, [], key)];
-  if (JS_FAMILY.has(kind)) return [exact(at, NONE, [compiled(key, n, "import", loaderOf(kind))], key)];
+  if (JS_FAMILY.has(kind)) return [exact(at, NONE, [compiled(key, n, "import", loaderOf(kind), "decision")], key)];
   return [exact(at, NONE, [], key)];
 }
 
@@ -643,7 +681,20 @@ function decide(q: string, slot: Slot, mode: Mode, kind: string, native?: Expect
       return {
         result: "native-twin",
         family: "native",
-        tables: [exact("request", NONE, [load(K, "step", slot.key === "plain" ? null : 1)], K)],
+        // The table's null leaves the user's decision standing; on a keyed route Bun reports its text, which the
+        // request's entry takes, by the request's form, as for keyedHandoff.
+        tables: [
+          exact(
+            "request",
+            NONE,
+            slot.key === "plain"
+              ? [load(K, "step", null)]
+              : JS_FAMILY.has(kind)
+                ? reportedLoad(K, "step", 1, form, loaderOf(kind))
+                : [load(K, "step", 1)],
+            K,
+          ),
+        ],
         hooks: { as: "twin" },
       };
     case "U2":
@@ -667,7 +718,9 @@ function decide(q: string, slot: Slot, mode: Mode, kind: string, native?: Expect
       return {
         result: "keyed-rule",
         family: "U4",
-        tables: [exact("request", NONE, refused || !jsText ? [] : [compiled(K, 1, "import", loaderOf(kind))], K)],
+        tables: [
+          exact("request", NONE, refused || !jsText ? [] : [compiled(K, 1, "import", loaderOf(kind), "decision")], K),
+        ],
         hooks: noHook ? { as: "none" } : { as: "twin" },
       };
     }
@@ -1466,12 +1519,17 @@ for (const [id, key, madeBy, capability, first] of [
       );
       continue;
     }
-    const requestCalls = mode === "pending" ? [] : [load("K:v.mjs", { call: 2 }, 1)];
+    const requestCalls =
+      mode === "pending"
+        ? []
+        : kind === "code-es"
+          ? reportedLoad("K:v.mjs", { call: 2 }, 1, "require")
+          : [load("K:v.mjs", { call: 2 }, 1)];
     const settlement =
       mode === "pending"
-        ? [load("K:v.mjs", { call: 1 }, 1)]
+        ? reportedLoad("K:v.mjs", { call: 1 }, 1, "import")
         : kind === "obj-esm-default"
-          ? [load("K:v.mjs", { call: 1 }, 2)]
+          ? reportedLoad("K:v.mjs", { call: 1 }, 2, "import")
           : [];
     const expected: Expected = {
       result: "native-twin",
@@ -1606,7 +1664,7 @@ for (const [id, typeName, file, set, first] of [
   const followUp = (kind: string): Spec[] => {
     if (kind === "no-hook") return READ_FIRST(K);
     if (!accepted(kind)) return [];
-    return [load(K, "step", JS_FAMILY.has(kind) ? 2 : 1)];
+    return JS_FAMILY.has(kind) ? reportedLoad(K, "step", 2, "import", loaderOf(kind)) : [load(K, "step", 1)];
   };
   cross(slot, set, (kind, mode) => ({
     ...twinRule(() => [], slot)(kind, mode),
@@ -2145,7 +2203,7 @@ for (const form of ["import", "require"] as const) {
   const sRule = (kind: string, mode: Mode): Calls[] =>
     mode === "pending" || !JS_FAMILY.has(kind)
       ? [exact("request", NONE, [], "K:v.mjs")]
-      : [exact("request", NONE, [compiled("K:v.mjs", 1, "require", loaderOf(kind))], "K:v.mjs")];
+      : [exact("request", NONE, [compiled("K:v.mjs", 1, "require", loaderOf(kind), "decision")], "K:v.mjs")];
   cross(slot, "full", (kind, mode) => ({ ...twinRule(() => [], slot)(kind, mode), tables: sRule(kind, mode) }));
   add(
     slot,
@@ -2156,10 +2214,10 @@ for (const form of ["import", "require"] as const) {
       result: "keyed-rule",
       family: "witness",
       tables: [
-        exact("step[request]", NONE, [compiled("K:v.mjs", 1, "require")], "K:v.mjs"),
+        exact("step[request]", NONE, [compiled("K:v.mjs", 1, "require", "js", "decision")], "K:v.mjs"),
         exact("step[again]", ALL_FNS, []),
         exact("step[delete]", ALL_FNS, []),
-        exact("step[after]", NONE, [load("K:v.mjs", "step", 2)], "K:v.mjs"),
+        exact("step[after]", NONE, reportedLoad("K:v.mjs", "step", 2, "require"), "K:v.mjs"),
       ],
       hooks: { as: "twin" },
       reaches: [
@@ -2367,7 +2425,9 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
       exact(
         "request",
         ["load", "compiled", "resolve"],
-        mode === "settled" && JS_FAMILY.has(kind) ? [resolveEntry, compiled("K:v.cjs", 1, "require")] : [resolveEntry],
+        mode === "settled" && JS_FAMILY.has(kind)
+          ? [resolveEntry, compiled("K:v.cjs", 1, "require", "js", "decision")]
+          : [resolveEntry],
       ),
     ],
   }));
@@ -2386,7 +2446,7 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
           exact(
             "step[request]",
             ["load", "compiled", "resolve"],
-            kind === "code-es" ? [resolveHost, compiled("K:v.cjs", 1, "require")] : [resolveHost],
+            kind === "code-es" ? [resolveHost, compiled("K:v.cjs", 1, "require", "js", "decision")] : [resolveHost],
           ),
           exact("step[again]", ALL_FNS, [resolveHost]),
         ],
@@ -2405,7 +2465,7 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
       tables: [
         exact("step[request]", ALL_FNS, [
           resolveEntry,
-          compiled("K:v.cjs", 1, "require"),
+          compiled("K:v.cjs", 1, "require", "js", "decision"),
           { fn: "require", key: "K:v.cjs" },
           resolveCall("./v.cjs", "P:v.cjs", "require"),
         ]),
@@ -2592,8 +2652,10 @@ for (const [id, route, key, table, capability, set, rule, more] of [
       hooks: { as: "producer-aware" },
     });
   if (route !== "1s") add(slot, "table-own", "settled", "table-promise", { undecided: "U2" });
-  // A pending answer refuses the require of the parent, natively too, so the request installs no record of its own
-  // and the import that follows is a first reach, compared with the twin's (observations.md §6).
+  // A pending answer refuses the require of the parent, natively too, while dep's ES entry, which the parent's static
+  // import made, is still fetching. The answer settles during the import that follows, the entry takes it, and that
+  // import is the first to evaluate what the entry made, with no hook call. No record lives when the reach begins, so
+  // it is native, compared with the twin's, not record reuse (observations.md §6).
   for (const cell of cells)
     if (cell.slot === slot && cell.mode === "pending")
       cell.expected.reaches = cell.expected.reaches?.map(reach =>
@@ -2800,10 +2862,12 @@ const sleep = ms => Bun.sleep(ms);
 const STEP_LIMIT = 15000;
 
 const state = { phase: "setup", step: null, hooked: false, sync: false };
+// One order across hook calls, table calls and log entries.
+let events = 0;
 const logMeta = [];
 class Log extends Array {
   push(...items) {
-    for (let n = 0; n < items.length; n++) logMeta.push({ phase: state.phase, step: state.step });
+    for (let n = 0; n < items.length; n++) logMeta.push({ phase: state.phase, step: state.step, ord: ++events });
     return super.push(...items);
   }
 }
@@ -3022,8 +3086,6 @@ const setup = {};
 const carried = new Map();
 // The pending answers that a require asked for, oldest first, each until an unhandled rejection is matched to it.
 const pendingRequires = [];
-// One order across hook and table calls.
-let events = 0;
 
 function produce(call, kind, mode, prefix) {
   const i = prefix === "user" ? ++userCount : ++answerCount;
@@ -3663,7 +3725,7 @@ type ChildRecord = {
   /** `step`: the step whose request asked for the answer that rejected; `at`: the step running when Bun reported it. */
   unhandled: (ErrorRec & { step: string | null; at: string | null })[];
   log: string[];
-  logAt: { phase: string; step: string | null }[];
+  logAt: { phase: string; step: string | null; ord: number }[];
   hookCalls: HookCall[];
   tableCalls: TableCall[];
   loadKeyCalls: string[];
@@ -4080,28 +4142,58 @@ function checkTables(cell: Cell, program: Program, cap: ChildRecord) {
     );
   const producers = (step: string | null, prefix: string) =>
     cap.hookCalls.filter(call => call.role === "producer" && call.step === step).map(call => `${prefix}[${call.i}]`);
+  // Bun reports a text before the record that it makes runs, so a report of an answer's text comes before that text's
+  // first run in the log (its first line logs `answer:<i>`), where it runs at all; the twin has no report to compare.
+  const reportedFirst = (field: string, reports: TableCall[]) => {
+    const late = reports.flatMap(report => {
+      const i = /^answer\[(\d+)\]$/.exec(String(report.carries))?.[1];
+      const ran = cap.log.findIndex(entry => entry === `answer:${i}` || entry.startsWith(`answer:${i}:`));
+      return ran >= 0 && cap.logAt[ran].ord < report.ord ? [`${report.carries}'s report after its text ran`] : [];
+    });
+    same("cap", `${field} (each report before its text's record runs)`, late, [], "expected");
+  };
   for (const calls of [...cell.expected.tables, ...reachTables(cell)]) {
     if ("handoff" in calls) {
+      const key = refPath(calls.key);
+      const fns = calls.handoff === "keyed" ? ["load", "compiled"] : ["load"];
       for (const step of hookedSteps) {
-        const loads = cap.tableCalls.filter(
-          call => ownerOfCall(call) === step && call.fn === "load" && call.key === refPath(calls.key),
+        const own = cap.tableCalls.filter(
+          call => ownerOfCall(call) === step && fns.includes(call.fn) && call.key === key,
         );
-        const want = producers(step, "answer").map((user, n) => ({
-          fn: "load",
-          key: refPath(calls.key),
-          user,
-          text: calls.handoff === "plain" ? null : loads[n] ? nextText(refPath(calls.key), loads[n].seq) : "next",
-        }));
-        const got = loads.map(call => ({
-          fn: "load",
-          key: call.key,
-          user:
-            Array.isArray(call.user) && call.user.includes(want[loads.indexOf(call)]?.user)
-              ? want[loads.indexOf(call)].user
-              : call.user,
-          text: call.text,
-        }));
+        const loads = own.filter(call => call.fn === "load");
+        const users = producers(step, "answer");
+        const want = users.flatMap((user, n) => {
+          const text = calls.handoff === "plain" ? null : loads[n] ? nextText(key, loads[n].seq) : "next";
+          const handed = { fn: "load", key, user, text };
+          return calls.report
+            ? [handed, { fn: "compiled", key, text, carries: user, by: calls.report.by, loader: calls.report.loader }]
+            : [handed];
+        });
+        const got = own.map(call =>
+          call.fn === "load"
+            ? {
+                fn: "load",
+                key: call.key,
+                user:
+                  Array.isArray(call.user) && call.user.includes(users[loads.indexOf(call)])
+                    ? users[loads.indexOf(call)]
+                    : call.user,
+                text: call.text,
+              }
+            : {
+                fn: "compiled",
+                key: call.key,
+                text: call.text,
+                carries: call.carries,
+                by: call.by,
+                loader: call.loader,
+              },
+        );
         same("cap", `tableCalls[${step}] (each hook answer handed to the table once)`, got, want, "expected");
+        reportedFirst(
+          `tableCalls[${step}]`,
+          own.filter(call => call.fn === "compiled"),
+        );
       }
       continue;
     }
@@ -4111,6 +4203,7 @@ function checkTables(cell: Cell, program: Program, cap: ChildRecord) {
         (!calls.key || call.fn === "resolve" || keyOf(call) === refPath(calls.key)),
     );
     const userCursor: Record<string, number> = {};
+    let handedUser: unknown = null;
     const want = calls.calls.map((spec, n) => {
       const at = actual[n];
       switch (spec.fn) {
@@ -4125,6 +4218,7 @@ function checkTables(cell: Cell, program: Program, cap: ChildRecord) {
           } else if (spec.user)
             user = `answer[${cap.hookCalls.find(call => call.n === (spec.user as { call: number }).call)?.i ?? "none"}]`;
           const key = refPath(spec.key);
+          handedUser = user;
           return {
             fn: "load",
             key,
@@ -4135,10 +4229,18 @@ function checkTables(cell: Cell, program: Program, cap: ChildRecord) {
         }
         case "compiled": {
           const key = refPath(spec.key);
+          let carries: unknown = handedUser;
+          if (spec.carries === "decision") {
+            const step = at ? ownerOfCall(at) : program.request;
+            const cursor = (userCursor[`${step}/decision`] ??= 0);
+            carries = producers(step, "answer")[cursor] ?? "answer[none]";
+            userCursor[`${step}/decision`]++;
+          }
           return {
             fn: "compiled",
             key,
             text: spec.text === "next" ? (at ? nextText(key, at.seq) : "next") : spec.text,
+            ...(spec.carries ? { carries } : {}),
             by: spec.by,
             loader: spec.loader,
           };
@@ -4164,8 +4266,17 @@ function checkTables(cell: Cell, program: Program, cap: ChildRecord) {
           const user = Array.isArray(call.user) && call.user.includes(wanted?.user) ? wanted!.user : call.user;
           return { fn: "load", key: call.key, user, text: call.text, ...(wanted?.table ? { table: call.table } : {}) };
         }
-        case "compiled":
-          return { fn: "compiled", key: call.key, text: call.text, by: call.by, loader: call.loader };
+        case "compiled": {
+          const wanted = want[n] as { carries?: unknown } | undefined;
+          return {
+            fn: "compiled",
+            key: call.key,
+            text: call.text,
+            ...(wanted && "carries" in wanted ? { carries: call.carries } : {}),
+            by: call.by,
+            loader: call.loader,
+          };
+        }
         case "resolve":
           return {
             fn: "resolve",
@@ -4180,12 +4291,11 @@ function checkTables(cell: Cell, program: Program, cap: ChildRecord) {
           return { fn: call.fn, key: call.key };
       }
     });
-    same(
-      "cap",
-      `tableCalls[${calls.at}${calls.key ? ` of ${refPath(calls.key)}` : ""}] (${calls.fns.join(", ")})`,
-      got,
-      want,
-      "expected",
+    const field = `tableCalls[${calls.at}${calls.key ? ` of ${refPath(calls.key)}` : ""}]`;
+    same("cap", `${field} (${calls.fns.join(", ")})`, got, want, "expected");
+    reportedFirst(
+      field,
+      actual.filter((_, n) => "carries" in want[n]!),
     );
   }
 }
@@ -4274,6 +4384,27 @@ function checkReaches(cell: Cell, program: Program, cap: ChildRecord, twin: Chil
         reuse(name, reach.form, c, t, reach.gets, reach.hooks);
     }
   }
+  // Bun refuses a reach's own answer before any table where its validator refuses it (KL:455-462, PL:91-97) or where it
+  // is a pending answer to a require (expected-results.md §1). Such an answer reaches no table call later either, when
+  // it settles during another step, which the reach's own rules do not see.
+  if (cell.producer === "hook" || cell.producer === "hook-then-table-null")
+    for (const reach of cell.expected.reaches ?? []) {
+      if (!refusedOrPendingRequire(cell.kind, cell.mode, reach.form)) continue;
+      const name = `reach[${reach.form}]`;
+      const own = cap.hookCalls
+        .filter(call => call.role === "producer" && call.step === name)
+        .map(call => `answer[${call.i}]`);
+      const reached = cap.tableCalls.filter(call =>
+        own.some(answer => (Array.isArray(call.user) && call.user.includes(answer)) || call.carries === answer),
+      );
+      same(
+        "cap",
+        `${name}.answers in table calls (refused at the reach)`,
+        reached.map(call => `${call.fn}(${call.key}) during ${call.step}`),
+        [],
+        "expected",
+      );
+    }
   return ruled;
 }
 const isOwned = (cell: Cell) => cell.slot.form === "requireWithOwner";
