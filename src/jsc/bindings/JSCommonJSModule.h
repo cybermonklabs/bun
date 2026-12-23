@@ -89,6 +89,12 @@ public:
     // load's `table.require(key)` at each evaluation while the table `m_keyedTextTableId` is registered.
     uint64_t m_keyedTextTableId { 0 };
     WTF::String m_keyedTextKey;
+    // The `namespace` of the `bun:loader` table's commonjs answer that filled or made this record (setCommonJSAnswer):
+    // an import of the record gets its own enumerable names and their values, both read when the module record is made,
+    // in place of the names Bun derives from `module.exports` (toSyntheticSource). Another writer of `module.exports`
+    // (setExportsObject) or a run of the body clears it. An answer with no namespace leaves it null, so an import gets
+    // the names Bun derives.
+    JSC::WriteBarrier<JSC::JSObject> m_answerNamespace;
 
     bool ignoreESModuleAnnotation { false };
     JSC::SourceCode sourceCode = JSC::SourceCode();
@@ -139,6 +145,9 @@ public:
         return this->get(globalObject(), JSC::PropertyName(WebCore::clientData(vm())->builtinNames().exportsPublicName()));
     }
     void setExportsObject(JSC::JSValue exportsObject);
+    // A `bun:loader` table's commonjs answer: `exports` becomes `module.exports` and `names`, or with none the names Bun
+    // derives, the import's namespace, and the record counts as evaluated, as the loader already ran its body.
+    void setCommonJSAnswer(JSC::VM&, JSC::JSValue exports, JSC::JSObject* names);
     JSValue filename() { return m_filename.get(); }
 
     bool load(JSC::VM& vm, Zig::GlobalObject* globalObject);
@@ -209,6 +218,11 @@ std::optional<JSC::SourceCode> requiredCommonJSModuleSource(Zig::GlobalObject*, 
 // the answer's own module reads it when its record is made (Zig::objectModuleExports), so that a getter's error fails
 // the making of the import's module record, which the module loader then keeps for the key.
 JSC::JSSourceCode* requiredCommonJSModuleSourceReadingAnswer(Zig::GlobalObject*, const WTF::String& key, JSC::JSObject* answerExports);
+
+// The record of a `bun:loader` table's commonjs answer for an import of `requireMapKey`: the module of the global require
+// map under that key, or a new one put there as createCommonJSModule puts one, given the answer (setCommonJSAnswer);
+// the module source that binds the import to it, or nullopt with an exception pending.
+std::optional<JSC::SourceCode> createCommonJSAnswerModule(Zig::GlobalObject*, JSC::JSString* requireMapKey, JSC::JSValue exports, JSC::JSObject* names);
 
 inline std::optional<JSC::SourceCode> createCommonJSModule(
     Zig::GlobalObject* globalObject,

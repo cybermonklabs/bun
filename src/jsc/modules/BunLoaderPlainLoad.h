@@ -87,18 +87,18 @@ bool plainRequireDecision(Zig::GlobalObject*, JSCommonJSModule* target, const WT
 // empty value when `key` is no key of a registered load, or is a key that Bun's own virtual-module path serves
 // (servesVirtualModule), which Bun's own `require` serves too. When the module loader holds nothing for the key, the
 // key's load makes its module, with `referrer` as Bun's own `require` passes it: a CommonJS text is evaluated into
-// `target`, which is returned, and any other module goes to the module loader and gives -1, which binds the `require`
-// to that ES module (CommonJS.ts requireResolved). When the user's hooks decided, a CommonJS text goes to the module
-// loader as well, as Bun's own `require` hands it a hook's text, and gives -1; a pending answer of theirs is refused
-// (refusePendingRequire), and nothing is loaded. When the module loader holds the key, with its record, while an
-// import fetches it, or as a typed asset of it, the user's hooks run for the key's plain path once first, as Bun's own
-// `require` runs them before its registry check: a pending answer of theirs is refused (refusePendingRequire), and a
-// settled one is served for `target` (serveAnswer), so a refusal or a compile error is thrown and an object answer with
-// an __esModule default gives `target` its exports and returns it; any other answer goes to the key's JavaScript
-// entry, which takes it only where the module loader held a typed asset alone. Then -1 binds the `require` to that
-// entry. A typed `require` (`typeAttribute`) goes to the key's typed route whatever the module loader holds
-// (fetchKeyedSource): the user's hooks run first, and with no decision a module the module loader fetched for the key
-// gives -1, as Bun's own typed `require` of the plain path does.
+// `target`, which is returned, a table's commonjs answer fills `target`, which is returned, and any other module goes
+// to the module loader and gives -1, which binds the `require` to that ES module (CommonJS.ts requireResolved). When
+// the user's hooks decided, a CommonJS text goes to the module loader as well, as Bun's own `require` hands it a hook's
+// text, and gives -1; a pending answer of theirs is refused (refusePendingRequire), and nothing is loaded. When the
+// module loader holds the key, with its record, while an import fetches it, or as a typed asset of it, the user's hooks
+// run for the key's plain path once first, as Bun's own `require` runs them before its registry check: a pending
+// answer of theirs is refused (refusePendingRequire), and a settled one is served for `target` (serveAnswer), so a
+// refusal or a compile error is thrown and an object answer with an __esModule default gives `target` its exports and
+// returns it; any other answer goes to the key's JavaScript entry, which takes it only where the module loader held a
+// typed asset alone. Then -1 binds the `require` to that entry. A typed `require` (`typeAttribute`) goes to the key's
+// typed route whatever the module loader holds (fetchKeyedSource): the user's hooks run first, and with no decision a
+// module the module loader fetched for the key gives -1, as Bun's own typed `require` of the plain path does.
 JSC::JSValue requireLoadRecord(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& key, BunString* referrer, BunString* typeAttribute);
 
 // `$resolveSync` for an unowned `require` once Bun's own resolution gave `resolved`, a build.module() or mock.module()

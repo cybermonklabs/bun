@@ -157,6 +157,37 @@ static OnLoadResult handleOnLoadObjectResult(Zig::GlobalObject* globalObject, JS
     return result;
 }
 
+// A `bun:loader` table's `{ loader: "commonjs", exports, namespace }`: `exports`, any value, and `namespace`, an object
+// or undefined (none: an import gets the names Bun derives from `module.exports`), read once each.
+static OnLoadResult handleOnLoadCommonJSResult(Zig::GlobalObject* globalObject, JSC::JSObject* object)
+{
+    OnLoadResult result {};
+    result.type = OnLoadResultTypeError;
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue exportsValue = object->get(globalObject, WebCore::builtinNames(vm).exportsPublicName());
+    if (scope.exception()) [[unlikely]] {
+        result.value.error = scope.exception();
+        (void)scope.tryClearException();
+        return result;
+    }
+    JSValue namesValue = object->get(globalObject, JSC::Identifier::fromString(vm, "namespace"_s));
+    if (scope.exception()) [[unlikely]] {
+        result.value.error = scope.exception();
+        (void)scope.tryClearException();
+        return result;
+    }
+    if (!namesValue.isObject() && !namesValue.isUndefined()) {
+        scope.throwException(globalObject, createTypeError(globalObject, "table.load's commonjs answer has a namespace that is not an object"_s));
+        result.value.error = scope.exception();
+        (void)scope.tryClearException();
+        return result;
+    }
+    result.type = OnLoadResultTypeCommonJS;
+    result.value.commonJS = { exportsValue, namesValue.getObject() };
+    return result;
+}
+
 JSC::JSPromise* PendingVirtualModuleResult::internalPromise()
 {
     return uncheckedDowncast<JSC::JSPromise>(internalField(2).get());
@@ -205,7 +236,7 @@ PendingVirtualModuleResult* PendingVirtualModuleResult::create(JSC::JSGlobalObje
     return virtualModule;
 }
 
-OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject* globalObject, JSC::JSValue objectValue, BunString* specifier, bool wasModuleMock)
+OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject* globalObject, JSC::JSValue objectValue, BunString* specifier, bool wasModuleMock, bool loadTableAnswer)
 {
     OnLoadResult result = {};
     result.type = OnLoadResultTypeError;
@@ -266,6 +297,8 @@ OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject* globalObject, JSC::
                     loader = BunLoaderTypeJS;
                 } else if (loaderString == "object"_s) {
                     RELEASE_AND_RETURN(scope, handleOnLoadObjectResult(globalObject, object));
+                } else if (loadTableAnswer && loaderString == "commonjs"_s) {
+                    RELEASE_AND_RETURN(scope, handleOnLoadCommonJSResult(globalObject, object));
                 } else if (loaderString == "jsx"_s) {
                     loader = BunLoaderTypeJSX;
                 } else if (loaderString == "ts"_s) {
@@ -474,6 +507,21 @@ JSValue serveOnLoadResult(
 
     case OnLoadResultTypePromise: {
         RELEASE_AND_RETURN(scope, handlePendingVirtualModuleResult(globalObject, uncheckedDowncast<JSC::JSPromise>(onLoadResult.value.promise), specifier, referrer, wasModuleMock));
+    }
+
+    // The loader already ran the body. Filling the module that Bun's require map holds for the key, which a `require`'s
+    // own record is, gives the key one record in either order, as createCommonJSModule reuses that module.
+    case OnLoadResultTypeCommonJS: {
+        const auto& answer = onLoadResult.value.commonJS;
+        if (commonJSModule) {
+            commonJSModule->setCommonJSAnswer(vm, answer.exports, answer.names);
+            return commonJSModule;
+        }
+        auto source = createCommonJSAnswerModule(globalObject, jsString(vm, specifier->toWTFString()), answer.exports, answer.names);
+        if (scope.exception()) [[unlikely]] {
+            return rejectOrResolve({});
+        }
+        RELEASE_AND_RETURN(scope, rejectOrResolve(JSC::JSSourceCode::create(vm, WTF::move(*source))));
     }
     default: {
         __builtin_unreachable();

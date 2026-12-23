@@ -480,7 +480,7 @@ static JSValue loadUnderTable(Zig::GlobalObject* globalObject, const KeyedFetch&
     std::optional<CheckedAnswer> owned;
     const CheckedAnswer* served = decision;
     if (!answer.isUndefinedOrNull()) {
-        served = checkTableAnswer(globalObject, fetch.plainPath, answer, decision, owned);
+        served = checkTableAnswer(globalObject, fetch.plainPath, answer, decision, owned, true);
         RETURN_IF_EXCEPTION(scope, {});
     }
     bool forwarded = served == decision;
@@ -1142,12 +1142,12 @@ CheckedAnswer::CheckedAnswer(JSValue answer, OnLoadResult&& checked)
 }
 
 // Bun's validator's one read of `value`, an answer about `path`, which also gives the default loader of an answer with
-// none; its refusal is thrown with its own error.
-static CheckedAnswer validate(Zig::GlobalObject* globalObject, const String& path, JSValue value)
+// none; its refusal is thrown with its own error. A commonjs answer is accepted only from a load table (`loadTable`).
+static CheckedAnswer validate(Zig::GlobalObject* globalObject, const String& path, JSValue value, bool loadTable = false)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     BunString pathZ = Bun::toString(path);
-    CheckedAnswer read { value, handleOnLoadResultNotPromise(globalObject, value, &pathZ, false) };
+    CheckedAnswer read { value, handleOnLoadResultNotPromise(globalObject, value, &pathZ, false, loadTable) };
     if (!scope.exception() && read.checked.type == OnLoadResultTypeError)
         throwException(globalObject, scope, read.checked.value.error);
     return read;
@@ -1183,7 +1183,7 @@ CheckedAnswer checkUserAnswer(Zig::GlobalObject* globalObject, const String& pat
     return validate(globalObject, path, value);
 }
 
-const CheckedAnswer* checkTableAnswer(Zig::GlobalObject* globalObject, const String& path, JSValue answer, const CheckedAnswer* user, std::optional<CheckedAnswer>& owned)
+const CheckedAnswer* checkTableAnswer(Zig::GlobalObject* globalObject, const String& path, JSValue answer, const CheckedAnswer* user, std::optional<CheckedAnswer>& owned, bool loadTable)
 {
     if (user && answer == user->answer)
         return user;
@@ -1192,7 +1192,7 @@ const CheckedAnswer* checkTableAnswer(Zig::GlobalObject* globalObject, const Str
         throwTypeError(globalObject, scope, "table.load must return contents or null, not a promise"_s);
         return nullptr;
     }
-    owned.emplace(validate(globalObject, path, answer));
+    owned.emplace(validate(globalObject, path, answer, loadTable));
     RETURN_IF_EXCEPTION(scope, nullptr);
     return &*owned;
 }

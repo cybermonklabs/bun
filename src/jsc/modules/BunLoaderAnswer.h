@@ -71,7 +71,8 @@ struct ServeRequest {
     // The specifier Bun's own handling serves the answer under: the plain path, or the key.
     BunString* path;
     BunString* referrer;
-    // A `require`'s record, for which an object answer's __esModule default is the exports.
+    // A `require`'s record, for which an object answer's __esModule default is the exports, and which a commonjs answer
+    // fills.
     JSCommonJSModule* target = nullptr;
     // A text served under a key; null: Bun__transpileVirtualModule.
     const KeyedText* keyed = nullptr;
@@ -86,11 +87,12 @@ JSC::JSValue serveAnswer(Zig::GlobalObject*, const CheckedAnswer& answer, const 
 // For a non-null answer of a table's `load` about `path`: refuses a promise with a TypeError, since `load` answers
 // synchronously; else the read to serve. That is `user`, the read of the user's hooks' answer, when the table answered
 // that object; otherwise the validator's read of the table's answer, which `owned` holds, with its refusal thrown. Null
-// with an exception pending.
-const CheckedAnswer* checkTableAnswer(Zig::GlobalObject*, const WTF::String& path, JSC::JSValue answer, const CheckedAnswer* user, std::optional<CheckedAnswer>& owned);
+// with an exception pending. Only a load table's answer (`loadTable`), not the plain table's, may be a commonjs answer.
+const CheckedAnswer* checkTableAnswer(Zig::GlobalObject*, const WTF::String& path, JSC::JSValue answer, const CheckedAnswer* user, std::optional<CheckedAnswer>& owned, bool loadTable);
 
 // What Bun's own `require` makes of `served`, which serveAnswer<true> gave for `target` (fetchCommonJSModule): `target`
-// when an object answer gave it its exports, the module source to provide, or a refusal or a compile error thrown.
+// when an object answer gave it its exports or a commonjs answer filled it, the module source to provide, or a refusal
+// or a compile error thrown.
 JSC::JSValue requireResultOf(Zig::GlobalObject*, JSC::JSValue served, JSCommonJSModule* target);
 
 // Record reuse: `answer`, the user's hooks' answer for a later request of a key that a load made, whose live record

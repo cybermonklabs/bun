@@ -95,7 +95,7 @@ static const CheckedAnswer* askPlainTable(Zig::GlobalObject* globalObject, const
     RETURN_IF_EXCEPTION(scope, nullptr);
     if (answer.isUndefinedOrNull())
         return user;
-    RELEASE_AND_RETURN(scope, checkTableAnswer(globalObject, path, answer, user, owned));
+    RELEASE_AND_RETURN(scope, checkTableAnswer(globalObject, path, answer, user, owned, false));
 }
 
 // An import's module once the user's hooks answered `decision` (null: none matched): the plain table's answer, or the

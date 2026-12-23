@@ -604,7 +604,7 @@ static void overrideLoadedModuleExports(Zig::GlobalObject* globalObject, const L
     }
 
     if (auto* moduleObject = loaded.commonJSModule) {
-        moduleObject->putDirect(vm, Bun::builtinNames(vm).exportsPublicName(), exports, 0);
+        moduleObject->setExportsObject(exports);
         moduleObject->hasEvaluated = true;
     }
 }

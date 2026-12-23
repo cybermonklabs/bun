@@ -30,6 +30,7 @@ const OnLoadResultType OnLoadResultTypeError = 0;
 const OnLoadResultType OnLoadResultTypeCode = 1;
 const OnLoadResultType OnLoadResultTypeObject = 2;
 const OnLoadResultType OnLoadResultTypePromise = 3;
+const OnLoadResultType OnLoadResultTypeCommonJS = 4;
 
 struct CodeString {
     EncodedSlice string;
@@ -37,11 +38,19 @@ struct CodeString {
     BunLoaderType loader;
 };
 
+// A `bun:loader` table's commonjs answer: the key's record's `module.exports`, and the object whose own enumerable
+// names an import of that record gets, or null for the names Bun derives from `module.exports`.
+struct CommonJSAnswer {
+    JSC::JSValue exports;
+    JSC::JSObject* names;
+};
+
 union OnLoadResultValue {
     CodeString sourceText;
     JSC::JSValue object;
     JSC::JSValue promise;
     JSC::JSValue error;
+    CommonJSAnswer commonJS;
 };
 
 struct OnLoadResult {
@@ -54,8 +63,8 @@ struct OnLoadResult {
 };
 
 // What Bun makes of a settled `onLoad` answer for `specifier`: its code and loader, its `exports`, or the error it
-// refuses the answer with.
-OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject*, JSC::JSValue, BunString* specifier, bool wasModuleMock);
+// refuses the answer with. Only a `bun:loader` table's `load` answer (`loadTableAnswer`) may be a commonjs answer.
+OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject*, JSC::JSValue, BunString* specifier, bool wasModuleMock, bool loadTableAnswer = false);
 
 // What Bun makes of a pending `onLoad` answer for `specifier` (handleVirtualModuleResult): a promise that, once the answer
 // settles, takes what Bun makes of its value, which is validated and, for contents, compiled, but not run
@@ -66,8 +75,9 @@ struct KeyedText;
 
 // What Bun makes of a validated `onLoad` answer for `specifier` (handleVirtualModuleResult): with `allowPromise`, an
 // internal promise that the module's source fulfils and that a refusal or a compile error rejects, or `commonJSModule`
-// itself when an object answer gives it its __esModule default as its exports; else the source, or a throw. `keyed`
-// compiles a code answer under a load's key (keyedTranspile) in place of Bun__transpileVirtualModule.
+// itself when an object answer gives it its __esModule default as its exports or a commonjs answer fills it; else the
+// source, or a throw. `keyed` compiles a code answer under a load's key (keyedTranspile) in place of
+// Bun__transpileVirtualModule.
 template<bool allowPromise>
 JSC::JSValue serveOnLoadResult(Zig::GlobalObject*, const OnLoadResult&, ErrorableResolvedSource*, BunString* specifier, BunString* referrer, bool wasModuleMock, JSCommonJSModule* commonJSModule, const KeyedText* keyed = nullptr);
 

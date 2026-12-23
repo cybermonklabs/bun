@@ -52,6 +52,7 @@ const boundaryCalls: BoundaryRule[] = [
       "SourceProvider::create(",
       "JSSourceCode::create(",
       "createCommonJSModule(",
+      "createCommonJSAnswerModule(",
       "createJSValueModuleSourceCode(",
       "createJSValueExportDefaultObjectSourceCode(",
     ].map(callPattern),

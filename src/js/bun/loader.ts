@@ -86,6 +86,7 @@ export default {
     "plain-record",
     "key-split",
     "mixed-form",
+    "commonjs-answer",
   ]),
   registerLoad,
   setPlainTable,

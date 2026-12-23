@@ -39,6 +39,7 @@ declare module "bun:loader" {
     | "plain-record"
     | "key-split"
     | "mixed-form"
+    | "commonjs-answer"
   )[];
 
   /**
@@ -92,6 +93,28 @@ declare module "bun:loader" {
    * Bun's own settled `onLoad` answer shapes: text with any loader Bun's load takes, or `exports` with loader `object`.
    */
   type Contents = import("bun").OnLoadResultSourceCode | import("bun").OnLoadResultObject;
+
+  /**
+   * What {@link LoadTable.load} may answer: Bun's own settled `onLoad` answer shapes ({@link Contents}), or, for a key
+   * whose CommonJS body the loader has already run, `{ loader: "commonjs", exports, namespace }`. The key's record
+   * then becomes a CommonJS record whose `module.exports` is `exports`, any value, and whose body Bun does not run: a
+   * `require` of the key gets `exports`. With `namespace`, an import gets an ES namespace of exactly the own enumerable
+   * string names of `namespace`, whose names and values Bun both reads when it makes the module record, as an `object`
+   * answer's `exports` gives them. Bun reads `namespace` once, when it makes an import's record, and never when `load`
+   * answers or at a `require`, so a names object may derive its names on that first read. With no `namespace`, or
+   * `undefined`, an import gets the namespace that Bun's own import of a CommonJS file gives for that
+   * `module.exports`: `default` is `exports`, with the names Bun derives from it. Handed
+   * names hold until Bun's own handling replaces the record's `module.exports`, as `mock.module()` does, or runs a body
+   * in it; an import made after that gets the names Bun derives from `module.exports`. The record is the key's one
+   * record, whichever request comes first: a Bun module object that `require.cache[key]` already holds, one that user
+   * code put there or one that a `require` in progress placed, takes the answer, and `exports` becomes its
+   * `module.exports`, as an assignment to `module.exports` does; any other value there, or none, gets a new module of
+   * the key in its place, as Bun's own import of a CommonJS file puts one there. Only `load` may answer the commonjs
+   * shape: an answer of it from a user `onLoad` hook or from the plain table's `load` is refused as Bun refuses a
+   * loader it does not know. A `namespace` that is neither an object nor `undefined` is refused with a TypeError, and
+   * nothing is loaded.
+   */
+  type TableAnswer = Contents | { loader: "commonjs"; exports: unknown; namespace?: Record<string, unknown> };
 
   /**
    * Where an import from a module of a load goes: a key of that load, the load's own `node:module` record, or the key
@@ -173,7 +196,8 @@ declare module "bun:loader" {
      * from that read. `text` is the number Bun gives the text this call settles, counted from 1 per key. Bun asks only
      * for a request with no `type` attribute: a typed request of a key gets what Bun's own import of its plain path
      * with that `type` gives, the hooks' decision first. A `require` given a `type` is a typed request of its key too:
-     * it gets what Bun's own `require` gives for that asset, one asset per key and type.
+     * it gets what Bun's own `require` gives for that asset, one asset per key and type. For a key whose CommonJS body
+     * the loader has run itself, `load` may answer the commonjs shape of {@link TableAnswer}.
      *
      * Bun does not ask about a key that is the name of a `build.module()` or `mock.module()` module, unless a load
      * made the key or `keyOf` gives it for its plain path: that module serves the key for every request, also where it
@@ -183,7 +207,7 @@ declare module "bun:loader" {
      * decision for the realm, also once this table is dropped. Nor does Bun ask again about a key that a load made
      * while it keeps the record that a request of the key made (see {@link registerLoad}).
      */
-    load(key: string, user: Contents | null, text: number): Contents | null;
+    load(key: string, user: Contents | null, text: number): TableAnswer | null;
 
     /**
      * The `require` of the module that runs under `key`: an ES module's lexical `require` and `import.meta.require`,

@@ -183,6 +183,8 @@ bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObject, JS
         throwException(globalObject, scope, createError(globalObject, "Failed to evaluate module"_s));
         return false;
     }
+    // The body's module.exports, not a commonjs answer's names, is what an import of the record gets now.
+    moduleObject->m_answerNamespace.clear();
 
     // Node reports a CJS entry's top-level throw as origin "uncaughtException", not
     // "unhandledRejection"; record the entry mode for the run command. Only the root
@@ -1291,6 +1293,8 @@ void JSCommonJSModule::toSyntheticSource(JSC::JSGlobalObject* globalObject,
     JSC::MarkedArgumentBuffer& exportValues)
 {
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    if (auto* names = m_answerNamespace.get())
+        RELEASE_AND_RETURN(scope, Zig::objectModuleExports(globalObject, names, exportNames, exportValues));
     auto result = this->exportsObject();
     RETURN_IF_EXCEPTION(scope, );
 
@@ -1299,7 +1303,15 @@ void JSCommonJSModule::toSyntheticSource(JSC::JSGlobalObject* globalObject,
 
 void JSCommonJSModule::setExportsObject(JSC::JSValue exportsObject)
 {
+    m_answerNamespace.clear();
     this->putDirect(vm(), JSC::PropertyName(clientData(vm())->builtinNames().exportsPublicName()), exportsObject, 0);
+}
+
+void JSCommonJSModule::setCommonJSAnswer(JSC::VM& vm, JSC::JSValue exports, JSC::JSObject* names)
+{
+    setExportsObject(exports);
+    m_answerNamespace.setMayBeNull(vm, this, names);
+    hasEvaluated = true;
 }
 
 Structure* createCommonJSModuleStructure(
@@ -1334,6 +1346,7 @@ void JSCommonJSModule::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     visitor.appendHidden(thisObject->m_overriddenCompile);
     visitor.appendHidden(thisObject->m_childrenValue);
     visitor.append(thisObject->m_moduleGraph);
+    visitor.append(thisObject->m_answerNamespace);
     {
         WTF::Locker locker { thisObject->cellLock() };
         visitor.appendValues(thisObject->m_children.begin(), thisObject->m_children.size());
@@ -1594,6 +1607,39 @@ void JSCommonJSModule::evaluateWithPotentiallyOverriddenCompile(
 
 static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph*, JSC::JSObject* answerExports = nullptr);
 
+// A new module of `requireMapKey` with `sourceCode` and empty exports, put in `requireMap` under that key.
+static JSCommonJSModule* createRequireMapModule(Zig::GlobalObject* globalObject, JSModuleGraph* graph, JSMap* requireMap, JSString* requireMapKey, const WTF::String& sourceURL, const JSC::SourceCode& sourceCode)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    size_t index = sourceURL.reverseFind(PLATFORM_SEP, sourceURL.length());
+    JSString* dirname;
+    JSString* filename = requireMapKey;
+    if (index != WTF::notFound) {
+        dirname = JSC::jsSubstring(globalObject, requireMapKey, 0, index);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+    } else {
+        dirname = jsEmptyString(vm);
+    }
+    // The process's entry point is module "."; a graph has no such module.
+    if (!graph && requireMap->size() == 0) {
+        requireMapKey = JSC::jsString(vm, WTF::String("."_s));
+    }
+
+    auto* moduleObject = JSCommonJSModule::create(
+        vm,
+        globalObject->CommonJSModuleObjectStructure(),
+        requireMapKey, filename, dirname, sourceCode, graph);
+
+    moduleObject->putDirect(vm,
+        WebCore::clientData(vm)->builtinNames().exportsPublicName(),
+        JSC::constructEmptyObject(globalObject, globalObject->objectPrototype()), 0);
+
+    requireMap->set(globalObject, filename, moduleObject);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    return moduleObject;
+}
+
 std::optional<JSC::SourceCode> createCommonJSModule(
     Zig::GlobalObject* globalObject,
     JSModuleGraph* graph,
@@ -1643,30 +1689,7 @@ std::optional<JSC::SourceCode> createCommonJSModule(
         if (requirePlaced) {
             moduleObject->sourceCode = JSC::SourceCode(WTF::move(sourceProvider));
         } else {
-            size_t index = sourceURL.reverseFind(PLATFORM_SEP, sourceURL.length());
-            JSString* dirname;
-            JSString* filename = requireMapKey;
-            if (index != WTF::notFound) {
-                dirname = JSC::jsSubstring(globalObject, requireMapKey, 0, index);
-                RETURN_IF_EXCEPTION(scope, {});
-            } else {
-                dirname = jsEmptyString(vm);
-            }
-            // The process's entry point is module "."; a graph has no such module.
-            if (!graph && requireMap->size() == 0) {
-                requireMapKey = JSC::jsString(vm, WTF::String("."_s));
-            }
-
-            moduleObject = JSCommonJSModule::create(
-                vm,
-                globalObject->CommonJSModuleObjectStructure(),
-                requireMapKey, filename, dirname, JSC::SourceCode(WTF::move(sourceProvider)), graph);
-
-            moduleObject->putDirect(vm,
-                WebCore::clientData(vm)->builtinNames().exportsPublicName(),
-                JSC::constructEmptyObject(globalObject, globalObject->objectPrototype()), 0);
-
-            requireMap->set(globalObject, filename, moduleObject);
+            moduleObject = createRequireMapModule(globalObject, graph, requireMap, requireMapKey, sourceURL, JSC::SourceCode(WTF::move(sourceProvider)));
             RETURN_IF_EXCEPTION(scope, {});
         }
         if (loadTableId) {
@@ -1680,6 +1703,26 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     moduleObject->ignoreESModuleAnnotation = ignoreESModuleAnnotation;
 
     return commonJSModuleSyntheticSourceCode(sourceOrigin, sourceURL, graph);
+}
+
+std::optional<JSC::SourceCode> createCommonJSAnswerModule(Zig::GlobalObject* globalObject, JSString* requireMapKey, JSValue exports, JSObject* names)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    String key = requireMapKey->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, std::nullopt);
+    JSMap* requireMap = globalObject->requireMap();
+    JSValue entry = requireMap->get(globalObject, requireMapKey);
+    RETURN_IF_EXCEPTION(scope, std::nullopt);
+    // The key's one record: a module object that Bun's require map holds for the key, published there or placed by a
+    // require in progress, takes the answer, and any other value there is replaced, as createCommonJSModule does.
+    JSCommonJSModule* moduleObject = entry ? dynamicDowncast<JSCommonJSModule>(entry) : nullptr;
+    if (!moduleObject) {
+        moduleObject = createRequireMapModule(globalObject, nullptr, requireMap, requireMapKey, key, JSC::SourceCode());
+        RETURN_IF_EXCEPTION(scope, std::nullopt);
+    }
+    moduleObject->setCommonJSAnswer(vm, exports, names);
+    return commonJSModuleSyntheticSourceCode(Zig::toSourceOrigin(key, false), key, nullptr);
 }
 
 // The module is the entry for the record's key in the require cache of the loader that fetched
@@ -1800,30 +1843,7 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     }
 
     if (!moduleObject) {
-        size_t index = sourceURL.reverseFind(PLATFORM_SEP, sourceURL.length());
-        JSString* dirname;
-        JSString* filename = requireMapKey;
-        if (index != WTF::notFound) {
-            dirname = JSC::jsSubstring(globalObject, requireMapKey, 0, index);
-            RETURN_IF_EXCEPTION(scope, {});
-        } else {
-            dirname = jsEmptyString(vm);
-        }
-        // The process's entry point is module "."; a graph has no such module.
-        if (!graph && requireMap->size() == 0) {
-            requireMapKey = JSC::jsString(vm, WTF::String("."_s));
-        }
-
-        moduleObject = JSCommonJSModule::create(
-            vm,
-            globalObject->CommonJSModuleObjectStructure(),
-            requireMapKey, filename, dirname, JSC::SourceCode(WTF::move(sourceProvider)), graph);
-
-        moduleObject->putDirect(vm,
-            WebCore::clientData(vm)->builtinNames().exportsPublicName(),
-            JSC::constructEmptyObject(globalObject, globalObject->objectPrototype()), 0);
-
-        requireMap->set(globalObject, filename, moduleObject);
+        moduleObject = createRequireMapModule(globalObject, graph, requireMap, requireMapKey, sourceURL, JSC::SourceCode(WTF::move(sourceProvider)));
         RETURN_IF_EXCEPTION(scope, {});
     }
 
