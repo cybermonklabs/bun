@@ -832,6 +832,17 @@ impl<'a> ParseResult<'a> {
     }
 }
 
+/// The most bytes of a file that [`parses_empty`].
+pub const MAX_EMPTY_LEN: usize = 32;
+
+/// Whether a file of `contents` parses as empty: no bytes, or at most [`MAX_EMPTY_LEN`] that are
+/// all newlines and spaces. A loader that does not handle an empty file gives it an empty parse
+/// result.
+pub fn parses_empty(contents: &[u8]) -> bool {
+    contents.is_empty()
+        || (contents.len() <= MAX_EMPTY_LEN && strings::trim(contents, b"\n\r ").is_empty())
+}
+
 impl<'a> ParseResult<'a> {
     #[inline]
     fn empty_with(
@@ -1417,9 +1428,7 @@ impl<'a> Transpiler<'a> {
             ));
         }
 
-        if source.contents.is_empty()
-            || (source.contents.len() < 33 && strings::trim(&source.contents, b"\n\r ").is_empty())
-        {
+        if parses_empty(&source.contents) {
             if !loader.handles_empty_file() {
                 return Some(ParseResult::empty_with(
                     arena,

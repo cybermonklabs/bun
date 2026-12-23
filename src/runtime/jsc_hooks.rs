@@ -2881,18 +2881,10 @@ fn transpile_source_code_of_any_provenance(
                     });
                 }
 
-                // Empty .cjs/.cts: synthetic `(function(){})`.
-                if parse_result.empty && matches!(loader, L::Js | L::Ts) {
-                    let ext = bun_paths::extension(source.path.text);
-                    if ext == b".cjs" || ext == b".cts" {
-                        return Ok(ResolvedSource {
-                            source_code: bun_core::String::static_("(function(){})"),
-                            source_url: input_specifier.create_if_different(path.text),
-                            is_commonjs_module: true,
-                            tag: ResolvedSourceTag::Javascript,
-                            ..Default::default()
-                        });
-                    }
+                if parse_result.empty && takes_empty_commonjs(source.path.text, loader) {
+                    return Ok(empty_commonjs_source(
+                        input_specifier.create_if_different(path.text),
+                    ));
                 }
 
                 // RuntimeTranspilerCache hit: skip print.
@@ -4619,6 +4611,26 @@ pub(crate) extern "C" fn Bun__transpileVirtualModule(
             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
     true
+}
+
+/// Whether Bun's own load on the JS thread gives a file at `path` that parses empty with
+/// `loader` the synthetic CommonJS module ([`empty_commonjs_source`]): a `.cjs` or `.cts` file
+/// with the `js` or `ts` loader.
+pub(crate) fn takes_empty_commonjs(path: &[u8], loader: Loader) -> bool {
+    matches!(loader, Loader::Js | Loader::Ts)
+        && matches!(bun_paths::extension(path), b".cjs" | b".cts")
+}
+
+/// The synthetic CommonJS module, `(function(){})`, that Bun's own load gives an empty `.cjs` or
+/// `.cts` file.
+pub(crate) fn empty_commonjs_source(source_url: bun_core::String) -> ResolvedSource {
+    ResolvedSource {
+        source_code: bun_core::String::static_("(function(){})"),
+        source_url,
+        is_commonjs_module: true,
+        tag: bun_jsc::resolved_source::Tag::Javascript,
+        ..Default::default()
+    }
 }
 
 /// Transpiles `source_code` as the text of `specifier_str` with `loader` and

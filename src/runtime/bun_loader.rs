@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use bun_ast::{ImportKind, ImportRecord, Loader};
 use bun_bundler::options::ModuleType;
+use bun_bundler::transpiler::{MAX_EMPTY_LEN, parses_empty};
 use bun_collections::HashMap;
 use bun_core::strings;
 use bun_jsc::virtual_machine::{ResolveMode, VirtualMachine};
@@ -17,8 +18,9 @@ use bun_options_types::schema::api;
 use bun_sourcemap::ParsedSourceMap;
 
 use crate::jsc_hooks::{
-    RequireLoader, get_loader_and_virtual_source, module_type_of, package_module_type, read_source,
-    require_loader, transpile_virtual_source, transpiles_concurrently,
+    RequireLoader, empty_commonjs_source, get_loader_and_virtual_source, module_type_of,
+    package_module_type, read_source, require_loader, takes_empty_commonjs,
+    transpile_virtual_source, transpiles_concurrently,
 };
 
 /// No `onResolve` hook answered.
@@ -277,8 +279,10 @@ const TEXT_MODULE_TYPE: i32 = 3;
 /// Transpiles `source_code` with `loader` as the text of `key`, under the key, with the module type that
 /// `module_type_from` names: [`PACKAGE_MODULE_TYPE`], [`COMMON_JS_MODULE_TYPE`], [`TEXT_MODULE_TYPE`], or else (0)
 /// the one Bun gives the key's plain path ([`module_type_of`]), as Bun's own `require` does; each as Bun's own `import`
-/// with `type_attribute`, the request's `type` attribute (none for an untyped request), reads the plain path. `written`
-/// receives what [`note_written_specifiers`] found, as `linked`, NUL, `written`, NUL, `site`, NUL, ..., where `site` is
+/// with `type_attribute`, the request's `type` attribute (none for an untyped request), reads the plain path. A text
+/// that parses empty, of a `.cjs` or `.cts` plain path, is the synthetic CommonJS module where the plain path's own
+/// module type applies, as Bun's own load on the JS thread gives it ([`takes_empty_commonjs`]). `written` receives
+/// what [`note_written_specifiers`] found, as `linked`, NUL, `written`, NUL, `site`, NUL, ..., where `site` is
 /// `line:column` for an `import()` and empty for any other record (empty when the linker renamed nothing).
 #[unsafe(no_mangle)]
 extern "C" fn BunLoader__transpileKeyed(
@@ -295,8 +299,10 @@ extern "C" fn BunLoader__transpileKeyed(
     bun_jsc::mark_binding();
     let jsc_vm: *mut VirtualMachine = global.bun_vm_ptr();
     let key_utf8 = key.to_utf8();
+    let loader = Loader::from_api(loader);
     let mut virtual_source: Option<bun_ast::Source> = None;
     let mut blob: Option<crate::webcore::Blob> = None;
+    let mut empty_commonjs = false;
     let mut module_type = if module_type_from == TEXT_MODULE_TYPE {
         ModuleType::Unknown
     } else {
@@ -316,13 +322,26 @@ extern "C" fn BunLoader__transpileKeyed(
                 if transpiles_concurrently(unsafe { &*jsc_vm }, &lr, false, true, false) {
                     package_module_type(&lr)
                 } else {
+                    empty_commonjs = takes_empty_commonjs(lr.path.text, loader);
                     module_type_of(&lr)
                 }
             }
-            Ok(lr) => module_type_of(&lr),
+            Ok(lr) => {
+                empty_commonjs = module_type_from != COMMON_JS_MODULE_TYPE
+                    && takes_empty_commonjs(lr.path.text, loader);
+                module_type_of(&lr)
+            }
             Err(_) => ModuleType::Unknown,
         }
     };
+    // A code unit is at least one UTF-8 byte, so a longer text does not parse empty.
+    if empty_commonjs
+        && source_code.len <= MAX_EMPTY_LEN
+        && parses_empty(source_code.to_utf8().slice())
+    {
+        *ret = ErrorableResolvedSource::ok(empty_commonjs_source(key.clone()));
+        return;
+    }
     if module_type_from == COMMON_JS_MODULE_TYPE && module_type == ModuleType::Unknown {
         // `compileCommonJS` is given CommonJS text; a JSX probe has no `module` or `exports` that would say so.
         module_type = ModuleType::Cjs;
@@ -333,7 +352,7 @@ extern "C" fn BunLoader__transpileKeyed(
         key,
         referrer,
         source_code,
-        Loader::from_api(loader),
+        loader,
         module_type,
         &mut pairs,
         ret,
