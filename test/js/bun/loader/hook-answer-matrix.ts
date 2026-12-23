@@ -1085,7 +1085,11 @@ const isU9Text = (cell: CellBase) => cell.producer === "table-own" && cell.kind 
   tableOwn(slot, "import");
   tableNull(slot, "import", true);
 }
-// U7: the table is dropped or replaced while the hook's answer is pending; the answer then settles.
+// U7: the table is dropped or replaced while the hook's answer is pending; the answer then settles. After a drop no
+// table holds the query, so the twin uses the key string at every step, as on route 17. After a replacement the next
+// reaches are keyed requests of the new table, compared with the plain path, so they must meet the record the twin's
+// request made, as the cap's meet K's: a request under the key string leaves no record of the plain path. The twin's
+// request therefore uses the plain path too, which its object answer allows, as that answer names no path (fd6ac32c).
 for (const [variant, kind] of [
   ["dropped", "code-es"],
   ["replaced", "obj-esm-default"],
@@ -1108,7 +1112,7 @@ for (const [variant, kind] of [
         { op: "release" },
         { op: "finish", s: "step[request]" },
       ],
-      { policy: "held-cell", twinKeyString: true },
+      { policy: "held-cell", twinKeyString: variant === "dropped" },
     ),
   });
   add(slot, "hook", "pending", kind, { undecided: "U7" });
