@@ -3434,6 +3434,291 @@ describe("require-route nonparsed file value", () => {
   }
 });
 
+// A key that a load made, whose load answers null and which no user hook answers, keeps the record that a require of
+// it made, and an import of the key then reads the file for itself, as Bun's own import of a file that a require
+// loaded does: a CommonJS result gets that record, and any other result is the import's own module (loader.d.ts,
+// registerLoad). Each case requires the key, writes new bytes to its file and imports the key; the twin does the same
+// with the plain path. A null answer makes no key, so the key is given to runText, a bun:loader function, first.
+describe("require then import of a made key whose load answers null", () => {
+  const ownImport = { required: { x: 1 }, imported: { x: 2 }, same: false, namespace: false };
+  const fixtures = [
+    ["data.json", "a JSON object file", `{"x":1}`, `{"x":2}`, ownImport],
+    ["data.json", "a JSON number file", `1`, `2`, { required: 1, imported: 2, same: false, namespace: false }],
+    ["data.toml", "a TOML file", `x = 1\n`, `x = 2\n`, ownImport],
+    ["data.jsonc", "a JSONC file", `{/*comment*/"x":1,}`, `{/*comment*/"x":2,}`, ownImport],
+    ["data.yaml", "a YAML file", `x: 1\n`, `x: 2\n`, ownImport],
+    [
+      "data.txt",
+      "a text file",
+      `one\n`,
+      `two\n`,
+      { required: { default: "one\n" }, imported: "one\n", same: false, namespace: true },
+    ],
+    [
+      "style.css",
+      "a CSS file",
+      `a { color: red; }\n`,
+      `a { color: blue; }\n`,
+      { required: {}, imported: {}, same: false, namespace: false },
+    ],
+    [
+      "data.cjs",
+      "a CommonJS file",
+      `module.exports = { v: 1 };\n`,
+      `module.exports = { v: 2 };\n`,
+      { required: { v: 1 }, imported: { v: 1 }, same: true, namespace: false },
+    ],
+  ] as const;
+  for (const [file, name, before, after, native] of fixtures) {
+    test(`${name}, whose bytes change between them: the import's value and its identity with the require's value match Bun`, async () => {
+      const script = (cap: boolean) => `
+        import { createRequire } from "node:module";
+        import { writeFileSync } from "node:fs";
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        ${cap ? `import { runText } from "bun:loader";` : ""}
+        const require = createRequire(import.meta.url);
+        const file = import.meta.dir + "/${file}";
+        const id = file + ${JSON.stringify(cap ? "?" + Q : "")};
+        ${cap ? "registerLoad(makeTable());\nrunText(id, 1);" : ""}
+        const required = require(id);
+        writeFileSync(file, ${JSON.stringify(after)});
+        const namespace = await import(id);
+        report({
+          record: { required, imported: namespace.default, same: required === namespace.default, namespace: required === namespace },
+          ${cap ? 'compiled: callsOf("compiled"), loads: callsOf("load"),' : ""}
+        });
+      `;
+      const result = await pair({
+        [file]: before,
+        "twin.mjs": script(false),
+        "cap.mjs": capPrelude + script(true),
+      });
+      const twin = result.twin();
+      expect(twin.record).toEqual({ record: native });
+      const cap = result.cap();
+      expect(cap.record.record).toEqual(twin.record.record);
+      const key = `<dir>/${file}?${Q}`;
+      expect({ compiled: cap.record.compiled, loads: cap.record.loads }).toEqual({
+        compiled: file === "data.cjs" ? [{ key, text: 1, source: before, reach: ["require", "js"] }] : [],
+        loads: [{ key, user: null, text: 1 }],
+      });
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+});
+
+// A require of a made key whose load answers null runs a replaced Module._extensions handler as Bun's own require
+// does, and the record that the handler fills is the key's: a later import of the key asks no table (loader.d.ts,
+// registerLoad) and gets what Bun's own import of the file gives after such a require. The load throws when it is
+// asked again, so an import that asks it fails.
+describe("require then import of a made key through a replaced Module._extensions handler that does not delegate", () => {
+  const fixtures = [
+    ["data.json", "a JSON file", `{"x":1}`, `{"x":2}`, { imported: { x: 2 }, error: null }],
+    [
+      "subject.cjs",
+      "a CommonJS file",
+      `module.exports = { v: 1 };\n`,
+      `module.exports = { v: 2 };\n`,
+      { imported: null, error: { name: "Error", message: "Failed to evaluate module" } },
+    ],
+  ] as const;
+  for (const [file, name, before, after, native] of fixtures) {
+    test(`${name}, whose bytes change between them: the import's value or error, its identity with the handler's exports and one load call match Bun`, async () => {
+      const script = (cap: boolean) => `
+        import Module, { createRequire } from "node:module";
+        import { writeFileSync } from "node:fs";
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        ${cap ? `import { runText } from "bun:loader";` : ""}
+        const require = createRequire(import.meta.url);
+        const file = import.meta.dir + "/${file}";
+        const id = file + ${JSON.stringify(cap ? "?" + Q : "")};
+        const handled = [];
+        const handlerExports = { fromHandler: true };
+        Module._extensions[${JSON.stringify(file.slice(file.lastIndexOf(".")))}] = function(module, filename) {
+          handled.push(filename);
+          module.exports = handlerExports;
+        };
+        ${
+          cap
+            ? `let loads = 0;
+        registerLoad(makeTable({ load: () => { if (++loads > 1) throw new Error("load asked again"); return null; } }));
+        runText(id, 1);`
+            : ""
+        }
+        const required = require(id);
+        writeFileSync(file, ${JSON.stringify(after)});
+        let imported = null, error = null;
+        try { imported = (await import(id)).default; }
+        catch (caught) { error = { name: caught.name, message: caught.message }; }
+        report({
+          record: { required: required === handlerExports, imported, handlerExports: imported === handlerExports, error, handled },
+          ${cap ? 'compiled: callsOf("compiled"), loads: callsOf("load"),' : ""}
+        });
+      `;
+      const result = await pair({
+        [file]: before,
+        "twin.mjs": script(false),
+        "cap.mjs": capPrelude + script(true),
+      });
+      const twin = result.twin();
+      expect(twin.record).toEqual({
+        record: { required: true, ...native, handlerExports: false, handled: [`<dir>/${file}`] },
+      });
+      const cap = result.cap();
+      expect(cap.record.record).toEqual(twin.record.record);
+      const key = `<dir>/${file}?${Q}`;
+      expect({ compiled: cap.record.compiled, loads: cap.record.loads }).toEqual({
+        compiled: [],
+        loads: [{ key, user: null, text: 1 }],
+      });
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+});
+
+// PlainTable.record names the key K for a require of the plain path, which makes K a key of the load (loader.d.ts,
+// PlainTable.record). With the load's null answer, the record that the require makes is Bun's own read of the file, or
+// what a replaced Module._extensions handler that does not delegate puts in it, as Bun's own require does; so an import
+// of K that no hook decides asks no table and gets what Bun's own import of the file gives after such a require. The
+// load throws when it is asked again, so an import that asks it fails.
+describe("require then import of a made key that PlainTable.record names for the required plain path", () => {
+  const fixtures = [
+    ["data.json", "a JSON object file", false, `{"x":1}`, `{"x":2}`, { imported: { x: 2 }, error: null }],
+    [
+      "data.json",
+      "a JSON object file, rewritten as invalid JSON",
+      false,
+      `{"x":1}`,
+      `{"x":`,
+      { imported: null, error: { name: "SyntaxError", message: "JSON Parse error: Unexpected EOF" } },
+    ],
+    [
+      "data.json",
+      "a JSON file through a replaced Module._extensions handler that does not delegate",
+      true,
+      `{"x":1}`,
+      `{"x":2}`,
+      { imported: { x: 2 }, error: null },
+    ],
+    [
+      "subject.js",
+      "a JavaScript file through a replaced Module._extensions handler that does not delegate",
+      true,
+      `module.exports = { v: 1 };\n`,
+      `module.exports = { v: 2 };\n`,
+      { imported: null, error: { name: "Error", message: "Failed to evaluate module" } },
+    ],
+  ] as const;
+  for (const [file, name, handler, before, after, native] of fixtures) {
+    test(`${name}, whose bytes change between them: the import's value or error, its identity with the require's value and one load call match Bun`, async () => {
+      const script = (cap: boolean) => `
+        import Module, { createRequire } from "node:module";
+        import { writeFileSync } from "node:fs";
+        import { calls, callsOf, makeTable, report } from "./observe.mjs";
+        ${cap ? `import { setPlainTable } from "bun:loader";` : ""}
+        const require = createRequire(import.meta.url);
+        const file = import.meta.dir + "/${file}";
+        const key = file + ${JSON.stringify(cap ? "?" + Q : "")};
+        const handled = [];
+        ${
+          handler
+            ? `Module._extensions[${JSON.stringify(file.slice(file.lastIndexOf(".")))}] = function(module, filename) {
+          handled.push(filename);
+          module.exports = { fromHandler: true };
+        };`
+            : ""
+        }
+        ${
+          cap
+            ? `let loads = 0;
+        registerLoad(makeTable({ load: () => { if (++loads > 1) throw new Error("load asked again"); return null; } }));
+        setPlainTable({
+          paths: new Set([file]),
+          load: () => null,
+          resolve: () => null,
+          record(path, mode, type) {
+            calls.push({ table: "plain", fn: "record", path, mode, type });
+            return { key };
+          },
+        });`
+            : ""
+        }
+        const required = require(file);
+        writeFileSync(file, ${JSON.stringify(after)});
+        let imported = null, error = null;
+        try { imported = (await import(key)).default; }
+        catch (caught) { error = { name: caught.name, message: caught.message }; }
+        report({
+          record: { required, imported, same: required === imported, error, handled },
+          ${cap ? 'records: callsOf("record"), compiled: callsOf("compiled"), loads: callsOf("load"),' : ""}
+        });
+      `;
+      const result = await pair({
+        [file]: before,
+        "twin.mjs": script(false),
+        "cap.mjs": capPrelude + script(true),
+      });
+      const twin = result.twin();
+      expect(twin.record).toEqual({
+        record: {
+          required: handler ? { fromHandler: true } : { x: 1 },
+          ...native,
+          same: false,
+          handled: handler ? [`<dir>/${file}`] : [],
+        },
+      });
+      const cap = result.cap();
+      expect(cap.record.record).toEqual(twin.record.record);
+      expect({ records: cap.record.records, compiled: cap.record.compiled, loads: cap.record.loads }).toEqual({
+        records: [{ path: `<dir>/${file}`, mode: "require", type: null }],
+        compiled: [],
+        loads: [{ key: `<dir>/${file}?${Q}`, user: null, text: 1 }],
+      });
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+});
+
+// A key that a load made stays the load's once the load is dropped (loader.d.ts, registerLoad), so a require of it is
+// Bun's own require with no live load, and an import of it that no hook decides reads the file for itself.
+describe("require then import of a made key after its load is dropped", () => {
+  for (const [file, name, before, after] of [
+    ["data.json", "a JSON object file", `{"x":1}`, `{"x":2}`],
+    ["data.toml", "a TOML file", `x = 1\n`, `x = 2\n`],
+  ] as const) {
+    test(`${name}, whose bytes change between them: the import's value and its identity with the require's value match Bun`, async () => {
+      const script = (cap: boolean) => `
+        import { createRequire } from "node:module";
+        import { writeFileSync } from "node:fs";
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        ${cap ? `import { runText } from "bun:loader";` : ""}
+        const require = createRequire(import.meta.url);
+        const file = import.meta.dir + "/${file}";
+        const id = file + ${JSON.stringify(cap ? "?" + Q : "")};
+        ${cap ? "const drop = registerLoad(makeTable());\nrunText(id, 1);\ndrop();" : ""}
+        const required = require(id);
+        writeFileSync(file, ${JSON.stringify(after)});
+        const imported = (await import(id)).default;
+        report({
+          record: { required, imported, same: required === imported },
+          ${cap ? 'compiled: callsOf("compiled"), loads: callsOf("load"),' : ""}
+        });
+      `;
+      const result = await pair({
+        [file]: before,
+        "twin.mjs": script(false),
+        "cap.mjs": capPrelude + script(true),
+      });
+      const twin = result.twin();
+      expect(twin.record).toEqual({ record: { required: { x: 1 }, imported: { x: 2 }, same: false } });
+      const cap = result.cap();
+      expect(cap.record.record).toEqual(twin.record.record);
+      expect({ compiled: cap.record.compiled, loads: cap.record.loads }).toEqual({ compiled: [], loads: [] });
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+});
+
 describe("require-route native handler delegation", () => {
   for (const handler of ["saved builtin", "_compile"] as const) {
     for (const wrapper of [false, true]) {
