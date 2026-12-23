@@ -703,9 +703,9 @@ h.emit({ result, hookCalls, evals: globalThis.__evals ?? 0 });
     });
   }
 
-  // A key that a load made keeps the record that a request of it made, and the hook's decision is set aside: its
-  // contents are not compiled. Bun's own second require of the file gets the same record from its require cache, and
-  // runs no hook.
+  // The first requireUnderKey leaves the key's module in Bun's require map, so a second one gives that module before
+  // any decision and compiles nothing, as Bun's own second require of the file gets the same record from its require
+  // cache and runs no hook. The cap's one hook call is requireStep's own.
   test("requireUnderKey for a key that a first requireUnderKey made, whose user file hook then answers contents that do not parse: the existing record serves it, and the contents are not compiled", async () => {
     const bad = `{ contents: "module.exports = (;", loader: "js" }`;
     const cap =

@@ -301,12 +301,9 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalG
     RETURN_IF_EXCEPTION(scope, {});
     bool made = globalObject->m_loadTables.isOwnedKey(key);
     globalObject->m_loadTables.recordMadeKey(key);
-    uint64_t tableId = globalObject->m_loadTables.idOfKey(key);
-    if (!tableId)
-        return throwVMTypeError(globalObject, scope, makeString("No live load of this realm holds the query of "_s, key));
 
-    // The two keys give different results, so a step holds exactly one. It is read before the registry check, so a
-    // bad step is refused for a key that already has a record too.
+    // The two keys give different results, so a step holds exactly one. It is read before Bun's require map and the
+    // registry, so a bad step is refused also for a key whose module the map holds or whose record exists.
     JSValue decision = step->get(globalObject, Identifier::fromString(vm, "decision"_s));
     RETURN_IF_EXCEPTION(scope, {});
     JSValue loaderValue = step->get(globalObject, Identifier::fromString(vm, "loader"_s));
@@ -323,22 +320,29 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalG
         return throwVMTypeError(globalObject, scope, "requireUnderKey expects a { decision } or { loader } step"_s);
 
     // Bun's own require puts the key's module in its require map when that module's evaluation starts (CommonJS.ts
-    // requireResolved): a require of the key while it evaluates gets the module as it stands, a later one gets it from
-    // there, and a request that throws leaves nothing there.
+    // requireResolved), and answers from a truthy entry there before any hook, whatever a load's state: a require of
+    // the key while it evaluates gets the module as it stands, a later one gets it from there, and a request that
+    // throws leaves nothing there. Like Bun's, the read takes a truthy entry that user code put in require.cache, and
+    // counts a falsy one as none.
     JSMap* requireMap = globalObject->requireMap();
     JSString* keyString = jsString(vm, key);
     JSValue placed = requireMap->get(globalObject, keyString);
     RETURN_IF_EXCEPTION(scope, {});
-    auto* module = dynamicDowncast<JSCommonJSModule>(placed);
-    bool places = placed.isUndefined();
-    if (!module) {
-        module = JSCommonJSModule::create(globalObject, key, constructEmptyObject(globalObject), false, jsUndefined());
-        RETURN_IF_EXCEPTION(scope, {});
+    if (placed.toBoolean(globalObject)) {
+        if (auto* existing = dynamicDowncast<JSCommonJSModule>(placed)) {
+            existing->load(vm, globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+        RELEASE_AND_RETURN(scope, JSValue::encode(placed.get(globalObject, WebCore::clientData(vm)->builtinNames().exportsPublicName())));
     }
-    if (places) {
-        requireMap->set(globalObject, keyString, module);
-        RETURN_IF_EXCEPTION(scope, {});
-    }
+
+    uint64_t tableId = globalObject->m_loadTables.idOfKey(key);
+    if (!tableId)
+        return throwVMTypeError(globalObject, scope, makeString("No live load of this realm holds the query of "_s, key));
+    auto* module = JSCommonJSModule::create(globalObject, key, constructEmptyObject(globalObject), false, jsUndefined());
+    RETURN_IF_EXCEPTION(scope, {});
+    requireMap->set(globalObject, keyString, module);
+    RETURN_IF_EXCEPTION(scope, {});
 
     auto exports = [&]() -> JSValue {
         auto exportsScope = DECLARE_THROW_SCOPE(vm);
@@ -400,7 +404,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalG
         RELEASE_AND_RETURN(exportsScope, requireKeyedRecord(globalObject, key, module));
     }();
     if (auto* exception = scope.exception()) {
-        if (!places || vm.isTerminationException(exception))
+        if (vm.isTerminationException(exception))
             return {};
         (void)scope.tryClearException();
         JSValue current = requireMap->get(globalObject, keyString);
