@@ -734,6 +734,75 @@ h.emit({ result, hookCalls, evals: globalThis.__evals ?? 0 });
     expect(got).toEqual({ result: { value: true }, hookCalls: 1, evals: 1 });
   });
 
+  // Bun's own require answers from any truthy entry of its require map, and user code can put any value there through
+  // require.cache.
+  test("requireUnderKey of a key whose entry in Bun's require map is no module object gives that entry's exports, as Bun's own require does, reading no decision, compiling nothing and running no hook", async () => {
+    const bad = `{ contents: "module.exports = (;", loader: "js" }`;
+    const cap =
+      CAP +
+      String.raw`
+const t = h.recordingTable(loader);
+` +
+      settledHook(bad) +
+      String.raw`
+const exports = { from: "cache" };
+h.nodeRequire.cache[h.key("es.js")] = { exports };
+let reads = 0;
+const decision = {
+  get contents() {
+    reads++;
+    return "globalThis.__evals = (globalThis.__evals ?? 0) + 1;\nexport default { from: \"decision\" };\n";
+  },
+  loader: "js",
+};
+const result = await h.attempt(() => loader.requireUnderKey(h.key("es.js"), { decision }) === exports);
+h.emit({ result, hookCalls, evals: globalThis.__evals ?? 0, reads, compiled: t.of("compiled").length });
+`;
+    const twin =
+      TWIN +
+      settledHook(bad) +
+      String.raw`
+const exports = { from: "cache" };
+h.nodeRequire.cache[h.at("es.js")] = { exports };
+const result = await h.attempt(() => h.nodeRequire(h.at("es.js")) === exports);
+h.emit({ result, hookCalls, evals: globalThis.__evals ?? 0, reads: 0, compiled: 0 });
+`;
+    const { cap: got, twin: native } = await run({ "es.js": IMPORTED_ES }, cap, twin);
+    expect(native).toEqual({ result: { value: true }, hookCalls: 0, evals: 0, reads: 0, compiled: 0 });
+    expect(got).toEqual(native);
+  });
+
+  // A require map hit answers as Bun's own require of the key does, whatever the state of the key's load.
+  test("requireUnderKey of a key whose module a first requireUnderKey left in Bun's require map, once its load is dropped: it gives that module, as Bun's own second require of the file does, running no hook", async () => {
+    const bad = `{ contents: "module.exports = (;", loader: "js" }`;
+    const table = `{ queries: [h.QUERY], boundModule: {}, resolve: () => null, load: () => null, require: () => h.nodeRequire, compiled() {}, keyOf: () => null, builtin: () => false }`;
+    const cap =
+      CAP +
+      String.raw`
+const drop = loader.registerLoad(${table});
+const first = loader.requireUnderKey(h.key("es.js"), { loader: "js" });
+drop();
+` +
+      settledHook(bad) +
+      String.raw`
+const result = await h.attempt(() => loader.requireUnderKey(h.key("es.js"), { loader: "js" }) === first);
+h.emit({ result, hookCalls, evals: globalThis.__evals ?? 0 });
+`;
+    const twin =
+      TWIN +
+      String.raw`
+const first = h.nodeRequire(h.at("es.js"));
+` +
+      settledHook(bad) +
+      String.raw`
+const result = await h.attempt(() => h.nodeRequire(h.at("es.js")) === first);
+h.emit({ result, hookCalls, evals: globalThis.__evals ?? 0 });
+`;
+    const { cap: got, twin: native } = await run({ "es.js": IMPORTED_ES }, cap, twin);
+    expect(native).toEqual({ result: { value: true }, hookCalls: 0, evals: 1 });
+    expect(got).toEqual(native);
+  });
+
   test("a CommonJS file reached by import, with the hook calls counted: the hooks run once per record", async () => {
     const body = `globalThis.__evals = (globalThis.__evals ?? 0) + 1;\nmodule.exports = { value: "cjs" };\n`;
     const hook = String.raw`
