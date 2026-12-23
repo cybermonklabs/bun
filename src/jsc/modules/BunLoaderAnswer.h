@@ -93,4 +93,12 @@ const CheckedAnswer* checkTableAnswer(Zig::GlobalObject*, const WTF::String& pat
 // when an object answer gave it its exports, the module source to provide, or a refusal or a compile error thrown.
 JSC::JSValue requireResultOf(Zig::GlobalObject*, JSC::JSValue served, JSCommonJSModule* target);
 
+// The reads that fetchCommonJSModule's frame owns for a `require` of a path of the plain table (plainRequireDecision),
+// and the one it serves: `user` or `table`, or null for Bun's own load of the file.
+struct PlainRequireAnswer {
+    std::optional<CheckedAnswer> user;
+    std::optional<CheckedAnswer> table;
+    const CheckedAnswer* served { nullptr };
+};
+
 }

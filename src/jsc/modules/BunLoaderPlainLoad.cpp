@@ -2,6 +2,7 @@
 
 #include "BunLoaderPlainLoad.h"
 
+#include "BunLoaderAnswer.h"
 #include "BunLoaderKeyedLoad.h"
 #include "helpers.h"
 #include "JSCommonJSModule.h"
@@ -20,7 +21,6 @@
 #include <JavaScriptCore/JSSourceCode.h>
 #include <JavaScriptCore/ModuleRegistryEntry.h>
 #include <JavaScriptCore/ScriptFetchParameters.h>
-#include <wtf/SetForScope.h>
 
 namespace Bun {
 
@@ -64,7 +64,6 @@ namespace PlainLoad {
 struct PlainFetch {
     String path;
     String referrer;
-    String type;
 };
 
 // `load` is not asked about a path that a build.module() or mock.module() function serves: that function's module
@@ -77,83 +76,56 @@ static bool asksAbout(Zig::GlobalObject* globalObject, const String& path)
     return !plugins.hasVirtualModules() || !plugins.virtualModules->contains(path);
 }
 
-// `table.load(path, user)` with the settled decision of the user's hooks (empty: none matched): the answer Bun serves as
-// it serves a hook's decision, or the empty value for the file. A decision Bun refuses fails the load with Bun's own
-// error before the table is asked; a pending answer's value is a decision, null and undefined included, as Bun's own
-// load gives it to Bun's validator (jsFunctionOnLoadObjectResultResolve). A table that a hook replaced or dropped
-// leaves the decision to Bun, as with no table.
-static JSValue askLoad(Zig::GlobalObject* globalObject, const String& path, JSValue decision)
+// `table.load(path, user)` of the plain table that holds `path` now, given the read of the user's hooks' answer (null:
+// none matched): the read to serve, the table's, which `owned` holds, or for a null answer the hook's, or null for Bun's
+// own load of the file. A table that a hook replaced or dropped is not asked, so the decision is Bun's, as with no
+// table.
+static const CheckedAnswer* askPlainTable(Zig::GlobalObject* globalObject, const String& path, const CheckedAnswer* user, std::optional<CheckedAnswer>& owned)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue user = jsNull();
-    if (decision) {
-        BunString pathZ = Bun::toString(path);
-        OnLoadResult checked = handleOnLoadResultNotPromise(globalObject, decision, &pathZ, false);
-        RETURN_IF_EXCEPTION(scope, {});
-        if (checked.type == OnLoadResultTypeError) {
-            throwException(globalObject, scope, checked.value.error);
-            return {};
-        }
-        user = decision;
-    }
     JSObject* table = globalObject->m_loadTables.plainTable().objectHolding(path);
     if (!table)
-        return user.isNull() ? JSValue() : user;
+        return user;
     MarkedArgumentBuffer arguments;
     arguments.append(jsString(vm, path));
-    arguments.append(user);
+    arguments.append(user ? user->answer : jsNull());
     ASSERT(!arguments.hasOverflowed());
     JSValue answer = callLoadTable(globalObject, table, "load"_s, arguments);
-    RETURN_IF_EXCEPTION(scope, {});
-    return answer.isUndefinedOrNull() ? JSValue() : answer;
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    if (answer.isUndefinedOrNull())
+        return user;
+    RELEASE_AND_RETURN(scope, checkTableAnswer(globalObject, path, answer, user, owned));
 }
 
-// The module source of an answer, as Bun's own import serves a hook's decision (handleVirtualModuleResult).
-static JSValue sourceOfAnswer(Zig::GlobalObject* globalObject, const PlainFetch& fetch, JSValue answer)
+// An import's module once the user's hooks answered `decision` (null: none matched): the plain table's answer, or the
+// decision, served as Bun's own import serves a hook's answer, in the fetch's mode; the empty value with `loadFile` set
+// for Bun's own load of the file.
+template<bool allowPromise>
+static JSValue loadPlain(Zig::GlobalObject* globalObject, const PlainFetch& fetch, const CheckedAnswer* decision, bool& loadFile)
 {
-    auto& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    BunString path = Bun::toString(fetch.path);
-    OnLoadResult result = handleOnLoadResultNotPromise(globalObject, answer, &path, false);
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    std::optional<CheckedAnswer> owned;
+    const CheckedAnswer* served = askPlainTable(globalObject, fetch.path, decision, owned);
     RETURN_IF_EXCEPTION(scope, {});
-    switch (result.type) {
-    case OnLoadResultTypeCode: {
-        BunString referrer = Bun::toString(fetch.referrer);
-        ErrorableResolvedSource res;
-        Bun__transpileVirtualModule(globalObject, &path, &referrer, &result.value.sourceText.string, result.value.sourceText.loader, &res);
-        RETURN_IF_EXCEPTION(scope, {});
-        if (!res.success) {
-            throwException(globalObject, scope, JSValue::decode(res.result.err));
-            return {};
-        }
-        auto provider = Zig::SourceProvider::create(globalObject, res.result.value);
-        RELEASE_AND_RETURN(scope, JSSourceCode::create(vm, SourceCode(WTF::move(provider))));
-    }
-    case OnLoadResultTypeObject:
-        RELEASE_AND_RETURN(scope, Zig::createObjectModuleSourceCode(globalObject, result.value.object.getObject(), String(fetch.path)));
-    default:
-        throwException(globalObject, scope, result.value.error);
+    if (!served) {
+        loadFile = true;
         return {};
     }
+    BunString path = Bun::toString(fetch.path);
+    BunString referrer = Bun::toString(fetch.referrer);
+    RELEASE_AND_RETURN(scope, serveAnswer<allowPromise>(globalObject, *served, { &path, &referrer }));
 }
 
-// The module source once a hook's pending answer settled: of the table's answer, or for a null answer Bun's own load
-// of the file, which runs no hook again.
-static JSValue sourceAfterPendingHook(Zig::GlobalObject* globalObject, const PlainFetch& fetch, JSValue decision)
+// An import's module once a pending answer of the user's hooks settled with `value`, which is a decision, so the plain
+// table installed then is asked and its null serves the decision.
+static JSValue loadPlainSettled(Zig::GlobalObject* globalObject, const PlainFetch& fetch, JSValue value)
 {
-    auto& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue answer = askLoad(globalObject, fetch.path, decision);
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    CheckedAnswer decision = settleUserHooks(globalObject, fetch.path, value);
     RETURN_IF_EXCEPTION(scope, {});
-    if (answer)
-        RELEASE_AND_RETURN(scope, sourceOfAnswer(globalObject, fetch, answer));
-    SetForScope fileLoad { globalObject->m_loadTables.plainTable().fileLoad(), fetch.path };
-    BunString specifier = Bun::toString(fetch.path);
-    BunString referrer = Bun::toString(fetch.referrer);
-    BunString type = Bun::toString(fetch.type);
-    ErrorableResolvedSource res;
-    RELEASE_AND_RETURN(scope, fetchESMSourceCodeSync(globalObject, nullptr, jsString(vm, fetch.path), &res, &specifier, &referrer, fetch.type.isNull() ? nullptr : &type));
+    bool loadFile = false;
+    RELEASE_AND_RETURN(scope, loadPlain<false>(globalObject, fetch, &decision, loadFile));
 }
 
 // `table.resolve(specifier, referrer, type, user, mode)`: the key of the host copy, or null for Bun's own
@@ -263,52 +235,50 @@ static JSValue requireOfPath(Zig::GlobalObject* globalObject, const String& path
 
 } // namespace PlainLoad
 
-JSValue fetchPlainSource(Zig::GlobalObject* globalObject, BunString* specifier, BunString* referrer, BunString* typeAttribute, bool& loadFile)
+template<bool allowPromise>
+JSValue fetchPlainSource(Zig::GlobalObject* globalObject, BunString* specifier, BunString* referrer, BunString*, bool& loadFile)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     String path = specifier->toWTFString();
-    auto& plain = globalObject->m_loadTables.plainTable();
-    if (plain.fileLoad() == path) {
-        loadFile = true;
+    if (!PlainLoad::asksAbout(globalObject, path) || globalObject->m_loadTables.plainTable().definesRecord())
         return {};
-    }
-    if (!PlainLoad::asksAbout(globalObject, path) || plain.definesRecord())
-        return {};
-    PlainLoad::PlainFetch fetch { path, referrer->toWTFString(), typeAttribute ? typeAttribute->toWTFString() : String() };
+    PlainLoad::PlainFetch fetch { path, referrer->toWTFString() };
 
-    BunString pathZ = Bun::toString(path);
-    JSValue decision = JSValue::decode(Bun__runVirtualModule(globalObject, &pathZ));
+    UserHooksAnswer user = askUserHooks(globalObject, path);
     RETURN_IF_EXCEPTION(scope, {});
-    if (auto* promise = decision ? dynamicDowncast<JSPromise>(decision) : nullptr) {
+    if (user.state == UserHooksAnswer::State::Pending) {
         // A pending or rejected answer of the user's hook is awaited, as Bun's own import awaits it.
         auto* continuation = JSNativeStdFunction::create(vm, globalObject, 1, String(), [fetch = WTF::move(fetch)](JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame) -> EncodedJSValue {
-            return JSValue::encode(PlainLoad::sourceAfterPendingHook(defaultGlobalObject(lexicalGlobalObject), fetch, callFrame->argument(0)));
+            return JSValue::encode(PlainLoad::loadPlainSettled(defaultGlobalObject(lexicalGlobalObject), fetch, callFrame->argument(0)));
         });
-        JSObject* loaded = promise->then(globalObject, continuation, jsUndefined());
+        JSObject* loaded = uncheckedDowncast<JSPromise>(user.promise)->then(globalObject, continuation, jsUndefined());
         RETURN_IF_EXCEPTION(scope, {});
         if (auto* loadedPromise = dynamicDowncast<JSPromise>(loaded))
             return loadedPromise;
         RELEASE_AND_RETURN(scope, JSPromise::resolvedPromise(globalObject, loaded));
     }
-
-    JSValue answer = PlainLoad::askLoad(globalObject, path, decision);
-    RETURN_IF_EXCEPTION(scope, {});
-    if (!answer) {
-        loadFile = true;
-        return {};
-    }
-    RELEASE_AND_RETURN(scope, PlainLoad::sourceOfAnswer(globalObject, fetch, answer));
+    RELEASE_AND_RETURN(scope, PlainLoad::loadPlain<allowPromise>(globalObject, fetch, user.settled ? &*user.settled : nullptr, loadFile));
 }
 
-JSValue plainRequireDecision(Zig::GlobalObject* globalObject, JSCommonJSModule* target, const String& path, JSValue decision, bool wasModuleMock)
+template JSValue fetchPlainSource<true>(Zig::GlobalObject*, BunString*, BunString*, BunString*, bool&);
+template JSValue fetchPlainSource<false>(Zig::GlobalObject*, BunString*, BunString*, BunString*, bool&);
+
+bool plainRequireDecision(Zig::GlobalObject* globalObject, JSCommonJSModule* target, const String& path, JSValue decision, bool wasModuleMock, PlainRequireAnswer& answer)
 {
     if (wasModuleMock || target->moduleGraph() || !PlainLoad::asksAbout(globalObject, path) || globalObject->m_loadTables.plainTable().definesRecord())
-        return decision;
+        return false;
+    // Bun's own refusal of a pending answer asks no table.
     if (decision && dynamicDowncast<JSPromise>(decision))
-        return decision;
+        return false;
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    RELEASE_AND_RETURN(scope, PlainLoad::askLoad(globalObject, path, decision));
+    if (decision) {
+        answer.user.emplace(checkUserAnswer(globalObject, path, decision));
+        RETURN_IF_EXCEPTION(scope, false);
+    }
+    answer.served = PlainLoad::askPlainTable(globalObject, path, answer.user ? &*answer.user : nullptr, answer.table);
+    RETURN_IF_EXCEPTION(scope, false);
+    return true;
 }
 
 JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* target, const String& key, BunString* referrer)

@@ -735,10 +735,14 @@ JSValue fetchCommonJSModule(
     if (isBunTest) {
         JSC::JSValue virtualModuleResult = Bun::runVirtualModule(globalObject, &specifier, wasModuleMock, target->moduleGraph());
         RETURN_IF_EXCEPTION(scope, {});
-        virtualModuleResult = Bun::plainRequireDecision(globalObject, target, specifierWtfString, virtualModuleResult, wasModuleMock);
+        PlainRequireAnswer plain;
+        bool planned = Bun::plainRequireDecision(globalObject, target, specifierWtfString, virtualModuleResult, wasModuleMock, plain);
         RETURN_IF_EXCEPTION(scope, {});
-        if (virtualModuleResult) {
-            JSValue promiseOrCommonJSModule = handleVirtualModuleResult<true>(globalObject, virtualModuleResult, res, &specifier, referrer, wasModuleMock, target);
+        if (planned ? !!plain.served : !!virtualModuleResult) {
+            // The plain table's read is served as it is, so the answer is not read again.
+            JSValue promiseOrCommonJSModule = planned
+                ? serveOnLoadResult<true>(globalObject, plain.served->checked, res, &specifier, referrer, wasModuleMock, target)
+                : handleVirtualModuleResult<true>(globalObject, virtualModuleResult, res, &specifier, referrer, wasModuleMock, target);
             RETURN_IF_EXCEPTION(scope, {});
 
             // If we assigned module.exports to the virtual module, we're done here.
@@ -806,10 +810,14 @@ JSValue fetchCommonJSModule(
     if (!isBunTest) {
         JSC::JSValue virtualModuleResult = Bun::runVirtualModule(globalObject, &specifier, wasModuleMock, target->moduleGraph());
         RETURN_IF_EXCEPTION(scope, {});
-        virtualModuleResult = Bun::plainRequireDecision(globalObject, target, specifierWtfString, virtualModuleResult, wasModuleMock);
+        PlainRequireAnswer plain;
+        bool planned = Bun::plainRequireDecision(globalObject, target, specifierWtfString, virtualModuleResult, wasModuleMock, plain);
         RETURN_IF_EXCEPTION(scope, {});
-        if (virtualModuleResult) {
-            JSValue promiseOrCommonJSModule = handleVirtualModuleResult<true>(globalObject, virtualModuleResult, res, &specifier, referrer, wasModuleMock, target);
+        if (planned ? !!plain.served : !!virtualModuleResult) {
+            // The plain table's read is served as it is, so the answer is not read again.
+            JSValue promiseOrCommonJSModule = planned
+                ? serveOnLoadResult<true>(globalObject, plain.served->checked, res, &specifier, referrer, wasModuleMock, target)
+                : handleVirtualModuleResult<true>(globalObject, virtualModuleResult, res, &specifier, referrer, wasModuleMock, target);
             RETURN_IF_EXCEPTION(scope, {});
 
             // If we assigned module.exports to the virtual module, we're done here.
@@ -1102,7 +1110,7 @@ static JSValue fetchESMSourceCode(
     // A plain path that the realm's plain table holds is loaded through it (BunLoaderPlainLoad.h).
     bool plainLoadsFile = false;
     if (globalObject->m_loadTables.plainTable().isInstalled() && !graph) {
-        JSValue plain = Bun::fetchPlainSource(globalObject, specifier, referrer, typeAttribute, plainLoadsFile);
+        JSValue plain = Bun::fetchPlainSource<allowPromise>(globalObject, specifier, referrer, typeAttribute, plainLoadsFile);
         if (auto* exception = scope.exception()) {
             (void)scope.tryClearException();
             RELEASE_AND_RETURN(scope, reject(exception));

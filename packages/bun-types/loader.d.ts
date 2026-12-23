@@ -278,8 +278,9 @@ declare module "bun:loader" {
      * What Bun loads for one of `paths`, by `import` or `require`, given the settled decision of the user's `file`
      * hooks for it, unchanged (`user`; null when none matched): Bun runs those hooks first, in registration order, and
      * the first match decides. Bun serves the answer as it serves a hook's decision; null loads the file as Bun's own
-     * load does. Bun does not ask about a path that is the name of a `build.module()` or `mock.module()` module, which
-     * that module serves, as in Bun's own load. A table that defines {@link PlainTable.record} is never asked.
+     * load does. Bun asks synchronously: an answer that is a promise is refused with a TypeError, and nothing is loaded.
+     * Bun does not ask about a path that is the name of a `build.module()` or `mock.module()` module, which that module
+     * serves, as in Bun's own load. A table that defines {@link PlainTable.record} is never asked.
      */
     load(path: string, user: Contents | null): Contents | null;
 
@@ -329,7 +330,9 @@ declare module "bun:loader" {
 
   /**
    * Installs `table` as the realm's plain table in place of the one before. The returned function drops it, and does
-   * nothing once another table replaced it or once it was called.
+   * nothing once another table replaced it or once it was called. A hook's answer that is still pending when the plain
+   * table is replaced or dropped goes, once it settles, to the plain table installed then; when none holds the path, Bun
+   * serves it as with no table.
    */
   export function setPlainTable(table: PlainTable): () => void;
 

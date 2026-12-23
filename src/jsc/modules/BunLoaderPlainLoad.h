@@ -53,10 +53,6 @@ public:
     std::optional<PendingImport> takePendingImport(const WTF::String& referrer);
     void clearPendingImport() { m_pendingImport = std::nullopt; }
 
-    // The path whose file Bun's own load serves after a pending hook answer and a null `load` answer: its fetch runs
-    // no hook and asks no table.
-    WTF::String& fileLoad() { return m_fileLoad; }
-
     template<typename Visitor> void visit(Visitor& visitor) { visitor.append(m_object); }
 
 private:
@@ -65,21 +61,26 @@ private:
     JSC::WriteBarrier<JSC::JSObject> m_object;
     WTF::HashSet<WTF::String> m_paths;
     std::optional<PendingImport> m_pendingImport;
-    WTF::String m_fileLoad;
     bool m_definesRecord { false };
 };
 
-// fetchESMSourceCode: an `import` of a path the plain table holds runs the user's `file` `onLoad` hooks here and asks
-// `table.load` with their decision. Gives the module source of the answer, or a promise of it while a hook's answer
-// is pending; for a null answer, the empty value with `loadFile` set, and Bun's own load then serves the file without
-// running the hooks again. The empty value with `loadFile` unset: the table does not hold the path, or defines
-// `record`, so Bun's own load serves it with its hooks.
+// fetchESMSourceCode: an `import` of a path the plain table holds runs the user's `file` `onLoad` hooks here
+// (askUserHooks) and asks `table.load` with their decision, also once a pending answer settles. Gives what Bun's own
+// import makes of the answer to serve, the table's or for a null answer the decision, in the fetch's mode
+// (`allowPromise`), or a promise of it while a hook's answer is pending; with neither, the empty value with `loadFile`
+// set, and Bun's own load then serves the file without running the hooks again. The empty value with `loadFile` unset:
+// the table does not hold the path, or defines `record`, so Bun's own load serves it with its hooks.
+template<bool allowPromise>
 JSC::JSValue fetchPlainSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, bool& loadFile);
 
-// fetchCommonJSModule: the decision of the user's `file` `onLoad` hooks for a `require` of `path`, passed through
-// `table.load` when the plain table holds the path and defines no `record`. Bun serves the answer as it serves a hook's
-// decision; the empty value loads the file. A pending decision keeps Bun's own refusal.
-JSC::JSValue plainRequireDecision(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& path, JSC::JSValue decision, bool wasModuleMock);
+struct PlainRequireAnswer;
+
+// fetchCommonJSModule: whether the plain table takes part in a `require` of `path` with the user's `file` `onLoad`
+// hooks' answer `decision` (empty: none matched): it holds the path and defines no `record`, and the answer is not
+// pending, which Bun's own `require` refuses. Then `answer` holds the reads, the decision's (checkUserAnswer) and the
+// answer of `table.load`, and the one that Bun serves as it serves a hook's answer: the table's, or for a null answer
+// the decision; none loads the file.
+bool plainRequireDecision(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& path, JSC::JSValue decision, bool wasModuleMock, PlainRequireAnswer& answer);
 
 // fetchCommonJSModule, before any user `onLoad` hook, for a `require` of `key` (one that `table.record` sent there, or
 // of the key itself) into `target`, the record that Bun's `require` placed for it (CommonJS.ts requireResolved): the
