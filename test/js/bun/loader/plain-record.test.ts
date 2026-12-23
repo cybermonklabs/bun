@@ -128,6 +128,18 @@ const files = {
   "owner.mjs": "export const load = specifier => import(specifier);\n",
   // A .cjs file with no import, export, module, exports or require: its contents make it no CommonJS module.
   "neutral.cjs": "globalThis.cjsEvaluations = (globalThis.cjsEvaluations ?? 0) + 1;\n",
+  // Neutral .cjs files, empty and with one statement, in a package of type "module" and in one with no type: Bun's
+  // require runs such a file as CommonJS and Bun's import as an ES module. Beside them, a .cjs file with CommonJS exports.
+  "module/package.json": JSON.stringify({ name: "mixed-module", type: "module" }),
+  "module/empty.cjs": "",
+  "module/statement.cjs": "globalThis.mixedEvaluations = (globalThis.mixedEvaluations ?? 0) + 1;\n",
+  "module/exports.cjs":
+    'globalThis.mixedEvaluations = (globalThis.mixedEvaluations ?? 0) + 1;\nmodule.exports = { from: "disk" };\n',
+  "untyped/package.json": JSON.stringify({ name: "mixed-untyped" }),
+  "untyped/empty.cjs": "",
+  "untyped/statement.cjs": "globalThis.mixedEvaluations = (globalThis.mixedEvaluations ?? 0) + 1;\n",
+  "untyped/exports.cjs":
+    'globalThis.mixedEvaluations = (globalThis.mixedEvaluations ?? 0) + 1;\nmodule.exports = { from: "disk" };\n',
   "target.cjs": [
     "globalThis.cjsEvaluations = (globalThis.cjsEvaluations ?? 0) + 1;",
     "if (globalThis.throwOnce) {",
@@ -766,6 +778,233 @@ for (const mode of ["import", "require"] as const) {
         expect(cap.exitCode).toBe(0);
       },
     );
+  }
+}
+
+// A require and an import, in each order, of a neutral .cjs file from code outside every load, each by its key K or by
+// its plain path, which the table's `record` answers with K, whose load answers null: each reach gets what Bun's own
+// require and import of the plain path give. A require first makes a CommonJS record, and the import then an ES module
+// of its own with no names, so the file runs twice; an import first makes the ES module, which the require then gets,
+// so the file runs once. The import that follows a require reads the file again: by K, which no load made, through K's
+// load; once record named K, which makes K a key of the load, by Bun's own read of the file, asking no table. The require
+// that follows an import binds the import's record and asks no table.
+const loadOfKey = "omp-context=1 load";
+const mixedRoutes = [
+  { name: "by K", require: "key", import: "key" },
+  { name: "by record naming K", require: "path", import: "path" },
+  { name: "require by record naming K, import by K", require: "path", import: "key" },
+  { name: "require by K, import by record naming K", require: "key", import: "path" },
+] as const;
+for (const route of mixedRoutes) {
+  for (const pkg of ["module", "untyped"] as const) {
+    for (const body of ["empty", "statement"] as const) {
+      for (const first of ["require", "import"] as const) {
+        const file = `${pkg}/${body}.cjs`;
+        const label = `${body === "empty" ? "an empty" : "a statement-only"} .cjs file in a package ${pkg === "module" ? 'of type "module"' : "with no type"}`;
+        const outcome =
+          first === "require"
+            ? "require then import give a CommonJS record and an ES module of its own with no names"
+            : "import then require both give one ES module with no names";
+        test.concurrent(
+          `${label}, ${first} first, ${route.name}, whose load answers null: ${outcome}, as natively`,
+          async () => {
+            // `required` and `importedFrom` name the child's variable that each reach takes: `path` or `key`.
+            const reaches = (required: string, importedFrom: string) =>
+              [
+                ...(first === "require"
+                  ? [`const got = require(${required});`, `const imported = await import(${importedFrom});`]
+                  : [`const imported = await import(${importedFrom});`, `const got = require(${required});`]),
+                `report({ required: Object.prototype.toString.call(got), keys: Object.keys(imported), namespaceIsRequired: imported === got, defaultIsRequired: imported.default === got, evaluations: globalThis.mixedEvaluations ?? 0, asked: events.map(event => event.table === "record" ? event.mode : event.table) });`,
+              ].join("\n");
+            const path = `const path = import.meta.dir + ${JSON.stringify("/" + file)};\nconst key = path + "?omp-context=1";`;
+            const { twin, cap } = await children(
+              `${path}\n${reaches("path", "path")}`,
+              `${path}\nkeyedLoad("omp-context=1");\nplainTable({ paths: [path], record: () => ({ key }) });\n${reaches(route.require, route.import)}`,
+              false,
+            );
+            const native =
+              first === "require"
+                ? {
+                    required: "[object Object]",
+                    keys: [],
+                    namespaceIsRequired: false,
+                    defaultIsRequired: false,
+                    evaluations: body === "statement" ? 2 : 0,
+                  }
+                : {
+                    required: "[object Module]",
+                    keys: [],
+                    namespaceIsRequired: true,
+                    defaultIsRequired: false,
+                    evaluations: body === "statement" ? 1 : 0,
+                  };
+            const recordAsked = (mode: "require" | "import") => (route[mode] === "path" ? [mode] : []);
+            const keyUnmade = route.require === "key" && route.import === "key";
+            const asked =
+              first === "require"
+                ? [...recordAsked("require"), loadOfKey, ...recordAsked("import"), ...(keyUnmade ? [loadOfKey] : [])]
+                : [...recordAsked("import"), loadOfKey, ...recordAsked("require")];
+            expect(twin).toEqual({ ...native, asked: [] });
+            expect(cap.record).toEqual({ ...native, asked });
+            expect(cap.exitCode).toBe(0);
+          },
+        );
+      }
+    }
+  }
+}
+
+// A require of a neutral .cjs file, then a user onLoad hook of the file whose answer, its text, is still pending when an
+// import reaches the file. Natively the import gets the answer's own ES module, as the twin shows. Once record named K,
+// which makes K a key of the load, the import gets the require's one record wherever it reaches K from, and the answer
+// gets Bun's own handling with its value replaced by that record, as route 3's hook cells of the hook-answer matrix have
+// it (M3-import-live-record/hook/pending). By K, which no load made, the import is served the answer, as natively.
+for (const route of mixedRoutes.filter(route => route.require === route.import || route.require === "path")) {
+  const made = route.require === "path";
+  for (const pkg of ["module", "untyped"] as const) {
+    for (const body of ["empty", "statement"] as const) {
+      const file = `${pkg}/${body}.cjs`;
+      const label = `${body === "empty" ? "an empty" : "a statement-only"} .cjs file in a package ${pkg === "module" ? 'of type "module"' : "with no type"}`;
+      const outcome = made
+        ? "the import gets the require's one record, the answer set aside"
+        : "the import gets the answer's own ES module, as natively";
+      test.concurrent(
+        `${label}, require first, ${route.name}, then a user onLoad hook whose answer is pending at the import: ${outcome}`,
+        async () => {
+          const hook = `Bun.plugin({ name: "pending hook", setup(build) { build.onLoad({ filter: /\\/(empty|statement)\\.cjs$/ }, args => { events.push({ hook: "onLoad", path: args.path }); return (async () => { await null; return { contents: require("node:fs").readFileSync(args.path, "utf8"), loader: "js" }; })(); }); } });`;
+          const reaches = (required: string, importedFrom: string) =>
+            [
+              `const got = require(${required});`,
+              hook,
+              `const imported = await import(${importedFrom});`,
+              `report({ required: Object.prototype.toString.call(got), keys: Object.keys(imported), namespaceIsRequired: imported === got, defaultIsRequired: imported.default === got, evaluations: globalThis.mixedEvaluations ?? 0, asked: events.map(event => event.hook ?? (event.table === "record" ? event.mode : event.table)) });`,
+            ].join("\n");
+          const path = `const path = import.meta.dir + ${JSON.stringify("/" + file)};\nconst key = path + "?omp-context=1";`;
+          const { twin, cap } = await children(
+            `${path}\n${reaches("path", "path")}`,
+            `${path}\nkeyedLoad("omp-context=1");\nplainTable({ paths: [path], record: () => ({ key }) });\n${reaches(route.require, route.import)}`,
+            false,
+          );
+          const native = {
+            required: "[object Object]",
+            keys: [],
+            namespaceIsRequired: false,
+            defaultIsRequired: false,
+            evaluations: body === "statement" ? 2 : 0,
+          };
+          expect(twin).toEqual({ ...native, asked: ["onLoad"] });
+          expect(cap.record).toEqual(
+            made
+              ? {
+                  required: "[object Object]",
+                  keys: ["default"],
+                  namespaceIsRequired: false,
+                  defaultIsRequired: true,
+                  evaluations: body === "statement" ? 1 : 0,
+                  asked: ["require", loadOfKey, ...(route.import === "path" ? ["import"] : []), "onLoad"],
+                }
+              : { ...native, asked: [loadOfKey, "onLoad", loadOfKey] },
+          );
+          expect(cap.exitCode).toBe(0);
+        },
+      );
+    }
+  }
+}
+
+// After a require of a key that a load made, who gave the key's CommonJS record its text decides what a later import
+// with no hook deciding it gets. Bun's own read with nothing answering, the load's null answer or Bun's own require once
+// no live load holds the key's query, leaves the import to read the file for itself, as natively: a neutral file is its
+// own ES module, one with CommonJS exports the require's record. A require that a hook or a load answered, and every
+// later writer of the record, leave the import the record, as record reuse has it.
+const recordTable = `const drop = keyedLoad("omp-context=1");\nplainTable({ paths: [path], record: () => ({ key }) });`;
+const answerTable = (answer: string) =>
+  `import { registerLoad } from "bun:loader";\nregisterLoad({ queries: ["omp-context=1"], boundModule: {}, resolve: () => null, load(k) { events.push({ table: "answer load", key: k }); return ${answer}; }, require: k => createRequire(k.slice(0, k.indexOf("?"))), compiled() {}, keyOf: () => null, builtin: () => false });\nplainTable({ paths: [path], record: () => ({ key }) });`;
+const objectHook = `Bun.plugin({ name: "object hook", setup(build) { build.onLoad({ filter: /\\/(empty|statement|exports)\\.cjs/ }, args => { events.push({ hook: "onLoad", path: args.path }); return { loader: "object", exports: { __esModule: true, default: { from: "hook" } } }; }); } });`;
+const writers = [
+  {
+    writer: "the table dropped and the record deleted, then a require of the key that nothing answers",
+    bodies: ["empty", "statement", "exports"],
+    twin: `require(path);\ndelete require.cache[path];\nconst got = require(path);\nconst imported = await import(path);`,
+    cap: `${recordTable}\nrequire(path);\ndelete require.cache[key];\ndrop();\nconst got = require(key);\nconst imported = await import(key);`,
+    asked: ["require", loadOfKey],
+  },
+  {
+    writer: "the table dropped and the record deleted, then a require of the key that a user onLoad hook answers",
+    bodies: ["empty", "statement", "exports"],
+    twin: `require(path);\ndelete require.cache[path];\n${objectHook}\nconst got = require(path);\nBun.plugin.clearAll();\nconst imported = await import(path);`,
+    cap: `${recordTable}\nrequire(path);\ndelete require.cache[key];\ndrop();\n${objectHook}\nconst got = require(key);\nBun.plugin.clearAll();\nconst imported = await import(key);`,
+    record: { from: "hook", gotIsExports: true, evaluations: 1 },
+    asked: ["require", loadOfKey, "onLoad"],
+  },
+  {
+    writer: "mock.module() of the key",
+    bodies: ["statement"],
+    twin: `import { mock } from "bun:test";\nconst got = require(path);\nmock.module(path, () => ({ from: "mock" }));\nconst imported = await import(path);`,
+    cap: `import { mock } from "bun:test";\n${recordTable}\nconst got = require(path);\nmock.module(key, () => ({ from: "mock" }));\nconst imported = await import(path);`,
+    record: { from: "mock", gotIsExports: false, evaluations: 1 },
+    asked: ["require", loadOfKey, "import"],
+  },
+  {
+    writer: "a load's commonjs answer to the require",
+    bodies: ["statement"],
+    twin: `const got = require(path);\nconst imported = await import(path);`,
+    cap: `${answerTable('{ loader: "commonjs", exports: { from: "answer" } }')}\nconst got = require(path);\nconst imported = await import(path);`,
+    record: { from: "answer", gotIsExports: true, evaluations: 0 },
+    asked: ["require", "answer load", "import"],
+  },
+  {
+    writer: "a load's CommonJS text answer to the require",
+    bodies: ["statement"],
+    twin: `const got = require(path);\nconst imported = await import(path);`,
+    cap: `${answerTable(`{ contents: 'module.exports = { from: "text" };', loader: "js" }`)}\nconst got = require(path);\nconst imported = await import(path);`,
+    record: { from: "text", gotIsExports: true, evaluations: 0 },
+    asked: ["require", "answer load", "import"],
+  },
+  {
+    writer: "module._compile() of the record by user code",
+    bodies: ["statement"],
+    twin: `const got = require(path);\nrequire.cache[path]._compile('module.exports = { from: "compiled" };', path);\nconst imported = await import(path);`,
+    cap: `${recordTable}\nconst got = require(path);\nrequire.cache[key]._compile('module.exports = { from: "compiled" };', path);\nconst imported = await import(path);`,
+    record: { from: "compiled", gotIsExports: false, evaluations: 1 },
+    asked: ["require", loadOfKey, "import"],
+  },
+] as const;
+for (const { writer, bodies, twin: twinReaches, cap: capReaches, asked, ...rest } of writers) {
+  const record = "record" in rest ? rest.record : null;
+  for (const pkg of ["module", "untyped"] as const) {
+    for (const body of bodies) {
+      const file = `${pkg}/${body}.cjs`;
+      const label = `${{ empty: "an empty", statement: "a statement-only", exports: "a CommonJS exports" }[body]} .cjs file in a package ${pkg === "module" ? 'of type "module"' : "with no type"}`;
+      const outcome = record
+        ? "an import that no hook decides gets the require's one record"
+        : "an import that no hook decides reads the file for itself, as natively";
+      test.concurrent(`${label}, record naming K, ${writer}: ${outcome}`, async () => {
+        const report = `report({ required: Object.prototype.toString.call(got), keys: Object.keys(imported).sort(), namespaceIsRequired: imported === got, defaultIsRequired: imported.default === got, default: JSON.stringify(imported.default) ?? null, evaluations: globalThis.mixedEvaluations ?? 0, asked: events.map(event => event.hook ?? (event.table === "record" ? event.mode : event.table)) });`;
+        const path = `const path = import.meta.dir + ${JSON.stringify("/" + file)};\nconst key = path + "?omp-context=1";`;
+        const { twin, cap } = await children(
+          `${path}\n${twinReaches}\n${report}`,
+          `${path}\n${capReaches}\n${report}`,
+          false,
+        );
+        const { asked: capAsked, ...got } = cap.record;
+        expect(capAsked).toEqual(asked);
+        if (!record) {
+          const { asked: _, ...native } = twin!;
+          expect(got).toEqual(native);
+        } else {
+          expect(got).toEqual({
+            required: "[object Object]",
+            keys: ["default", "from"],
+            namespaceIsRequired: false,
+            defaultIsRequired: record.gotIsExports,
+            default: JSON.stringify({ from: record.from }),
+            evaluations: body === "empty" ? 0 : record.evaluations,
+          });
+        }
+        expect(cap.exitCode).toBe(0);
+      });
+    }
   }
 }
 

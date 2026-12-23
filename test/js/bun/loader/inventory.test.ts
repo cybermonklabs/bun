@@ -476,6 +476,53 @@ const rows: Record<string, readonly Case[]> = {
         "record is asked for each",
       ],
     ),
+    ...crossed(
+      ["require first", "import first"],
+      [
+        "by K",
+        "by record naming K",
+        "require by record naming K, import by K",
+        "require by K, import by record naming K",
+      ],
+    ).flatMap(([first, route]) =>
+      crossed(
+        ["an empty .cjs file", "a statement-only .cjs file"],
+        ['package of type "module"', "package with no type"],
+      ).map(([file, pkg]) => [file, pkg, `${first} ${route}`, "whose load answers null", "as natively"]),
+    ),
+    ...[
+      ["by K", "the answer's own ES module, as natively"],
+      ["by record naming K", "the require's one record, the answer set aside"],
+      ["require by record naming K, import by K", "the require's one record, the answer set aside"],
+    ].flatMap(([route, outcome]) =>
+      crossed(
+        ["an empty .cjs file", "a statement-only .cjs file"],
+        ['package of type "module"', "package with no type"],
+      ).map(([file, pkg]) => [file, pkg, `require first ${route}`, "pending at the import", outcome]),
+    ),
+    ...(
+      [
+        [
+          "the table dropped and the record deleted, then a require of the key that nothing answers",
+          ["an empty", "a statement-only", "a CommonJS exports"],
+          "reads the file for itself, as natively",
+        ],
+        [
+          "the table dropped and the record deleted, then a require of the key that a user onLoad hook answers",
+          ["an empty", "a statement-only", "a CommonJS exports"],
+          "gets the require's one record",
+        ],
+        ["mock.module() of the key", ["a statement-only"], "gets the require's one record"],
+        ["a load's commonjs answer to the require", ["a statement-only"], "gets the require's one record"],
+        ["a load's CommonJS text answer to the require", ["a statement-only"], "gets the require's one record"],
+        ["module._compile() of the record by user code", ["a statement-only"], "gets the require's one record"],
+      ] as const
+    ).flatMap(([writer, files, outcome]) =>
+      crossed(
+        files.map(file => `${file} .cjs file`),
+        ['package of type "module"', "package with no type"],
+      ).map(([file, pkg]) => [file, pkg, `record naming K, ${writer}`, outcome]),
+    ),
   ],
   "call-site": [
     ...crossed(
