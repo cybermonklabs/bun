@@ -39,6 +39,7 @@ class JSNextTickQueue;
 class Process;
 class SecureContextCache;
 class GCProfilerObserver;
+class JSCommonJSModule;
 
 struct ModuleGraphState;
 } // namespace Bun
@@ -803,6 +804,18 @@ public:
     bool hasOverriddenModuleWrapper = false;
     // De-optimization once `require("module").runMain` is written to
     bool hasOverriddenModuleRunMain = false;
+
+    // A functionEsmLoadSync call that binds a key whose import entry is still fetching, which makes the module loader
+    // fetch the key again for the require (JSModuleLoader::fetchSynchronously). That fetch is the require's own, and
+    // moduleLoaderFetch knows it by `parameters`, which the call created for it and which reaches no other fetch.
+    // Innermost first; each call removes its own frame.
+    struct RequireBinderFrame {
+        const JSC::ScriptFetchParameters* parameters;
+        Bun::JSCommonJSModule* record;
+        WTF::String key;
+        RequireBinderFrame* prev;
+    };
+    RequireBinderFrame* m_requireBinderFrames { nullptr };
 
     // node:crypto deprecation warnings are emitted at most once per realm, like Node, whose
     // flags live in per-realm module state (lib/internal/crypto/keys.js). They must not be

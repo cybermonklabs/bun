@@ -1112,7 +1112,8 @@ static JSValue fetchESMSourceCode(
     ErrorableResolvedSource* res,
     BunString* specifier,
     BunString* referrer,
-    BunString* typeAttribute)
+    BunString* typeAttribute,
+    JSCommonJSModule* binder)
 {
     void* bunVM = globalObject->bunVM();
     auto& vm = JSC::getVM(globalObject);
@@ -1152,9 +1153,10 @@ static JSValue fetchESMSourceCode(
     // A key that a load made keeps the CommonJS record that a `require` made: a table's answer could give the import
     // another module (BunLoaderKeyedLoad.h fetchRequiredRecord). Where nothing answered (`ownRead`), the import reads the
     // file for itself, as Bun's own import of a file that a `require` loaded does: no table and no hook is asked again,
-    // and the transpile below gives that record (createCommonJSModule) or a module of the import's own.
+    // and the transpile below gives that record (createCommonJSModule) or a module of the import's own. A `require`'s
+    // own fetch of the entry that it binds (`binder`) is no later request of the record that it placed.
     bool ownRead = false;
-    if (globalObject->m_loadTables.hasOwnedKeys() && !graph && !typeAttribute) {
+    if (!binder && globalObject->m_loadTables.hasOwnedKeys() && !graph && !typeAttribute) {
         WTF::String key = specifier->toWTFString();
         if (globalObject->m_loadTables.isOwnedKey(key)) {
             JSValue required = Bun::fetchRequiredRecord(globalObject, specifierJS, key, referrer, ownRead);
@@ -1417,9 +1419,10 @@ JSValue fetchESMSourceCodeSync(
     ErrorableResolvedSource* res,
     BunString* specifier,
     BunString* referrer,
-    BunString* typeAttribute)
+    BunString* typeAttribute,
+    JSCommonJSModule* binder)
 {
-    return fetchESMSourceCode<false>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute);
+    return fetchESMSourceCode<false>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute, binder);
 }
 
 JSValue fetchESMSourceCodeAsync(
@@ -1431,7 +1434,7 @@ JSValue fetchESMSourceCodeAsync(
     BunString* referrer,
     BunString* typeAttribute)
 {
-    return fetchESMSourceCode<true>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute);
+    return fetchESMSourceCode<true>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute, nullptr);
 }
 }
 

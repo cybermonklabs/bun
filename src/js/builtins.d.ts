@@ -261,7 +261,7 @@ declare function $esmNamespaceForCjs(key: string, requirer?: JSCommonJSModule): 
 declare function $esmRegistryDelete(key: string, requirer?: JSCommonJSModule): boolean;
 declare function $esmRegistryEvaluatedKeys(requirer?: JSCommonJSModule): string[];
 declare function $esmRegistryHasEvaluated(key: string, requirer?: JSCommonJSModule): boolean;
-declare function $esmLoadSync(key: string, requirer?: JSCommonJSModule): any;
+declare function $esmLoadSync(key: string, requirer?: JSCommonJSModule, record?: JSCommonJSModule): any;
 declare function $get(): TODO;
 declare function $handleEvent(): TODO;
 declare function $headers(): TODO;
@@ -297,7 +297,7 @@ declare function $requireCommonJS(
   userArgumentCount: number,
   userOptions: unknown,
 ): JSCommonJSModule | -1;
-declare function $requireESM(path: string, requirer?: JSCommonJSModule): any;
+declare function $requireESM(path: string, requirer?: JSCommonJSModule, record?: JSCommonJSModule): any;
 declare function $requireResolved(
   this: JSCommonJSModule,
   id: string,

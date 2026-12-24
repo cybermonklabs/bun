@@ -111,7 +111,8 @@ public:
 };
 
 // `graph`: the Bun.ModuleGraph whose loader is fetching, or null. A CommonJS file
-// becomes a module of that graph's require cache.
+// becomes a module of that graph's require cache. `binder`: the record that a require placed, when this is that
+// require's own fetch of the import entry it binds (functionEsmLoadSync); null for every other fetch.
 JSValue fetchESMSourceCodeSync(
     Zig::GlobalObject* globalObject,
     Bun::JSModuleGraph* graph,
@@ -119,7 +120,8 @@ JSValue fetchESMSourceCodeSync(
     ErrorableResolvedSource* res,
     BunString* specifier,
     BunString* referrer,
-    BunString* typeAttribute);
+    BunString* typeAttribute,
+    JSCommonJSModule* binder);
 
 JSValue fetchESMSourceCodeAsync(
     Zig::GlobalObject* globalObject,

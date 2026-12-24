@@ -146,7 +146,10 @@ void provideKeyedSource(Zig::GlobalObject* globalObject, const String& key, JSSo
 }
 
 // The key's ES record as Bun's own require of an ES module gives it: `module.exports ?? namespace`, with `__esModule`
-// set, which CommonJS.ts requireESMFromHijackedExtension writes to `exports` of its `this`.
+// set, which CommonJS.ts requireESMFromHijackedExtension writes to `exports` of its `this`. A `holder` that Bun's
+// require map holds under the key is the require's own record, so where an import is still fetching the key, the
+// module loader's fetch for this require is the require's own (functionEsmLoadSync): no record reuse answers it, and a
+// CommonJS text goes to `holder`.
 JSValue requireKeyedRecord(Zig::GlobalObject* globalObject, const String& key, JSObject* holder)
 {
     auto& vm = globalObject->vm();

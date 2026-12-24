@@ -1621,7 +1621,7 @@ void JSCommonJSModule::evaluateWithPotentiallyOverriddenCompile(
     this->evaluate(globalObject, key, source, false);
 }
 
-static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph*, JSC::JSObject* answerExports = nullptr);
+static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph*, JSC::JSObject* answerExports = nullptr, bool reused = false);
 
 // A new module of `requireMapKey` with `sourceCode` and empty exports, put in `requireMap` under that key.
 static JSCommonJSModule* createRequireMapModule(Zig::GlobalObject* globalObject, JSModuleGraph* graph, JSMap* requireMap, JSString* requireMapKey, const WTF::String& sourceURL, const JSC::SourceCode& sourceCode)
@@ -1746,11 +1746,15 @@ std::optional<JSC::SourceCode> createCommonJSAnswerModule(Zig::GlobalObject* glo
 // The module is the entry for the record's key in the require cache of the loader that fetched
 // it: `graph`'s, or the global object's. `answerExports`, an object answer's exports, is read first, as the object
 // answer's own module reads it when its record is made, so that a getter's error fails the making of this record.
-static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph* graph, JSC::JSObject* answerExports)
+// `reused`: record reuse made this source (requiredCommonJSModuleSource). A record there that has neither run a body
+// nor got a text is one whose import a hook decided, as with no hook the import reads the file for itself
+// (fetchRequiredRecord); the failed import leaves it in the require cache, as Bun's own import, which gets the hook's
+// module, leaves it.
+static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph* graph, JSC::JSObject* answerExports, bool reused)
 {
     return JSC::SourceCode(
         JSC::SyntheticSourceProvider::create(
-            [graph = JSC::Weak<JSModuleGraph>(graph), answerExports](JSC::JSGlobalObject* lexicalGlobalObject,
+            [graph = JSC::Weak<JSModuleGraph>(graph), answerExports, reused](JSC::JSGlobalObject* lexicalGlobalObject,
                 const JSC::Identifier& moduleKey,
                 Vector<JSC::Identifier, 4>& exportNames,
                 JSC::MarkedArgumentBuffer& exportValues) -> void {
@@ -1780,6 +1784,7 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                 if (entry) {
                     if (auto* moduleObject = dynamicDowncast<JSCommonJSModule>(entry)) {
                         if (!moduleObject->hasEvaluated) {
+                            bool keep = reused && moduleObject->sourceCode.isNull();
                             JSValue keyedRequire = Bun::keyedTextRequire(globalObject, moduleObject);
                             if (!scope.exception()) {
                                 evaluateCommonJSModuleOnce(
@@ -1797,8 +1802,10 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
 
                                 // On error, remove the module from the require map
                                 // so that it can be re-evaluated on the next require.
-                                requireMap->remove(globalObject, moduleObject->filename());
-                                RETURN_IF_EXCEPTION(scope, void());
+                                if (!keep) {
+                                    requireMap->remove(globalObject, moduleObject->filename());
+                                    RETURN_IF_EXCEPTION(scope, void());
+                                }
 
                                 scope.throwException(globalObject, exception);
                                 return;
@@ -1822,22 +1829,18 @@ JSCommonJSModule* requiredCommonJSModule(Zig::GlobalObject* globalObject, JSStri
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue entry = globalObject->requireMap()->get(globalObject, requireMapKey);
     RETURN_IF_EXCEPTION(scope, nullptr);
-    JSCommonJSModule* moduleObject = entry ? dynamicDowncast<JSCommonJSModule>(entry) : nullptr;
-    // Such a record gets its text from the fetch that its `require` makes (createCommonJSModule's `requirePlaced`).
-    if (!moduleObject || (!moduleObject->hasEvaluated && moduleObject->sourceCode.isNull()))
-        return nullptr;
-    return moduleObject;
+    return entry ? dynamicDowncast<JSCommonJSModule>(entry) : nullptr;
 }
 
 JSC::SourceCode requiredCommonJSModuleSource(const WTF::String& key)
 {
-    return commonJSModuleSyntheticSourceCode(Zig::toSourceOrigin(key, false), key, nullptr);
+    return commonJSModuleSyntheticSourceCode(Zig::toSourceOrigin(key, false), key, nullptr, nullptr, true);
 }
 
 JSC::JSSourceCode* requiredCommonJSModuleSourceReadingAnswer(Zig::GlobalObject* globalObject, const WTF::String& key, JSC::JSObject* answerExports)
 {
     auto& vm = JSC::getVM(globalObject);
-    auto* sourceCode = JSC::JSSourceCode::create(vm, commonJSModuleSyntheticSourceCode(Zig::toSourceOrigin(key, false), key, nullptr, answerExports));
+    auto* sourceCode = JSC::JSSourceCode::create(vm, commonJSModuleSyntheticSourceCode(Zig::toSourceOrigin(key, false), key, nullptr, answerExports, true));
     // The generator references the object without rooting it, as an object answer's module source does
     // (ObjectModule.cpp createSourceCode): the weak map keeps it as long as the source.
     globalObject->moduleSourceValueMap()->set(vm, sourceCode, answerExports);

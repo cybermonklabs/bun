@@ -221,11 +221,12 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     Ref<JSC::SourceProvider>&& provider,
     bool ignoreESModuleAnnotation);
 
-// The CommonJS record that the global require cache holds under `requireMapKey`, or null when it holds none, or holds
-// one that a `require` placed and whose text is still to come.
+// The CommonJS record that the global require cache holds under `requireMapKey`, in whatever state, or null when it
+// holds none.
 JSCommonJSModule* requiredCommonJSModule(Zig::GlobalObject*, JSC::JSString* requireMapKey);
 // The module source that binds an import of `key` to the CommonJS record that the global require cache holds under that
-// key (requiredCommonJSModule), as createCommonJSModule gives it once it finds that record.
+// key (requiredCommonJSModule), as createCommonJSModule gives it once it finds that record, except that an import that
+// fails because the record neither ran a body nor got a text leaves the record in the cache.
 JSC::SourceCode requiredCommonJSModuleSource(const WTF::String& key);
 // That source for `key`, whose generator first reads `answerExports`, a user hook's object answer for the import, as
 // the answer's own module reads it when its record is made (Zig::objectModuleExports), so that a getter's error fails

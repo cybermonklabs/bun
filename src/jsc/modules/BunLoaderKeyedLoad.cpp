@@ -535,8 +535,9 @@ static ScriptFetchParameters::Type fetchTypeOf(const String& type)
 
 // The record that another request of `fetch.key` installed while this fetch's hook answer was pending, which then
 // supersedes the fetch: the record of the fetch's own entry once it is past Fetching, which the module loader keeps
-// whatever the fetch gives, or, for an untyped fetch of a key that a load had made when the fetch began, the live
-// CommonJS record of its `require`, bridged (fetchRequiredRecord). nullopt for none.
+// whatever the fetch gives, or, for an untyped fetch of a key that a load had made when the fetch began, the CommonJS
+// record that Bun's require cache holds for it in whatever state, bridged as record reuse binds it
+// (requiredCommonJSModuleSource). nullopt for none.
 static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject, const KeyedFetch& fetch)
 {
     auto& vm = globalObject->vm();
@@ -843,7 +844,10 @@ JSValue fetchRequiredRecord(Zig::GlobalObject* globalObject, JSString* specifier
     String path = madeKeyHookPath(globalObject, key);
     UserHooksAnswer user = askUserHooks(globalObject, path);
     RETURN_IF_EXCEPTION(scope, {});
-    if (user.state == UserHooksAnswer::State::None && record->fromOwnRead) {
+    // A record that has neither run a body nor got a text, as one that its `require` has not filled yet or one that a
+    // `Module._extensions` function filled without a body, is no answer either: the import reads the file for itself,
+    // as Bun's own import does, so a CommonJS file binds that record and any other file gets a module of its own.
+    if (user.state == UserHooksAnswer::State::None && (record->fromOwnRead || (!record->hasEvaluated && record->sourceCode.isNull()))) {
         ownRead = true;
         return {};
     }

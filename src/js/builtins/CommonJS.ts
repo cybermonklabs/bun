@@ -132,7 +132,7 @@ export function requireResolved(
   // -1 means we need to lookup the module from the ESM registry.
   if (out === -1) {
     try {
-      out = $requireESM(id, this) as RequiredESMNamespace;
+      out = $requireESM(id, this, mod) as RequiredESMNamespace;
     } catch (exception) {
       // Since the ESM code is mostly JS, we need to handle exceptions here.
       requireMap.$delete(id);
@@ -204,24 +204,25 @@ export function internalRequire(id: string, parent: JSCommonJSModule, requireMap
 }
 
 $visibility = "Private";
-export function loadEsmIntoCjs(resolvedSpecifier: string, requirer?: JSCommonJSModule) {
+export function loadEsmIntoCjs(resolvedSpecifier: string, requirer?: JSCommonJSModule, record?: JSCommonJSModule) {
   // The JSC module loader pipeline is now pure C++. $esmLoadSync sets a VM
   // flag that makes the loader's internal promise reactions run immediately
   // (instead of queueing microtasks) whenever the upstream promise is already
   // settled. Because Bun resolves and reads source code synchronously, the
   // entire fetch → parse → link → evaluate chain completes within this call
   // for any module graph that does not use top-level await.
-  return $esmLoadSync(resolvedSpecifier, requirer);
+  return $esmLoadSync(resolvedSpecifier, requirer, record);
 }
 
 // `requirer`: the module whose require() this is. The ES module is loaded by the loader of the
-// Bun.ModuleGraph that module belongs to, or the global object's.
+// Bun.ModuleGraph that module belongs to, or the global object's. `record`: the module that the require
+// placed for `resolved`, whose own fetch the loader may still have to make (functionEsmLoadSync).
 $visibility = "Private";
-export function requireESM(this, resolved: string, requirer?: JSCommonJSModule) {
+export function requireESM(this, resolved: string, requirer?: JSCommonJSModule, record?: JSCommonJSModule) {
   // `$esmLoadSync` answers from the registry for a record that is already
   // Evaluated, or still Evaluating because this require() sits inside its own
   // evaluation (a require cycle), before it loads anything.
-  const exports = $loadEsmIntoCjs(resolved, requirer);
+  const exports = $loadEsmIntoCjs(resolved, requirer, record);
   if (exports === undefined) {
     throw new TypeError(`require() failed to evaluate module "${resolved}". This is an internal consistentency error.`);
   }
@@ -230,8 +231,10 @@ export function requireESM(this, resolved: string, requirer?: JSCommonJSModule) 
 
 export function requireESMFromHijackedExtension(this: JSCommonJSModule, id: string) {
   $assert(this);
-  // Runs inside `$require`, which removes the require map entry if the user's handler lets this throw.
-  const namespace = $requireESM(id, this);
+  // Runs inside `$require`, which removes the require map entry if the user's handler lets this throw. `this` is
+  // normally the module that the require placed for `id`; functionEsmLoadSync takes it as such only when the require
+  // map holds it under `id`.
+  const namespace = $requireESM(id, this, this);
 
   // See `overridableRequire`: TDZ-safe reads for the require-cycle case.
   let esModule, moduleExports;
