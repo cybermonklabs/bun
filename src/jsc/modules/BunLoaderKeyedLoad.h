@@ -277,7 +277,9 @@ JSC::JSValue fetchRequiredRecord(Zig::GlobalObject*, JSC::JSString* specifier, c
 // here. The user's `file` `onLoad` hooks run once where Bun's own `require` would run them, as for
 // fetchRequiredRecord: a pending answer is refused (refusePendingRequire), and a settled one goes through Bun's own
 // handling for a `require` (serveForLiveRecord), whose error, a refusal, code that does not compile or a throwing
-// getter, is thrown; otherwise the entry answers. `referrer` is as Bun's own `require` passes it.
+// getter, is thrown; otherwise the entry answers, and fetchCommonJSModule marks the `require`'s record as bound without
+// the read of the file that Bun's own `require` makes (JSCommonJSModule::bindsUnread). `referrer` is as Bun's own
+// `require` passes it.
 bool requireImportedRecord(Zig::GlobalObject*, JSC::JSModuleLoader*, const WTF::String& key, BunString* referrer);
 
 // For a `require` that met `answer`, a pending answer of the user's `file` `onLoad` hooks about `path`: throws Bun's own
@@ -297,8 +299,10 @@ void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF:
 // answer filled it, or a CommonJS body, a data value or an extension handler's exports went into it as Bun's own
 // `require` gives them (requireTranspiledSource), -1 once that `require` handed the module loader an ES module, else the
 // source to provide (requireResultOf). Given `binder`, the record that a `require` placed, the fetch is that require's
-// own fetch of the import entry it binds (functionEsmLoadSync): it gives the entry its source, refuses a pending answer
-// as a `require` does, and gives a CommonJS text to `binder` (createCommonJSModule).
+// own fetch of the import entry it binds (functionEsmLoadSync): it refuses a pending answer as a `require` does, gives
+// `binder` what Bun's own `require` keeps in its record, a CommonJS text (createCommonJSModule), a data value or a
+// replaced handler's exports (requireBinderTakes), reading the file first as Bun's own `require` does where that
+// `require` bound the entry without reading it (GlobalObject::requireBinderReads), and gives the entry anything else.
 template<bool allowPromise>
 JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, JSCommonJSModule* target, JSCommonJSModule* binder);
 
@@ -307,6 +311,22 @@ JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunStrin
 // made `key` by then. It reads that fact for them because answer-boundary.test.ts allows that read only at named
 // places, so that no fetch carries a snapshot of it.
 void markDecidedUnmade(Zig::GlobalObject*, JSCommonJSModule* record, const WTF::String& key);
+
+// Whether `source` is a data value that Bun's transpile gave: JSON, or the exports object or default export that a
+// loader of another kind than JavaScript made.
+bool isDataModule(const ResolvedSource& source);
+
+// The data module of `source` under `key`, as Bun's own import of a data file makes it (fetchESMSourceCode); empty for
+// a module that is no data value.
+JSC::JSValue dataModuleSource(Zig::GlobalObject*, ResolvedSource& source, const WTF::String& key);
+
+struct LoadTextIdentity;
+// Whether the record of a `require` whose own fetch of `key` this is (`binder`, functionEsmLoadSync) took `res`, that
+// fetch's result, as Bun's own `require` keeps it in its record (requireTranspiledSource, `identity` for a load's text):
+// a data value, or the exports of a handler that user code assigned to `Module._extensions`. Then the `require` takes
+// its record back (requireBinderTookResult), and the caller gives the fetch the bridge to it
+// (requiredCommonJSModuleSource). False, taking nothing, for any other result, which the key's entry takes.
+bool requireBinderTakes(Zig::GlobalObject*, JSCommonJSModule* binder, const WTF::String& key, ErrorableResolvedSource& res, const LoadTextIdentity* identity);
 
 namespace KeyedLoad {
 // The module key of the load `tableId`'s own `node:module` record, which every `{ boundModule: true }` answer binds.
