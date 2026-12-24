@@ -703,11 +703,10 @@ test.concurrent(
   },
 );
 
-// Once user code marks the answered record not loaded, the record has neither run a body nor got a text. While the
-// require cache keeps it, record reuse gives the import that record and asks no table (loader.d.ts, registerLoad), and
-// the import binds it as Bun's own import binds the record of a file that a require loaded, so it fails with Bun's error
-// and the body does not run again. No hook decides the import, so the record leaves the require cache, as Bun's own
-// import evicts it.
+// Once user code marks the answered record not loaded, the record holds no text and is not marked loaded. With no hook
+// deciding it, the import reads the file for itself and asks no table (loader.d.ts, registerLoad), and binds the record
+// as Bun's own import binds the record of a file that a require loaded, so it fails with Bun's error and the body does
+// not run again. No hook decides the import, so the record leaves the require cache, as Bun's own import evicts it.
 test.concurrent(
   "a commonjs answer, then module.loaded = false and an import: the import fails with Bun's error, the body does not run again, load is asked once and the record leaves the require cache, as Bun's own require and import of the file give",
   async () => {

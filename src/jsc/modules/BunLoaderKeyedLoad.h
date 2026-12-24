@@ -255,15 +255,16 @@ bool servesVirtualModule(Zig::GlobalObject*, const WTF::String& key);
 // load of the key would run them, for its plain path while a live load holds its query and for the key itself with
 // none, and their answer, once settled, goes through Bun's own handling for an import (serveForLiveRecord): a throw, a
 // rejected answer, one that Bun refuses or code that does not compile fails the request, as it fails Bun's own load;
-// otherwise the record answers, and one that has neither run a body nor got a text fails the request with Bun's
-// error and stays in the require cache (requiredCommonJSModuleSource). An object answer's exports are read when the
+// otherwise the record answers, and one that is not marked loaded and holds no text fails the request with Bun's error
+// and stays in the require cache (requiredCommonJSModuleSource). An object answer's exports are read when the
 // request's module record is made, as Bun's own import reads them, so a getter's error fails that record and the key
 // keeps it, as natively (requiredCommonJSModuleSourceReadingAnswer). `referrer` is the importer, as Bun's own import
 // passes it. Where nothing answered, no hook deciding the import and the record being Bun's own read of the file
-// (JSCommonJSModule::fromOwnRead) or one that has neither run a body nor got a text, such as one that its `require` has
-// not filled yet, `ownRead` is set and the empty value given: the import reads the file for itself and asks no table,
-// as Bun's own import of the file does, so a CommonJS result binds the record, which fails the import if it neither
-// ran a body nor got a text, and any other result is the import's own module.
+// (JSCommonJSModule::fromOwnRead), one that has neither run a body nor got a text (hasNoBody), such as one that its
+// `require` has not filled yet, or one that is not marked loaded and holds no text, `ownRead` is set and the empty
+// value given: the import reads the file for itself and asks no table, as Bun's own import of the file does, so a
+// CommonJS result binds the record, which fails the import where it is not marked loaded and holds no text, and any
+// other result is the import's own module.
 JSC::JSValue fetchRequiredRecord(Zig::GlobalObject*, JSC::JSString* specifier, const WTF::String& key, BunString* referrer, bool& ownRead);
 
 // fetchCommonJSModule, before any table, for an untyped `require` of `key`, a key that a load made: whether the module

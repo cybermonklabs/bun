@@ -308,18 +308,19 @@ declare module "bun:loader" {
    * any answer does. Any error of that handling fails the request as it fails Bun's own: a throw, a rejected answer,
    * an answer that Bun refuses, code that does not compile, a throwing `__esModule` or `default` getter of an object
    * that a `require` meets, or for a `require` any promise. Otherwise the answer's value is not used, and it gets no
-   * text number, `compiled` report or table call. A record that neither ran a body nor got a text, such as one that a
-   * `require` of the key has not filled yet or one that a replaced `Module._extensions` handler filled without running
-   * the file, fails an import that a hook decided with Bun's error, and Bun's require cache keeps the record, so a
-   * later `require` gets it. A request with a `type` attribute gets its asset, as `table.load` says. Once the record is
-   * deleted, as from `require.cache`, the next request of the key loads it again, through the table of its query or
-   * Bun's own load. Where nothing answered, an import is the exception: when the record is a CommonJS record that Bun's
-   * own read of the file gave, through the load's null answer or Bun's own `require`, or one that neither ran a body
-   * nor got a text, and no hook decides the import, the import reads the file for itself, still asking no table, as
-   * Bun's own import of the file does: a CommonJS result gets that record, which fails the import, and leaves Bun's
-   * require cache, where it neither ran a body nor got a text, and any other result is the import's own module. An
-   * answer that made the record, a hook's or a load's, and a later writer of it, such as `mock.module()` or
-   * `module._compile()`, leave the import that record.
+   * text number, `compiled` report or table call. A record that is not marked loaded and holds no text, such as one
+   * that a `require` of the key has not filled yet, one that a replaced `Module._extensions` handler finished without
+   * running the file, or one that user code marked not loaded, fails an import that a hook decided with Bun's error, and
+   * Bun's require cache keeps the record, so a later `require` gets it. A request with a `type` attribute gets its
+   * asset, as `table.load` says. Once the record is deleted, as from `require.cache`, the next request of the key loads
+   * it again, through the table of its query or Bun's own load. Where nothing answered, an import is the exception: when
+   * the record is a CommonJS record that Bun's own read of the file gave, through the load's null answer or Bun's own
+   * `require`, one that neither ran a body nor got a text or exports from Bun, whatever `module.loaded` says, or one
+   * that is not marked loaded and holds no text, and no hook decides the import, the import reads the file for itself,
+   * still asking no table, as Bun's own import of the file does: a CommonJS result gets that record, which fails the
+   * import and leaves Bun's require cache where it is not marked loaded and holds no text, and any other result is the
+   * import's own module. An answer that made the record, a hook's or a load's, and a later writer of it, such as
+   * `mock.module()` or `module._compile()`, leave the import that record.
    */
   export function registerLoad(table: LoadTable): () => void;
 
