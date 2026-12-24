@@ -228,8 +228,21 @@ String keyOfResolveAnswer(JSGlobalObject* globalObject, uint64_t tableId, JSValu
     return {};
 }
 
-// What a fetch of a keyed module carries past a pending answer of the user's `onLoad` hook.
+// What a fetch of a keyed module carries past a pending answer of the user's `onLoad` hook. Its constructor has no
+// default, so each construction names `binder` and `began`, and one that leaves either out does not compile.
 struct KeyedFetch {
+    KeyedFetch(String key, String plainPath, String referrer, String type, uint64_t tableId, bool require, JSCommonJSModule* binder, uint64_t began)
+        : key(WTF::move(key))
+        , plainPath(WTF::move(plainPath))
+        , referrer(WTF::move(referrer))
+        , type(WTF::move(type))
+        , tableId(tableId)
+        , require(require)
+        , binder(binder)
+        , began(began)
+    {
+    }
+
     String key;
     String plainPath;
     String referrer;
@@ -237,9 +250,6 @@ struct KeyedFetch {
     uint64_t tableId;
     // A `require` makes the fetch (BunLoaderPlainLoad.h requireLoadRecord).
     bool require;
-    // A load had made the key when the fetch began: only then does a CommonJS record that a later request leaves in
-    // Bun's require map supersede the fetch (supersedingRecord).
-    bool made;
     // The record that a `require` placed, when this is that require's own fetch of the import entry it binds
     // (functionEsmLoadSync), and null for every other fetch: a CommonJS text goes to it (createCommonJSModule). Such a
     // fetch refuses a pending answer as a `require` does, so the record never outlives it here.
@@ -1491,7 +1501,6 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
         typeAttribute ? typeAttribute->toWTFString() : String(),
         table->id,
         !!target,
-        tables.isOwnedKey(key),
         binder,
         began,
     };
