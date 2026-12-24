@@ -399,8 +399,11 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalG
                 RETURN_IF_EXCEPTION(exportsScope, {});
                 JSValue result = requireResultOf(globalObject, served, module);
                 RETURN_IF_EXCEPTION(exportsScope, {});
-                if (result == JSValue(module))
+                if (result == JSValue(module)) {
+                    if (!made)
+                        module->decidedUnmadeAt = globalObject->m_loadTables.nextOrder();
                     RELEASE_AND_RETURN(exportsScope, module->exportsObject());
+                }
             }
             RELEASE_AND_RETURN(exportsScope, requireKeyedRecord(globalObject, key, module));
         }
@@ -416,8 +419,11 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalG
         RETURN_IF_EXCEPTION(exportsScope, {});
         JSValue result = requireResultOf(globalObject, served, module);
         RETURN_IF_EXCEPTION(exportsScope, {});
-        if (result == JSValue(module))
+        if (result == JSValue(module)) {
+            if (!made)
+                module->decidedUnmadeAt = globalObject->m_loadTables.nextOrder();
             RELEASE_AND_RETURN(exportsScope, module->exportsObject());
+        }
         provideKeyedSource(globalObject, key, uncheckedDowncast<JSSourceCode>(result));
         RETURN_IF_EXCEPTION(exportsScope, {});
         RELEASE_AND_RETURN(exportsScope, requireKeyedRecord(globalObject, key, module));

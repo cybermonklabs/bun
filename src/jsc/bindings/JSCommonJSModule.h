@@ -105,6 +105,12 @@ public:
     // clear it. A JavaScript assignment to `module.exports` leaves it, so a later import still reads the file for
     // itself, as Bun's own import does after such an assignment.
     bool fromOwnRead { false };
+    // Where, in its realm's order of fetch starts and decisions (LoadTables::nextOrder), a user hook's decision filled
+    // the record for its `require` while no load had made the key (requireUnderKey, markDecidedUnmade); 0 for none.
+    // Bun's own `require` of a key that no load made fills its record so, apart from an import of the file already
+    // loading: an import of the key that began before the decision keeps its own module, also once the key is made,
+    // and one that began after it follows record reuse (supersedingRecord). User code cannot set it.
+    uint64_t decidedUnmadeAt { 0 };
 
     bool ignoreESModuleAnnotation { false };
     JSC::SourceCode sourceCode = JSC::SourceCode();
