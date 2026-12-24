@@ -203,6 +203,7 @@ bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObject, JS
             requireFunction = keyedRequire.getObject();
             moduleObject->putDirect(vm, WebCore::clientData(vm)->builtinNames().requirePublicName(), requireFunction, 0);
             moduleObject->hasEvaluated = true;
+            moduleObject->hasBody = true;
             return;
         }
         SourceCode resolveSourceCode = makeSource("resolve"_s, SourceOrigin(), SourceTaintedOrigin::Untainted);
@@ -226,6 +227,7 @@ bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObject, JS
         moduleObject->putDirect(vm, WebCore::clientData(vm)->builtinNames().requirePublicName(), requireFunction, 0);
         RETURN_IF_EXCEPTION(scope, );
         moduleObject->hasEvaluated = true;
+        moduleObject->hasBody = true;
     };
 
     if (Bun__VM__specifierIsEvalEntryPoint(globalObject->bunVM(), JSValue::encode(filename))) [[unlikely]] {
@@ -1058,6 +1060,7 @@ JSCommonJSModule* JSCommonJSModule::create(
         exportsObject,
         0);
     out->hasEvaluated = hasEvaluated;
+    out->hasBody = hasEvaluated;
     if (parent && parent.isCell()) {
         if (auto* parentModule = dynamicDowncast<JSCommonJSModule>(parent)) {
             out->setModuleGraph(vm, parentModule->moduleGraph());
@@ -1306,6 +1309,7 @@ void JSCommonJSModule::setExportsObject(JSC::JSValue exportsObject)
 {
     m_answerNamespace.clear();
     fromOwnRead = false;
+    hasBody = true;
     this->putDirect(vm(), JSC::PropertyName(clientData(vm())->builtinNames().exportsPublicName()), exportsObject, 0);
 }
 
@@ -1451,8 +1455,10 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionRequireCommonJS, (JSGlobalObject * lexicalGlo
     auto& vm = JSC::getVM(globalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     ASSERT(callframe->argumentCount() == 5);
-    // This is always a new JSCommonJSModule in its parent's Bun.ModuleGraph, so the cast cannot fail.
+    // This is always a new JSCommonJSModule in its parent's Bun.ModuleGraph, so the cast cannot fail: the one that
+    // CommonJS.ts requireResolved made and placed in the require map for this require.
     JSCommonJSModule* child = uncheckedDowncast<JSCommonJSModule>(callframe->uncheckedArgument(1));
+    child->placedByRequire = true;
     JSValue specifierValue = callframe->uncheckedArgument(0);
     // If Module._resolveFilename is overridden, this could cause this to be a non-string
     WTF::String specifier = specifierValue.toWTFString(globalObject);

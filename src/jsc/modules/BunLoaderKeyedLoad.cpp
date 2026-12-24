@@ -574,12 +574,12 @@ static ScriptFetchParameters::Type fetchTypeOf(const String& type)
 
 // Whether an import of a key that a load made, which no hook decides, reads the file for itself where Bun's require
 // cache holds `record` for the key, as Bun's own import of a file that a `require` loaded does: for Bun's own read of the
-// file (JSCommonJSModule::fromOwnRead), and for a record that has neither run a body nor got a text, as one that its
-// `require` has not filled yet or one that a `Module._extensions` function filled without a body. Any other record
-// answers the import.
+// file (JSCommonJSModule::fromOwnRead), for a record that Bun's own `require` placed and that neither ran a body nor got
+// a text or exports from Bun (hasNoBody), whatever user code set `module.loaded` to, and for one that user code marked
+// not loaded and that holds no text, which Bun's own import evaluates again. Any other record answers the import.
 static bool readsFileForItself(const JSCommonJSModule* record)
 {
-    return record->fromOwnRead || (!record->hasEvaluated && record->sourceCode.isNull());
+    return record->fromOwnRead || hasNoBody(record) || (!record->hasEvaluated && record->sourceCode.isNull());
 }
 
 // What an import's `fetch` gives in place of the answer that it would serve, where a record of the key supersedes it;
