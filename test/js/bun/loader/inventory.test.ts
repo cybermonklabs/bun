@@ -286,6 +286,107 @@ const rows: Record<string, readonly Case[]> = {
       `user onLoad hook of its file that answers ${answer}`,
       "a require of the key gets what Bun's own require of the file gets",
     ]),
+    ...[
+      "a JSON object file",
+      "a JSON number file",
+      "a TOML file",
+      "a JSONC file",
+      "a YAML file",
+      "a text file",
+      "a CSS file",
+      "a CommonJS file",
+    ].map(name => ["require then import of a made key whose load answers null", name]),
+    ...["a JSON file", "a CommonJS file"].map(name => [
+      "require then import of a made key through a replaced Module._extensions handler that does not delegate",
+      name,
+    ]),
+    ...[
+      "a JSON object file, whose bytes change",
+      "a JSON object file, rewritten as invalid JSON",
+      "a JSON file through a replaced Module._extensions handler that does not delegate",
+      "a JavaScript file through a replaced Module._extensions handler that does not delegate",
+    ].map(name => ["require then import of a made key that PlainTable.record names for the required plain path", name]),
+    ...["a JSON object file", "a TOML file"].map(name => [
+      "require then import of a made key after its load is dropped",
+      name,
+    ]),
+    ...["subject.cjs", "subject.js"].flatMap(file =>
+      ["a key that runText made", "a key that no load made"].map(made => [
+        "require cycle of a key whose load answers null",
+        `${file}, ${made}`,
+      ]),
+    ),
+    ...["subject.cjs", "subject.js"].map(file => [
+      "require then import of a key that no load made through a replaced Module._extensions handler that does not delegate",
+      file,
+    ]),
+    ...["a key that runText made", "a key that no load made"].flatMap(made =>
+      ["delegates to the saved builtin after the import", "does not delegate"].map(handler => [
+        "import of a key while its require runs a replaced Module._extensions handler",
+        `${made}, a handler that ${handler}`,
+      ]),
+    ),
+    ...["waiting", "finished"].flatMap(state => [
+      ...[
+        "a throw",
+        "an answer Bun refuses",
+        "code that does not compile",
+        "code that compiles",
+        "an object module",
+      ].map(answer => [
+        "import of a made key whose record has no body, decided by a user hook",
+        `${state}, a settled answer: ${answer}`,
+      ]),
+      ...["the record first", "the import first"].flatMap(order =>
+        ["a rejection", "code that does not compile", "code that compiles"].map(answer => [
+          "import of a made key whose record has no body, decided by a user hook",
+          `${state}, a pending answer, ${order}: ${answer}`,
+        ]),
+      ),
+    ]),
+    ...["a CommonJS file", "an ES file that imports another key"].map(name => [
+      "require of a made key while an import of it is fetching",
+      name,
+    ]),
+    [
+      "require of a made key while an import of it is fetching",
+      "a CommonJS file whose load is dropped before the require",
+      "the requiring module's children",
+    ],
+    [
+      "require of a made key while an import of it is fetching",
+      "an ES file whose hook answers the require's own fetch with a promise",
+      "the require fails with Bun's error",
+    ],
+    ...[
+      "requireUnderKey of an ES file: the body runs once",
+      "requireUnderKey of an ES file whose load answers a CommonJS text",
+    ].map(name => ["require of a made key while an import of it is fetching", name]),
+    [
+      "a compiled callback that throws for an import's CommonJS text",
+      "an import of a key with no record: the import fails with the callback's error",
+    ],
+    [
+      "a compiled callback that throws for an import's CommonJS text",
+      "whose require cache entry the callback replaces",
+      "the value that the callback put there stays",
+    ],
+    [
+      "a compiled callback that throws for an import's CommonJS text",
+      "a saved builtin handler's require of the key while an import of it is fetching",
+      "a later require does not run the text",
+    ],
+    ...[
+      "a handler that calls the saved builtin twice",
+      "a text that does not compile",
+      "an ES text whose key's entry already holds a record",
+    ].map(name => ["require-route saved builtin texts that no entry takes", name]),
+    ...["a text that does not compile", "a CommonJS body"].map(name => [
+      "requireUnderKey texts that no entry takes",
+      name,
+    ]),
+    ["a compiled callback that requires the key of an import's CommonJS text gets the record that the text made"],
+    ["the stack comparison leaves out only the harness's frames", "a caller frame that differs still differs"],
   ],
   "load-require": [
     ["free require"],
@@ -899,7 +1000,12 @@ const rows: Record<string, readonly Case[]> = {
     ],
     ["names object only the record holds", "collection before the import", "gets those names"],
     ["mock.module() of the key", "names Bun derives from the mock's exports"],
-    ["module.loaded = false", "body runs in the key's record", "names Bun derives from its module.exports"],
+    [
+      "module.loaded = false",
+      "the import fails with Bun's error",
+      "the body does not run again",
+      "the record leaves the require cache",
+    ],
     ...["import", "require"].map(reach => [
       "plain table's load",
       "commonjs answer",

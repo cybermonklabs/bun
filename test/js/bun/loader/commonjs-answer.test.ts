@@ -691,46 +691,51 @@ test.concurrent(
   },
 );
 
-// A run of a body in the record ends the handed names too: once user code marks the answered record not loaded, the
-// next import asks load again, and the code it answers runs in that record.
+// Once user code marks the answered record not loaded, the record has neither run a body nor got a text. While the
+// require cache keeps it, record reuse gives the import that record and asks no table (loader.d.ts, registerLoad), and
+// the import binds it as Bun's own import binds the record of a file that a require loaded, so it fails with Bun's error
+// and the body does not run again. No hook decides the import, so the record leaves the require cache, as Bun's own
+// import evicts it.
 test.concurrent(
-  "a commonjs answer, then module.loaded = false and an import that load answers with code: the body runs in the key's record and the import gets the names Bun derives from its module.exports",
+  "a commonjs answer, then module.loaded = false and an import: the import fails with Bun's error, the body does not run again, load is asked once and the record leaves the require cache, as Bun's own require and import of the file give",
   async () => {
-    using dir = tempDir("commonjs-answer", {
-      "observe.mjs": observe,
-      "table.mjs": capTable,
-      "r.cjs": body(`{ a: 1 }`),
-      "cap.mjs": `
-        import { namespaceOf, report } from "./observe.mjs";
-        import { calls, evaluate, register } from "./table.mjs";
-        const path = import.meta.dir + "/r.cjs";
-        const key = path + "?${Q}";
-        register((_, text) =>
-          text === 1
-            ? { loader: "commonjs", exports: evaluate(path), namespace: { from: "names" } }
-            : { contents: "module.exports = { second: 2 };", loader: "js" },
-        );
-        require(key);
-        const record = require.cache[key];
-        record.loaded = false;
-        const ns = await import(key);
-        report({ namespace: namespaceOf(ns, require(key)), same: require.cache[key] === record, loaded: record.loaded, calls });
-      `,
+    const child = (cap: boolean) => `
+      import { failure, report } from "./observe.mjs";
+      ${cap ? `import { readFileSync } from "node:fs";\nimport { calls, evaluate, register } from "./table.mjs";` : ""}
+      const path = import.meta.dir + "/r.cjs";
+      const id = path${cap ? ` + "?${Q}"` : ""};
+      ${
+        cap
+          ? `register((_, text) =>
+        text === 1
+          ? { loader: "commonjs", exports: evaluate(path), namespace: { from: "names" } }
+          : { contents: readFileSync(path, "utf8"), loader: "js" },
+      );`
+          : ""
+      }
+      require(id);
+      const record = require.cache[id];
+      record.loaded = false;
+      const imported = await failure(() => import(id));
+      report({
+        imported,
+        evaluations: globalThis.evaluations,
+        cached: require.cache[id] !== undefined,
+        loaded: record.loaded,
+        ${cap ? "calls," : ""}
+      });
+    `;
+    const result = await pair({ "r.cjs": body(`{ a: 1 }`), "twin.mjs": child(false), "cap.mjs": child(true) });
+    const twin = result.twin();
+    expect(twin.record).toEqual({
+      imported: { name: "Error", message: "Failed to evaluate module" },
+      evaluations: 1,
+      cached: false,
+      loaded: false,
     });
-    const cap = await run(String(dir), "cap.mjs");
-    expect(cap.record).toEqual({
-      namespace: [
-        ["default", { type: "object", json: `{"second":2}` }, true],
-        ["second", { type: "number", value: 2 }, false],
-      ],
-      same: true,
-      loaded: true,
-      calls: [
-        { fn: "load", key: `<dir>/r.cjs?${Q}`, text: 1 },
-        { fn: "load", key: `<dir>/r.cjs?${Q}`, text: 2 },
-        { fn: "require", key: `<dir>/r.cjs?${Q}` },
-      ],
-    });
+    const { calls, ...cap } = result.cap().record;
+    expect(cap).toEqual(twin.record);
+    expect(calls).toEqual([{ fn: "load", key: `<dir>/r.cjs?${Q}`, text: 1 }]);
   },
 );
 

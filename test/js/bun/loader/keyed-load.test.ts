@@ -34,11 +34,14 @@ export function contents(answer) {
   const text = typeof answer.contents === "string" ? answer.contents : new TextDecoder().decode(answer.contents);
   return { contents: text, loader: answer.loader ?? null };
 }
+// This file's own frames are the harness's, not the subject's, and a debug build shows one more of them than a
+// release build does; every other frame under the directory is kept.
+const harness = import.meta.path;
 export function frames(error) {
   const out = [];
   for (const line of String(error?.stack ?? "").split("\n")) {
     const match = /^\s*at (?:(.*) \()?(\/.*?):(\d+):(\d+)\)?$/.exec(line);
-    if (match && match[2].startsWith(dir) && plainOf(match[2]) !== Bun.main)
+    if (match && match[2].startsWith(dir) && match[2] !== harness && plainOf(match[2]) !== Bun.main)
       out.push({ fn: match[1] ?? null, file: match[2], line: +match[3], column: +match[4] });
   }
   return out;
@@ -118,9 +121,9 @@ export function makeTable(spec = {}) {
 type Rec = { readonly [key: string]: unknown };
 type Run = { record: Rec; records: Rec[]; stderr: string; exitCode: number | null };
 
-async function run(cwd: string, args: string[], env: Record<string, string> = {}): Promise<Run> {
+async function run(cwd: string, args: string[], env: Record<string, string> = {}, exe = bunExe()): Promise<Run> {
   await using proc = Bun.spawn({
-    cmd: [bunExe(), ...args],
+    cmd: [exe, ...args],
     cwd,
     env: { ...bunEnv, ...env },
     stdout: "pipe",
@@ -134,6 +137,10 @@ async function run(cwd: string, args: string[], env: Record<string, string> = {}
   if (records.length === 0) throw new Error(`${args.join(" ")} wrote no record (exit code ${exitCode}):\n${stderr}`);
   return { record: records[records.length - 1], records, stderr, exitCode };
 }
+
+// Only a twin on official Bun 1.4.5 shows native parity: the build under test's own paths share the code that a load
+// changes. The iteration Jobs name it in BUN_LOADER_TWIN_EXE.
+const twinExe = process.env.BUN_LOADER_TWIN_EXE || bunExe();
 
 /**
  * Runs the twin and the capability child at once, with `env` added to each one's, each in its own copy of the files so
@@ -149,7 +156,7 @@ async function pair(
 ) {
   using twinDir = tempDir("keyed-load", { "observe.mjs": observe, ...files });
   using capDir = tempDir("keyed-load", { "observe.mjs": observe, ...files, ...capFiles });
-  const [t, c] = await Promise.allSettled([run(String(twinDir), twin, env), run(String(capDir), cap, env)]);
+  const [t, c] = await Promise.allSettled([run(String(twinDir), twin, env, twinExe), run(String(capDir), cap, env)]);
   const settled = (result: PromiseSettledResult<Run>) => {
     if (result.status === "rejected") throw result.reason;
     return result.value;
@@ -201,6 +208,31 @@ function unkeyed<T>(value: T, query = Q): T {
 }
 
 const capPrelude = `import { registerLoad } from "bun:loader";\n`;
+
+// The control of the stack comparison (observe.mjs frames): only the harness file's own frames are left out, by their
+// exact path, so two errors thrown at one place whose callers differ in a module of the test still differ in their
+// frames, and the comparison of a twin with the capability child would fail on them.
+test.concurrent("the stack comparison leaves out only the harness's frames: a caller frame that differs still differs", async () => {
+  using dir = tempDir("keyed-load", {
+    "observe.mjs": observe,
+    "m.mjs": `function boom() {\n  throw new Error("boom");\n}\nexport function first() {\n  boom();\n}\nexport function second() {\n\n  boom();\n}\n`,
+    "cap.mjs": `
+      import { capture, report } from "./observe.mjs";
+      import { first, second } from "./m.mjs";
+      report({ first: await capture(() => first()), second: await capture(() => second()) });
+    `,
+  });
+  const { record, exitCode } = await run(String(dir), ["cap.mjs"]);
+  const { first, second } = record as { first: Rec; second: Rec };
+  expect(first.frames).not.toEqual(second.frames);
+  expect({ ...first, frames: null }).toEqual({ ...second, frames: null });
+  const files = (error: Rec) => (error.frames as Rec[]).map(frame => frame.file);
+  expect([files(first), files(second)]).toEqual([
+    ["<dir>/m.mjs", "<dir>/m.mjs"],
+    ["<dir>/m.mjs", "<dir>/m.mjs"],
+  ]);
+  expect(exitCode).toBe(0);
+});
 
 test.concurrent("a load registered under two queries and dropped in one call", async () => {
   const keys = `
@@ -2637,7 +2669,10 @@ describe.concurrent("a key whose load returns null runs its file as Bun's own im
         ${load("?" + Q)}
       `,
     });
-    const [twin, cap] = await Promise.all([run(String(twinDir), ["twin.mjs"]), run(String(capDir), ["cap.mjs"])]);
+    const [twin, cap] = await Promise.all([
+      run(String(twinDir), ["twin.mjs"], {}, twinExe),
+      run(String(capDir), ["cap.mjs"]),
+    ]);
     expect(twin.record).toMatchObject({ error: { name: "BuildMessage" } });
     expect(unkeyed(cap.record)).toEqual(twin.record);
     expect(cap.exitCode).toBe(0);
@@ -3933,6 +3968,776 @@ describe("import of a key while its require runs a replaced Module._extensions h
   }
 });
 
+// A user hook decides an import of a key that a load made, whose record a require placed and has not filled yet
+// ("waiting") or a replaced Module._extensions handler that does not delegate filled without a body ("finished"). The
+// hook's answer gets Bun's handling, so its errors fail the import as Bun's do; otherwise the record answers in place of
+// the answer's value (loader.d.ts, registerLoad), and with no body to run it fails the import, where Bun's own import
+// gets the hook's module: that one field is the named difference. The record stays in Bun's require cache, so a later
+// require gets the handler's exports from it, as Bun's does. The load is asked only by the require, and no text is
+// reported. A pending answer settles after the import began either with the record in place or before the require
+// placed it; in the waiting state the handler settles it and drains the microtask queue (bun:jsc), so the import ends
+// while the require still runs.
+describe("import of a made key whose record has no body, decided by a user hook", () => {
+  const answers = {
+    "a throw": { body: 'throw new Error("hook threw");', native: null },
+    "an answer Bun refuses": { body: "return 42;", native: null },
+    "code that does not compile": { body: 'return { contents: "export default (", loader: "js" };', native: null },
+    "code that compiles": { body: `return { contents: 'export default "hook";', loader: "js" };`, native: "hook" },
+    "an object module": { body: 'return { exports: { default: "hook" }, loader: "object" };', native: "hook" },
+  } as const;
+  const pendingAnswers = {
+    "a rejection": { settle: 'answer.reject(new Error("hook rejected"))', native: null },
+    "code that does not compile": {
+      settle: 'answer.resolve({ contents: "export default (", loader: "js" })',
+      native: null,
+    },
+    "code that compiles": {
+      settle: `answer.resolve({ contents: 'export default "hook";', loader: "js" })`,
+      native: "hook",
+    },
+  } as const;
+  const modes = {
+    "a settled answer": { pending: false, importFirst: false },
+    "a pending answer, the record first": { pending: true, importFirst: false },
+    "a pending answer, the import first": { pending: true, importFirst: true },
+  } as const;
+  const failed = { error: { name: "Error", message: "Failed to evaluate module" } };
+  for (const state of ["waiting", "finished"] as const) {
+    for (const [modeName, mode] of Object.entries(modes)) {
+      const kinds = mode.pending ? pendingAnswers : answers;
+      for (const [kind, answer] of Object.entries(kinds)) {
+        test(`${state}, ${modeName}: ${kind}`, async () => {
+          const hookBody =
+            "settle" in answer
+              ? `const answer = Promise.withResolvers(); settle = () => ${answer.settle}; return answer.promise;`
+              : answer.body;
+          const waiting = state === "waiting";
+          const before = mode.importFirst
+            ? "hook(); const importing = outcome(import(id)).then(result => (imported = result)); await called; Bun.plugin.clearAll();"
+            : "";
+          const during = !waiting
+            ? ""
+            : mode.importFirst
+              ? "settle(); drainMicrotasks(); settledInHandler = imported !== null;"
+              : mode.pending
+                ? "hook(); outcome(import(id)).then(result => (imported = result)); drainMicrotasks(); settle(); drainMicrotasks(); settledInHandler = imported !== null;"
+                : 'hook(); try { imported = { value: require("./importer.mjs").value }; } catch (caught) { imported = failure(caught); }';
+          const after = mode.importFirst
+            ? waiting
+              ? "await importing;"
+              : "settle(); await importing;"
+            : waiting
+              ? ""
+              : mode.pending
+                ? "hook(); const importing = outcome(import(id)); await called; settle(); imported = await importing;"
+                : "hook(); imported = await outcome(import(id));";
+          const script = (cap: boolean) => `
+            import Module, { createRequire } from "node:module";
+            import { drainMicrotasks } from "bun:jsc";
+            import { callsOf, makeTable, report } from "./observe.mjs";
+            ${cap ? `import { runText } from "bun:loader";` : ""}
+            const require = createRequire(import.meta.url);
+            const id = import.meta.dir + "/subject.cjs" + ${JSON.stringify(cap ? "?" + Q : "")};
+            globalThis.__decidedBodies = 0;
+            const handled = [];
+            const handlerExports = { fromHandler: true };
+            let hookCalls = 0, settle, imported = null, settledInHandler = null;
+            const { promise: called, resolve: hookCalled } = Promise.withResolvers();
+            const failure = caught => ({ error: { name: caught.name, message: caught.message } });
+            const outcome = promise => promise.then(ns => ({ value: ns.default }), failure);
+            const hook = () => Bun.plugin({
+              name: "deciding hook",
+              setup(build) {
+                build.onLoad({ filter: /subject\\.cjs$/ }, () => {
+                  hookCalls++;
+                  hookCalled();
+                  ${hookBody}
+                });
+              },
+            });
+            Module._extensions[".cjs"] = function(module, filename) {
+              handled.push(filename);
+              ${during}
+              module.exports = handlerExports;
+            };
+            ${cap ? "registerLoad(makeTable());\nrunText(id, 1);" : ""}
+            ${before}
+            const required = require(id);
+            ${after}
+            let again;
+            try { again = require(id) === handlerExports; }
+            catch (caught) { again = failure(caught); }
+            report({
+              record: {
+                required: required === handlerExports,
+                imported,
+                settledInHandler,
+                again,
+                handled,
+                bodies: globalThis.__decidedBodies,
+                cached: require.cache[id]?.exports === handlerExports,
+                hookCalls,
+              },
+              ${cap ? 'compiled: callsOf("compiled"), loads: callsOf("load"),' : ""}
+            });
+          `;
+          const result = await pair(
+            {
+              "subject.cjs": `globalThis.__decidedBodies++;\nmodule.exports = { v: 1 };\n`,
+              "importer.mjs": `import value from "./subject.cjs";\nexport { value };\n`,
+              "twin.mjs": script(false),
+              "cap.mjs": capPrelude + script(true),
+            },
+            undefined,
+            undefined,
+            {},
+            { "importer.mjs": `import value from "./subject.cjs?${Q}";\nexport { value };\n` },
+          );
+          const twin = result.twin();
+          const settledInHandler = waiting && mode.pending ? true : null;
+          const handledOnce = {
+            required: true,
+            again: true,
+            handled: ["<dir>/subject.cjs"],
+            bodies: 0,
+            cached: true,
+            hookCalls: 1,
+            settledInHandler,
+          };
+          expect(twin.record).toEqual({
+            record: {
+              ...handledOnce,
+              imported: answer.native ? { value: answer.native } : { error: expect.any(Object) },
+            },
+          });
+          const cap = result.cap();
+          const twinImported = (twin.record.record as Rec).imported;
+          expect({ record: cap.record.record, compiled: cap.record.compiled, loads: cap.record.loads }).toEqual({
+            record: { ...handledOnce, imported: answer.native ? failed : twinImported },
+            compiled: [],
+            loads: [{ key: `<dir>/subject.cjs?${Q}`, user: null, text: 1 }],
+          });
+          expect(cap.exitCode).toBe(0);
+        });
+      }
+    }
+  }
+});
+
+// A require of a key that a load made, while an import of the key is still fetching it and no hook decides the
+// require, binds the import's entry; the module loader then fetches the key again for that require, and that fetch is
+// the require's own (loader.d.ts, registerLoad): it fills the require's record, also where the load is dropped and
+// Bun's own fetch reads the file. So the body runs once, and the require returns its exports and adds its record to the
+// requiring module's children, as Bun's own require does. The import waits on a hook that answers once the require is
+// done; the hook is removed before the require. For a CommonJS file the import then gets the require's record in place
+// of the hook's module, the difference that record reuse names, where Bun's import gets the hook's module because Bun's
+// own require never touched the module loader; for an ES file the require's fetch gave the import its module, as in
+// Bun. The table is asked once, for the require, and once for an ES key's own import of another key.
+describe("require of a made key while an import of it is fetching", () => {
+  for (const [file, name, dropped] of [
+    ["subject.cjs", "a CommonJS file", false],
+    ["subject.cjs", "a CommonJS file whose load is dropped before the require", true],
+    ["subject.mjs", "an ES file that imports another key", false],
+  ] as const) {
+    test(`${name}: the body runs once, and the require's value, the requiring module's children and the import's binding match Bun`, async () => {
+      const cjs = file === "subject.cjs";
+      const script = (cap: boolean) => `
+        import { createRequire } from "node:module";
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        ${cap ? `import { runText } from "bun:loader";` : ""}
+        const require = createRequire(import.meta.url);
+        const requirer = require("./requirer.cjs");
+        const id = import.meta.dir + "/${file}" + ${JSON.stringify(cap ? "?" + Q : "")};
+        globalThis.__subjectBodies = 0;
+        globalThis.__depBodies = 0;
+        let settle;
+        const { promise: called, resolve: hookCalled } = Promise.withResolvers();
+        const failure = caught => ({ error: { name: caught.name, message: caught.message } });
+        Bun.plugin({
+          name: "pending hook",
+          setup(build) {
+            build.onLoad({ filter: /subject\\.[cm]js$/ }, () => {
+              hookCalled();
+              const answer = Promise.withResolvers();
+              settle = () => answer.resolve({ contents: 'export default "hook";', loader: "js" });
+              return answer.promise;
+            });
+          },
+        });
+        ${
+          cap
+            ? `const drop = registerLoad(makeTable({ resolve: specifier => (specifier === "./dep.cjs" ? { key: import.meta.dir + "/dep.cjs?${Q}" } : null) }));
+        runText(id, 1);`
+            : ""
+        }
+        const importing = import("./parent.mjs").then(ns => ({ value: ns.value }), failure);
+        await called;
+        Bun.plugin.clearAll();
+        ${cap && dropped ? "drop();" : ""}
+        let required;
+        try { required = requirer.load(id); }
+        catch (caught) { required = failure(caught); }
+        settle();
+        const imported = await importing;
+        report({
+          record: {
+            required: ${cjs ? "required" : "required.default ?? required"},
+            imported: imported.value ?? imported,
+            same: imported.value === ${cjs ? "required" : "required.default"},
+            bodies: globalThis.__subjectBodies,
+            dependencyBodies: globalThis.__depBodies,
+            children: requirer.children(),
+          },
+          ${cap ? 'compiled: callsOf("compiled").map(({ key, text, reach }) => ({ key, text, reach })), loads: callsOf("load"),' : ""}
+        });
+      `;
+      const subject = cjs
+        ? `globalThis.__subjectBodies++;\nmodule.exports = { v: 1 };\n`
+        : `import dep from "./dep.cjs";\nglobalThis.__subjectBodies++;\nexport default { dep };\n`;
+      const result = await pair(
+        {
+          [file]: subject,
+          "dep.cjs": `globalThis.__depBodies++;\nmodule.exports = { d: 1 };\n`,
+          "parent.mjs": `import value from "./${file}";\nexport { value };\n`,
+          "requirer.cjs": `module.exports = { load: id => require(id), children: () => module.children.map(child => child.id) };\n`,
+          "twin.mjs": script(false),
+          "cap.mjs": capPrelude + script(true),
+        },
+        undefined,
+        undefined,
+        {},
+        { "parent.mjs": `import value from "./${file}?${Q}";\nexport { value };\n` },
+      );
+      const twin = result.twin();
+      const value = cjs ? { v: 1 } : { dep: { d: 1 } };
+      expect(twin.record).toEqual({
+        record: cjs
+          ? {
+              required: value,
+              imported: "hook",
+              same: false,
+              bodies: 1,
+              dependencyBodies: 0,
+              children: [`<dir>/${file}`],
+            }
+          : { required: value, imported: value, same: true, bodies: 1, dependencyBodies: 1, children: [] },
+      });
+      const cap = result.cap();
+      const key = `<dir>/${file}?${Q}`;
+      const depKey = `<dir>/dep.cjs?${Q}`;
+      expect({ record: cap.record.record, compiled: cap.record.compiled, loads: cap.record.loads }).toEqual({
+        record: cjs
+          ? { ...(twin.record.record as Rec), imported: value, same: true, children: [key] }
+          : twin.record.record,
+        compiled: dropped
+          ? []
+          : cjs
+            ? [{ key, text: 1, reach: ["import", "js"] }]
+            : [
+                { key, text: 1, reach: ["import", "js"] },
+                { key: depKey, text: 1, reach: ["import", "js"] },
+              ],
+        loads: dropped
+          ? []
+          : cjs
+            ? [{ key, user: null, text: 1 }]
+            : [
+                { key, user: null, text: 1 },
+                { key: depKey, user: null, text: 1 },
+              ],
+      });
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+
+  // The hook keeps the import waiting, answers the require's own check with code, and answers the require's own fetch
+  // with a promise. Bun's own require of an ES file fetches the file again in the same way and fails on the promise,
+  // and the import, whose fetch is not the require's, goes on to the hook's first answer; the import here does too.
+  test("an ES file whose hook answers the require's own fetch with a promise: the require fails with Bun's error, and the import gets the hook's module, as in Bun", async () => {
+    const script = (cap: boolean) => `
+      import { createRequire } from "node:module";
+      import { callsOf, makeTable, report } from "./observe.mjs";
+      ${cap ? `import { runText } from "bun:loader";` : ""}
+      const require = createRequire(import.meta.url);
+      const id = import.meta.dir + "/subject.mjs" + ${JSON.stringify(cap ? "?" + Q : "")};
+      globalThis.__subjectBodies = 0;
+      let hookCalls = 0;
+      const settles = [];
+      const { promise: called, resolve: hookCalled } = Promise.withResolvers();
+      const failure = caught => ({ error: { name: caught.name, message: caught.message } });
+      Bun.plugin({
+        name: "pending hook",
+        setup(build) {
+          build.onLoad({ filter: /subject\\.mjs$/ }, () => {
+            hookCalled();
+            if (++hookCalls === 2) return { contents: 'export default "hook";', loader: "js" };
+            const answer = Promise.withResolvers();
+            settles.push(() => answer.resolve({ contents: 'export default "hook";', loader: "js" }));
+            return answer.promise;
+          });
+        },
+      });
+      ${cap ? "registerLoad(makeTable());\nrunText(id, 1);" : ""}
+      const importing = import("./parent.mjs").then(ns => ({ value: ns.value }), failure);
+      await called;
+      let required;
+      try { required = require(id); }
+      catch (caught) { required = failure(caught); }
+      settles[0]();
+      const imported = await importing;
+      report({
+        record: { required, imported, bodies: globalThis.__subjectBodies, hookCalls },
+        ${cap ? 'compiled: callsOf("compiled").map(({ key, text, reach }) => ({ key, text, reach })), loads: callsOf("load"),' : ""}
+      });
+    `;
+    const result = await pair(
+      {
+        "subject.mjs": `globalThis.__subjectBodies++;\nexport default { v: 1 };\n`,
+        "parent.mjs": `import value from "./subject.mjs";\nexport { value };\n`,
+        "twin.mjs": script(false),
+        "cap.mjs": capPrelude + script(true),
+      },
+      undefined,
+      undefined,
+      {},
+      { "parent.mjs": `import value from "./subject.mjs?${Q}";\nexport { value };\n` },
+    );
+    const twin = result.twin();
+    expect(twin.record).toEqual({
+      record: {
+        required: {
+          error: {
+            name: "TypeError",
+            message: `require() async module "<dir>/subject.mjs" is unsupported. use "await import()" instead.`,
+          },
+        },
+        imported: { value: "hook" },
+        bodies: 0,
+        hookCalls: 3,
+      },
+    });
+    const cap = result.cap();
+    const key = `<dir>/subject.mjs?${Q}`;
+    expect({ record: cap.record.record, compiled: cap.record.compiled, loads: cap.record.loads }).toEqual({
+      record: twin.record.record,
+      compiled: [{ key, text: 1, reach: ["import", "js"] }],
+      loads: [{ key, user: { contents: 'export default "hook";', loader: "js" }, text: 1 }],
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  // requireUnderKey binds the import's entry through Bun's handler route (requireKeyedRecord), and the module loader's
+  // fetch for it is the require's own too. The file's ES text then gives the import its module and is reported once, by
+  // that fetch, as Bun's own require of the file fetches it once more. A CommonJS text that load answers that fetch
+  // runs in the require's record, and requireUnderKey gives its module.exports, as Bun's own require of a CommonJS file
+  // gives the file's; the import then gets that record, the difference that record reuse names.
+  for (const [name, answered] of [
+    ["requireUnderKey of an ES file", false],
+    ["requireUnderKey of an ES file whose load answers a CommonJS text", true],
+  ] as const) {
+    test(`${name}: the body runs once, and the require's value and the import's binding match Bun`, async () => {
+      const commonJS = `globalThis.__subjectBodies++;\nmodule.exports = null;\n`;
+      const script = (cap: boolean) => `
+        import { createRequire } from "node:module";
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        ${cap ? `import { requireUnderKey } from "bun:loader";` : ""}
+        const require = createRequire(import.meta.url);
+        const id = import.meta.dir + "/subject.js" + ${JSON.stringify(cap ? "?" + Q : "")};
+        globalThis.__subjectBodies = 0;
+        let settle;
+        const { promise: called, resolve: hookCalled } = Promise.withResolvers();
+        const failure = caught => ({ error: { name: caught.name, message: caught.message } });
+        Bun.plugin({
+          name: "pending hook",
+          setup(build) {
+            build.onLoad({ filter: /subject\\.js$/ }, () => {
+              hookCalled();
+              const answer = Promise.withResolvers();
+              settle = () => answer.resolve({ contents: 'export default "hook";', loader: "js" });
+              return answer.promise;
+            });
+          },
+        });
+        ${cap ? `registerLoad(makeTable(${answered ? `{ load: (key, user) => (user === null ? { contents: ${JSON.stringify(commonJS)}, loader: "js" } : null) }` : ""}));` : ""}
+        const importing = import("./parent.mjs").then(ns => ({ value: ns.value }), failure);
+        await called;
+        Bun.plugin.clearAll();
+        let required;
+        try { required = ${cap ? 'requireUnderKey(id, { loader: "js" })' : "require(id)"}; }
+        catch (caught) { required = failure(caught); }
+        settle();
+        const imported = await importing;
+        report({
+          record: {
+            required: ${answered ? "required" : "required.default ?? required"},
+            imported,
+            same: imported.value === ${answered ? "required" : "required.default"},
+            bodies: globalThis.__subjectBodies,
+          },
+          ${cap ? 'compiled: callsOf("compiled").map(({ key, text, reach }) => ({ key, text, reach })), loads: callsOf("load"),' : ""}
+        });
+      `;
+      const result = await pair(
+        {
+          "subject.js": answered ? commonJS : `globalThis.__subjectBodies++;\nexport default { v: 1 };\n`,
+          "parent.mjs": `import value from "./subject.js";\nexport { value };\n`,
+          "twin.mjs": script(false),
+          "cap.mjs": capPrelude + script(true),
+        },
+        undefined,
+        undefined,
+        {},
+        {
+          "parent.mjs": `import value from "./subject.js?${Q}";\nexport { value };\n`,
+          ...(answered ? { "subject.js": `export default "file";\n` } : {}),
+        },
+      );
+      const twin = result.twin();
+      expect(twin.record).toEqual({
+        record: answered
+          ? { required: null, imported: { value: "hook" }, same: false, bodies: 1 }
+          : { required: { v: 1 }, imported: { value: { v: 1 } }, same: true, bodies: 1 },
+      });
+      const cap = result.cap();
+      const key = `<dir>/subject.js?${Q}`;
+      expect({ record: cap.record.record, compiled: cap.record.compiled, loads: cap.record.loads }).toEqual({
+        record: answered
+          ? { ...(twin.record.record as Rec), imported: { value: null }, same: true }
+          : twin.record.record,
+        compiled: answered ? [] : [{ key, text: 1, reach: ["import", "jsx"] }],
+        loads: [{ key, user: null, text: 1 }],
+      });
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+});
+
+// A throw of table.compiled for an import's CommonJS text fails the request, and the text goes nowhere: the record that
+// the text made leaves Bun's require cache, a value that the callback put there in its place stays, and the record of a
+// require whose own fetch the import entry's fetch is has no text again, so a later require of the key does not run it.
+// Bun has no such callback, so there is no twin.
+describe("a compiled callback that throws for an import's CommonJS text", () => {
+  const prelude = `
+    import Module, { createRequire } from "node:module";
+    import { writeFileSync } from "node:fs";
+    import { registerLoad } from "bun:loader";
+    import { callsOf, makeTable, report } from "./observe.mjs";
+    const require = createRequire(import.meta.url);
+    const failure = caught => ({ error: { name: caught.name, message: caught.message } });
+    globalThis.__subjectBodies = 0;
+  `;
+  const body = `globalThis.__subjectBodies++;\nmodule.exports = { v: 1 };\n`;
+  for (const replaced of [false, true]) {
+    test(`an import of a key with no record${replaced ? ", whose require cache entry the callback replaces: the value that the callback put there stays" : ": the import fails with the callback's error, and no record stays in the require cache"}`, async () => {
+      using dir = tempDir("keyed-load", {
+        "observe.mjs": observe,
+        "subject.cjs": body,
+        "cap.mjs": `${prelude}
+          const id = import.meta.dir + "/subject.cjs?${Q}";
+          const sentinel = { sentinel: true };
+          registerLoad(makeTable({
+            compiled: (key, text, source, by) => {
+              ${replaced ? "require.cache[key] = sentinel;" : ""}
+              if (by === "import") throw new Error("compiled threw");
+            },
+          }));
+          const imported = await import(id).then(ns => ({ value: ns.default }), failure);
+          report({
+            record: {
+              imported,
+              cached: ${replaced ? "require.cache[id] === sentinel" : "id in require.cache"},
+              bodies: globalThis.__subjectBodies,
+            },
+            compiled: callsOf("compiled").map(({ text, reach }) => ({ text, reach })),
+            loads: callsOf("load"),
+          });
+        `,
+      });
+      const cap = await run(String(dir), ["cap.mjs"]);
+      expect(cap.record).toEqual({
+        record: { imported: { error: { name: "Error", message: "compiled threw" } }, cached: replaced, bodies: 0 },
+        compiled: [{ text: 1, reach: ["import", "js"] }],
+        loads: [{ key: `<dir>/subject.cjs?${Q}`, user: null, text: 1 }],
+      });
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+
+  // A replaced Module._extensions handler that does not delegate leaves the key's record with no body. While an import
+  // of the key waits on a hook, a saved builtin handler called with that record binds the import's entry, and the
+  // module loader's fetch for it is the record's own: load rewrites the file as a CommonJS body, so that fetch's text
+  // goes to the record, and the callback throws for it. The saved builtin handler throws that error, and the record
+  // keeps the handler's exports.
+  test("a saved builtin handler's require of the key while an import of it is fetching: the require fails with the callback's error, and a later require does not run the text", async () => {
+    using dir = tempDir("keyed-load", {
+      "observe.mjs": observe,
+      "subject.js": `export default "file";\n`,
+      "parent.mjs": `import value from "./subject.js?${Q}";\nexport { value };\n`,
+      "cap.mjs": `${prelude}
+        const file = import.meta.dir + "/subject.js";
+        const id = file + "?${Q}";
+        const own = Module._extensions[".js"];
+        const handlerExports = { fromHandler: true };
+        Module._extensions[".js"] = function (module, filename) {
+          module.exports = handlerExports;
+        };
+        let loads = 0;
+        registerLoad(makeTable({
+          load: () => {
+            if (++loads === 2) writeFileSync(file, ${JSON.stringify(body)});
+            return null;
+          },
+          compiled: (key, text, source, by) => {
+            if (by === "import") throw new Error("compiled threw");
+          },
+        }));
+        require(id);
+        const record = require.cache[id];
+        const { promise: called, resolve: hookCalled } = Promise.withResolvers();
+        Bun.plugin({
+          name: "pending hook",
+          setup(build) {
+            build.onLoad({ filter: /subject\\.js$/ }, () => {
+              hookCalled();
+              return Promise.withResolvers().promise;
+            });
+          },
+        });
+        import("./parent.mjs");
+        await called;
+        Bun.plugin.clearAll();
+        let builtin = null;
+        try { own(record, file); }
+        catch (caught) { builtin = failure(caught); }
+        let again;
+        try { again = require(id) === handlerExports; }
+        catch (caught) { again = failure(caught); }
+        report({
+          record: { builtin, again, same: require.cache[id] === record, bodies: globalThis.__subjectBodies },
+        });
+      `,
+    });
+    const cap = await run(String(dir), ["cap.mjs"]);
+    expect(cap.record).toEqual({
+      record: {
+        builtin: { error: { name: "Error", message: "compiled threw" } },
+        again: true,
+        same: true,
+        bodies: 0,
+      },
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+});
+
+// A saved builtin extension handler that a keyed require's handler calls reads the file under the record's load, and
+// reports and numbers its text only once an entry takes it (loader.d.ts, compiled): not a text that does not compile,
+// not one for a record whose body already ran, and not an ES text whose key's entry already holds a record. Each case
+// does the same with the plain path, and its outcome matches Bun's.
+describe("require-route saved builtin texts that no entry takes", () => {
+  test("a handler that calls the saved builtin twice: the body runs once, and only the first call's text is reported", async () => {
+    const script = (cap: boolean) => `
+      import Module, { createRequire } from "node:module";
+      import { callsOf, makeTable, report } from "./observe.mjs";
+      const require = createRequire(import.meta.url);
+      const id = import.meta.dir + "/subject.js" + ${JSON.stringify(cap ? "?" + Q : "")};
+      globalThis.__builtinBodies = 0;
+      const own = Module._extensions[".js"];
+      const handled = [];
+      Module._extensions[".js"] = function(module, filename) {
+        handled.push(filename);
+        own(module, filename);
+        own(module, filename);
+      };
+      ${cap ? "registerLoad(makeTable());" : ""}
+      const required = require(id);
+      report({
+        record: { required, bodies: globalThis.__builtinBodies, handled },
+        ${cap ? 'compiled: callsOf("compiled").map(({ text, reach }) => ({ text, reach })), loads: callsOf("load"),' : ""}
+      });
+    `;
+    const result = await pair({
+      "subject.js": `globalThis.__builtinBodies++;\nmodule.exports = { v: 1 };\n`,
+      "twin.mjs": script(false),
+      "cap.mjs": capPrelude + script(true),
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ record: { required: { v: 1 }, bodies: 1, handled: ["<dir>/subject.js"] } });
+    const cap = result.cap();
+    expect({ record: cap.record.record, compiled: cap.record.compiled, loads: cap.record.loads }).toEqual({
+      record: twin.record.record,
+      compiled: [{ text: 2, reach: ["require", "js"] }],
+      loads: [{ key: `<dir>/subject.js?${Q}`, user: null, text: 1 }],
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("a text that does not compile: the require's error matches Bun's, and the text is not reported", async () => {
+    const script = (cap: boolean) => `
+      import Module, { createRequire } from "node:module";
+      import { callsOf, makeTable, report } from "./observe.mjs";
+      const require = createRequire(import.meta.url);
+      const id = import.meta.dir + "/subject.js" + ${JSON.stringify(cap ? "?" + Q : "")};
+      const own = Module._extensions[".js"];
+      Module._extensions[".js"] = function(module, filename) {
+        own(module, filename);
+      };
+      ${cap ? "registerLoad(makeTable());" : ""}
+      let error = null;
+      try { require(id); }
+      catch (caught) { error = { name: caught.name, message: caught.message }; }
+      report({
+        record: { error, cached: id in require.cache },
+        ${cap ? 'compiled: callsOf("compiled"), loads: callsOf("load"),' : ""}
+      });
+    `;
+    const result = await pair({
+      "subject.js": `module.exports = (;\n`,
+      "twin.mjs": script(false),
+      "cap.mjs": capPrelude + script(true),
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ record: { error: expect.any(Object), cached: false } });
+    const cap = result.cap();
+    expect({ record: cap.record.record, compiled: cap.record.compiled, loads: cap.record.loads }).toEqual({
+      record: twin.record.record,
+      compiled: [],
+      loads: [{ key: `<dir>/subject.js?${Q}`, user: null, text: 1 }],
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("an ES text whose key's entry already holds a record: the require gets that record, and the text is not reported", async () => {
+    const script = (cap: boolean) => `
+      import Module, { createRequire } from "node:module";
+      import { callsOf, makeTable, report } from "./observe.mjs";
+      const require = createRequire(import.meta.url);
+      const query = ${JSON.stringify(cap ? "?" + Q : "")};
+      const main = import.meta.dir + "/main.js", other = import.meta.dir + "/other.js";
+      globalThis.__otherBodies = 0;
+      ${cap ? "registerLoad(makeTable({ keyOf: path => (path === other ? other + query : null) }));" : ""}
+      const imported = await import(other + query);
+      const own = Module._extensions[".js"];
+      const handled = [];
+      Module._extensions[".js"] = function(module, filename) {
+        handled.push(filename);
+        return own(module, other);
+      };
+      const required = require(main + query);
+      report({
+        record: { value: required.default, same: required === imported, bodies: globalThis.__otherBodies, handled },
+        ${cap ? 'compiled: callsOf("compiled").map(({ key, text, reach }) => ({ key, text, reach })), loads: callsOf("load"),' : ""}
+      });
+    `;
+    const result = await pair({
+      "main.js": `module.exports = "main";\n`,
+      "other.js": `globalThis.__otherBodies++;\nexport default "other";\n`,
+      "twin.mjs": script(false),
+      "cap.mjs": capPrelude + script(true),
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ record: { value: "other", same: true, bodies: 1, handled: ["<dir>/main.js"] } });
+    const cap = result.cap();
+    expect({ record: cap.record.record, compiled: cap.record.compiled, loads: cap.record.loads }).toEqual({
+      record: twin.record.record,
+      compiled: [{ key: `<dir>/other.js?${Q}`, text: 1, reach: ["import", "jsx"] }],
+      loads: [
+        { key: `<dir>/other.js?${Q}`, user: null, text: 1 },
+        { key: `<dir>/main.js?${Q}`, user: null, text: 1 },
+      ],
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+});
+
+// requireUnderKey of a key with Bun's own loader reads the file under the key and reports its text only once the key's
+// ES entry takes it (loader.d.ts, compiled, requireUnderKey): not a text that does not compile, whose error matches
+// Bun's own require of the file, and not a file's own CommonJS body, which requireUnderKey refuses before it runs.
+describe("requireUnderKey texts that no entry takes", () => {
+  for (const [file, name, contents] of [
+    ["subject.js", "a text that does not compile", `export default (;\n`],
+    ["subject.cjs", "a CommonJS body", `globalThis.__underKeyBodies++;\nmodule.exports = { v: 1 };\n`],
+  ] as const) {
+    test(`${name}: the error, the body counter and the table calls`, async () => {
+      const script = (cap: boolean) => `
+        import { createRequire } from "node:module";
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        ${cap ? `import { requireUnderKey } from "bun:loader";` : ""}
+        const require = createRequire(import.meta.url);
+        const file = import.meta.dir + "/${file}";
+        globalThis.__underKeyBodies = 0;
+        ${cap ? "registerLoad(makeTable());" : ""}
+        let error = null;
+        try { ${cap ? `requireUnderKey(file + "?${Q}", { loader: "js" });` : "require(file);"} }
+        catch (caught) { error = { name: caught.name, message: caught.message }; }
+        report({
+          record: { error, bodies: globalThis.__underKeyBodies },
+          ${cap ? 'compiled: callsOf("compiled"), loads: callsOf("load"),' : ""}
+        });
+      `;
+      const result = await pair({
+        [file]: contents,
+        "twin.mjs": script(false),
+        "cap.mjs": capPrelude + script(true),
+      });
+      const twin = result.twin();
+      const cjs = file === "subject.cjs";
+      expect(twin.record).toEqual({
+        record: cjs ? { error: null, bodies: 1 } : { error: expect.any(Object), bodies: 0 },
+      });
+      const cap = result.cap();
+      const refused = {
+        error: {
+          name: "TypeError",
+          message: `requireUnderKey does not run <dir>/${file}?${Q}: Bun compiles it as a CommonJS module`,
+        },
+        bodies: 0,
+      };
+      expect({ record: cap.record.record, compiled: cap.record.compiled, loads: cap.record.loads }).toEqual({
+        record: cjs ? refused : twin.record.record,
+        compiled: [],
+        loads: [],
+      });
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+});
+
+// A table's compiled callback that requires the key while an import's CommonJS text is reported meets the record that
+// the text made, and runs the body there, as Bun's own require meets the record that an import made: the body runs
+// once, the require and the import get that record, and the require asks the table nothing (loader.d.ts, compiled).
+test("a compiled callback that requires the key of an import's CommonJS text gets the record that the text made", async () => {
+  const script = (cap: boolean) => `
+    import { createRequire } from "node:module";
+    import { callsOf, makeTable, report } from "./observe.mjs";
+    const require = createRequire(import.meta.url);
+    const id = import.meta.dir + "/subject.cjs" + ${JSON.stringify(cap ? "?" + Q : "")};
+    globalThis.__compiledBodies = 0;
+    let required = null;
+    ${cap ? 'registerLoad(makeTable({ compiled: (key, text, source, by) => { if (by === "import" && required === null) required = require(id); } }));' : ""}
+    const imported = (await import(id)).default;
+    ${cap ? "" : "required = require(id);"}
+    report({
+      record: { required, imported, same: required === imported, bodies: globalThis.__compiledBodies },
+      ${cap ? 'compiled: callsOf("compiled").map(({ text, reach }) => ({ text, reach })), loads: callsOf("load"),' : ""}
+    });
+  `;
+  const result = await pair({
+    "subject.cjs": `globalThis.__compiledBodies++;\nmodule.exports = { v: 1 };\n`,
+    "twin.mjs": script(false),
+    "cap.mjs": capPrelude + script(true),
+  });
+  const twin = result.twin();
+  expect(twin.record).toEqual({ record: { required: { v: 1 }, imported: { v: 1 }, same: true, bodies: 1 } });
+  const cap = result.cap();
+  expect({ record: cap.record.record, compiled: cap.record.compiled, loads: cap.record.loads }).toEqual({
+    record: twin.record.record,
+    compiled: [{ text: 1, reach: ["import", "js"] }],
+    loads: [{ key: `<dir>/subject.cjs?${Q}`, user: null, text: 1 }],
+  });
+  expect(cap.exitCode).toBe(0);
+});
+
 describe("require-route native handler delegation", () => {
   for (const handler of ["saved builtin", "_compile"] as const) {
     for (const wrapper of [false, true]) {
@@ -4002,3 +4807,4 @@ describe("require-route native handler delegation", () => {
 });
 
 require("./hook-answer-matrix").hookAnswerCells("keyed-load");
+require("./hook-answer-matrix").recordMatrixCells();

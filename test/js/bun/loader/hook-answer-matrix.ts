@@ -6,7 +6,7 @@
 // test, its tables live), each in its own copy of the files, and compares their records as `observations.md` says.
 import { test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 type Mode = "settled" | "pending";
@@ -4800,3 +4800,562 @@ export const hookAnswerRules = {
   U3_ERROR,
   twinRole: (cell: Cell) => childConfig(cell, cell.slot.program(cell)).twinHook?.role ?? null,
 };
+
+// ---------- The record matrix: requests that reach a record that a `require` placed ----------
+//
+// Three families of generated cells, each named
+// `record matrix [<family>/<route>/<key>/<table>/<state>/<decision>/<error>/<file>]`:
+// - `own`: a `require` whose own fetch reaches the record that it placed, while an import of the key waits on a user
+//   hook's first call (a static import of a parent, so the key's entry is Fetching). The require is Bun's own (R13),
+//   requireUnderKey's step (U13), requireWithOwner's loadKey (O19-step, O19-require), or a saved builtin extension
+//   handler called with a record that a replaced handler finished (SB).
+// - `meet`: another request, an import or a `require`, meets a record that a `require` placed, in each of its states.
+// - `native`: Bun's own paths, no load and no table, with and without user hooks: the twin program of each other
+//   scenario, run on the build under test.
+// Every twin runs on official Bun 1.4.5 (BUN_LOADER_TWIN_EXE), never on the build under test, whose own paths share the
+// code that a load changes. The cap must equal the twin field by field. The rulings decide two things instead: the
+// value of an import that record reuse answers (`record-reuse`), and the table's `load` and `compiled` calls once the
+// cell's request starts (`recordMatrixCalls`). A failure that only a table can cause, a throw of `load` or `compiled`,
+// has as its twin the same request failing natively with the same error at the next user hook call that it makes.
+
+type RecordFamily = "own" | "meet" | "native";
+type RecordTable = "live" | "dropped" | "hook-drops" | "load-drops";
+type RecordState = "none" | "waiting" | "filled" | "finished" | "body" | "own-read" | "loaded-false";
+type RecordDecision = "table-null" | "table-own" | "no-hook" | "hook-settled" | "hook-pending" | "hook-rejects";
+type RecordError = "none" | "load-throws" | "compiled-throws";
+interface RecordCell {
+  id: string;
+  family: RecordFamily;
+  route: string;
+  key: "made" | "unmade";
+  table: RecordTable;
+  state: RecordState;
+  decision: RecordDecision;
+  error: RecordError;
+  file: string;
+  label: "record-reuse" | null;
+  /** A native cell's scenario: the cell whose twin program it runs as its cap. */
+  of?: RecordCell;
+}
+
+const hookDecides = (decision: RecordDecision) => decision.startsWith("hook-");
+const refusedDecision = (decision: RecordDecision) => decision === "hook-pending" || decision === "hook-rejects";
+const bodyless = (state: RecordState) => state === "finished" || state === "waiting" || state === "loaded-false";
+
+const OWN_ROUTES: Record<
+  string,
+  { tables: RecordTable[]; keys: ("made" | "unmade")[]; files: string[]; fill: boolean }
+> = {
+  R13: {
+    tables: ["live", "dropped", "hook-drops", "load-drops"],
+    keys: ["made", "unmade"],
+    files: ["subject.cjs", "subject.mjs"],
+    fill: true,
+  },
+  // requireUnderKey refuses a file's own CommonJS body before any fetch and needs a live table; requireStep asks the
+  // hooks before the module is placed, so no hook call can fill it.
+  U13: { tables: ["live", "load-drops"], keys: ["made", "unmade"], files: ["subject.js"], fill: false },
+  // The owner's table.resolve makes the key.
+  "O19-step": { tables: ["live"], keys: ["made"], files: ["subject.js"], fill: false },
+  "O19-require": { tables: ["live"], keys: ["made"], files: ["subject.cjs", "subject.mjs"], fill: true },
+  // With no live table the saved builtin is Bun's own handler on the plain path, whose entry is not the key's.
+  SB: { tables: ["live"], keys: ["made", "unmade"], files: ["subject.js"], fill: false },
+};
+const OWN_DECISIONS: Record<RecordTable, RecordDecision[]> = {
+  live: ["table-null", "table-own", "hook-settled", "hook-pending", "hook-rejects"],
+  dropped: ["no-hook", "hook-settled", "hook-pending", "hook-rejects"],
+  // A user onLoad hook must answer an object, so a hook that drops the table also decides.
+  "hook-drops": ["hook-settled"],
+  // `load` drops its own table in the require's own fetch and answers null.
+  "load-drops": ["table-null"],
+};
+// A throw needs a table call in the request, which a refused or rejected hook answer never reaches; a `compiled` throw
+// needs a reported text, which a text that `load` answered itself is not.
+function ownErrors(table: RecordTable, decision: RecordDecision): RecordError[] {
+  if (table !== "live" || refusedDecision(decision)) return ["none"];
+  return decision === "table-own" ? ["none", "load-throws"] : ["none", "load-throws", "compiled-throws"];
+}
+// An import meets a made key's live record through record reuse, which asks no table; an unmade key's import asks
+// `load` whatever the record. A JSON record takes no CommonJS text of a table's own.
+function meetDecisions(key: "made" | "unmade", state: RecordState): RecordDecision[] {
+  if (state === "filled") return ["hook-settled", "hook-pending", "hook-rejects"];
+  if (key === "made" && state !== "none") return ["no-hook", "hook-settled", "hook-pending", "hook-rejects"];
+  if (state === "own-read") return ["table-null", "hook-settled", "hook-pending", "hook-rejects"];
+  return ["table-null", "table-own", "hook-settled", "hook-pending", "hook-rejects"];
+}
+// A table's own answer to the setup's require makes the key, whose record every later request then meets as a made
+// key's (`loadUnderTable`), so record reuse asks the table nothing.
+const madeBeforeRequest = (key: "made" | "unmade", state: RecordState, decision: RecordDecision) =>
+  key === "made" || (decision === "table-own" && (state === "body" || state === "loaded-false"));
+// A pending answer's table call comes after the answer settles, which the cell does not vary.
+function meetErrors(key: "made" | "unmade", state: RecordState, decision: RecordDecision): RecordError[] {
+  const asks =
+    (!madeBeforeRequest(key, state, decision) || state === "none") &&
+    decision !== "no-hook" &&
+    decision !== "hook-rejects";
+  if (!asks || decision === "hook-pending") return ["none"];
+  const reports = decision === "hook-settled" || (decision === "table-null" && state === "none");
+  return reports ? ["none", "load-throws", "compiled-throws"] : ["none", "load-throws"];
+}
+
+const recordCells: RecordCell[] = [];
+function addRecordCell(cell: Omit<RecordCell, "id" | "label">) {
+  const id = [cell.family, cell.route, cell.key, cell.table, cell.state, cell.decision, cell.error, cell.file].join(
+    "/",
+  );
+  const full: RecordCell = { ...cell, id, label: null };
+  full.label = recordLabel(full);
+  recordCells.push(full);
+}
+for (const [route, spec] of Object.entries(OWN_ROUTES))
+  for (const key of spec.keys)
+    for (const table of spec.tables)
+      for (const decision of OWN_DECISIONS[table])
+        for (const filled of spec.fill && hookDecides(decision) ? [false, true] : [false])
+          for (const error of ownErrors(table, decision))
+            for (const file of spec.files)
+              addRecordCell({
+                family: "own",
+                route,
+                key,
+                table,
+                state: route === "SB" ? "finished" : filled ? "filled" : "waiting",
+                decision,
+                error,
+                file,
+              });
+for (const key of ["made", "unmade"] as const)
+  for (const state of ["none", "body", "own-read", "finished", "waiting", "loaded-false", "filled"] as const) {
+    const file = state === "own-read" ? "subject.json" : "subject.cjs";
+    for (const decision of meetDecisions(key, state))
+      for (const error of meetErrors(key, state, decision))
+        addRecordCell({ family: "meet", route: "import", key, table: "live", state, decision, error, file });
+    // A record in Bun's require map answers a `require` before any hook or table.
+    if (state !== "none" && state !== "filled")
+      addRecordCell({
+        family: "meet",
+        route: "require",
+        key,
+        table: "live",
+        state,
+        decision: "no-hook",
+        error: "none",
+        file,
+      });
+  }
+
+/**
+ * Where the rulings decide an import's value apart from the twin's: record reuse (e00cc024) gives an import of a made
+ * key that a hook decides the record that Bun's require cache holds, in place of the hook's module, and a record that
+ * neither ran a body nor got a text fails it (6bb35775 (1)); a `require`'s own fetch gives a CommonJS text to its
+ * record, which the import in flight then binds (6c1fb7b9).
+ */
+function recordLabel(cell: RecordCell): RecordCell["label"] {
+  if (cell.family === "meet")
+    return cell.route === "import" &&
+      cell.key === "made" &&
+      cell.state !== "none" &&
+      (cell.decision === "hook-settled" || cell.decision === "hook-pending")
+      ? "record-reuse"
+      : null;
+  if (cell.family !== "own") return null;
+  const failed = refusedDecision(cell.decision) || cell.error !== "none";
+  if (cell.route === "SB" && cell.key === "made" && failed) return "record-reuse";
+  if (failed || (cell.state !== "waiting" && cell.route !== "SB")) return null;
+  if (cell.route === "U13" || cell.route === "O19-step" || cell.route === "SB")
+    return cell.decision === "table-own" ? "record-reuse" : null;
+  const fills =
+    cell.decision === "table-null" ||
+    cell.decision === "table-own" ||
+    (cell.decision === "no-hook" && cell.key === "made");
+  return cell.file === "subject.cjs" && fills ? "record-reuse" : null;
+}
+
+const RECORD_FAILED = { error: { name: "Error", message: "Failed to evaluate module" } };
+const recordBody = (file: string, from: string) =>
+  file.endsWith(".json")
+    ? `{ "from": "${from}" }\n`
+    : `globalThis.bodies++;\n${file.endsWith(".mjs") || (file === "subject.js" && from === "file") ? "export default " : "module.exports = "}{ from: "${from}" };\n`;
+// The text that `load` answers itself: CommonJS, except for an ES file on Bun's own require route, whose text is ES.
+const ownTextFile = (cell: RecordCell) => (cell.file === "subject.mjs" ? "subject.mjs" : "subject.cjs");
+
+type HookStep = {
+  answer: "decided" | "rejected" | "pending" | "hook-later" | "decided-later";
+  fill?: boolean;
+  drop?: boolean;
+  throws?: string | null;
+};
+
+function recordConfig(cell: RecordCell, role: "cap" | "twin") {
+  const cap = role === "cap" && cell.family !== "native";
+  const scenario = cell.of ?? cell;
+  const fails =
+    scenario.error === "load-throws" ? "load threw" : scenario.error === "compiled-throws" ? "compiled threw" : null;
+  const twinFails = !cap && !!fails;
+  const filled = scenario.state === "filled";
+  const later: HookStep["answer"] =
+    scenario.decision === "hook-pending" ? (scenario.family === "meet" ? "decided-later" : "pending") : "rejected";
+  const plan: HookStep[] = [];
+  if (scenario.family === "own") {
+    plan.push({ answer: "hook-later" });
+    if (twinFails) plan.push({ answer: "decided", fill: filled, throws: fails });
+    else if (scenario.decision === "hook-settled")
+      plan.push(
+        { answer: "decided", fill: filled },
+        { answer: "decided", drop: cap && scenario.table === "hook-drops" },
+      );
+    else if (refusedDecision(scenario.decision)) {
+      // Bun's own require checks the hooks before its own fetch; the saved builtin reads the file without them.
+      if (scenario.route !== "SB") plan.push({ answer: "decided", fill: filled });
+      plan.push({ answer: later });
+    }
+  } else if (twinFails) plan.push({ answer: "decided", fill: filled, throws: fails });
+  else if (hookDecides(scenario.decision))
+    plan.push({ answer: scenario.decision === "hook-settled" ? "decided" : later, fill: filled });
+  return {
+    cap,
+    family: scenario.family,
+    route: scenario.route,
+    state: scenario.state,
+    file: scenario.file,
+    made: cap && scenario.key === "made",
+    error: cap ? scenario.error : "none",
+    tableOwn: cap && scenario.decision === "table-own" ? recordBody(ownTextFile(scenario), "table") : null,
+    loadDrops: cap && scenario.table === "load-drops",
+    dropBefore: cap && scenario.table === "dropped",
+    clearHooks: scenario.family === "own" && !hookDecides(scenario.decision) && !twinFails,
+    pendingRequest: scenario.family === "meet" && scenario.decision === "hook-pending" && !twinFails,
+    plan,
+  };
+}
+
+const RECORD_CHILD = String.raw`
+import Module, { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
+import { drainMicrotasks } from "bun:jsc";
+const c = JSON.parse(readFileSync(import.meta.dir + "/cell.json", "utf8"));
+const L = c.cap ? await import("bun:loader") : null;
+const require = createRequire(import.meta.url);
+const dir = import.meta.dir;
+const Q = "omp-context=1";
+const plain = dir + "/" + c.file;
+const id = c.cap ? plain + "?" + Q : plain;
+const rel = value =>
+  JSON.parse(JSON.stringify(value ?? null, (_, v) => (typeof v === "string" ? v.replaceAll(dir, "<dir>") : v)));
+const failure = error => ({ error: { name: error?.name ?? null, message: rel(String(error?.message ?? error)) } });
+const outcome = promise => promise.then(ns => ({ value: rel(ns.default ?? ns.value) }), failure);
+const unhandled = [];
+process.on("unhandledRejection", error => unhandled.push(failure(error).error));
+globalThis.bodies = 0;
+globalThis.fills = 0;
+let handled = 0;
+const requirer = require("./requirer.cjs");
+const extension = c.file.endsWith(".js") ? ".js" : ".cjs";
+const own = Module._extensions[extension];
+const calls = [];
+let phase = "setup";
+let hookCalls = 0;
+const settlers = [];
+const { promise: firstCall, resolve: noteCall } = Promise.withResolvers();
+const HOOK = { contents: 'export default "hook";', loader: "js" };
+const DECIDED = { contents: 'export default "decided";', loader: "js" };
+let drop = () => {};
+function installHook() {
+  if (c.plan.length === 0) return;
+  Bun.plugin({
+    name: "record matrix hook",
+    setup(build) {
+      build.onLoad({ filter: /subject\.(c|m)?js(on)?(\?omp-context=1)?$/ }, () => {
+        const step = c.plan[Math.min(++hookCalls, c.plan.length) - 1];
+        noteCall();
+        if (step.fill) {
+          const record = require.cache[id];
+          record.exports = { filled: true };
+          record.loaded = true;
+          globalThis.fills++;
+        }
+        if (step.drop) drop();
+        if (step.throws) throw new Error(step.throws);
+        if (step.answer === "decided") return DECIDED;
+        if (step.answer === "rejected") return Promise.reject(new Error("hook rejected"));
+        const pending = Promise.withResolvers();
+        if (step.answer === "hook-later") settlers.push(() => pending.resolve(HOOK));
+        if (step.answer === "decided-later") settlers.push(() => pending.resolve(DECIDED));
+        return pending.promise;
+      });
+    },
+  });
+}
+if (c.cap) {
+  const contents = user => (user == null ? null : String(user.contents));
+  drop = L.registerLoad({
+    queries: [Q],
+    boundModule: {},
+    resolve(specifier) {
+      calls.push({ phase, fn: "resolve", specifier });
+      return specifier === "./" + c.file ? { key: id } : null;
+    },
+    load(key, user, text) {
+      calls.push({ phase, fn: "load", key: rel(key), user: contents(user), text });
+      // A record that a body made is the table's own text from its first load on, as the twin's file is; a replaced
+      // handler makes the others.
+      const ownText = c.tableOwn ? { contents: c.tableOwn, loader: "js" } : null;
+      const byHandler = c.state === "finished" || c.state === "waiting" || c.state === "filled";
+      if (phase !== "request") return c.family === "meet" && !byHandler ? ownText : null;
+      if (c.error === "load-throws") throw new Error("load threw");
+      if (c.loadDrops) drop();
+      return ownText;
+    },
+    require: key => createRequire(key.split("?")[0]),
+    compiled(key, text, source, by, loader) {
+      calls.push({ phase, fn: "compiled", key: rel(key), text, by, loader });
+      if (phase === "request" && c.error === "compiled-throws") throw new Error("compiled threw");
+    },
+    builtin: () => false,
+    keyOf: () => null,
+  });
+  if (c.made && !c.route.startsWith("O19")) L.runText(id, 1);
+}
+const handlerExports = { fromHandler: true };
+let request = null;
+let pendingImport = null;
+function startRequest() {
+  phase = "request";
+  installHook();
+  if (c.route === "import") pendingImport = outcome(import(id));
+  else {
+    try {
+      request = { value: rel(requirer.load(id)) };
+    } catch (error) {
+      request = failure(error);
+    }
+  }
+}
+function ownRequest() {
+  if (c.route === "R13") return requirer.load(id);
+  if (c.route === "U13") return c.cap ? L.requireUnderKey(id, L.requireStep(plain)) : require(plain);
+  if (c.route === "SB") {
+    own(require.cache[id], plain);
+    return require.cache[id].exports;
+  }
+  if (!c.cap) return requirer.require("./" + c.file);
+  const loadKey =
+    c.route === "O19-step" ? key => L.requireUnderKey(key, L.requireStep(key.split("?")[0])) : key => require(key);
+  return L.requireWithOwner(dir + "/requirer.cjs?" + Q, requirer.require, "./" + c.file, loadKey);
+}
+let inflight = null;
+if (c.family === "own") {
+  if (c.route === "SB") {
+    Module._extensions[extension] = module => {
+      handled++;
+      module.exports = handlerExports;
+    };
+    require(id);
+  }
+  installHook();
+  const importing = outcome(import("./parent.mjs"));
+  await firstCall;
+  if (c.clearHooks) Bun.plugin.clearAll();
+  if (c.dropBefore) drop();
+  phase = "request";
+  try {
+    request = { value: rel(ownRequest()) };
+  } catch (error) {
+    request = failure(error);
+  }
+  phase = "settlement";
+  for (const settle of settlers) settle();
+  inflight = await importing;
+} else {
+  if (c.state === "finished" || c.state === "filled" || c.state === "waiting")
+    Module._extensions[extension] = module => {
+      handled++;
+      if (c.state === "waiting") {
+        startRequest();
+        if (pendingImport) drainMicrotasks();
+        phase = "setup";
+      }
+      module.exports = handlerExports;
+    };
+  if (c.state !== "none") require(id);
+  if (c.state === "loaded-false") require.cache[id].loaded = false;
+  if (c.state !== "waiting") startRequest();
+  phase = "request";
+  if (c.pendingRequest) {
+    await firstCall;
+    for (const settle of settlers) settle();
+  }
+  if (pendingImport) request = await pendingImport;
+}
+const entry = require.cache[id];
+console.log(JSON.stringify({ record: {
+  request,
+  inflight,
+  bodies: globalThis.bodies,
+  fills: globalThis.fills,
+  handled,
+  cache: entry ? { loaded: entry.loaded, exports: rel(entry.exports) } : null,
+  children: rel(requirer.children()),
+  unhandled,
+  calls,
+} }));
+`;
+
+function recordFiles(cell: RecordCell, role: "cap" | "twin"): Record<string, string> {
+  const config = recordConfig(cell, role);
+  const scenario = cell.of ?? cell;
+  const query = config.cap ? "?omp-context=1" : "";
+  const subject =
+    !config.cap && scenario.decision === "table-own" && (scenario.family === "meet" || scenario.error === "none")
+      ? recordBody(ownTextFile(scenario), "table")
+      : recordBody(scenario.file, "file");
+  return {
+    [scenario.file]: subject,
+    "parent.mjs": `import value from "./${scenario.file}${query}";\nexport { value };\n`,
+    "requirer.cjs":
+      "module.exports = { load: id => require(id), require, children: () => module.children.map(child => child.id) };\n",
+    "cell.json": JSON.stringify(config),
+    [`${role}.mjs`]: RECORD_CHILD,
+  };
+}
+
+// Each native cell runs the twin program of one scenario on the build under test, once per distinct program.
+{
+  const seen = new Set<string>();
+  for (const cell of [...recordCells]) {
+    const program = JSON.stringify(recordFiles(cell, "twin"));
+    if (seen.has(program)) continue;
+    seen.add(program);
+    const id = `native/${cell.id.slice(cell.id.indexOf("/") + 1)}`;
+    recordCells.push({ ...cell, id, family: "native", label: null, of: cell });
+  }
+}
+
+export const recordMatrixCellList: readonly RecordCell[] = recordCells;
+
+/** The table's `load` and `compiled` calls from the cell's request on that the rulings decide, keys as `<dir>/<file>?<query>`. */
+export function recordMatrixCalls(cell: RecordCell) {
+  if (cell.family === "native") return [];
+  const key = `<dir>/${cell.file}?omp-context=1`;
+  const loadCall = (phase: string, user: string | null, text: number) => ({ phase, fn: "load", key, user, text });
+  const report = (phase: string, text: number, loader = "js") => ({
+    phase,
+    fn: "compiled",
+    key,
+    text,
+    by: "import",
+    loader,
+  });
+  const decided = 'export default "decided";';
+  if (cell.family === "meet") {
+    if (cell.route === "require") return [];
+    if (madeBeforeRequest(cell.key, cell.state, cell.decision) && cell.state !== "none") return [];
+    if (cell.decision === "hook-rejects") return [];
+    const text = cell.state === "none" ? 1 : 2;
+    const forwarded = hookDecides(cell.decision);
+    const reported =
+      cell.error !== "load-throws" && (forwarded || (cell.decision === "table-null" && cell.state === "none"));
+    return [loadCall("request", forwarded ? decided : null, text), ...(reported ? [report("request", text)] : [])];
+  }
+  if (cell.table === "dropped" || cell.table === "hook-drops") return [];
+  const first = cell.route === "SB" ? 2 : 1;
+  const refused = refusedDecision(cell.decision);
+  // Bun reads a `.js` file with its jsx loader.
+  const readLoader = cell.file === "subject.js" && cell.decision === "table-null" ? "jsx" : "js";
+  const request = refused
+    ? []
+    : [
+        loadCall("request", cell.decision === "hook-settled" ? decided : null, first),
+        ...(cell.decision === "table-own" || cell.error === "load-throws"
+          ? []
+          : [report("request", first, readLoader)]),
+      ];
+  // A failed own fetch leaves the import's fetch in flight; its hook answer then goes to the table, unless record
+  // reuse answers it with the saved builtin's record of a made key.
+  const failed = refused || cell.error !== "none";
+  const next = first + (request.length ? 1 : 0);
+  return [
+    ...request,
+    ...(failed && cell.label !== "record-reuse"
+      ? [loadCall("settlement", 'export default "hook";', next), report("settlement", next)]
+      : []),
+  ];
+}
+
+// Only a twin on official Bun 1.4.5 shows native parity: a twin on the build under test shows only that two of its own
+// paths agree.
+const OFFICIAL_REVISION = "1.4.5+a7733435c";
+let officialTwin: Promise<string> | undefined;
+function officialTwinExe(): Promise<string> {
+  return (officialTwin ??= (async () => {
+    const exe = process.env.BUN_LOADER_TWIN_EXE;
+    if (!exe) throw new Error("the record matrix needs BUN_LOADER_TWIN_EXE, official Bun 1.4.5, for every twin");
+    await using proc = Bun.spawn({ cmd: [exe, "--revision"], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const revision = (await proc.stdout.text()).trim();
+    if (revision !== OFFICIAL_REVISION)
+      throw new Error(`BUN_LOADER_TWIN_EXE is ${revision}, not official Bun ${OFFICIAL_REVISION}`);
+    return exe;
+  })());
+}
+
+/** Records go under `<HOOK_MATRIX_RECORDS>/record-matrix/<runtime>/`, one directory per build that ran the cap. */
+function recordRuntimeDir(root: string) {
+  const exe = bunExe();
+  const { size, mtimeMs } = statSync(exe);
+  const runtime = join(root, "record-matrix", `${size}-${Math.round(mtimeMs)}`);
+  mkdirSync(runtime, { recursive: true });
+  writeFileSync(join(runtime, "runtime.json"), JSON.stringify({ exe, size, mtimeMs, revision: Bun.revision }) + "\n");
+  return runtime;
+}
+
+function recordWant(cell: RecordCell, twin: Record<string, unknown>) {
+  const { calls: _, ...want } = twin;
+  if (cell.label !== "record-reuse") return want;
+  const cache = want.cache as { exports: unknown } | null;
+  if (cell.family === "meet") want.request = bodyless(cell.state) ? RECORD_FAILED : { value: cache?.exports ?? null };
+  else if (cell.route === "SB" && (refusedDecision(cell.decision) || cell.error !== "none"))
+    want.inflight = RECORD_FAILED;
+  else want.inflight = want.request;
+  return want;
+}
+
+async function runRecordCell(cell: RecordCell) {
+  const twinExe = await officialTwinExe();
+  const [twin, cap] = await Promise.all([
+    runChild(twinExe, recordFiles(cell, "twin"), "twin", false),
+    runChild(bunExe(), recordFiles(cell, "cap"), "cap", false),
+  ]);
+  same("twin self-check", "record", twin.record !== null, true, "a record");
+  same("cap", "record", cap.record !== null, true, "a record");
+  const twinRecord = JSON.parse(JSON.stringify(twin.record));
+  const capRecord = JSON.parse(JSON.stringify(cap.record));
+  const got = JSON.parse(JSON.stringify(cap.record).replaceAll("?omp-context=1", ""));
+  const want = recordWant(cell, twinRecord);
+  const fields: Record<string, { cap: unknown; want: unknown }> = {};
+  for (const field of Object.keys(want))
+    if (!Bun.deepEquals(got[field], want[field])) fields[field] = { cap: got[field], want: want[field] };
+  const ruled = capRecord.calls.filter(
+    (call: { phase: string; fn: string }) => call.phase !== "setup" && (call.fn === "load" || call.fn === "compiled"),
+  );
+  if (!Bun.deepEquals(ruled, recordMatrixCalls(cell))) fields.calls = { cap: ruled, want: recordMatrixCalls(cell) };
+  const records = process.env.HOOK_MATRIX_RECORDS;
+  if (records) {
+    const runtime = recordRuntimeDir(records);
+    const write = (name: string, content: unknown) => {
+      const file = join(runtime, `${cell.id}.${name}.json`);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify(content, null, 1) + "\n");
+    };
+    write("twin", twin);
+    write("cap", cap);
+    write("verdict", { id: cell.id, label: cell.label, pass: Object.keys(fields).length === 0, fields });
+  }
+  same("twin self-check", "calls", twinRecord.calls, [], "no table");
+  for (const [field, { cap: value, want: expected }] of Object.entries(fields))
+    same("cap", field, value, expected, field === "calls" ? "the rulings" : "twin");
+}
+
+/** Registers one test per record-matrix cell, named `record matrix [<cell id>]`. */
+export function recordMatrixCells() {
+  for (const cell of recordCells) test.concurrent(`record matrix [${cell.id}]`, () => runRecordCell(cell));
+}

@@ -1022,9 +1022,9 @@ Module._extensions[".js"] = handler;
     const result = await run({ "body.js": CJS_BODY, ...DEP }, cap, twin);
     expectKeyedRequire(result.cap, result.twin);
     const code = (result.twin.seen as { code: string }[])[0].code;
+    // The saved original's text goes to the replacement, not to the record, so only Bun's own `_compile` reports.
     expect(result.cap.compiled).toEqual([
-      { fn: "compiled", key: result.cap.key, text: 1, source: CJS_BODY, reach: ["require", "js"] },
-      { fn: "compiled", key: result.cap.key, text: 2, source: code, reach: ["compile"] },
+      { fn: "compiled", key: result.cap.key, text: 1, source: code, reach: ["compile"] },
     ]);
     expect(result.cap.requireIs).toEqual([result.cap.key]);
   });
