@@ -4,7 +4,8 @@
 // installed, with a user hook giving the text the table gives) and the capability child, each in its
 // own process, and compares what they print.
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isDebug, tempDir } from "harness";
+import { officialTwinExe, withoutDebugFrames, type StackFrame } from "./hook-answer-matrix";
 
 // Shared by both children: records every question a plain table gets and every hook call, and prints
 // one JSON line with the temporary directory replaced by "<dir>".
@@ -88,8 +89,8 @@ export function hook(name, filter, answer) {
 type Rec = { readonly [key: string]: unknown };
 type Run = { record: Rec; stderr: string; exitCode: number | null };
 
-async function run(cwd: string, file: string): Promise<Run> {
-  await using proc = Bun.spawn({ cmd: [bunExe(), file], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+async function run(cwd: string, file: string, exe = bunExe()): Promise<Run> {
+  await using proc = Bun.spawn({ cmd: [exe, file], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   const records = stdout
     .split("\n")
@@ -131,6 +132,11 @@ const files = {
   "v.mjs": `export const marker = "disk";\n`,
 };
 
+const DEBUG_FRAMES: StackFrame[] = [
+  { fn: "capture", file: "<dir>/observe.mjs", line: 40, column: 5 },
+  { fn: "outcome", file: "<dir>/observe.mjs", line: 49, column: 3 },
+];
+
 /**
  * Runs `twin` and `cap`, each after the common imports, at once, and checks the twin's record with
  * `twinShape` before it returns the capability child's run, so that a wrong twin fails as itself.
@@ -142,12 +148,18 @@ async function pair(twin: string, cap: string, twinShape: Rec): Promise<{ twin: 
     "twin.mjs": head + twin,
     "cap.mjs": `import { setPlainTable } from "bun:loader";\n` + head + cap,
   });
-  const [t, c] = await Promise.allSettled([run(String(dir), "twin.mjs"), run(String(dir), "cap.mjs")]);
+  const [t, c] = await Promise.allSettled([
+    run(String(dir), "twin.mjs", await officialTwinExe()),
+    run(String(dir), "cap.mjs"),
+  ]);
   if (t.status === "rejected") throw t.reason;
   expect(t.value.record).toMatchObject(twinShape);
   expect(t.value.exitCode).toBe(0);
   if (c.status === "rejected") throw c.reason;
-  return { twin: t.value.record, cap: c.value };
+  return {
+    twin: t.value.record,
+    cap: isDebug ? { ...c.value, record: withoutDebugFrames(c.value.record, DEBUG_FRAMES) } : c.value,
+  };
 }
 
 const asText = (text: string) => `({ contents: ${JSON.stringify(text)}, loader: "js" })`;
@@ -221,6 +233,39 @@ describe.concurrent("a plain path in the installed table's paths", () => {
       });
     });
   }
+});
+
+test("a debug run leaves out only the frames that a debug build adds, and every other frame stays compared", () => {
+  const twin: StackFrame[] = [
+    { fn: "boom", file: "<dir>/a.mjs", line: 3, column: 13 },
+    { fn: "capture", file: "<dir>/observe.mjs", line: 29, column: 11 },
+    { fn: "outcome", file: "<dir>/observe.mjs", line: 48, column: 50 },
+    { fn: "<anonymous>", file: "<dir>/observe.mjs", line: 52, column: 25 },
+  ];
+  const debugRun = (frames: StackFrame[]) => ({
+    error: {
+      frames: [...frames.slice(0, 2), DEBUG_FRAMES[0], ...frames.slice(2, 3), DEBUG_FRAMES[1], ...frames.slice(3)],
+    },
+  });
+  const compared = { error: { frames: twin } };
+  expect(withoutDebugFrames(debugRun(twin), DEBUG_FRAMES)).toEqual(compared);
+  const otherFrames = twin.flatMap((frame, n) => [
+    twin.with(n, { ...frame, line: frame.line + 1 }),
+    twin.with(n, { ...frame, column: frame.column + 1 }),
+    twin.with(n, { ...frame, file: "<dir>/other.mjs" }),
+    twin.with(n, { ...frame, fn: "other" }),
+    twin.toSpliced(n, 1),
+    twin.toSpliced(n, 0, { ...frame, fn: "added" }),
+  ]);
+  for (const frames of otherFrames) expect(withoutDebugFrames(debugRun(frames), DEBUG_FRAMES)).not.toEqual(compared);
+  const unnamed = DEBUG_FRAMES.flatMap(debug => [
+    { ...debug, line: debug.line + 1 },
+    { ...debug, column: debug.column + 1 },
+    { ...debug, file: "<dir>/other.mjs" },
+    { ...debug, fn: "other" },
+  ]);
+  for (const frame of unnamed)
+    expect(withoutDebugFrames({ error: { frames: [...twin, frame] } }, DEBUG_FRAMES)).not.toEqual(compared);
 });
 
 // A user hook whose answer Bun refuses fails an import of a path in the set as Bun's own import of the file fails, and
@@ -756,7 +801,7 @@ test.concurrent(
         "plain-mode.pkg require": 1,
       },
     });
-    const twin = await run(String(dir), "twin.mjs");
+    const twin = await run(String(dir), "twin.mjs", await officialTwinExe());
     expect(twin).toEqual({ record: expected(false), stderr: "", exitCode: 0 });
     for (const order of ["before", "after"]) {
       const cap = await run(String(dir), `cap-${order}.mjs`);
@@ -812,7 +857,10 @@ describe("require-route plain controls", () => {
                 use,
             };
             using dir = tempDir("plain-require-route", tempFiles);
-            const [twin, cap] = await Promise.all([run(String(dir), "twin.mjs"), run(String(dir), "cap.mjs")]);
+            const [twin, cap] = await Promise.all([
+              run(String(dir), "twin.mjs", await officialTwinExe()),
+              run(String(dir), "cap.mjs"),
+            ]);
             expect(twin.exitCode).toBe(0);
             expect(cap).toEqual(twin);
           });
