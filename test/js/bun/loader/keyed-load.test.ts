@@ -3315,6 +3315,7 @@ describe("require-route native continuation", () => {
               expect(twin.exitCode).toBe(0);
               const cap = result.cap();
               expect(unkeyed(cap.record.outcome)).toEqual(twin.record.outcome);
+              expect((cap.record.outcome as Rec).handled).toEqual((twin.record.outcome as Rec).handled);
               const reports =
                 route === "null" && suffix !== "unknown" && !(reach === "require" && extension)
                   ? [{ source: body, reach: [reach, suffix === "js" ? "jsx" : loader] }]
@@ -3773,6 +3774,9 @@ describe("require-route native handler delegation", () => {
           expect(twin.record.outcome).toMatchObject({ token: true, dependency: "dependency", same: true, cache: true, bodies: 1 });
           const cap = result.cap();
           expect(unkeyed(cap.record.outcome)).toEqual(twin.record.outcome);
+          expect(((cap.record.outcome as Rec).seen as Rec[]).map(({ filename }) => filename)).toEqual(
+            ((twin.record.outcome as Rec).seen as Rec[]).map(({ filename }) => filename),
+          );
           expect(cap.record.compiled).toEqual([
             { key: `<dir>/subject.js?${Q}`, source, reach: handler === "_compile" ? ["compile"] : ["require", "js"] },
           ]);
