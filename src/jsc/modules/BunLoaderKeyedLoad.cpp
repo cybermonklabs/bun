@@ -1330,6 +1330,7 @@ const CheckedAnswer* checkTableAnswer(Zig::GlobalObject* globalObject, const Str
     }
     owned.emplace(validate(globalObject, path, answer, loadTable));
     RETURN_IF_EXCEPTION(scope, nullptr);
+    owned->checked.fromTable = true;
     return &*owned;
 }
 
@@ -1401,6 +1402,21 @@ JSValue keyedTranspile(Zig::GlobalObject* globalObject, const KeyedText& keyed, 
     if (!keyed.entryTakes) {
         auto provider = Zig::SourceProvider::create(globalObject, source);
         RELEASE_AND_RETURN(scope, JSSourceCode::create(vm, SourceCode(WTF::move(provider))));
+    }
+    // A table's own answer, the text that no report names (loadUnderTable), is what Bun's own request of a file holding
+    // it gives: a data value goes to the record of a `require`, its target or the record of the `require` whose own
+    // fetch this is, and an import gets the data module.
+    if (keyed.report.isNull() && isDataModule(source)) {
+        LoadTextIdentity identity { keyed.tableId, keyed.text, false };
+        if (target)
+            RELEASE_AND_RETURN(scope, requireTranspiledSource<false>(globalObject->bunVM(), vm, globalObject, globalObject->moduleLoader(), &res, target, keyed.key, jsString(vm, keyed.key), nullptr, &identity, scope));
+        if (keyed.binder) {
+            bool took = requireBinderTakes(globalObject, keyed.binder, keyed.key, res, &identity);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (took)
+                RELEASE_AND_RETURN(scope, JSSourceCode::create(vm, requiredCommonJSModuleSource(keyed.key)));
+        }
+        RELEASE_AND_RETURN(scope, dataModuleSource(globalObject, source, keyed.key));
     }
 
     bool commonJS = source.isCommonJSModule && keyed.moduleType != KeyedModuleType::Text;
