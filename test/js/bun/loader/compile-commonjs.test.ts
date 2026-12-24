@@ -3,10 +3,11 @@
 // `_compile` and Bun's own `Module._extensions` handlers run under the key.
 //
 // Each case runs two children over the same files in one directory: `cap.mjs`, which uses `bun:loader`,
-// and `twin.mjs`, its native twin, which loads the same files with Bun's own `require` or `import` and no
-// table. Each child prints one JSON record; the test compares the two records.
+// and `twin.mjs`, its native twin on official Bun 1.4.5, which loads the same files with Bun's own `require`
+// or `import` and no table. Each child prints one JSON record; the test compares the two records.
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { officialTwinExe } from "./hook-answer-matrix";
 
 const HELPER = String.raw`
 import { readFileSync, writeFileSync } from "node:fs";
@@ -156,9 +157,9 @@ globalThis.__bunModule = Module;
 
 type ChildRecord = Record<string, unknown>;
 
-async function child(dir: string, entry: string, args: string[]): Promise<ChildRecord> {
+async function child(dir: string, entry: string, args: string[], exe: string): Promise<ChildRecord> {
   await using proc = Bun.spawn({
-    cmd: [bunExe(), ...args, entry],
+    cmd: [exe, ...args, entry],
     cwd: dir,
     env: bunEnv,
     stdout: "pipe",
@@ -172,10 +173,15 @@ async function child(dir: string, entry: string, args: string[]): Promise<ChildR
   return JSON.parse(record);
 }
 
-// Runs the twin and the capability child over the same files; a failure of the twin is reported first.
+// Runs the twin, on official Bun 1.4.5, and the capability child over the same files; a failure of the twin is
+// reported first.
 async function run(files: Record<string, string>, cap: string, twin: string, args: string[] = []) {
   using dir = tempDir("bun-loader-compile-commonjs", { ...files, "h.mjs": HELPER, "cap.mjs": cap, "twin.mjs": twin });
-  const [t, c] = await Promise.allSettled([child(String(dir), "twin.mjs", args), child(String(dir), "cap.mjs", args)]);
+  const twinExe = await officialTwinExe();
+  const [t, c] = await Promise.allSettled([
+    child(String(dir), "twin.mjs", args, twinExe),
+    child(String(dir), "cap.mjs", args, bunExe()),
+  ]);
   if (t.status === "rejected") throw t.reason;
   if (c.status === "rejected") throw c.reason;
   return { twin: t.value, cap: c.value };
@@ -1166,9 +1172,9 @@ h.emit({ outcome, sites });
 `;
     // Both children rewrite lib.js, so the twin runs to its exit and lib.js holds v1 again before the capability child starts.
     using dir = tempDir("bun-loader-compile-commonjs", { "lib.js": v1, "h.mjs": HELPER, "cap.mjs": cap, "twin.mjs": twin });
-    const twinResult = await child(String(dir), "twin.mjs", []);
+    const twinResult = await child(String(dir), "twin.mjs", [], await officialTwinExe());
     await Bun.write(`${dir}/lib.js`, v1);
-    const result = { twin: twinResult, cap: await child(String(dir), "cap.mjs", []) };
+    const result = { twin: twinResult, cap: await child(String(dir), "cap.mjs", [], bunExe()) };
     const bun = [false, true];
     const bound = [true, false];
     expect(result.twin.outcome).toEqual({

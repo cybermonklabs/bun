@@ -3,6 +3,7 @@
 // fixtures dynamically because hooks and tables must be installed before Bun resolves those modules.
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { officialTwinExe } from "./hook-answer-matrix";
 
 const QUERY = "owner=one";
 const HELPER = String.raw`
@@ -150,9 +151,9 @@ const FILES: Record<string, string> = {
 type RecordValue = Record<string, any>;
 type Run = { result: RecordValue; capability: RecordValue | null; stdout: string; stderr: string; exitCode: number | null };
 
-async function child(cwd: string, entry: string): Promise<Run> {
+async function child(cwd: string, entry: string, exe = bunExe()): Promise<Run> {
   await using proc = Bun.spawn({
-    cmd: [bunExe(), entry],
+    cmd: [exe, entry],
     cwd,
     env: bunEnv,
     stdout: "pipe",
@@ -170,7 +171,10 @@ async function child(cwd: string, entry: string): Promise<Run> {
 
 async function pair(files: Record<string, string>, twin: string, cap: string) {
   using dir = tempDir("resolve-origin", { ...FILES, ...files, "h.mjs": HELPER, "twin.mjs": TWIN + twin, "cap.mjs": CAP + cap });
-  const [t, c] = await Promise.all([child(String(dir), "twin.mjs"), child(String(dir), "cap.mjs")]);
+  const [t, c] = await Promise.all([
+    child(String(dir), "twin.mjs", await officialTwinExe()),
+    child(String(dir), "cap.mjs"),
+  ]);
   return { twin: t, cap: c };
 }
 
