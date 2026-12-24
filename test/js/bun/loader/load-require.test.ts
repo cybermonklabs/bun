@@ -4,6 +4,7 @@
 // registered) and the capability child, each in its own process, and compares what they print.
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { officialTwinExe } from "./hook-answer-matrix";
 
 const Q = "omp-context=1";
 
@@ -90,8 +91,8 @@ type Rec = { readonly [key: string]: unknown };
 type Run = { record: Rec; stderr: string; exitCode: number | null };
 type Pair = { twin: () => Run; cap: () => Run };
 
-async function run(cwd: string, file: string): Promise<Run> {
-  await using proc = Bun.spawn({ cmd: [bunExe(), file], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+async function run(cwd: string, file: string, exe = bunExe()): Promise<Run> {
+  await using proc = Bun.spawn({ cmd: [exe, file], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   const records = stdout
     .split("\n")
@@ -104,7 +105,10 @@ async function run(cwd: string, file: string): Promise<Run> {
 /** Runs the twin and the capability child at once; each getter throws what its child threw. */
 async function pair(files: Record<string, string>): Promise<Pair> {
   using dir = tempDir("load-require", { "observe.mjs": observe, ...files });
-  const [t, c] = await Promise.allSettled([run(String(dir), "twin.mjs"), run(String(dir), "cap.mjs")]);
+  const [t, c] = await Promise.allSettled([
+    run(String(dir), "twin.mjs", await officialTwinExe()),
+    run(String(dir), "cap.mjs"),
+  ]);
   const settled = (result: PromiseSettledResult<Run>) => {
     if (result.status === "rejected") throw result.reason;
     return result.value;

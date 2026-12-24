@@ -5,6 +5,7 @@
 // own process, and compares what they print.
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { officialTwinExe } from "./hook-answer-matrix";
 
 // Shared by both children: records every question a plain table gets and every hook call, and prints
 // one JSON line with the temporary directory replaced by "<dir>".
@@ -88,8 +89,8 @@ export function hook(name, filter, answer) {
 type Rec = { readonly [key: string]: unknown };
 type Run = { record: Rec; stderr: string; exitCode: number | null };
 
-async function run(cwd: string, file: string): Promise<Run> {
-  await using proc = Bun.spawn({ cmd: [bunExe(), file], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+async function run(cwd: string, file: string, exe = bunExe()): Promise<Run> {
+  await using proc = Bun.spawn({ cmd: [exe, file], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   const records = stdout
     .split("\n")
@@ -142,7 +143,10 @@ async function pair(twin: string, cap: string, twinShape: Rec): Promise<{ twin: 
     "twin.mjs": head + twin,
     "cap.mjs": `import { setPlainTable } from "bun:loader";\n` + head + cap,
   });
-  const [t, c] = await Promise.allSettled([run(String(dir), "twin.mjs"), run(String(dir), "cap.mjs")]);
+  const [t, c] = await Promise.allSettled([
+    run(String(dir), "twin.mjs", await officialTwinExe()),
+    run(String(dir), "cap.mjs"),
+  ]);
   if (t.status === "rejected") throw t.reason;
   expect(t.value.record).toMatchObject(twinShape);
   expect(t.value.exitCode).toBe(0);
@@ -756,7 +760,7 @@ test.concurrent(
         "plain-mode.pkg require": 1,
       },
     });
-    const twin = await run(String(dir), "twin.mjs");
+    const twin = await run(String(dir), "twin.mjs", await officialTwinExe());
     expect(twin).toEqual({ record: expected(false), stderr: "", exitCode: 0 });
     for (const order of ["before", "after"]) {
       const cap = await run(String(dir), `cap-${order}.mjs`);
@@ -812,7 +816,10 @@ describe("require-route plain controls", () => {
                 use,
             };
             using dir = tempDir("plain-require-route", tempFiles);
-            const [twin, cap] = await Promise.all([run(String(dir), "twin.mjs"), run(String(dir), "cap.mjs")]);
+            const [twin, cap] = await Promise.all([
+              run(String(dir), "twin.mjs", await officialTwinExe()),
+              run(String(dir), "cap.mjs"),
+            ]);
             expect(twin.exitCode).toBe(0);
             expect(cap).toEqual(twin);
           });
