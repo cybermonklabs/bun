@@ -1004,6 +1004,7 @@ JSValue requireTranspiledSource(
 
         target->putDirect(vm, WebCore::clientData(vm)->builtinNames().exportsPublicName(), value, 0);
         target->hasEvaluated = true;
+        target->hasBody = true;
         target->fromOwnRead = !keyed || keyed->ownRead;
         RELEASE_AND_RETURN(scope, target);
 
@@ -1018,6 +1019,7 @@ JSValue requireTranspiledSource(
 
         target->putDirect(vm, WebCore::clientData(vm)->builtinNames().exportsPublicName(), value, 0);
         target->hasEvaluated = true;
+        target->hasBody = true;
         target->fromOwnRead = !keyed || keyed->ownRead;
         RELEASE_AND_RETURN(scope, target);
     } else if (res->result.value.tag == SyntheticModuleType::CommonJSCustomExtension) {

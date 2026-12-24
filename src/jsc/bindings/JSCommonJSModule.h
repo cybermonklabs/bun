@@ -105,6 +105,9 @@ public:
     // clear it. A JavaScript assignment to `module.exports` leaves it, so a later import still reads the file for
     // itself, as Bun's own import does after such an assignment.
     bool fromOwnRead { false };
+    // Bun ran a CommonJS body in the record or gave it its exports. Unlike `hasEvaluated`, which `module.loaded` writes,
+    // user code cannot set it, so it tells apart a record that only user code filled (hasNoBody).
+    bool hasBody { false };
 
     bool ignoreESModuleAnnotation { false };
     JSC::SourceCode sourceCode = JSC::SourceCode();
@@ -207,6 +210,14 @@ JSC::JSValue createRequireCacheObject(JSC::JSGlobalObject*, JSC::JSMap* requireM
 inline bool takesText(const JSCommonJSModule* record, const JSCommonJSModule* target)
 {
     return record && record == target && !record->hasEvaluated && record->sourceCode.isNull();
+}
+
+// Whether `record` has neither run a body nor got a text or exports from Bun, as one that a `require` placed and has
+// not filled yet, or one that a replaced `Module._extensions` handler finished without running the file, whatever user
+// code set `module.loaded` to.
+inline bool hasNoBody(const JSCommonJSModule* record)
+{
+    return !record->hasBody && record->sourceCode.isNull();
 }
 
 // `graph`: the Bun.ModuleGraph whose loader is importing the file (the module goes in

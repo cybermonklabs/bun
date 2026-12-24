@@ -926,10 +926,12 @@ JSValue fetchRequiredRecord(Zig::GlobalObject* globalObject, JSString* specifier
     String path = madeKeyHookPath(globalObject, key);
     UserHooksAnswer user = askUserHooks(globalObject, path);
     RETURN_IF_EXCEPTION(scope, {});
-    // A record that has neither run a body nor got a text, as one that its `require` has not filled yet or one that a
-    // `Module._extensions` function filled without a body, is no answer either: the import reads the file for itself,
-    // as Bun's own import does, so a CommonJS file binds that record and any other file gets a module of its own.
-    if (user.state == UserHooksAnswer::State::None && (record->fromOwnRead || (!record->hasEvaluated && record->sourceCode.isNull()))) {
+    // A record that has neither run a body nor got a text (hasNoBody), as one that its `require` has not filled yet or
+    // one that a `Module._extensions` function finished without a body, whatever user code set `module.loaded` to, is
+    // no answer either, nor one that user code marked not loaded and that holds no text, which Bun's own import
+    // evaluates again: the import reads the file for itself, as Bun's own import does, so a CommonJS file binds that
+    // record and any other file gets a module of its own.
+    if (user.state == UserHooksAnswer::State::None && (record->fromOwnRead || hasNoBody(record) || (!record->hasEvaluated && record->sourceCode.isNull()))) {
         ownRead = true;
         return {};
     }
