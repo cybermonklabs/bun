@@ -271,7 +271,13 @@ bool plainRequireDecision(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     // Bun's own refusal of a pending answer asks no table.
     if (decision && dynamicDowncast<JSPromise>(decision))
         return false;
-    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    // Bun's own `require` binds an ES module of the path that the module loader already fetched, without reading the
+    // file (fetchCommonJSModule's registry check), and a table serves the text in the file's place, so it is not asked.
+    auto* entry = globalObject->moduleLoader()->registryEntry(Identifier::fromString(vm, path));
+    if (entry && entry->status() >= ModuleRegistryEntry::Status::Fetched)
+        return false;
     if (decision) {
         answer.user.emplace(checkUserAnswer(globalObject, path, decision));
         RETURN_IF_EXCEPTION(scope, false);
