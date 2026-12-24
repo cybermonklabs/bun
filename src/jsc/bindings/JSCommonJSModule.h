@@ -105,6 +105,17 @@ public:
     // clear it. A JavaScript assignment to `module.exports` leaves it, so a later import still reads the file for
     // itself, as Bun's own import does after such an assignment.
     bool fromOwnRead { false };
+    // Bun ran a CommonJS body in the record or gave it its exports. Unlike `hasEvaluated`, which `module.loaded` writes,
+    // user code cannot set it (hasNoBody).
+    bool hasBody { false };
+    // Bun made the record for its own `require` of the key and placed it in the require map, whoever fills it then:
+    // CommonJS.ts requireResolved (jsFunctionRequireCommonJS) or requireUnderKey. User code cannot set it, so a record
+    // that user code made and put in require.cache is never taken for one (hasNoBody).
+    bool placedByRequire { false };
+    // Its `require` bound the key's import entry without reading the file (requireLoadRecord, requireImportedRecord),
+    // which Bun's own `require` reads before the module loader fetches it, so that require's own fetch of the entry
+    // makes that read (functionEsmLoadSync takes the mark for its frame).
+    bool bindsUnread { false };
 
     bool ignoreESModuleAnnotation { false };
     JSC::SourceCode sourceCode = JSC::SourceCode();
@@ -202,11 +213,20 @@ void wrapCommonJSForRequire(ResolvedSource&, const WTF::String& start, const WTF
 JSC::JSValue createRequireCacheObject(JSC::JSGlobalObject*, JSC::JSMap* requireMap, JSCommonJSModule* owner = nullptr);
 
 // Whether `record`, a module that a require cache holds for a key, takes the text that a fetch of the key gives: only
-// when the fetch's target is that record, the record of the `require` that made the fetch, and only while the record
-// has neither run a body nor got a text. Every other request binds the record as it is, as Bun's own import does.
+// when the fetch's target is that record, the record of the `require` that made the fetch, and only while Bun's own
+// `require` would still give it a text, as it is not marked loaded (JSCommonJSModule::evaluate) and holds none. Every
+// other request binds the record as it is, as Bun's own import does.
 inline bool takesText(const JSCommonJSModule* record, const JSCommonJSModule* target)
 {
     return record && record == target && !record->hasEvaluated && record->sourceCode.isNull();
+}
+
+// Whether `record` is one that Bun's own require placed (placedByRequire) and that neither ran a body nor got a text or
+// exports from Bun, as one that its `require` has not filled yet, or one that a replaced `Module._extensions` handler
+// finished without running the file, whatever user code set `module.loaded` to.
+inline bool hasNoBody(const JSCommonJSModule* record)
+{
+    return record->placedByRequire && !record->hasBody && record->sourceCode.isNull();
 }
 
 // `graph`: the Bun.ModuleGraph whose loader is importing the file (the module goes in

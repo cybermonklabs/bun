@@ -352,6 +352,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalG
         return throwVMTypeError(globalObject, scope, makeString("No live load of this realm holds the query of "_s, key));
     auto* module = JSCommonJSModule::create(globalObject, key, constructEmptyObject(globalObject), false, jsUndefined());
     RETURN_IF_EXCEPTION(scope, {});
+    module->placedByRequire = true;
     requireMap->set(globalObject, keyString, module);
     RETURN_IF_EXCEPTION(scope, {});
 
@@ -395,7 +396,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalG
             if (hasDecision) {
                 const CheckedAnswer* read = readDecision();
                 RETURN_IF_EXCEPTION(exportsScope, {});
-                JSValue served = serveAnswer<true>(globalObject, *read, { &plainPath, &referrer, module });
+                JSValue served = serveAnswer<true>(globalObject, *read, { &plainPath, &referrer, module, nullptr });
                 RETURN_IF_EXCEPTION(exportsScope, {});
                 JSValue result = requireResultOf(globalObject, served, module);
                 RETURN_IF_EXCEPTION(exportsScope, {});

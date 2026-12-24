@@ -255,15 +255,16 @@ bool servesVirtualModule(Zig::GlobalObject*, const WTF::String& key);
 // load of the key would run them, for its plain path while a live load holds its query and for the key itself with
 // none, and their answer, once settled, goes through Bun's own handling for an import (serveForLiveRecord): a throw, a
 // rejected answer, one that Bun refuses or code that does not compile fails the request, as it fails Bun's own load;
-// otherwise the record answers, and one that has neither run a body nor got a text fails the request with Bun's
-// error and stays in the require cache (requiredCommonJSModuleSource). An object answer's exports are read when the
+// otherwise the record answers, and one that is not marked loaded and holds no text fails the request with Bun's error
+// and stays in the require cache (requiredCommonJSModuleSource). An object answer's exports are read when the
 // request's module record is made, as Bun's own import reads them, so a getter's error fails that record and the key
 // keeps it, as natively (requiredCommonJSModuleSourceReadingAnswer). `referrer` is the importer, as Bun's own import
 // passes it. Where nothing answered, no hook deciding the import and the record being Bun's own read of the file
-// (JSCommonJSModule::fromOwnRead) or one that has neither run a body nor got a text, such as one that its `require` has
-// not filled yet, `ownRead` is set and the empty value given: the import reads the file for itself and asks no table,
-// as Bun's own import of the file does, so a CommonJS result binds the record, which fails the import if it neither
-// ran a body nor got a text, and any other result is the import's own module.
+// (JSCommonJSModule::fromOwnRead), one that Bun's own `require` placed and that neither ran a body nor got a text or
+// exports from Bun (hasNoBody), such as one that its `require` has not filled yet, or one that is not marked loaded and
+// holds no text, `ownRead` is set and the empty value given: the import reads the file for itself and asks no table,
+// as Bun's own import of the file does, so a CommonJS result binds the record, which fails the import where it is not
+// marked loaded and holds no text, and any other result is the import's own module.
 JSC::JSValue fetchRequiredRecord(Zig::GlobalObject*, JSC::JSString* specifier, const WTF::String& key, BunString* referrer, bool& ownRead);
 
 // fetchCommonJSModule, before any table, for an untyped `require` of `key`, a key that a load made: whether the module
@@ -272,7 +273,9 @@ JSC::JSValue fetchRequiredRecord(Zig::GlobalObject*, JSC::JSString* specifier, c
 // here. The user's `file` `onLoad` hooks run once where Bun's own `require` would run them, as for
 // fetchRequiredRecord: a pending answer is refused (refusePendingRequire), and a settled one goes through Bun's own
 // handling for a `require` (serveForLiveRecord), whose error, a refusal, code that does not compile or a throwing
-// getter, is thrown; otherwise the entry answers. `referrer` is as Bun's own `require` passes it.
+// getter, is thrown; otherwise the entry answers, and fetchCommonJSModule marks the `require`'s record as bound without
+// the read of the file that Bun's own `require` makes (JSCommonJSModule::bindsUnread). `referrer` is as Bun's own
+// `require` passes it.
 bool requireImportedRecord(Zig::GlobalObject*, JSC::JSModuleLoader*, const WTF::String& key, BunString* referrer);
 
 // For a `require` that met `answer`, a pending answer of the user's `file` `onLoad` hooks about `path`: throws Bun's own
@@ -292,10 +295,28 @@ void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF:
 // answer filled it, or a CommonJS body, a data value or an extension handler's exports went into it as Bun's own
 // `require` gives them (requireTranspiledSource), -1 once that `require` handed the module loader an ES module, else the
 // source to provide (requireResultOf). Given `binder`, the record that a `require` placed, the fetch is that require's
-// own fetch of the import entry it binds (functionEsmLoadSync): it gives the entry its source, refuses a pending answer
-// as a `require` does, and gives a CommonJS text to `binder` (createCommonJSModule).
+// own fetch of the import entry it binds (functionEsmLoadSync): it refuses a pending answer as a `require` does, gives
+// `binder` what Bun's own `require` keeps in its record, a CommonJS text (createCommonJSModule), a data value or a
+// replaced handler's exports (requireBinderTakes), reading the file first as Bun's own `require` does where that
+// `require` bound the entry without reading it (GlobalObject::requireBinderReads), and gives the entry anything else.
 template<bool allowPromise>
 JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, JSCommonJSModule* target, JSCommonJSModule* binder);
+
+// Whether `source` is a data value that Bun's transpile gave: JSON, or the exports object or default export that a
+// loader of another kind than JavaScript made.
+bool isDataModule(const ResolvedSource& source);
+
+// The data module of `source` under `key`, as Bun's own import of a data file makes it (fetchESMSourceCode); empty for
+// a module that is no data value.
+JSC::JSValue dataModuleSource(Zig::GlobalObject*, ResolvedSource& source, const WTF::String& key);
+
+struct LoadTextIdentity;
+// Whether the record of a `require` whose own fetch of `key` this is (`binder`, functionEsmLoadSync) took `res`, that
+// fetch's result, as Bun's own `require` keeps it in its record (requireTranspiledSource, `identity` for a load's text):
+// a data value, or the exports of a handler that user code assigned to `Module._extensions`. Then the `require` takes
+// its record back (requireBinderTookResult), and the caller gives the fetch the bridge to it
+// (requiredCommonJSModuleSource). False, taking nothing, for any other result, which the key's entry takes.
+bool requireBinderTakes(Zig::GlobalObject*, JSCommonJSModule* binder, const WTF::String& key, ErrorableResolvedSource& res, const LoadTextIdentity* identity);
 
 namespace KeyedLoad {
 // The module key of the load `tableId`'s own `node:module` record, which every `{ boundModule: true }` answer binds.

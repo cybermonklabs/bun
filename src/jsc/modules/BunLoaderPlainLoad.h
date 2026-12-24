@@ -76,10 +76,11 @@ JSC::JSValue fetchPlainSource(Zig::GlobalObject*, BunString* specifier, BunStrin
 struct PlainRequireAnswer;
 
 // fetchCommonJSModule: whether the plain table takes part in a `require` of `path` with the user's `file` `onLoad`
-// hooks' answer `decision` (empty: none matched): it holds the path and defines no `record`, and the answer is not
-// pending, which Bun's own `require` refuses. Then `answer` holds the reads, the decision's (checkUserAnswer) and the
+// hooks' answer `decision` (empty: none matched): it holds the path and defines no `record`, the answer is not pending,
+// which Bun's own `require` refuses, and the module loader holds no fetched ES module of the path, which Bun's own
+// `require` binds without reading the file. Then `answer` holds the reads, the decision's (checkUserAnswer) and the
 // answer of `table.load`, and the one that Bun serves as it serves a hook's answer: the table's, or for a null answer
-// the decision; none loads the file.
+// the decision; none loads the file. A table's own data answer is served as a file holding its text (serveOnLoadResult).
 bool plainRequireDecision(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& path, JSC::JSValue decision, bool wasModuleMock, PlainRequireAnswer& answer);
 
 // fetchCommonJSModule, before any user `onLoad` hook, for a `require` of `key` (one that `table.record` sent there, or
@@ -96,9 +97,11 @@ bool plainRequireDecision(Zig::GlobalObject*, JSCommonJSModule* target, const WT
 // answer of theirs is refused (refusePendingRequire), and a settled one is served for `target` (serveAnswer), so a
 // refusal or a compile error is thrown and an object answer with an __esModule default gives `target` its exports and
 // returns it; any other answer goes to the key's JavaScript entry, which takes it only where the module loader held a
-// typed asset alone. Then -1 binds the `require` to that entry. A typed `require` (`typeAttribute`) goes to the key's
-// typed route whatever the module loader holds (fetchKeyedSource): the user's hooks run first, and with no decision a
-// module the module loader fetched for the key gives -1, as Bun's own typed `require` of the plain path does.
+// typed asset alone. Then -1 binds the `require` to that entry; with no answer of the hooks, `target` is marked as
+// bound without the read of the file that Bun's own `require` makes (JSCommonJSModule::bindsUnread). A typed `require`
+// (`typeAttribute`) goes to the key's typed route whatever the module loader holds (fetchKeyedSource): the user's hooks
+// run first, and with no decision a module the module loader fetched for the key gives -1, as Bun's own typed
+// `require` of the plain path does.
 JSC::JSValue requireLoadRecord(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& key, BunString* referrer, BunString* typeAttribute);
 
 // `$resolveSync` for an unowned `require` once Bun's own resolution gave `resolved`, a build.module() or mock.module()

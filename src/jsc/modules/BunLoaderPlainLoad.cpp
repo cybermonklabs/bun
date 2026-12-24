@@ -114,7 +114,7 @@ static JSValue loadPlain(Zig::GlobalObject* globalObject, const PlainFetch& fetc
     }
     BunString path = Bun::toString(fetch.path);
     BunString referrer = Bun::toString(fetch.referrer);
-    RELEASE_AND_RETURN(scope, serveAnswer<allowPromise>(globalObject, *served, { &path, &referrer }));
+    RELEASE_AND_RETURN(scope, serveAnswer<allowPromise>(globalObject, *served, { &path, &referrer, nullptr, nullptr }));
 }
 
 // An import's module once a pending answer of the user's hooks settled with `value`, which is a decision, so the plain
@@ -271,7 +271,13 @@ bool plainRequireDecision(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     // Bun's own refusal of a pending answer asks no table.
     if (decision && dynamicDowncast<JSPromise>(decision))
         return false;
-    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    // Bun's own `require` binds an ES module of the path that the module loader already fetched, without reading the
+    // file (fetchCommonJSModule's registry check), and a table serves the text in the file's place, so it is not asked.
+    auto* entry = globalObject->moduleLoader()->registryEntry(Identifier::fromString(vm, path));
+    if (entry && entry->status() >= ModuleRegistryEntry::Status::Fetched)
+        return false;
     if (decision) {
         answer.user.emplace(checkUserAnswer(globalObject, path, decision));
         RETURN_IF_EXCEPTION(scope, false);
@@ -332,7 +338,7 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     }
     if (user.settled) {
         BunString pathZ = Bun::toString(path);
-        JSValue served = serveAnswer<true>(globalObject, *user.settled, { &pathZ, referrer, target });
+        JSValue served = serveAnswer<true>(globalObject, *user.settled, { &pathZ, referrer, target, nullptr });
         RETURN_IF_EXCEPTION(scope, {});
         JSValue result = requireResultOf(globalObject, served, target);
         RETURN_IF_EXCEPTION(scope, {});
@@ -341,6 +347,7 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
         // The key's JavaScript entry takes the decision only when the entry found was a typed asset of the key.
         return provide(result);
     }
+    target->bindsUnread = true;
     return jsNumber(-1);
 }
 

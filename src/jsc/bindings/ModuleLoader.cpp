@@ -474,6 +474,22 @@ JSValue serveOnLoadResult(
             RELEASE_AND_RETURN(scope, reject(JSValue::decode(res->result.err)));
         }
 
+        // A table's own data answer is what Bun's own request of a file holding its text gives: the parsed value as a
+        // `require`'s exports, or the data module.
+        if (onLoadResult.fromTable && Bun::isDataModule(res->result.value)) {
+            String path = specifier->toWTFString();
+            if (commonJSModule) {
+                requireTranspiledSource<false>(globalObject->bunVM(), vm, globalObject, globalObject->moduleLoader(), res, commonJSModule, path, jsString(vm, path), nullptr, nullptr, scope);
+                if (scope.exception()) [[unlikely]] {
+                    return rejectOrResolve({});
+                }
+                // The value is the table's answer, no read of the file by Bun's own `require`.
+                commonJSModule->fromOwnRead = false;
+                return commonJSModule;
+            }
+            RELEASE_AND_RETURN(scope, rejectOrResolve(Bun::dataModuleSource(globalObject, res->result.value, path)));
+        }
+
         auto provider = Zig::SourceProvider::create(globalObject, res->result.value);
         return resolve(JSC::JSSourceCode::create(vm, JSC::SourceCode(provider)));
     }
@@ -758,8 +774,10 @@ JSValue fetchCommonJSModule(
     if (!typeAttribute && !target->moduleGraph() && globalObject->m_loadTables.hasOwnedKeys() && globalObject->m_loadTables.isOwnedKey(specifierWtfString)) {
         bool imported = Bun::requireImportedRecord(globalObject, loader, specifierWtfString, referrer);
         RETURN_IF_EXCEPTION(scope, {});
-        if (imported)
+        if (imported) {
+            target->bindsUnread = true;
             RELEASE_AND_RETURN(scope, jsNumber(-1));
+        }
     }
 
     // A key of a registered load, such as the one the plain table's `record` named for a plain path, is made through
@@ -1004,6 +1022,7 @@ JSValue requireTranspiledSource(
 
         target->putDirect(vm, WebCore::clientData(vm)->builtinNames().exportsPublicName(), value, 0);
         target->hasEvaluated = true;
+        target->hasBody = true;
         target->fromOwnRead = !keyed || keyed->ownRead;
         RELEASE_AND_RETURN(scope, target);
 
@@ -1018,6 +1037,7 @@ JSValue requireTranspiledSource(
 
         target->putDirect(vm, WebCore::clientData(vm)->builtinNames().exportsPublicName(), value, 0);
         target->hasEvaluated = true;
+        target->hasBody = true;
         target->fromOwnRead = !keyed || keyed->ownRead;
         RELEASE_AND_RETURN(scope, target);
     } else if (res->result.value.tag == SyntheticModuleType::CommonJSCustomExtension) {
@@ -1154,8 +1174,9 @@ static JSValue fetchESMSourceCode(
     // another module (BunLoaderKeyedLoad.h fetchRequiredRecord). Where nothing answered (`ownRead`), the import reads the
     // file for itself, as Bun's own import of a file that a `require` loaded does: no table and no hook is asked again,
     // and the transpile below gives that record (createCommonJSModule) or a module of the import's own. A `require`'s
-    // own fetch of the entry that it binds (`binder`) is no later request of the record that it placed, and its
-    // CommonJS text goes to that record also where no table serves the key and Bun's own fetch below reads the file.
+    // own fetch of the entry that it binds (`binder`) is no later request of the record that it placed, and that record
+    // gets what Bun's own `require` keeps there also where no table serves the key and Bun's own fetch below reads the
+    // file: a CommonJS text, a data value or a replaced handler's exports.
     bool ownRead = false;
     if (!binder && globalObject->m_loadTables.hasOwnedKeys() && !graph && !typeAttribute) {
         WTF::String key = specifier->toWTFString();
@@ -1337,7 +1358,42 @@ static JSValue fetchESMSourceCode(
             return pendingCtx;
         }
     } else {
-        Bun__transpileFile(bunVM, globalObject, specifier, referrer, typeAttribute, res, false, false, BunLoaderTypeNone);
+        // Bun's own `require` reads the file before the module loader fetches it, so the own fetch of a `require` that
+        // bound the entry without that read (requireBinderReads) makes it first: what that `require` keeps in its
+        // record goes there, and an ES module that the read gave is this fetch's source, as Bun's own `require` hands
+        // the module loader the module its read gave (fetchCommonJSModule) and reads the file once.
+        bool read = false;
+        if (binder && globalObject->requireBinderReads(binder)) {
+            ErrorableResolvedSource required;
+            Bun__transpileFile(bunVM, globalObject, specifier, referrer, typeAttribute, &required, false, true, BunLoaderTypeNone);
+            JSValue taken;
+            if (!required.success)
+                throwException(scope, required.result.err, globalObject);
+            else if (required.result.value.isCommonJSModule) {
+                auto created = Bun::createCommonJSModule(globalObject, graph, specifierJS, required.result.value, binder);
+                if (created.has_value())
+                    taken = JSSourceCode::create(vm, WTF::move(created.value()));
+            } else {
+                String key = specifier->toWTFString();
+                if (Bun::requireBinderTakes(globalObject, binder, key, required, nullptr))
+                    taken = JSSourceCode::create(vm, Bun::requiredCommonJSModuleSource(key));
+            }
+            if (auto* exception = scope.exception()) {
+                (void)scope.tryClearException();
+                RELEASE_AND_RETURN(scope, reject(exception));
+            }
+            if (taken)
+                RELEASE_AND_RETURN(scope, rejectOrResolve(taken));
+            if (!required.result.value.isCommonJSModule) {
+                // The read's strings move to `res`, so `required` must not release them.
+                res->result = required.result;
+                res->success = true;
+                required.success = false;
+                read = true;
+            }
+        }
+        if (!read)
+            Bun__transpileFile(bunVM, globalObject, specifier, referrer, typeAttribute, res, false, false, BunLoaderTypeNone);
     }
 
     if (res->success && res->result.value.isCommonJSModule) {

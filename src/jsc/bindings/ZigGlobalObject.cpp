@@ -939,6 +939,7 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
     // The loader the requirer's require() binds ES modules to (CommonJS.ts requireESM).
     auto* requirer = dynamicDowncast<Bun::JSCommonJSModule>(callFrame->argument(1));
     auto* requireRecord = dynamicDowncast<Bun::JSCommonJSModule>(callFrame->argument(2));
+    bool requireReads = requireRecord && std::exchange(requireRecord->bindsUnread, false);
     JSC::JSModuleLoader* loader = Bun::moduleLoaderOf(globalObject, scope, requirer ? requirer->moduleGraph() : nullptr);
     RETURN_IF_EXCEPTION(scope, {});
     bool entryExistedBefore = false;
@@ -966,13 +967,35 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         }
     }
 
-    Zig::GlobalObject::RequireBinderFrame frame { binderParameters.get(), requireRecord, keyString, globalObject->m_requireBinderFrames };
+    Zig::GlobalObject::RequireBinderFrame frame { binderParameters.get(), requireRecord, keyString, globalObject->m_requireBinderFrames, requireReads };
     if (binderParameters)
         globalObject->m_requireBinderFrames = &frame;
     auto removeFrame = WTF::makeScopeExit([&] {
         if (binderParameters)
             globalObject->m_requireBinderFrames = frame.prev;
     });
+    // The require's own fetch of a load's key is made here first. Where it gave the record what Bun's own require
+    // keeps there, a CommonJS text, whose body runs in the record now, a data value or a replaced handler's exports,
+    // the module loader never gets it, as Bun's own require gives a file to its own record while an import of the file
+    // is only Fetching (fetchCommonJSModule): the import in flight is answered on its own, with this record where a
+    // load made the key by then (supersedingRecord). Any other result is what the loader's fetch for this require
+    // gives the import's entry (moduleLoaderFetch). A key of no load keeps that fetch where the loader makes it.
+    if (binderParameters && (globalObject->m_loadTables.tableOfKey(keyString) || globalObject->m_loadTables.isOwnedKey(keyString))) {
+        JSC::VM::SynchronousModuleQueue queue;
+        queue.prev = vm.m_synchronousModuleQueue;
+        vm.m_synchronousModuleQueue = &queue;
+        JSPromise* fetched = Zig::GlobalObject::moduleLoaderFetch(globalObject, loader, JSC::jsString(vm, keyString), WTF::String(), RefPtr<JSC::ScriptFetchParameters> { binderParameters }, nullptr);
+        if (!scope.exception())
+            JSC::JSModuleLoader::drainSynchronousModuleQueue(globalObject);
+        vm.m_synchronousModuleQueue = queue.prev;
+        RETURN_IF_EXCEPTION(scope, {});
+        if (frame.tookResult) {
+            requireRecord->load(vm, globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+            return JSValue::encode(requireRecord);
+        }
+        frame.fetched = fetched;
+    }
     JSPromise* promise = loader->loadModuleSync(globalObject, key, RefPtr<JSC::ScriptFetchParameters> { binderParameters }, nullptr);
     RETURN_IF_EXCEPTION(scope, {});
 
@@ -1040,7 +1063,7 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
 
     // CommonJS.ts requireResolved and requireESMFromHijackedExtension take the record itself as a CommonJS module
     // whose body ran.
-    if (frame.tookText)
+    if (frame.tookResult)
         return JSValue::encode(requireRecord);
 
     auto* ns = record->getModuleNamespace(globalObject, false);
@@ -3852,14 +3875,23 @@ static JSC::JSPromise* resolvedInternalPromise(JSC::JSGlobalObject* globalObject
     return promise;
 }
 
-void GlobalObject::requireBinderTookText(Bun::JSCommonJSModule* record)
+void GlobalObject::requireBinderTookResult(Bun::JSCommonJSModule* record)
 {
     for (auto* frame = m_requireBinderFrames; frame; frame = frame->prev) {
         if (frame->record == record) {
-            frame->tookText = true;
+            frame->tookResult = true;
             return;
         }
     }
+}
+
+bool GlobalObject::requireBinderReads(const Bun::JSCommonJSModule* record) const
+{
+    for (auto* frame = m_requireBinderFrames; frame; frame = frame->prev) {
+        if (frame->record == record)
+            return frame->readsAsRequire;
+    }
+    return false;
 }
 
 JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
@@ -3906,10 +3938,13 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     // JSModuleLoader::loadModuleSync / VM::m_synchronousModuleQueue).
     Bun::JSModuleGraph* graph = Bun::moduleGraphOfLoader(globalObject, loader);
     if (vm.m_synchronousModuleQueue) {
-        // A require's own fetch of the key whose import entry it binds (functionEsmLoadSync).
+        // A require's own fetch of the key whose import entry it binds (functionEsmLoadSync), or that fetch's result
+        // where the require made it first.
         Bun::JSCommonJSModule* binder = nullptr;
         for (auto* frame = static_cast<Zig::GlobalObject*>(globalObject)->m_requireBinderFrames; frame && parameters; frame = frame->prev) {
             if (frame->parameters == parameters.get() && frame->key == moduleKey) {
+                if (frame->fetched)
+                    return frame->fetched;
                 binder = frame->record;
                 break;
             }
