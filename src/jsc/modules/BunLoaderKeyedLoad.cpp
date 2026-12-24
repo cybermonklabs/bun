@@ -617,8 +617,8 @@ static ScriptFetchParameters::Type fetchTypeOf(const String& type)
 
 // The record that another request of `fetch.key` installed while this fetch's hook answer was pending, which then
 // supersedes the fetch: the record of the fetch's own entry once it is past Fetching, which the module loader keeps
-// whatever the fetch gives, or, for an untyped fetch of a key that a load had made when the fetch began, the CommonJS
-// record that Bun's require cache holds for it in whatever state, bridged as record reuse binds it
+// whatever the fetch gives, or, for an untyped fetch of a key that a load has made by now, as the settled answer is
+// served, the CommonJS record that Bun's require cache holds for it in whatever state, bridged as record reuse binds it
 // (requiredCommonJSModuleSource). nullopt for none.
 static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject, const KeyedFetch& fetch)
 {
@@ -631,7 +631,7 @@ static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject,
             return JSValue(record);
         return jsUndefined();
     }
-    if (!fetch.type.isNull() || !fetch.made)
+    if (!fetch.type.isNull() || !globalObject->m_loadTables.isOwnedKey(fetch.key))
         return std::nullopt;
     auto* required = requiredCommonJSModule(globalObject, jsString(vm, fetch.key));
     RETURN_IF_EXCEPTION(scope, std::nullopt);
