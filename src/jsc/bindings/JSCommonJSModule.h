@@ -105,6 +105,11 @@ public:
     // clear it. A JavaScript assignment to `module.exports` leaves it, so a later import still reads the file for
     // itself, as Bun's own import does after such an assignment.
     bool fromOwnRead { false };
+    // A user hook's decision gave the record its result for its `require` while no load had made the key, as Bun's own
+    // `require` of a key that no load made keeps it (requireUnderKey, requireLoadRecord, fetchKeyedSource): the record
+    // is that `require`'s own, and an import of the key that was already loading keeps its own module, as natively,
+    // also once the key is made (supersedingRecord). User code cannot set it.
+    bool decidedUnmade { false };
 
     bool ignoreESModuleAnnotation { false };
     JSC::SourceCode sourceCode = JSC::SourceCode();
