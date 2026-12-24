@@ -973,6 +973,27 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         if (binderParameters)
             globalObject->m_requireBinderFrames = frame.prev;
     });
+    // A load's key that no load made gets no record reuse, so where the require's own fetch, made here first, gives the
+    // record its CommonJS text and still no load made the key, the body runs in the record and the module loader never
+    // gets it, as Bun's own require compiles a file into its own record while an import of the file is only Fetching
+    // (fetchCommonJSModule): the import in flight goes on to its own answer. Any other result is what the loader's fetch
+    // for this require gives the import's entry (moduleLoaderFetch).
+    if (binderParameters && !globalObject->m_loadTables.isOwnedKey(keyString) && globalObject->m_loadTables.tableOfKey(keyString)) {
+        JSC::VM::SynchronousModuleQueue queue;
+        queue.prev = vm.m_synchronousModuleQueue;
+        vm.m_synchronousModuleQueue = &queue;
+        JSPromise* fetched = Zig::GlobalObject::moduleLoaderFetch(globalObject, loader, JSC::jsString(vm, keyString), WTF::String(), RefPtr<JSC::ScriptFetchParameters> { binderParameters }, nullptr);
+        if (!scope.exception())
+            JSC::JSModuleLoader::drainSynchronousModuleQueue(globalObject);
+        vm.m_synchronousModuleQueue = queue.prev;
+        RETURN_IF_EXCEPTION(scope, {});
+        if (frame.tookText && !globalObject->m_loadTables.isOwnedKey(keyString)) {
+            requireRecord->load(vm, globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+            return JSValue::encode(requireRecord);
+        }
+        frame.fetched = fetched;
+    }
     JSPromise* promise = loader->loadModuleSync(globalObject, key, RefPtr<JSC::ScriptFetchParameters> { binderParameters }, nullptr);
     RETURN_IF_EXCEPTION(scope, {});
 
@@ -3906,10 +3927,13 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     // JSModuleLoader::loadModuleSync / VM::m_synchronousModuleQueue).
     Bun::JSModuleGraph* graph = Bun::moduleGraphOfLoader(globalObject, loader);
     if (vm.m_synchronousModuleQueue) {
-        // A require's own fetch of the key whose import entry it binds (functionEsmLoadSync).
+        // A require's own fetch of the key whose import entry it binds (functionEsmLoadSync), or that fetch's result
+        // where the require made it first.
         Bun::JSCommonJSModule* binder = nullptr;
         for (auto* frame = static_cast<Zig::GlobalObject*>(globalObject)->m_requireBinderFrames; frame && parameters; frame = frame->prev) {
             if (frame->parameters == parameters.get() && frame->key == moduleKey) {
+                if (frame->fetched)
+                    return frame->fetched;
                 binder = frame->record;
                 break;
             }
