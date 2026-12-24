@@ -218,8 +218,9 @@ void wrapCommonJSForRequire(ResolvedSource&, const WTF::String& start, const WTF
 JSC::JSValue createRequireCacheObject(JSC::JSGlobalObject*, JSC::JSMap* requireMap, JSCommonJSModule* owner = nullptr);
 
 // Whether `record`, a module that a require cache holds for a key, takes the text that a fetch of the key gives: only
-// when the fetch's target is that record, the record of the `require` that made the fetch, and only while the record
-// has neither run a body nor got a text. Every other request binds the record as it is, as Bun's own import does.
+// when the fetch's target is that record, the record of the `require` that made the fetch, and only while Bun's own
+// `require` would still give it a text, as it is not marked loaded (JSCommonJSModule::evaluate) and holds none. Every
+// other request binds the record as it is, as Bun's own import does.
 inline bool takesText(const JSCommonJSModule* record, const JSCommonJSModule* target)
 {
     return record && record == target && !record->hasEvaluated && record->sourceCode.isNull();
