@@ -96,10 +96,11 @@ public:
     // (setExportsObject) or a run of the body clears it. An answer with no namespace leaves it null, so an import gets
     // the names Bun derives.
     JSC::WriteBarrier<JSC::JSObject> m_answerNamespace;
-    // The record's text is Bun's own read of its file, which no user hook or load answer decided: the keyed own read
-    // (createCommonJSModule's `ownRead`) or Bun's own `require` (evaluate). Where no hook decides an import of a key
-    // that a load made, the import then reads the file for itself (BunLoaderKeyedLoad.h fetchRequiredRecord). Every
-    // other writer of the record's text or `module.exports` clears it.
+    // The record is Bun's own read of its file, which no user hook or load answer decided: the keyed own read
+    // (createCommonJSModule's `ownRead`), a CommonJS body that Bun's own `require` ran (evaluate), or a data or file
+    // value that Bun's own `require` gave with no load's text identity (requireTranspiledSource). Where no hook decides
+    // an import of a key that a load made, the import then reads the file for itself (BunLoaderKeyedLoad.h
+    // fetchRequiredRecord). Every other writer of the record's text or `module.exports` clears it.
     bool fromOwnRead { false };
 
     bool ignoreESModuleAnnotation { false };
