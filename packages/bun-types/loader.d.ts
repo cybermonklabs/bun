@@ -206,9 +206,11 @@ declare module "bun:loader" {
      * match decides. Bun serves the answer as it serves a hook's answer for the request's target. Null is no answer:
      * Bun does what it does with no table, so a hook's decision stands, served as Bun serves it, and with none Bun
      * reads the key's plain path as its own request of that path reads it: for a `require`, a function that user code
-     * assigned to `Module._extensions` runs in its place, a file of an extension Bun has no loader for compiles as
-     * TypeScript, a CommonJS body runs in the `require`'s module inside an overriding `Module.wrapper`, and a data file's
-     * value is the `require`'s `module.exports`. Bun asks synchronously: an answer that is a promise is refused with a
+     * assigned to `Module._extensions` runs in its place, given the plain path and the `require`'s module bound to the
+     * load, so that a saved builtin extension handler or `_compile` that it calls compiles under the key; a file of an
+     * extension Bun has no loader for compiles as TypeScript, a CommonJS body runs in the `require`'s module inside an
+     * overriding `Module.wrapper`, and a data file's value is the `require`'s `module.exports`; {@link registerLoad}
+     * says what a later import of the key gets. Bun asks synchronously: an answer that is a promise is refused with a
      * TypeError, and nothing is loaded. Text that `load` answers while no hook decided gets the module type that Bun's
      * own load of the key's plain path gives it, so a CommonJS text is a CommonJS module whose body runs, for a
      * `require` in the `require`'s module inside an overriding `Module.wrapper`, as Bun's own `require` runs a file's

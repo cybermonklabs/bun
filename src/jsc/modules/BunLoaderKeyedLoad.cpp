@@ -1371,6 +1371,9 @@ JSValue keyedTranspile(Zig::GlobalObject* globalObject, const KeyedText& keyed, 
     }
     keepWrittenSpecifiers(globalObject, keyed.key, keyed.tableId, WTF::move(written));
     if (commonJS) {
+        // Before the body runs, so that a synchronous import of the key from the body, through a `require` of an ES
+        // module, binds this record and asks no table (fetchRequiredRecord); loadUnderTable records the key only once
+        // the answer is served.
         globalObject->m_loadTables.recordMadeKey(keyed.key);
         LoadTextIdentity identity { keyed.tableId, text, false };
         return requireTranspiledSource<false>(globalObject->bunVM(), vm, globalObject, globalObject->moduleLoader(), &res, target, keyed.key, jsString(vm, keyed.key), nullptr, &identity, scope);

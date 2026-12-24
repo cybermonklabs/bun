@@ -86,8 +86,9 @@ public:
     // `m_loadKey` while the table `m_loadTableId` is registered.
     uint64_t m_loadTableId { 0 };
     WTF::String m_loadKey;
-    // A load's CommonJS text that a fetch of `m_keyedTextKey` made (createCommonJSModule): its body's `require` is the
-    // load's `table.require(key)` at each evaluation while the table `m_keyedTextTableId` is registered.
+    // A load's CommonJS text of `m_keyedTextKey`, which an import's fetch (createCommonJSModule) or a `require`
+    // (evaluate) of the key gave the record: its body's `require` is the load's `table.require(key)` at each evaluation
+    // while the table `m_keyedTextTableId` is registered.
     uint64_t m_keyedTextTableId { 0 };
     WTF::String m_keyedTextKey;
     // The `namespace` of the `bun:loader` table's commonjs answer that filled or made this record (setCommonJSAnswer):

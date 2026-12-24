@@ -64,10 +64,12 @@ struct KeyedText {
 // Bun's transpile of `code` as the keyed text `keyed` (transpileKeyedText): the module source of what Bun printed, or
 // null, with `res` holding the transpiler's error, or with an exception pending. A CommonJS result where the text's
 // module type is not Text is a CommonJS module; given `target`, a `require`'s module, its body runs there as Bun's own
-// `require` runs a file's body (requireTranspiledSource), which gives `target`. With none, an import's CommonJS module
-// binds the record that Bun's require cache already holds for the key, and then the text is not reported and keeps no
-// written specifiers, unless that record is the one whose own `require` made the fetch (`keyed.binder`); a new record
-// is made before the report, so that a `require` of the key from `table.compiled` meets it.
+// `require` runs a file's body (requireTranspiledSource), which gives `target`, and the key counts as made before the
+// body runs, so that an import of the key from the body binds that record and asks no table. With none, an import's
+// CommonJS module binds the record that Bun's require cache already holds for the key, and then the text is not
+// reported and keeps no written specifiers, unless that record is the one whose own `require` made the fetch
+// (`keyed.binder`); a new record is made before the report, so that a `require` of the key from `table.compiled` meets
+// it.
 JSC::JSValue keyedTranspile(Zig::GlobalObject*, const KeyedText& keyed, const CodeString& code, ErrorableResolvedSource& res, JSCommonJSModule* target);
 
 struct ServeRequest {
