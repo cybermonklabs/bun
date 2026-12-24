@@ -396,7 +396,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalG
             if (hasDecision) {
                 const CheckedAnswer* read = readDecision();
                 RETURN_IF_EXCEPTION(exportsScope, {});
-                JSValue served = serveAnswer<true>(globalObject, *read, { &plainPath, &referrer, module });
+                JSValue served = serveAnswer<true>(globalObject, *read, { &plainPath, &referrer, module, nullptr });
                 RETURN_IF_EXCEPTION(exportsScope, {});
                 JSValue result = requireResultOf(globalObject, served, module);
                 RETURN_IF_EXCEPTION(exportsScope, {});
