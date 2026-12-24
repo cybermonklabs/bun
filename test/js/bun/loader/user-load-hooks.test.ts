@@ -8,6 +8,7 @@
 // test compares the two records.
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { officialTwinExe } from "./hook-answer-matrix";
 
 const HELPER = String.raw`
 import { readFileSync } from "node:fs";
@@ -150,9 +151,9 @@ type ChildRecord = Record<string, unknown>;
  * One child's record. A child that `exits` may end with any exit code; its record then also holds that code and the
  * message of each rejection that nothing handled, as Bun printed it.
  */
-async function child(dir: string, entry: string, args: string[], exits = false): Promise<ChildRecord> {
+async function child(dir: string, entry: string, args: string[], exits = false, exe = bunExe()): Promise<ChildRecord> {
   await using proc = Bun.spawn({
-    cmd: [bunExe(), ...args, entry],
+    cmd: [exe, ...args, entry],
     cwd: dir,
     env: bunEnv,
     stdout: "pipe",
@@ -179,7 +180,7 @@ async function run(files: Record<string, string>, cap: string, twin: string, arg
   using twinDir = copy();
   using capDir = copy();
   const [t, c] = await Promise.allSettled([
-    child(String(twinDir), "twin.mjs", args, exits),
+    child(String(twinDir), "twin.mjs", args, exits, await officialTwinExe()),
     child(String(capDir), "cap.mjs", args, exits),
   ]);
   if (t.status === "rejected") throw t.reason;

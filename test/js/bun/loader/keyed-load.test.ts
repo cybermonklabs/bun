@@ -5,6 +5,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
+import { officialTwinExe } from "./hook-answer-matrix";
 
 const Q = "omp-context=1";
 
@@ -138,14 +139,11 @@ async function run(cwd: string, args: string[], env: Record<string, string> = {}
   return { record: records[records.length - 1], records, stderr, exitCode };
 }
 
-// Only a twin on official Bun 1.4.5 shows native parity: the build under test's own paths share the code that a load
-// changes. The iteration Jobs name it in BUN_LOADER_TWIN_EXE.
-const twinExe = process.env.BUN_LOADER_TWIN_EXE || bunExe();
-
 /**
  * Runs the twin and the capability child at once, with `env` added to each one's, each in its own copy of the files so
  * that neither reads what the other writes, the cap's copy with `capFiles` over `files`; each getter throws what its
- * child threw.
+ * child threw. Only a twin on official Bun 1.4.5 shows native parity, since the build under test's own paths share the
+ * code that a load changes, so the twin runs on BUN_LOADER_TWIN_EXE, which must be that build (officialTwinExe).
  */
 async function pair(
   files: Record<string, string>,
@@ -156,6 +154,7 @@ async function pair(
 ) {
   using twinDir = tempDir("keyed-load", { "observe.mjs": observe, ...files });
   using capDir = tempDir("keyed-load", { "observe.mjs": observe, ...files, ...capFiles });
+  const twinExe = await officialTwinExe();
   const [t, c] = await Promise.allSettled([run(String(twinDir), twin, env, twinExe), run(String(capDir), cap, env)]);
   const settled = (result: PromiseSettledResult<Run>) => {
     if (result.status === "rejected") throw result.reason;
@@ -164,14 +163,17 @@ async function pair(
   return { twin: () => settled(t), cap: () => settled(c) };
 }
 
-/** As `pair`, for hosts that `bun build --compile` makes of twin.mjs and cap.mjs, run as their own executables. */
+/**
+ * As `pair`, for hosts that `bun build --compile` makes of twin.mjs and cap.mjs, run as their own executables: the twin
+ * built by official Bun 1.4.5, the cap by the build under test.
+ */
 async function compiledPair(files: Record<string, string>) {
-  const host = async (name: string): Promise<Run> => {
+  const host = async (name: string, exe: string): Promise<Run> => {
     using dir = tempDir("keyed-load-compiled", { "observe.mjs": observe, ...files });
     const cwd = String(dir);
     {
       await using build = Bun.spawn({
-        cmd: [bunExe(), "build", "--compile", `./${name}.mjs`, "--outfile", `./${name}`],
+        cmd: [exe, "build", "--compile", `./${name}.mjs`, "--outfile", `./${name}`],
         cwd,
         env: bunEnv,
         stdout: "pipe",
@@ -189,7 +191,7 @@ async function compiledPair(files: Record<string, string>) {
     if (records.length === 0) throw new Error(`${name} wrote no record (exit code ${exitCode}):\n${stderr}`);
     return { record: records[records.length - 1], records, stderr, exitCode };
   };
-  const [t, c] = await Promise.allSettled([host("twin"), host("cap")]);
+  const [t, c] = await Promise.allSettled([host("twin", await officialTwinExe()), host("cap", bunExe())]);
   const settled = (result: PromiseSettledResult<Run>) => {
     if (result.status === "rejected") throw result.reason;
     return result.value;
@@ -2670,7 +2672,7 @@ describe.concurrent("a key whose load returns null runs its file as Bun's own im
       `,
     });
     const [twin, cap] = await Promise.all([
-      run(String(twinDir), ["twin.mjs"], {}, twinExe),
+      run(String(twinDir), ["twin.mjs"], {}, await officialTwinExe()),
       run(String(capDir), ["cap.mjs"]),
     ]);
     expect(twin.record).toMatchObject({ error: { name: "BuildMessage" } });
