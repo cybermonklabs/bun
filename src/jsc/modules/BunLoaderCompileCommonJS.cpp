@@ -164,29 +164,42 @@ BoundBuiltinLoad builtinLoaderUnderLoad(Zig::GlobalObject* globalObject, JSCommo
         return BoundBuiltinLoad::Served;
     }
     String source = read.transferToWTFString();
-    unsigned text = globalObject->m_loadTables.nextText(tableId, key);
-    callCompiled(globalObject, table, key, text, jsString(vm, source), "require"_s, loader);
-    RETURN_IF_EXCEPTION(scope, BoundBuiltinLoad::Served);
     ErrorableResolvedSource res;
-    transpileKeyedText(globalObject, key, tableId, String(), Zig::toEncodedSlice(source.impl()), loader, res);
+    String written;
+    transpileKeyedText(globalObject, key, tableId, String(), Zig::toEncodedSlice(source.impl()), loader, res, KeyedModuleType::Path, String(), &written);
     RETURN_IF_EXCEPTION(scope, BoundBuiltinLoad::Served);
     if (!res.success) {
         Zig::throwException(scope, res.result.err, globalObject);
         return BoundBuiltinLoad::Served;
     }
     auto& resolved = res.result.value;
+    // The text takes a number, is reported and keeps what its imports wrote only once an entry takes it, before it runs
+    // (loader.d.ts, compiled): the key's ES entry while it is New, or the record while it takes a text (takesText).
+    auto takeText = [&]() -> unsigned {
+        unsigned text = globalObject->m_loadTables.nextText(tableId, key);
+        callCompiled(globalObject, table, key, text, jsString(vm, source), "require"_s, loader);
+        if (!scope.exception())
+            KeyedLoad::keepWrittenSpecifiers(globalObject, key, tableId, WTF::move(written));
+        return text;
+    };
 
     if (!resolved.isCommonJSModule) {
-        auto provider = Zig::SourceProvider::create(globalObject, resolved);
-        provider->setLoadIdentity(tableId, text);
-        UserLoadHooks::provideKeyedSource(globalObject, key, JSSourceCode::create(vm, SourceCode(WTF::move(provider))));
-        RETURN_IF_EXCEPTION(scope, BoundBuiltinLoad::Served);
+        if (KeyedLoad::requireEntryTakes(globalObject, key)) {
+            unsigned text = takeText();
+            RETURN_IF_EXCEPTION(scope, BoundBuiltinLoad::Served);
+            auto provider = Zig::SourceProvider::create(globalObject, resolved);
+            provider->setLoadIdentity(tableId, text);
+            UserLoadHooks::provideKeyedSource(globalObject, key, JSSourceCode::create(vm, SourceCode(WTF::move(provider))));
+            RETURN_IF_EXCEPTION(scope, BoundBuiltinLoad::Served);
+        }
         scope.release();
         UserLoadHooks::requireKeyedRecord(globalObject, key, record);
         return BoundBuiltinLoad::Served;
     }
 
     if (record->m_overriddenCompile) {
+        // The replacement gets the text, as from Bun's own handler; only what it passes to Bun's own `_compile` goes to
+        // the record, and that call reports it (compileUnderLoad), so this text is not reported.
         // Bun's own `_compile`, called by the replacement, runs the text under the key it was read for.
         String recordKey = std::exchange(record->m_loadKey, key);
         auto restoreKey = WTF::makeScopeExit([&] {
@@ -199,11 +212,13 @@ BoundBuiltinLoad builtinLoaderUnderLoad(Zig::GlobalObject* globalObject, JSCommo
 
     if (globalObject->hasOverriddenModuleWrapper) [[unlikely]]
         wrapCommonJSForRequire(resolved, globalObject->m_moduleWrapperStart, globalObject->m_moduleWrapperEnd);
+    record->ignoreESModuleAnnotation = resolved.tag == ResolvedSourceTagPackageJSONTypeModule;
+    if (!takesText(record, record))
+        return BoundBuiltinLoad::Served;
+    unsigned text = takeText();
+    RETURN_IF_EXCEPTION(scope, BoundBuiltinLoad::Served);
     auto provider = Zig::SourceProvider::create(globalObject, resolved, SourceProviderSourceType::Program);
     provider->setLoadIdentity(tableId, text);
-    record->ignoreESModuleAnnotation = resolved.tag == ResolvedSourceTagPackageJSONTypeModule;
-    if (record->hasEvaluated)
-        return BoundBuiltinLoad::Served;
     JSValue require = requireOfKey(globalObject, tableId, key);
     RETURN_IF_EXCEPTION(scope, BoundBuiltinLoad::Served);
     record->fromOwnRead = false;

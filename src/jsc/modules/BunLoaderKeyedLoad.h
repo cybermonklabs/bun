@@ -302,6 +302,11 @@ namespace KeyedLoad {
 WTF::String boundModuleKey(uint64_t tableId);
 // The key that `answer`, a non-null answer of the load `tableId`'s `table.resolve`, names; a TypeError for any other.
 WTF::String keyOfResolveAnswer(JSC::JSGlobalObject*, uint64_t tableId, JSC::JSValue answer);
+// Keeps what a key's text wrote, which BunLoader__transpileKeyed found (`written` of transpileKeyedText), for that key
+// of the load `tableId`, in place of what its previous text wrote.
+void keepWrittenSpecifiers(Zig::GlobalObject*, const WTF::String& key, uint64_t tableId, WTF::String&& written);
+// Whether the key's JavaScript entry takes an ES module source that a `require` provides: only a New one does.
+bool requireEntryTakes(Zig::GlobalObject*, const WTF::String& key);
 }
 
 JSC_DECLARE_HOST_FUNCTION(jsBunLoader_registerLoad);

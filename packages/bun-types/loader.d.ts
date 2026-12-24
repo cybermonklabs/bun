@@ -253,9 +253,9 @@ declare module "bun:loader" {
      * answer, under `load`'s number, with `by` naming Bun's path that compiles it: `"require"` where Bun's own
      * `require` of the key compiles it for its CommonJS module, which it does when the module loader holds nothing for
      * the key, and `"import"` everywhere else, also where the module loader fetches an ES module that a `require`
-     * loads, or one of that module's imports. A `require` reports each JavaScript-family text from `requireUnderKey`
-     * or a saved builtin extension handler, with its loader and next text number. Bun's own `_compile` reports its
-     * untranspiled content with `"compile"` and no loader.
+     * loads, or one of that module's imports. A `require` reports a JavaScript-family text from `requireUnderKey` or a
+     * saved builtin extension handler that an entry takes, with its loader and next text number. Bun's own `_compile`
+     * reports its untranspiled content with `"compile"` and no loader.
      */
     compiled(
       key: string,

@@ -249,7 +249,7 @@ struct KeyedFetch {
 // Keeps what BunLoader__transpileKeyed's second pass found in the key's text (`linked`, NUL, `written`, NUL, `site`,
 // NUL, ...) with the key's table, for resolveKeyedImport, and forgets what the key's previous text's imports were
 // answered.
-static void keepWrittenSpecifiers(Zig::GlobalObject* globalObject, const String& key, uint64_t tableId, String&& triples)
+void keepWrittenSpecifiers(Zig::GlobalObject* globalObject, const String& key, uint64_t tableId, String&& triples)
 {
     auto* table = globalObject->m_loadTables.tableOfId(tableId);
     if (!table)
@@ -333,7 +333,7 @@ static KeyedModuleType keyedModuleTypeOf(Zig::GlobalObject* globalObject, const 
 
 // Whether the key's JavaScript entry, which a `require` provides an ES module to, takes the source: the module loader
 // gives a source only to a New entry (provideFetch).
-static bool requireEntryTakes(Zig::GlobalObject* globalObject, const String& key)
+bool requireEntryTakes(Zig::GlobalObject* globalObject, const String& key)
 {
     auto* entry = globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(globalObject->vm(), key), ScriptFetchParameters::Type::JavaScript);
     return !entry || entry->status() == ModuleRegistryEntry::Status::New;
