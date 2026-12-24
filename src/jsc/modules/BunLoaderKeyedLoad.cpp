@@ -244,6 +244,11 @@ struct KeyedFetch {
     // (functionEsmLoadSync), and null for every other fetch: a CommonJS text goes to it (createCommonJSModule). Such a
     // fetch refuses a pending answer as a `require` does, so the record never outlives it here.
     JSCommonJSModule* binder;
+    // Where the fetch began in its realm's order (LoadTables::nextOrder). Only a load's request has one, begun while a
+    // live table held the key's query: a record that a hook's decision filled after it, while no load had made the key,
+    // does not supersede it (supersedingRecord). An import of a key that no load had made, begun with no such table,
+    // never comes here and gets Bun's own outcome.
+    uint64_t began;
 };
 
 // Keeps what BunLoader__transpileKeyed's second pass found in the key's text (`linked`, NUL, `written`, NUL, `site`,
@@ -616,10 +621,13 @@ static ScriptFetchParameters::Type fetchTypeOf(const String& type)
 }
 
 // The record that another request of `fetch.key` installed while this fetch's hook answer was pending, which then
-// supersedes the fetch: the record of the fetch's own entry once it is past Fetching, which the module loader keeps
-// whatever the fetch gives, or, for an untyped fetch of a key that a load had made when the fetch began, the CommonJS
-// record that Bun's require cache holds for it in whatever state, bridged as record reuse binds it
-// (requiredCommonJSModuleSource). nullopt for none.
+// supersedes the fetch: the record of the fetch's own entry once another import of the key took it past Fetching,
+// which the module loader keeps whatever the fetch gives, so the fetch shares that module whatever filled it, as
+// imports of one key share one module; or, for an untyped fetch of a key that a load has made by now, as the settled
+// answer is served, the CommonJS record that Bun's require cache holds for it in whatever state, bridged as record
+// reuse binds it (requiredCommonJSModuleSource), but for one that a hook's decision filled for a `require` of the key,
+// while no load had made it, after this fetch began (JSCommonJSModule::decidedUnmadeAt): Bun's own `require` keeps
+// that record apart from an import that began before the record took the decision. nullopt for none.
 static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject, const KeyedFetch& fetch)
 {
     auto& vm = globalObject->vm();
@@ -631,11 +639,11 @@ static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject,
             return JSValue(record);
         return jsUndefined();
     }
-    if (!fetch.type.isNull() || !fetch.made)
+    if (!fetch.type.isNull() || !globalObject->m_loadTables.isOwnedKey(fetch.key))
         return std::nullopt;
     auto* required = requiredCommonJSModule(globalObject, jsString(vm, fetch.key));
     RETURN_IF_EXCEPTION(scope, std::nullopt);
-    if (!required)
+    if (!required || required->decidedUnmadeAt > fetch.began)
         return std::nullopt;
     return JSValue(JSSourceCode::create(vm, requiredCommonJSModuleSource(fetch.key)));
 }
@@ -675,6 +683,13 @@ static JSValue loadSettled(Zig::GlobalObject* globalObject, const KeyedFetch& fe
 } // namespace KeyedLoad
 
 using namespace KeyedLoad;
+
+void markDecidedUnmade(Zig::GlobalObject* globalObject, JSCommonJSModule* record, const String& key)
+{
+    auto& tables = globalObject->m_loadTables;
+    if (!tables.isOwnedKey(key))
+        record->decidedUnmadeAt = tables.nextOrder();
+}
 
 void transpileKeyedText(Zig::GlobalObject* globalObject, const String& key, uint64_t tableId, const String& referrer, const EncodedSlice& source, BunLoaderType loader, ErrorableResolvedSource& res, KeyedModuleType moduleType, const String& typeAttribute, String* written)
 {
@@ -1437,6 +1452,8 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
         RELEASE_AND_RETURN(scope, Zig::createObjectModuleSourceCode(globalObject, exports, WTF::move(key)));
     }
 
+    // The fetch begins before servesVirtualModule, whose table.keyOf is user code that can fill a record of the key.
+    uint64_t began = tables.nextOrder();
     if (!target) {
         bool virtualModule = servesVirtualModule(globalObject, key);
         RETURN_IF_EXCEPTION(scope, {});
@@ -1455,6 +1472,7 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
         !!target,
         tables.isOwnedKey(key),
         binder,
+        began,
     };
 
     UserHooksAnswer user = askUserHooks(globalObject, fetch.plainPath);
@@ -1480,17 +1498,29 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
     BunString keyZ = Bun::toString(key);
     // The user's hooks may have dropped the table.
     table = tables.tableOfId(fetch.tableId);
+    // A table's own answer makes the key (loadUnderTable), so a `require`'s record that an answer filled while the key
+    // stays unmade holds the user's hooks' decision.
+    auto noteDecided = [&](JSValue served) {
+        if (target && decision && served == JSValue(target))
+            markDecidedUnmade(globalObject, target, key);
+    };
     if (!table) {
         if (!decision)
             return {};
         JSValue served = serveAnswer<allowPromise>(globalObject, *decision, { &keyZ, referrer, target });
         RETURN_IF_EXCEPTION(scope, {});
+        noteDecided(served);
         RELEASE_AND_RETURN(scope, target ? requireResultOf(globalObject, served, target) : served);
     }
-    if (!fetch.type.isNull())
-        RELEASE_AND_RETURN(scope, serveTypedRequest<allowPromise>(globalObject, fetch, table, decision, target));
+    if (!fetch.type.isNull()) {
+        JSValue served = serveTypedRequest<allowPromise>(globalObject, fetch, table, decision, target);
+        RETURN_IF_EXCEPTION(scope, {});
+        noteDecided(served);
+        return served;
+    }
     JSValue loaded = loadUnderTable<allowPromise>(globalObject, fetch, table, decision, target);
     RETURN_IF_EXCEPTION(scope, {});
+    noteDecided(loaded);
     RELEASE_AND_RETURN(scope, target ? requireResultOf(globalObject, loaded, target) : loaded);
 }
 
