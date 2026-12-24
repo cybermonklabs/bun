@@ -655,7 +655,7 @@ static JSValue loadSettled(Zig::GlobalObject* globalObject, const KeyedFetch& fe
     BunString referrer = Bun::toString(fetch.referrer);
     if (superseding) {
         BunString plainPath = Bun::toString(fetch.plainPath);
-        serveAnswer<false>(globalObject, decision, { &plainPath, &referrer });
+        serveAnswer<false>(globalObject, decision, { &plainPath, &referrer, nullptr, nullptr });
         RETURN_IF_EXCEPTION(scope, {});
         // Bun's own import reads an object answer's exports when it makes that answer's module record; where the made
         // key's live CommonJS record supersedes the fetch, its bridge stands in for that record and reads them then.
@@ -669,7 +669,7 @@ static JSValue loadSettled(Zig::GlobalObject* globalObject, const KeyedFetch& fe
         RELEASE_AND_RETURN(scope, loadUnderTable<false>(globalObject, fetch, table, &decision, nullptr));
     }
     BunString key = Bun::toString(fetch.key);
-    RELEASE_AND_RETURN(scope, serveAnswer<false>(globalObject, decision, { &key, &referrer }));
+    RELEASE_AND_RETURN(scope, serveAnswer<false>(globalObject, decision, { &key, &referrer, nullptr, nullptr }));
 }
 
 } // namespace KeyedLoad
@@ -1409,12 +1409,12 @@ void serveForLiveRecord(Zig::GlobalObject* globalObject, const CheckedAnswer& an
     BunString pathZ = Bun::toString(path);
     if (!require) {
         scope.release();
-        serveAnswer<false>(globalObject, answer, { &pathZ, referrer });
+        serveAnswer<false>(globalObject, answer, { &pathZ, referrer, nullptr, nullptr });
         return;
     }
     auto* record = JSCommonJSModule::create(globalObject, path, constructEmptyObject(globalObject), false, jsUndefined());
     RETURN_IF_EXCEPTION(scope, );
-    JSValue served = serveAnswer<true>(globalObject, answer, { &pathZ, referrer, record });
+    JSValue served = serveAnswer<true>(globalObject, answer, { &pathZ, referrer, record, nullptr });
     RETURN_IF_EXCEPTION(scope, );
     scope.release();
     requireResultOf(globalObject, served, record);
@@ -1485,7 +1485,7 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
     if (!table) {
         if (!decision)
             return {};
-        JSValue served = serveAnswer<allowPromise>(globalObject, *decision, { &keyZ, referrer, target });
+        JSValue served = serveAnswer<allowPromise>(globalObject, *decision, { &keyZ, referrer, target, nullptr });
         RETURN_IF_EXCEPTION(scope, {});
         RELEASE_AND_RETURN(scope, target ? requireResultOf(globalObject, served, target) : served);
     }
