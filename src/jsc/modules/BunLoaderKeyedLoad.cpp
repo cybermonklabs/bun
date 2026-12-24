@@ -228,8 +228,21 @@ String keyOfResolveAnswer(JSGlobalObject* globalObject, uint64_t tableId, JSValu
     return {};
 }
 
-// What a fetch of a keyed module carries past a pending answer of the user's `onLoad` hook.
+// What a fetch of a keyed module carries past a pending answer of the user's `onLoad` hook. Its constructor has no
+// default, so each construction names `binder`, and one that leaves it out does not compile.
 struct KeyedFetch {
+    KeyedFetch(String key, String plainPath, String referrer, String type, uint64_t tableId, bool require, bool made, JSCommonJSModule* binder)
+        : key(WTF::move(key))
+        , plainPath(WTF::move(plainPath))
+        , referrer(WTF::move(referrer))
+        , type(WTF::move(type))
+        , tableId(tableId)
+        , require(require)
+        , made(made)
+        , binder(binder)
+    {
+    }
+
     String key;
     String plainPath;
     String referrer;
