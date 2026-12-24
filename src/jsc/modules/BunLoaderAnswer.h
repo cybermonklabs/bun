@@ -43,8 +43,21 @@ CheckedAnswer settleUserHooks(Zig::GlobalObject*, const WTF::String& path, JSC::
 // refusal is thrown.
 CheckedAnswer checkUserAnswer(Zig::GlobalObject*, const WTF::String& path, JSC::JSValue value);
 
-// A text that serveOnLoadResult compiles under a key in place of Bun__transpileVirtualModule (keyedTranspile).
+// A text that serveOnLoadResult compiles under a key in place of Bun__transpileVirtualModule (keyedTranspile). Its
+// constructor has no default, so each construction names `binder`, and one that leaves it out does not compile.
 struct KeyedText {
+    KeyedText(const WTF::String& key, uint64_t tableId, unsigned text, ASCIILiteral report, KeyedModuleType moduleType, const WTF::String& referrer, bool entryTakes, JSCommonJSModule* binder)
+        : key(key)
+        , tableId(tableId)
+        , text(text)
+        , report(report)
+        , moduleType(moduleType)
+        , referrer(referrer)
+        , entryTakes(entryTakes)
+        , binder(binder)
+    {
+    }
+
     WTF::String key;
     uint64_t tableId;
     // The number `load` was asked with; 0: the next number of the key's table, taken when an entry takes the text.
@@ -55,7 +68,7 @@ struct KeyedText {
     WTF::String referrer;
     // Whether the entry that gets the compiled text takes it: only then does the text take its number, make its report
     // and keep what its imports wrote, before its module runs. Any other text is compiled for its errors only.
-    bool entryTakes { true };
+    bool entryTakes;
     // A `require`'s own fetch of the import entry it binds: the record that it placed takes a CommonJS text
     // (KeyedFetch::binder); null for every other text.
     JSCommonJSModule* binder;
