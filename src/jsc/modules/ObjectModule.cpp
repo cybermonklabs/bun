@@ -1,5 +1,6 @@
 #include "ObjectModule.h"
 #include <JavaScriptCore/JSWeakMapInlines.h>
+#include <wtf/SetForScope.h>
 
 namespace Zig {
 
@@ -37,7 +38,9 @@ JSC::JSSourceCode* createObjectModuleSourceCode(GlobalObject* globalObject, JSC:
 {
     JSC::SyntheticSourceProvider::SyntheticSourceGenerator generator = [object](JSC::JSGlobalObject* lexicalGlobalObject, JSC::Identifier moduleKey, Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues) -> void {
         JSC::EnsureStillAliveScope stillAlive(object);
-        objectModuleExports(defaultGlobalObject(lexicalGlobalObject), object, exportNames, exportValues);
+        auto* global = defaultGlobalObject(lexicalGlobalObject);
+        SetForScope making { global->m_loadTables.recordInMaking(), moduleKey.string() };
+        objectModuleExports(global, object, exportNames, exportValues);
     };
     return createSourceCode(globalObject, object, WTF::move(generator), WTF::move(sourceURL));
 }
