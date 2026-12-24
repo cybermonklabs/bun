@@ -72,15 +72,25 @@ struct KeyedText {
 // it.
 JSC::JSValue keyedTranspile(Zig::GlobalObject*, const KeyedText& keyed, const CodeString& code, ErrorableResolvedSource& res, JSCommonJSModule* target);
 
+// The request that serveAnswer serves an answer for. Its constructor has no default, so each construction names
+// `target`, and one that leaves it out does not compile.
 struct ServeRequest {
+    ServeRequest(BunString* path, BunString* referrer, JSCommonJSModule* target, const KeyedText* keyed)
+        : path(path)
+        , referrer(referrer)
+        , target(target)
+        , keyed(keyed)
+    {
+    }
+
     // The specifier Bun's own handling serves the answer under: the plain path, or the key.
     BunString* path;
     BunString* referrer;
     // A `require`'s record, for which an object answer's __esModule default is the exports, and which a commonjs answer
-    // fills.
-    JSCommonJSModule* target = nullptr;
+    // fills; null for any other request.
+    JSCommonJSModule* target;
     // A text served under a key; null: Bun__transpileVirtualModule.
-    const KeyedText* keyed = nullptr;
+    const KeyedText* keyed;
 };
 
 // Serves `answer` through Bun's own handling of a hook's answer (serveOnLoadResult), in the request's mode: with
