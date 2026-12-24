@@ -8,6 +8,7 @@
 // test compares the two records.
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { officialTwinExe } from "./hook-answer-matrix";
 
 const HELPER = String.raw`
 import { readFileSync } from "node:fs";
@@ -150,9 +151,9 @@ type ChildRecord = Record<string, unknown>;
  * One child's record. A child that `exits` may end with any exit code; its record then also holds that code and the
  * message of each rejection that nothing handled, as Bun printed it.
  */
-async function child(dir: string, entry: string, args: string[], exits = false): Promise<ChildRecord> {
+async function child(dir: string, entry: string, args: string[], exits = false, exe = bunExe()): Promise<ChildRecord> {
   await using proc = Bun.spawn({
-    cmd: [bunExe(), ...args, entry],
+    cmd: [exe, ...args, entry],
     cwd: dir,
     env: bunEnv,
     stdout: "pipe",
@@ -179,7 +180,7 @@ async function run(files: Record<string, string>, cap: string, twin: string, arg
   using twinDir = copy();
   using capDir = copy();
   const [t, c] = await Promise.allSettled([
-    child(String(twinDir), "twin.mjs", args, exits),
+    child(String(twinDir), "twin.mjs", args, exits, await officialTwinExe()),
     child(String(capDir), "cap.mjs", args, exits),
   ]);
   if (t.status === "rejected") throw t.reason;
@@ -1453,11 +1454,15 @@ const installHook = () =>
         : reach === "import"
           ? `await import(${target})`
           : `h.nodeRequire(${target})`;
+    // A JSON view cannot tell the import's record from another module of the same file, so on record reuse each side
+    // also notes whether the require got the import's namespace.
     const reached = (target: string) =>
-      (route === "reuse" ? `await import(${target});\ninstallHook();\n` : "installHook();\n") +
-      `const result = await h.attempt(async () => h.view(${request(target)}));\n`;
-    if (side === "twin")
-      return TWIN + common + reached(`h.at("target.js")`) + "h.emit({ hookCalls, reads, result });\n";
+      route === "reuse"
+        ? `const imported = await import(${target});\ninstallHook();\nlet got;\n` +
+          `const result = await h.attempt(async () => h.view((got = ${request(target)})));\nconst isImport = got === imported;\n`
+        : `installHook();\nconst result = await h.attempt(async () => h.view(${request(target)}));\n`;
+    const fields = route === "reuse" ? "hookCalls, reads, result, isImport" : "hookCalls, reads, result";
+    if (side === "twin") return TWIN + common + reached(`h.at("target.js")`) + `h.emit({ ${fields} });\n`;
     return (
       CAP +
       common +
@@ -1479,7 +1484,7 @@ drop = loader.registerLoad({
 });
 ` +
       reached(`h.key("target.js")`) +
-      "h.emit({ hookCalls, reads, result, loads });\n"
+      `h.emit({ ${fields}, loads });\n`
     );
   }
 
@@ -1536,10 +1541,12 @@ drop = loader.registerLoad({
       );
       // Bun's own require serves the hook's answer, and on record reuse the record the import made answers.
       expect(twin.result).toHaveProperty("value.value", route === "reuse" ? "file" : "hook");
-      expect({ result: cap.result, hookCalls: cap.hookCalls, reads: cap.reads }).toEqual({
+      if (route === "reuse") expect(twin.isImport).toBe(true);
+      expect({ result: cap.result, hookCalls: cap.hookCalls, reads: cap.reads, isImport: cap.isImport }).toEqual({
         result: twin.result,
         hookCalls: twin.hookCalls,
         reads: twin.reads,
+        isImport: twin.isImport,
       });
     });
   }

@@ -59,6 +59,7 @@ const boundaryCalls: BoundaryRule[] = [
     allowed: [
       "BunLoaderKeyedLoad.cpp: keyedTranspile",
       "BunLoaderKeyedLoad.cpp: sourceCodeOf",
+      "BunLoaderKeyedLoad.cpp: dataModuleSource",
       "BunLoaderKeyedLoad.cpp: fetchRequiredRecord",
       "BunLoaderKeyedLoad.cpp: supersedingRecord",
       "BunLoaderUserLoadHooks.cpp: serveTranspiled",
@@ -92,7 +93,8 @@ const boundaryCalls: BoundaryRule[] = [
     "ModuleLoader.cpp: fetchCommonJSModule",
     "ModuleLoader.cpp: fetchESMSourceCode",
     "BunLoaderKeyedLoad.cpp: servesVirtualModule",
-    "BunLoaderKeyedLoad.cpp: fetchKeyedSource",
+    "BunLoaderKeyedLoad.cpp: supersedingRecord",
+    "BunLoaderKeyedLoad.cpp: markDecidedUnmade",
     "BunLoaderUserLoadHooks.cpp: jsBunLoader_requireUnderKey",
   ]),
   callRule("requireKeyedRecord(", [
