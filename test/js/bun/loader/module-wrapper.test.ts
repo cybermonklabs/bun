@@ -8,6 +8,7 @@
 // record; the test compares the two records.
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { officialTwinExe } from "./hook-answer-matrix";
 
 const HELPER = String.raw`
 import { readFileSync } from "node:fs";
@@ -56,9 +57,9 @@ export function callModule(result, file) {
 
 type ChildRecord = Record<string, unknown>;
 
-async function child(dir: string, entry: string): Promise<ChildRecord> {
+async function child(dir: string, entry: string, exe = bunExe()): Promise<ChildRecord> {
   await using proc = Bun.spawn({
-    cmd: [bunExe(), entry],
+    cmd: [exe, entry],
     cwd: dir,
     env: bunEnv,
     stdout: "pipe",
@@ -75,7 +76,10 @@ async function child(dir: string, entry: string): Promise<ChildRecord> {
 // Runs the twin and the capability child over the same files; a failure of the twin is reported first.
 async function run(cap: string, twin: string) {
   using dir = tempDir("bun-loader-module-wrapper", { "body.cjs": BODY, "h.mjs": HELPER, "cap.mjs": cap, "twin.mjs": twin });
-  const [t, c] = await Promise.allSettled([child(String(dir), "twin.mjs"), child(String(dir), "cap.mjs")]);
+  const [t, c] = await Promise.allSettled([
+    child(String(dir), "twin.mjs", await officialTwinExe()),
+    child(String(dir), "cap.mjs"),
+  ]);
   if (t.status === "rejected") throw t.reason;
   if (c.status === "rejected") throw c.reason;
   return { twin: t.value, cap: c.value };

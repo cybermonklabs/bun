@@ -14,6 +14,7 @@
 // as its control.
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { officialTwinExe } from "./hook-answer-matrix";
 import { symlinkSync } from "node:fs";
 import { join } from "node:path";
 
@@ -101,8 +102,8 @@ export function makeTable(spec = {}) {
 type Rec = { readonly [key: string]: unknown };
 type Run = { record: Rec; stderr: string; exitCode: number | null };
 
-async function run(cwd: string, file: string): Promise<Run> {
-  await using proc = Bun.spawn({ cmd: [bunExe(), file], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+async function run(cwd: string, file: string, exe = bunExe()): Promise<Run> {
+  await using proc = Bun.spawn({ cmd: [exe, file], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   const records = stdout
     .split("\n")
@@ -135,7 +136,7 @@ async function children(files: Record<string, string>, links: Record<string, str
   using dir = tempDir("key-split", { "observe.mjs": observe, ...files });
   for (const [link, target] of Object.entries(links)) symlinkSync(join(String(dir), target), join(String(dir), link));
   const [t, c] = await Promise.allSettled([
-    twin ? run(String(dir), "twin.mjs") : Promise.resolve(undefined),
+    twin ? run(String(dir), "twin.mjs", await officialTwinExe()) : Promise.resolve(undefined),
     run(String(dir), "cap.mjs"),
   ]);
   const settled = <T>(result: PromiseSettledResult<T>) => {
