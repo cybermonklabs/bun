@@ -79,7 +79,8 @@ struct PlainRequireAnswer;
 // hooks' answer `decision` (empty: none matched): it holds the path and defines no `record`, and the answer is not
 // pending, which Bun's own `require` refuses. Then `answer` holds the reads, the decision's (checkUserAnswer) and the
 // answer of `table.load`, and the one that Bun serves as it serves a hook's answer: the table's, or for a null answer
-// the decision; none loads the file.
+// the decision; none loads the file. A table's own data answer is served as a file holding its text, which gives way to
+// an ES module of the path that the module loader already fetched, as Bun's own `require` binds it (serveOnLoadResult).
 bool plainRequireDecision(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& path, JSC::JSValue decision, bool wasModuleMock, PlainRequireAnswer& answer);
 
 // fetchCommonJSModule, before any user `onLoad` hook, for a `require` of `key` (one that `table.record` sent there, or
