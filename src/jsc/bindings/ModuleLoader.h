@@ -163,8 +163,9 @@ struct LoadTextIdentity {
 
 // What Bun's own `require` makes of `res`, its transpile for `target` (fetchCommonJSModuleNonBuiltin): `target` once a
 // CommonJS body ran in it or a data value, file value or extension handler gave its exports, else -1 once `loader` holds
-// the module. `keyed` gives a load's source its number under the key, keeps it out of the --isolate cache, and makes a
-// CommonJS body's `require` the table's.
+// the module. A data or file value in `target` is Bun's own read of the file (JSCommonJSModule::fromOwnRead) unless
+// `keyed` holds a load's text. `keyed` gives a load's source its number under the key, keeps it out of the --isolate
+// cache, and makes a CommonJS body's `require` the table's.
 template<bool isExtension>
 JSValue requireTranspiledSource(
     void* bunVM,
