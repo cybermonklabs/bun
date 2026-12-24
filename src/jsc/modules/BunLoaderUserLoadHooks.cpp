@@ -235,10 +235,18 @@ static JSValue serveLoader(Zig::GlobalObject* globalObject, const String& key, u
         return {};
     }
     String source = read.transferToWTFString();
-    unsigned text = tellCompiled(globalObject, key, tableId, jsString(vm, source), loader);
+    String written;
+    transpileKeyedText(globalObject, key, tableId, String(), Zig::toEncodedSlice(source.impl()), loader, res, KeyedModuleType::Path, String(), &written);
     RETURN_IF_EXCEPTION(scope, {});
-    transpileKeyedText(globalObject, key, tableId, String(), Zig::toEncodedSlice(source.impl()), loader, res);
-    RETURN_IF_EXCEPTION(scope, {});
+    // The text takes a number, is reported and keeps what its imports wrote only once the key's ES entry takes it: not
+    // a text that does not compile, a file's own CommonJS body, which serveTranspiled refuses, or a text for an entry
+    // that an import is already loading.
+    unsigned text = 0;
+    if (res.success && !res.result.value.isCommonJSModule && KeyedLoad::requireEntryTakes(globalObject, key)) {
+        text = tellCompiled(globalObject, key, tableId, jsString(vm, source), loader);
+        RETURN_IF_EXCEPTION(scope, {});
+        KeyedLoad::keepWrittenSpecifiers(globalObject, key, tableId, WTF::move(written));
+    }
     RELEASE_AND_RETURN(scope, serveTranspiled(globalObject, key, res, tableId, text, module));
 }
 

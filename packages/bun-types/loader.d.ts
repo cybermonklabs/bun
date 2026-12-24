@@ -472,8 +472,9 @@ declare module "bun:loader" {
    * its errors alone (see {@link registerLoad}). A decision's text is one ES record of what Bun printed, whatever its
    * kind, as Bun's `require` serves a hook's text, so a CommonJS body in it never runs. A file's own CommonJS body is
    * refused before it runs. Any other loader's result is what Bun's `require` gives. Each JavaScript-family text that
-   * it compiles into the key's module goes to `table.compiled` with `by` `"require"`, before that module runs; a
-   * decision's text that does not compile, or that goes to an entry of the key still being loaded, goes nowhere.
+   * it compiles into the key's module goes to `table.compiled` with `by` `"require"`, before that module runs; a text
+   * that does not compile, a file's own CommonJS body, and a text that goes to an entry of the key still being loaded
+   * go nowhere.
    */
   export function requireUnderKey(
     key: string,
