@@ -244,6 +244,11 @@ struct KeyedFetch {
     // (functionEsmLoadSync), and null for every other fetch: a CommonJS text goes to it (createCommonJSModule). Such a
     // fetch refuses a pending answer as a `require` does, so the record never outlives it here.
     JSCommonJSModule* binder;
+    // Where the fetch began in its realm's order (LoadTables::nextOrder). Only a load's request has one, begun while a
+    // live table held the key's query: a record that a hook's decision filled after it, while no load had made the key,
+    // does not supersede it (supersedingRecord). An import of a key that no load had made, begun with no such table,
+    // never comes here and gets Bun's own outcome.
+    uint64_t began;
 };
 
 // Keeps what BunLoader__transpileKeyed's second pass found in the key's text (`linked`, NUL, `written`, NUL, `site`,
@@ -556,13 +561,82 @@ static JSValue serveTypedRequest(Zig::GlobalObject* globalObject, const KeyedFet
     RELEASE_AND_RETURN(scope, sourceCodeOf(globalObject, fetch, res, 0, nullptr));
 }
 
+static ScriptFetchParameters::Type fetchTypeOf(const String& type)
+{
+    if (type.isNull())
+        return ScriptFetchParameters::Type::JavaScript;
+    if (type == "json"_s)
+        return ScriptFetchParameters::Type::JSON;
+    if (type == "webassembly"_s)
+        return ScriptFetchParameters::Type::WebAssembly;
+    return ScriptFetchParameters::Type::HostDefined;
+}
+
+// Whether an import of a key that a load made, which no hook decides, reads the file for itself where Bun's require
+// cache holds `record` for the key, as Bun's own import of a file that a `require` loaded does: for Bun's own read of the
+// file (JSCommonJSModule::fromOwnRead), and for a record that has neither run a body nor got a text, as one that its
+// `require` has not filled yet or one that a `Module._extensions` function filled without a body. Any other record
+// answers the import.
+static bool readsFileForItself(const JSCommonJSModule* record)
+{
+    return record->fromOwnRead || (!record->hasEvaluated && record->sourceCode.isNull());
+}
+
+// What an import's `fetch` gives in place of the answer that it would serve, where a record of the key supersedes it;
+// nullopt for none, and for a `require`'s fetch, which serves its own record. It is read where the answer is served,
+// after the user code that the fetch ran: once the user's hooks answered `decision` (null: none did), with `keyOf` and
+// the answer's getters run, and again once `table.load` answered, before its text is compiled or told to
+// `table.compiled`. The record of the fetch's own entry, once another request of the key took it past Fetching (another
+// import's fetch, or a `require` whose decision the entry took), supersedes the fetch whatever filled it, as imports of
+// one key share one module. For an untyped fetch of a key that a load made by then, which the fetch's own answer has
+// not done yet, the CommonJS record that Bun's require cache holds for it supersedes the fetch, bridged as record reuse
+// binds it (requiredCommonJSModuleSource). Where a hook decided, that is any such record but one that a hook's decision
+// filled for a `require` of the key while no load had made it, after this fetch began
+// (JSCommonJSModule::decidedUnmadeAt), as Bun's own `require` keeps that record apart from an import already loading;
+// where none did, any such record that an import of a made key does not read the file for itself for
+// (readsFileForItself). A superseded fetch asks no table after that decision: as Bun's own fetch handles an answer that
+// settles after another request installed the record, the decision gets Bun's handling for an import of the plain path,
+// compile included, whose error fails the fetch, and an accepted result is dropped for that record.
+static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, const CheckedAnswer* decision)
+{
+    if (fetch.require || fetch.binder)
+        return std::nullopt;
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    std::optional<JSValue> superseding;
+    auto* entry = globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(vm, fetch.key), fetchTypeOf(fetch.type));
+    if (entry && entry->status() > ModuleRegistryEntry::Status::Fetching) {
+        // A record in place of a source is one the loader provides nothing for (moduleLoadTopSettled), in either queue
+        // (Zig::GlobalObject::moduleLoaderFetch).
+        auto* record = entry->record();
+        superseding = record ? JSValue(record) : jsUndefined();
+    } else if (fetch.type.isNull() && globalObject->m_loadTables.isOwnedKey(fetch.key)) {
+        auto* required = requiredCommonJSModule(globalObject, jsString(vm, fetch.key));
+        RETURN_IF_EXCEPTION(scope, std::nullopt);
+        if (required && required->decidedUnmadeAt <= fetch.began && (decision || !readsFileForItself(required)))
+            superseding = JSValue(JSSourceCode::create(vm, requiredCommonJSModuleSource(fetch.key)));
+    }
+    if (!superseding || !decision)
+        return superseding;
+    BunString plainPath = Bun::toString(fetch.plainPath);
+    BunString referrer = Bun::toString(fetch.referrer);
+    serveAnswer<false>(globalObject, *decision, { &plainPath, &referrer });
+    RETURN_IF_EXCEPTION(scope, std::nullopt);
+    // Bun's own import reads an object answer's exports when it makes that answer's module record; where the made
+    // key's live CommonJS record supersedes the fetch, its bridge stands in for that record and reads them then.
+    if (decision->checked.type == OnLoadResultTypeObject && dynamicDowncast<JSSourceCode>(*superseding))
+        RELEASE_AND_RETURN(scope, JSValue(requiredCommonJSModuleSourceReadingAnswer(globalObject, fetch.key, decision->checked.value.object.getObject())));
+    return superseding;
+}
+
 // The keyed module of an untyped request once the user's hooks answered `decision` (null: none did): `table.load` is
 // asked with that answer and the text's number, and Bun serves its answer as it serves a hook's answer for the request's
-// target, or for null the decision, or with none either its own read of the key's plain path (loadPlainPath). A load's
-// text with no decision gets the module type that Bun's own load of the plain path gives (keyedModuleTypeOf); with a
-// decision, a text is a hook's text, whose contents decide. `table.compiled` is told of no text that `load` answered,
-// and of a decision that `load` forwards, unchanged or by a null answer, with `by` naming Bun's path that compiles it:
-// `require`'s, which a request with a CommonJS target takes, or else import's.
+// target, or for null the decision, or with none either its own read of the key's plain path (loadPlainPath), unless a
+// record supersedes an import's fetch once `load` answered (supersedingRecord). A load's text with no decision gets the
+// module type that Bun's own load of the plain path gives (keyedModuleTypeOf); with a decision, a text is a hook's text,
+// whose contents decide. `table.compiled` is told of no text that `load` answered, and of a decision that `load`
+// forwards, unchanged or by a null answer, with `by` naming Bun's path that compiles it: `require`'s, which a request
+// with a CommonJS target takes, or else import's.
 template<bool allowPromise>
 static JSValue loadUnderTable(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, LoadTables::Table* table, const CheckedAnswer* decision, JSCommonJSModule* target)
 {
@@ -579,15 +653,18 @@ static JSValue loadUnderTable(Zig::GlobalObject* globalObject, const KeyedFetch&
     ASSERT(!arguments.hasOverflowed());
     JSValue answer = callLoadTable(globalObject, tableObject, "load"_s, arguments);
     RETURN_IF_EXCEPTION(scope, {});
-    if (answer.isUndefinedOrNull() && !decision)
-        RELEASE_AND_RETURN(scope, loadPlainPath(globalObject, fetch, tableObject, text, target));
-
     std::optional<CheckedAnswer> owned;
     const CheckedAnswer* served = decision;
     if (!answer.isUndefinedOrNull()) {
         served = checkTableAnswer(globalObject, fetch.plainPath, answer, decision, owned, true);
         RETURN_IF_EXCEPTION(scope, {});
     }
+    auto superseding = supersedingRecord(globalObject, fetch, decision);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (superseding)
+        return *superseding;
+    if (!served)
+        RELEASE_AND_RETURN(scope, loadPlainPath(globalObject, fetch, tableObject, text, target));
     bool forwarded = served == decision;
     ASCIILiteral report = forwarded ? (fetch.require ? "require"_s : "import"_s) : ASCIILiteral();
     bool entryTakes = !forwarded || !fetch.require || requireEntryTakes(globalObject, fetch.key);
@@ -604,77 +681,38 @@ static JSValue loadUnderTable(Zig::GlobalObject* globalObject, const KeyedFetch&
     return result;
 }
 
-static ScriptFetchParameters::Type fetchTypeOf(const String& type)
-{
-    if (type.isNull())
-        return ScriptFetchParameters::Type::JavaScript;
-    if (type == "json"_s)
-        return ScriptFetchParameters::Type::JSON;
-    if (type == "webassembly"_s)
-        return ScriptFetchParameters::Type::WebAssembly;
-    return ScriptFetchParameters::Type::HostDefined;
-}
-
-// The record that another request of `fetch.key` installed while this fetch's hook answer was pending, which then
-// supersedes the fetch: the record of the fetch's own entry once it is past Fetching, which the module loader keeps
-// whatever the fetch gives, or, for an untyped fetch of a key that a load had made when the fetch began, the CommonJS
-// record that Bun's require cache holds for it in whatever state, bridged as record reuse binds it
-// (requiredCommonJSModuleSource). nullopt for none.
-static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject, const KeyedFetch& fetch)
-{
-    auto& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* entry = globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(vm, fetch.key), fetchTypeOf(fetch.type));
-    if (entry && entry->status() > ModuleRegistryEntry::Status::Fetching) {
-        // A record in place of a source is one the loader provides nothing for (moduleLoadTopSettled).
-        if (auto* record = entry->record())
-            return JSValue(record);
-        return jsUndefined();
-    }
-    if (!fetch.type.isNull() || !fetch.made)
-        return std::nullopt;
-    auto* required = requiredCommonJSModule(globalObject, jsString(vm, fetch.key));
-    RETURN_IF_EXCEPTION(scope, std::nullopt);
-    if (!required)
-        return std::nullopt;
-    return JSValue(JSSourceCode::create(vm, requiredCommonJSModuleSource(fetch.key)));
-}
-
-// An import's fetch once the pending answer of the user's hooks settled with `value`. A fetch that another request's
-// record superseded asks no table: as Bun's own fetch handles an answer that settles after another request installed
-// the record, the answer gets Bun's handling for an import of the plain path, compile included, whose error fails the
-// fetch, and an accepted result is dropped for that record. With no live table of the fetch's load, the answer is
-// served under the key as Bun serves a hook's answer for a key whose query no live table holds.
+// An import's fetch once the pending answer of the user's hooks settled with `value`. Reading the answer runs its
+// getters, which are user code. With no live table of the fetch's load, the answer is served under the key as Bun
+// serves a hook's answer for a key whose query no live table holds.
 static JSValue loadSettled(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, JSValue value)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    auto superseding = supersedingRecord(globalObject, fetch);
-    RETURN_IF_EXCEPTION(scope, {});
     CheckedAnswer decision = settleUserHooks(globalObject, fetch.plainPath, value);
     RETURN_IF_EXCEPTION(scope, {});
-    BunString referrer = Bun::toString(fetch.referrer);
-    if (superseding) {
-        BunString plainPath = Bun::toString(fetch.plainPath);
-        serveAnswer<false>(globalObject, decision, { &plainPath, &referrer });
-        RETURN_IF_EXCEPTION(scope, {});
-        // Bun's own import reads an object answer's exports when it makes that answer's module record; where the made
-        // key's live CommonJS record supersedes the fetch, its bridge stands in for that record and reads them then.
-        if (decision.checked.type == OnLoadResultTypeObject && dynamicDowncast<JSSourceCode>(*superseding))
-            RELEASE_AND_RETURN(scope, requiredCommonJSModuleSourceReadingAnswer(globalObject, fetch.key, decision.checked.value.object.getObject()));
+    auto superseding = supersedingRecord(globalObject, fetch, &decision);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (superseding)
         return *superseding;
-    }
     if (auto* table = globalObject->m_loadTables.tableOfId(fetch.tableId)) {
         if (!fetch.type.isNull())
             RELEASE_AND_RETURN(scope, serveTypedRequest<false>(globalObject, fetch, table, &decision, nullptr));
         RELEASE_AND_RETURN(scope, loadUnderTable<false>(globalObject, fetch, table, &decision, nullptr));
     }
     BunString key = Bun::toString(fetch.key);
+    BunString referrer = Bun::toString(fetch.referrer);
     RELEASE_AND_RETURN(scope, serveAnswer<false>(globalObject, decision, { &key, &referrer }));
 }
 
 } // namespace KeyedLoad
 
 using namespace KeyedLoad;
+
+void markDecidedUnmade(Zig::GlobalObject* globalObject, JSCommonJSModule* record, const String& key)
+{
+    auto& tables = globalObject->m_loadTables;
+    if (!tables.isOwnedKey(key))
+        record->decidedUnmadeAt = tables.nextOrder();
+}
 
 void transpileKeyedText(Zig::GlobalObject* globalObject, const String& key, uint64_t tableId, const String& referrer, const EncodedSlice& source, BunLoaderType loader, ErrorableResolvedSource& res, KeyedModuleType moduleType, const String& typeAttribute, String* written)
 {
@@ -926,10 +964,10 @@ JSValue fetchRequiredRecord(Zig::GlobalObject* globalObject, JSString* specifier
     String path = madeKeyHookPath(globalObject, key);
     UserHooksAnswer user = askUserHooks(globalObject, path);
     RETURN_IF_EXCEPTION(scope, {});
-    // A record that has neither run a body nor got a text, as one that its `require` has not filled yet or one that a
-    // `Module._extensions` function filled without a body, is no answer either: the import reads the file for itself,
-    // as Bun's own import does, so a CommonJS file binds that record and any other file gets a module of its own.
-    if (user.state == UserHooksAnswer::State::None && (record->fromOwnRead || (!record->hasEvaluated && record->sourceCode.isNull()))) {
+    // Where no hook answers, the import reads the file for itself for a record that is no answer for it
+    // (readsFileForItself), as Bun's own import does, so a CommonJS file binds that record and any other file gets a
+    // module of its own.
+    if (user.state == UserHooksAnswer::State::None && readsFileForItself(record)) {
         ownRead = true;
         return {};
     }
@@ -984,7 +1022,7 @@ bool requireImportedRecord(Zig::GlobalObject* globalObject, JSModuleLoader* load
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    if (!loader->getRegisteredMayBeNull(Identifier::fromString(vm, key), ScriptFetchParameters::Type::JavaScript))
+    if (!loader->getRegisteredMayBeNull(Identifier::fromString(vm, key), ScriptFetchParameters::Type::JavaScript) || globalObject->m_loadTables.recordInMaking(key))
         return false;
     String path = madeKeyHookPath(globalObject, key);
     UserHooksAnswer user = askUserHooks(globalObject, path);
@@ -1437,6 +1475,8 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
         RELEASE_AND_RETURN(scope, Zig::createObjectModuleSourceCode(globalObject, exports, WTF::move(key)));
     }
 
+    // The fetch begins before servesVirtualModule, whose table.keyOf is user code that can fill a record of the key.
+    uint64_t began = tables.nextOrder();
     if (!target) {
         bool virtualModule = servesVirtualModule(globalObject, key);
         RETURN_IF_EXCEPTION(scope, {});
@@ -1455,6 +1495,7 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
         !!target,
         tables.isOwnedKey(key),
         binder,
+        began,
     };
 
     UserHooksAnswer user = askUserHooks(globalObject, fetch.plainPath);
@@ -1477,20 +1518,36 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
         RELEASE_AND_RETURN(scope, JSPromise::resolvedPromise(globalObject, loaded));
     }
     const CheckedAnswer* decision = user.settled ? &*user.settled : nullptr;
+    auto superseding = supersedingRecord(globalObject, fetch, decision);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (superseding)
+        return *superseding;
     BunString keyZ = Bun::toString(key);
     // The user's hooks may have dropped the table.
     table = tables.tableOfId(fetch.tableId);
+    // A table's own answer makes the key (loadUnderTable), so a `require`'s record that an answer filled while the key
+    // stays unmade holds the user's hooks' decision.
+    auto noteDecided = [&](JSValue served) {
+        if (target && decision && served == JSValue(target))
+            markDecidedUnmade(globalObject, target, key);
+    };
     if (!table) {
         if (!decision)
             return {};
         JSValue served = serveAnswer<allowPromise>(globalObject, *decision, { &keyZ, referrer, target });
         RETURN_IF_EXCEPTION(scope, {});
+        noteDecided(served);
         RELEASE_AND_RETURN(scope, target ? requireResultOf(globalObject, served, target) : served);
     }
-    if (!fetch.type.isNull())
-        RELEASE_AND_RETURN(scope, serveTypedRequest<allowPromise>(globalObject, fetch, table, decision, target));
+    if (!fetch.type.isNull()) {
+        JSValue served = serveTypedRequest<allowPromise>(globalObject, fetch, table, decision, target);
+        RETURN_IF_EXCEPTION(scope, {});
+        noteDecided(served);
+        return served;
+    }
     JSValue loaded = loadUnderTable<allowPromise>(globalObject, fetch, table, decision, target);
     RETURN_IF_EXCEPTION(scope, {});
+    noteDecided(loaded);
     RELEASE_AND_RETURN(scope, target ? requireResultOf(globalObject, loaded, target) : loaded);
 }
 
