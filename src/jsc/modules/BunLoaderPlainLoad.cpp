@@ -336,8 +336,10 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
         RETURN_IF_EXCEPTION(scope, {});
         JSValue result = requireResultOf(globalObject, served, target);
         RETURN_IF_EXCEPTION(scope, {});
-        if (result == JSValue(target))
-            return target;
+        if (result == JSValue(target)) {
+            markDecidedUnmade(globalObject, target, key);
+            RELEASE_AND_RETURN(scope, target);
+        }
         // The key's JavaScript entry takes the decision only when the entry found was a typed asset of the key.
         return provide(result);
     }

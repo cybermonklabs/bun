@@ -49,6 +49,10 @@ public:
     // This realm's number, unique in the process: a table id is unique only in its realm, and a text that an earlier
     // realm numbered, such as one `bun test --isolate` replaced, can outlive it.
     uint64_t realm() const { return m_realm; }
+    // The next place in this realm's one order of keyed fetch starts and of the decisions that fill a `require`'s
+    // record while no load made its key (KeyedFetch::began, JSCommonJSModule::decidedUnmadeAt), so that fetches and
+    // records of any two loads of the realm compare.
+    uint64_t nextOrder() { return ++m_lastOrder; }
     bool holds(const WTF::String& query) const { return m_byQuery.contains(query); }
     bool splitsEveryKeyAtFirst() const { return m_madeKeys.isEmpty() && m_pathArgument.isNull(); }
     // Records `key`, which Bun received as a table's answer or as a key given to a `bun:loader` function, as made by a
@@ -142,6 +146,7 @@ private:
     // once the load is dropped, since a key outlives its table.
     WTF::HashMap<WTF::String, unsigned> m_madeKeys;
     uint64_t m_lastId { 0 };
+    uint64_t m_lastOrder { 0 };
     uint64_t m_realm { 0 };
     std::optional<PendingImport> m_pendingImport;
     PlainTable m_plainTable;
@@ -296,6 +301,12 @@ void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF:
 // as a `require` does, and gives a CommonJS text to `binder` (createCommonJSModule).
 template<bool allowPromise>
 JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, JSCommonJSModule* target, JSCommonJSModule* binder);
+
+// fetchKeyedSource, requireLoadRecord and fetchCommonJSModule, as a `require`'s record takes its result from a user
+// hook's decision (on fetchCommonJSModule's route also from a `build.module()` module): stamps `record` with the realm's
+// next order (JSCommonJSModule::decidedUnmadeAt) when no load has made `key` by then. answer-boundary.test.ts refuses
+// that read in fetchKeyedSource and requireLoadRecord, so that no fetch carries a snapshot of it, and allows it here.
+void markDecidedUnmade(Zig::GlobalObject*, JSCommonJSModule* record, const WTF::String& key);
 
 namespace KeyedLoad {
 // The module key of the load `tableId`'s own `node:module` record, which every `{ boundModule: true }` answer binds.

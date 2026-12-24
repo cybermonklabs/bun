@@ -790,6 +790,9 @@ JSValue fetchCommonJSModule(
 
             // If we assigned module.exports to the virtual module, we're done here.
             if (promiseOrCommonJSModule == target) {
+                // A plain table's answer and a mock.module() module are no user hook's decision.
+                if (!planned && !wasModuleMock)
+                    Bun::markDecidedUnmade(globalObject, target, specifierWtfString);
                 RELEASE_AND_RETURN(scope, target);
             }
             JSPromise* promise = uncheckedDowncast<JSPromise>(promiseOrCommonJSModule);
@@ -865,6 +868,9 @@ JSValue fetchCommonJSModule(
 
             // If we assigned module.exports to the virtual module, we're done here.
             if (promiseOrCommonJSModule == target) {
+                // A plain table's answer and a mock.module() module are no user hook's decision.
+                if (!planned && !wasModuleMock)
+                    Bun::markDecidedUnmade(globalObject, target, specifierWtfString);
                 RELEASE_AND_RETURN(scope, target);
             }
             JSPromise* promise = uncheckedDowncast<JSPromise>(promiseOrCommonJSModule);
