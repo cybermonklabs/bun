@@ -1038,6 +1038,11 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         }
     }
 
+    // CommonJS.ts requireResolved and requireESMFromHijackedExtension take the record itself as a CommonJS module
+    // whose body ran.
+    if (frame.tookText)
+        return JSValue::encode(requireRecord);
+
     auto* ns = record->getModuleNamespace(globalObject, false);
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(ns);
@@ -3845,6 +3850,16 @@ static JSC::JSPromise* resolvedInternalPromise(JSC::JSGlobalObject* globalObject
     JSPromise* promise = JSPromise::create(vm, globalObject->promiseStructure());
     promise->fulfill(vm, value);
     return promise;
+}
+
+void GlobalObject::requireBinderTookText(Bun::JSCommonJSModule* record)
+{
+    for (auto* frame = m_requireBinderFrames; frame; frame = frame->prev) {
+        if (frame->record == record) {
+            frame->tookText = true;
+            return;
+        }
+    }
 }
 
 JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,

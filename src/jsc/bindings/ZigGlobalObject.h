@@ -814,8 +814,13 @@ public:
         Bun::JSCommonJSModule* record;
         WTF::String key;
         RequireBinderFrame* prev;
+        // That fetch gave `record` its CommonJS text (createCommonJSModule), whose body then ran there, so the require
+        // goes on with the record as Bun's own require of a CommonJS file does.
+        bool tookText { false };
     };
     RequireBinderFrame* m_requireBinderFrames { nullptr };
+    // Marks the innermost frame of `record` once its require's own fetch gave it its text (takesText).
+    void requireBinderTookText(Bun::JSCommonJSModule* record);
 
     // node:crypto deprecation warnings are emitted at most once per realm, like Node, whose
     // flags live in per-realm module state (lib/internal/crypto/keys.js). They must not be

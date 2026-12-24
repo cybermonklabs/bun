@@ -403,7 +403,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalG
         RETURN_IF_EXCEPTION(exportsScope, {});
         // The module loader takes a source only for an entry that no import started loading (provideFetch), so a
         // decision for an entry still being loaded is compiled for its errors alone.
-        KeyedText keyed { key, tableId, 0, "require"_s, KeyedModuleType::Text, String(), !entry || entry->status() == ModuleRegistryEntry::Status::New };
+        KeyedText keyed { key, tableId, 0, "require"_s, KeyedModuleType::Text, String(), !entry || entry->status() == ModuleRegistryEntry::Status::New, nullptr };
         JSValue served = serveAnswer<true>(globalObject, *read, { &keyZ, &referrer, module, &keyed });
         RETURN_IF_EXCEPTION(exportsScope, {});
         JSValue result = requireResultOf(globalObject, served, module);

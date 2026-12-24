@@ -586,7 +586,7 @@ extern "C" void Bun__onFulfillAsyncModule(
     // instead of each round-tripping through the embedder.
 
     if (res->result.value.isCommonJSModule) {
-        auto created = Bun::createCommonJSModule(globalObject, graph, specifierValue, res->result.value);
+        auto created = Bun::createCommonJSModule(globalObject, graph, specifierValue, res->result.value, nullptr);
         EXCEPTION_ASSERT(created.has_value() == !scope.exception());
         if (created.has_value()) {
             JSSourceCode* code = JSSourceCode::create(vm, WTF::move(created.value()));
@@ -1154,7 +1154,8 @@ static JSValue fetchESMSourceCode(
     // another module (BunLoaderKeyedLoad.h fetchRequiredRecord). Where nothing answered (`ownRead`), the import reads the
     // file for itself, as Bun's own import of a file that a `require` loaded does: no table and no hook is asked again,
     // and the transpile below gives that record (createCommonJSModule) or a module of the import's own. A `require`'s
-    // own fetch of the entry that it binds (`binder`) is no later request of the record that it placed.
+    // own fetch of the entry that it binds (`binder`) is no later request of the record that it placed, and its
+    // CommonJS text goes to that record also where no table serves the key and Bun's own fetch below reads the file.
     bool ownRead = false;
     if (!binder && globalObject->m_loadTables.hasOwnedKeys() && !graph && !typeAttribute) {
         WTF::String key = specifier->toWTFString();
@@ -1174,7 +1175,7 @@ static JSValue fetchESMSourceCode(
 
     // A module under a registered key is loaded through its load's table (BunLoaderKeyedLoad.h).
     if (!ownRead && globalObject->m_loadTables.hasTables() && !graph) {
-        JSValue keyed = Bun::fetchKeyedSource<allowPromise>(globalObject, specifier, referrer, typeAttribute);
+        JSValue keyed = Bun::fetchKeyedSource<allowPromise>(globalObject, specifier, referrer, typeAttribute, nullptr, binder);
         if (auto* exception = scope.exception()) {
             (void)scope.tryClearException();
             RELEASE_AND_RETURN(scope, reject(exception));
@@ -1216,7 +1217,7 @@ static JSValue fetchESMSourceCode(
 
         // This can happen if it's a `bun build --compile`'d CommonJS file
         if (res->result.value.isCommonJSModule) {
-            auto created = Bun::createCommonJSModule(globalObject, graph, specifierJS, res->result.value);
+            auto created = Bun::createCommonJSModule(globalObject, graph, specifierJS, res->result.value, binder);
             EXCEPTION_ASSERT(created.has_value() == !scope.exception());
             if (created.has_value()) {
                 RELEASE_AND_RETURN(scope, rejectOrResolve(JSSourceCode::create(vm, WTF::move(created.value()))));
@@ -1313,7 +1314,7 @@ static JSValue fetchESMSourceCode(
             // affects CJS evaluation, so don't serve a cached Program-type provider
             // when one is active in this global — fall through to re-transpile.
             if (!globalObject->hasOverriddenModuleWrapper) {
-                auto created = Bun::createCommonJSModule(globalObject, graph, specifierJS, Ref(*cached), cached->m_tag == ResolvedSourceTagPackageJSONTypeModule);
+                auto created = Bun::createCommonJSModule(globalObject, graph, specifierJS, Ref(*cached), cached->m_tag == ResolvedSourceTagPackageJSONTypeModule, binder);
                 EXCEPTION_ASSERT(created.has_value() == !scope.exception());
                 if (created.has_value()) {
                     RELEASE_AND_RETURN(scope, rejectOrResolve(JSSourceCode::create(vm, WTF::move(created.value()))));
@@ -1340,7 +1341,7 @@ static JSValue fetchESMSourceCode(
     }
 
     if (res->success && res->result.value.isCommonJSModule) {
-        auto created = Bun::createCommonJSModule(globalObject, graph, specifierJS, res->result.value);
+        auto created = Bun::createCommonJSModule(globalObject, graph, specifierJS, res->result.value, binder);
         EXCEPTION_ASSERT(created.has_value() == !scope.exception());
         if (created.has_value()) {
             RELEASE_AND_RETURN(scope, rejectOrResolve(JSSourceCode::create(vm, WTF::move(created.value()))));

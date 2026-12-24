@@ -1664,7 +1664,8 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     bool isBuiltIn,
     uint64_t loadTableId,
     unsigned loadText,
-    bool ownRead)
+    bool ownRead,
+    JSCommonJSModule* binder)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1681,10 +1682,8 @@ std::optional<JSC::SourceCode> createCommonJSModule(
         moduleObject = dynamicDowncast<JSCommonJSModule>(entry);
     }
 
-    // A record that Bun's own `require` of a load's key placed before the key's text was fetched (CommonJS.ts
-    // requireResolved) gets that text, as Bun's own `require` evaluates a file into the record it placed.
-    bool requirePlaced = loadTableId && moduleObject && !moduleObject->hasEvaluated && moduleObject->sourceCode.isNull();
-    if (!moduleObject || requirePlaced) {
+    bool takes = takesText(moduleObject, binder);
+    if (!moduleObject || takes) {
         String keyedTextKey = loadTableId ? requireMapKey->value(globalObject) : String();
         RETURN_IF_EXCEPTION(scope, {});
         if (globalObject->hasOverriddenModuleWrapper) [[unlikely]] {
@@ -1703,8 +1702,9 @@ std::optional<JSC::SourceCode> createCommonJSModule(
             Bun::IsolatedModuleCache::insert(vm, sourceURL, sourceProvider.get());
         }
         sourceOrigin = sourceProvider->sourceOrigin();
-        if (requirePlaced) {
+        if (takes) {
             moduleObject->sourceCode = JSC::SourceCode(WTF::move(sourceProvider));
+            globalObject->requireBinderTookText(moduleObject);
         } else {
             moduleObject = createRequireMapModule(globalObject, graph, requireMap, requireMapKey, sourceURL, JSC::SourceCode(WTF::move(sourceProvider)));
             RETURN_IF_EXCEPTION(scope, {});
@@ -1852,7 +1852,8 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     JSModuleGraph* graph,
     JSC::JSString* requireMapKey,
     Ref<JSC::SourceProvider>&& sourceProvider,
-    bool ignoreESModuleAnnotation)
+    bool ignoreESModuleAnnotation,
+    JSCommonJSModule* binder)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1868,7 +1869,10 @@ std::optional<JSC::SourceCode> createCommonJSModule(
         moduleObject = dynamicDowncast<JSCommonJSModule>(entry);
     }
 
-    if (!moduleObject) {
+    if (takesText(moduleObject, binder)) {
+        moduleObject->sourceCode = JSC::SourceCode(WTF::move(sourceProvider));
+        globalObject->requireBinderTookText(moduleObject);
+    } else if (!moduleObject) {
         moduleObject = createRequireMapModule(globalObject, graph, requireMap, requireMapKey, sourceURL, JSC::SourceCode(WTF::move(sourceProvider)));
         RETURN_IF_EXCEPTION(scope, {});
     }

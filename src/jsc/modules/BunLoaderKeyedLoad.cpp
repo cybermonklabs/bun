@@ -240,6 +240,10 @@ struct KeyedFetch {
     // A load had made the key when the fetch began: only then does a CommonJS record that a later request leaves in
     // Bun's require map supersede the fetch (supersedingRecord).
     bool made;
+    // The record that a `require` placed, when this is that require's own fetch of the import entry it binds
+    // (functionEsmLoadSync), and null for every other fetch: a CommonJS text goes to it (createCommonJSModule). Such a
+    // fetch refuses a pending answer as a `require` does, so the record never outlives it here.
+    JSCommonJSModule* binder;
 };
 
 // Keeps what BunLoader__transpileKeyed's second pass found in the key's text (`linked`, NUL, `written`, NUL, `site`,
@@ -285,7 +289,7 @@ static JSValue sourceCodeOf(Zig::GlobalObject* globalObject, const KeyedFetch& f
     }
     auto& source = res.result.value;
     if (source.isCommonJSModule) {
-        auto created = Bun::createCommonJSModule(globalObject, nullptr, jsString(vm, fetch.key), source, false, fetch.tableId, text, true);
+        auto created = Bun::createCommonJSModule(globalObject, nullptr, jsString(vm, fetch.key), source, false, fetch.tableId, text, true, fetch.binder);
         RETURN_IF_EXCEPTION(scope, {});
         if (!created.has_value())
             return {};
@@ -449,7 +453,7 @@ static JSValue serveTypedRequest(Zig::GlobalObject* globalObject, const KeyedFet
     auto* loader = globalObject->moduleLoader();
     Identifier keyIdentifier = Identifier::fromString(vm, fetch.key);
     if (decision) {
-        KeyedText keyed { fetch.key, fetch.tableId, 0, target ? "require"_s : "import"_s, KeyedModuleType::Text, fetch.referrer, !target || requireEntryTakes(globalObject, fetch.key) };
+        KeyedText keyed { fetch.key, fetch.tableId, 0, target ? "require"_s : "import"_s, KeyedModuleType::Text, fetch.referrer, !target || requireEntryTakes(globalObject, fetch.key), fetch.binder };
         // A text of another loader is no text of the load: it leaves the key's written specifiers alone.
         bool javaScript = decision->checked.type == OnLoadResultTypeCode && isJavaScriptLoader(decision->checked.value.sourceText.loader);
         JSValue served = serveAnswer<allowPromise>(globalObject, *decision, { &key, &referrer, target, javaScript ? &keyed : nullptr });
@@ -509,7 +513,7 @@ static JSValue loadUnderTable(Zig::GlobalObject* globalObject, const KeyedFetch&
     bool forwarded = served == decision;
     ASCIILiteral report = forwarded ? (fetch.require ? "require"_s : "import"_s) : ASCIILiteral();
     bool entryTakes = !forwarded || !fetch.require || requireEntryTakes(globalObject, fetch.key);
-    KeyedText keyed { fetch.key, fetch.tableId, text, report, decision ? KeyedModuleType::Text : keyedModuleTypeOf(globalObject, fetch), fetch.referrer, entryTakes };
+    KeyedText keyed { fetch.key, fetch.tableId, text, report, decision ? KeyedModuleType::Text : keyedModuleTypeOf(globalObject, fetch), fetch.referrer, entryTakes, fetch.binder };
     BunString key = Bun::toString(fetch.key);
     BunString referrer = Bun::toString(fetch.referrer);
     JSValue result = serveAnswer<allowPromise>(globalObject, *served, { &key, &referrer, target, &keyed });
@@ -1269,7 +1273,7 @@ JSValue keyedTranspile(Zig::GlobalObject* globalObject, const KeyedText& keyed, 
             LoadTextIdentity identity { keyed.tableId, text, false };
             return requireTranspiledSource<false>(globalObject->bunVM(), vm, globalObject, globalObject->moduleLoader(), &res, target, keyed.key, jsString(vm, keyed.key), nullptr, &identity, scope);
         }
-        auto created = Bun::createCommonJSModule(globalObject, nullptr, jsString(vm, keyed.key), source, false, keyed.tableId, text);
+        auto created = Bun::createCommonJSModule(globalObject, nullptr, jsString(vm, keyed.key), source, false, keyed.tableId, text, false, keyed.binder);
         RETURN_IF_EXCEPTION(scope, {});
         RELEASE_AND_RETURN(scope, JSSourceCode::create(vm, WTF::move(created.value())));
     }
@@ -1314,7 +1318,7 @@ void serveForLiveRecord(Zig::GlobalObject* globalObject, const CheckedAnswer& an
 }
 
 template<bool allowPromise>
-JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, BunString* referrer, BunString* typeAttribute, JSCommonJSModule* target)
+JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, BunString* referrer, BunString* typeAttribute, JSCommonJSModule* target, JSCommonJSModule* binder)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1349,13 +1353,14 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
         table->id,
         !!target,
         tables.isOwnedKey(key),
+        binder,
     };
 
     UserHooksAnswer user = askUserHooks(globalObject, fetch.plainPath);
     RETURN_IF_EXCEPTION(scope, {});
     if (user.state == UserHooksAnswer::State::Pending) {
         auto* promise = uncheckedDowncast<JSPromise>(user.promise);
-        if (target) {
+        if (target || binder) {
             scope.release();
             refusePendingRequire(globalObject, promise, fetch.plainPath, referrer);
             return {};
@@ -1388,8 +1393,8 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
     RELEASE_AND_RETURN(scope, target ? requireResultOf(globalObject, loaded, target) : loaded);
 }
 
-template JSValue fetchKeyedSource<true>(Zig::GlobalObject*, BunString*, BunString*, BunString*, JSCommonJSModule*);
-template JSValue fetchKeyedSource<false>(Zig::GlobalObject*, BunString*, BunString*, BunString*, JSCommonJSModule*);
+template JSValue fetchKeyedSource<true>(Zig::GlobalObject*, BunString*, BunString*, BunString*, JSCommonJSModule*, JSCommonJSModule*);
+template JSValue fetchKeyedSource<false>(Zig::GlobalObject*, BunString*, BunString*, BunString*, JSCommonJSModule*, JSCommonJSModule*);
 
 JSC_DEFINE_HOST_FUNCTION(jsBunLoader_registerLoad, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {

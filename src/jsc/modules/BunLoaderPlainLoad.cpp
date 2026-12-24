@@ -307,7 +307,7 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     };
     if (!entry) {
         BunString keyZ = Bun::toString(key);
-        JSValue source = fetchKeyedSource<true>(globalObject, &keyZ, referrer, typeAttribute, target);
+        JSValue source = fetchKeyedSource<true>(globalObject, &keyZ, referrer, typeAttribute, target, nullptr);
         RETURN_IF_EXCEPTION(scope, {});
         // The require is done: `target` holds what Bun's own `require` gives (requireTranspiledSource), or -1 binds an
         // ES module that the module loader took.

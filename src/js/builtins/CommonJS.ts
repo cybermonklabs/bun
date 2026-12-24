@@ -138,8 +138,12 @@ export function requireResolved(
       requireMap.$delete(id);
       throw exception;
     }
+  }
 
-    const namespace = out;
+  // `mod` itself comes back where the loader's fetch for this require gave `mod` its CommonJS text, whose body ran
+  // there (functionEsmLoadSync): the require goes on as Bun's own require of the file does.
+  if (out !== mod) {
+    const namespace = out as RequiredESMNamespace;
     // In a require cycle the namespace is live while the module body is still
     // running, so an export named `__esModule` / `module.exports` may be in TDZ.
     let esModule, moduleExports;
@@ -235,6 +239,9 @@ export function requireESMFromHijackedExtension(this: JSCommonJSModule, id: stri
   // normally the module that the require placed for `id`; functionEsmLoadSync takes it as such only when the require
   // map holds it under `id`.
   const namespace = $requireESM(id, this, this);
+  // `this` itself comes back where the loader's fetch for this require gave `this` its CommonJS text, whose body ran
+  // there (functionEsmLoadSync), so the body's exports stand, as after Bun's own require of the file.
+  if (namespace === this) return;
 
   // See `overridableRequire`: TDZ-safe reads for the require-cycle case.
   let esModule, moduleExports;

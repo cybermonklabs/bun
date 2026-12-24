@@ -291,9 +291,11 @@ void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF:
 // (refusePendingRequire), and the result is `target` when an object answer gave it its exports, a table's commonjs
 // answer filled it, or a CommonJS body, a data value or an extension handler's exports went into it as Bun's own
 // `require` gives them (requireTranspiledSource), -1 once that `require` handed the module loader an ES module, else the
-// source to provide (requireResultOf).
+// source to provide (requireResultOf). Given `binder`, the record that a `require` placed, the fetch is that require's
+// own fetch of the import entry it binds (functionEsmLoadSync): it gives the entry its source, refuses a pending answer
+// as a `require` does, and gives a CommonJS text to `binder` (createCommonJSModule).
 template<bool allowPromise>
-JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, JSCommonJSModule* target = nullptr);
+JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, JSCommonJSModule* target, JSCommonJSModule* binder);
 
 namespace KeyedLoad {
 // The module key of the load `tableId`'s own `node:module` record, which every `{ boundModule: true }` answer binds.

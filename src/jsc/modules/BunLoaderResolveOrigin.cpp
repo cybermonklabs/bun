@@ -18,6 +18,8 @@
 #include <JavaScriptCore/JSMap.h>
 #include <JavaScriptCore/JSMapInlines.h>
 #include <JavaScriptCore/JSModuleLoader.h>
+#include <JavaScriptCore/JSModuleRecord.h>
+#include <JavaScriptCore/ModuleRegistryEntry.h>
 #include <JavaScriptCore/ScriptFetchParameters.h>
 
 namespace Bun {
@@ -276,8 +278,12 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
         RETURN_IF_EXCEPTION(scope, {});
     }
     // The child edge that Bun's own require adds for a first load, which it adds for a CommonJS body or an object's
-    // __esModule default and not for an ES module (CommonJS.ts requireResolved): its map hit adds the same edge.
-    if (module && module->hasEvaluated) {
+    // __esModule default and not for an ES module (CommonJS.ts requireResolved): its map hit adds the same edge. The
+    // record of the key's JavaScript entry tells an ES module, since user code can mark the module loaded meanwhile.
+    auto* esEntry = globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(vm, resolved), ScriptFetchParameters::Type::JavaScript);
+    auto* esRecord = esEntry ? esEntry->record() : nullptr;
+    bool esModule = esRecord && dynamicDowncast<JSModuleRecord>(esRecord);
+    if (module && module->hasEvaluated && !esModule) {
         requireAsBun();
         RETURN_IF_EXCEPTION(scope, {});
     }

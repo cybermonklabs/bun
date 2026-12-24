@@ -56,6 +56,9 @@ struct KeyedText {
     // Whether the entry that gets the compiled text takes it: only then does the text take its number, make its report
     // and keep what its imports wrote, before its module runs. Any other text is compiled for its errors only.
     bool entryTakes { true };
+    // A `require`'s own fetch of the import entry it binds: the record that it placed takes a CommonJS text
+    // (KeyedFetch::binder); null for every other text.
+    JSCommonJSModule* binder;
 };
 
 // Bun's transpile of `code` as the keyed text `keyed` (transpileKeyedText): the module source of what Bun printed, or

@@ -200,6 +200,14 @@ void wrapCommonJSForRequire(ResolvedSource&, const WTF::String& start, const WTF
 // together with one of the graph's modules (whose loader's ES modules it also lists).
 JSC::JSValue createRequireCacheObject(JSC::JSGlobalObject*, JSC::JSMap* requireMap, JSCommonJSModule* owner = nullptr);
 
+// Whether `record`, a module that a require cache holds for a key, takes the text that a fetch of the key gives: only
+// when the fetch's target is that record, the record of the `require` that made the fetch, and only while the record
+// has neither run a body nor got a text. Every other request binds the record as it is, as Bun's own import does.
+inline bool takesText(const JSCommonJSModule* record, const JSCommonJSModule* target)
+{
+    return record && record == target && !record->hasEvaluated && record->sourceCode.isNull();
+}
+
 // `graph`: the Bun.ModuleGraph whose loader is importing the file (the module goes in
 // its require cache), or null for the global object's loader.
 std::optional<JSC::SourceCode> createCommonJSModule(
@@ -209,17 +217,23 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     ResolvedSource& source,
     bool isBuiltIn,
     // A text of a `bun:loader` load: its provider carries the text number, and no `--isolate` global may reuse it.
-    uint64_t loadTableId = 0,
-    unsigned loadText = 0,
+    uint64_t loadTableId,
+    unsigned loadText,
     // The text is Bun's own read of the key's file, which no hook or load answer decided (fromOwnRead).
-    bool ownRead = false);
+    bool ownRead,
+    // The record that a `require` placed for the key, when this is that require's own fetch of the import entry it
+    // binds (functionEsmLoadSync), and null for every other fetch: the record takes the text (takesText), as Bun's own
+    // require evaluates a file into the record that it placed. Any other record that the require cache holds is bound
+    // as it is.
+    JSCommonJSModule* binder);
 
 std::optional<JSC::SourceCode> createCommonJSModule(
     Zig::GlobalObject* globalObject,
     JSModuleGraph* graph,
     JSC::JSString* specifierValue,
     Ref<JSC::SourceProvider>&& provider,
-    bool ignoreESModuleAnnotation);
+    bool ignoreESModuleAnnotation,
+    JSCommonJSModule* binder);
 
 // The CommonJS record that the global require cache holds under `requireMapKey`, in whatever state, or null when it
 // holds none.
@@ -242,9 +256,10 @@ inline std::optional<JSC::SourceCode> createCommonJSModule(
     Zig::GlobalObject* globalObject,
     JSModuleGraph* graph,
     JSC::JSString* specifierValue,
-    ResolvedSource& source)
+    ResolvedSource& source,
+    JSCommonJSModule* binder)
 {
-    return createCommonJSModule(globalObject, graph, specifierValue, source, false);
+    return createCommonJSModule(globalObject, graph, specifierValue, source, false, 0, 0, false, binder);
 }
 
 class RequireResolveFunctionPrototype final : public JSC::JSNonFinalObject {
