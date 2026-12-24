@@ -297,6 +297,11 @@ void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF:
 template<bool allowPromise>
 JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, JSCommonJSModule* target, JSCommonJSModule* binder);
 
+// fetchKeyedSource and requireLoadRecord, as a `require`'s record takes its result from a user hook's decision: marks
+// `record` (JSCommonJSModule::decidedUnmade) when no load has made `key` by then. It reads that fact for them because
+// answer-boundary.test.ts allows that read only at named places, so that no fetch carries a snapshot of it.
+void markDecidedUnmade(Zig::GlobalObject*, JSCommonJSModule* record, const WTF::String& key);
+
 namespace KeyedLoad {
 // The module key of the load `tableId`'s own `node:module` record, which every `{ boundModule: true }` answer binds.
 WTF::String boundModuleKey(uint64_t tableId);
