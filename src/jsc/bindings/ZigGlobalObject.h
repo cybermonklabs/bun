@@ -814,16 +814,23 @@ public:
         Bun::JSCommonJSModule* record;
         WTF::String key;
         RequireBinderFrame* prev;
-        // That fetch gave `record` its CommonJS text (createCommonJSModule), whose body then ran there, so the require
-        // goes on with the record as Bun's own require of a CommonJS file does.
-        bool tookText { false };
+        // The require bound the entry without reading the file (JSCommonJSModule::bindsUnread), so its own fetch reads
+        // it first as Bun's own require does (requireBinderReads); otherwise the require read it already and left the
+        // module to that fetch, which reads it as an import does.
+        bool readsAsRequire;
+        // That fetch gave `record` what Bun's own require keeps in its record: its CommonJS text
+        // (createCommonJSModule), whose body then runs there, a data value or a replaced handler's exports
+        // (requireBinderTakes). The require goes on with the record as Bun's own require of the file does.
+        bool tookResult { false };
         // That fetch's result, where functionEsmLoadSync made the fetch before the loader asked for it: the loader's
         // fetch for the require gets it (moduleLoaderFetch).
         JSC::JSPromise* fetched { nullptr };
     };
     RequireBinderFrame* m_requireBinderFrames { nullptr };
-    // Marks the innermost frame of `record` once its require's own fetch gave it its text (takesText).
-    void requireBinderTookText(Bun::JSCommonJSModule* record);
+    // Marks the innermost frame of `record` once its require's own fetch gave it what Bun's own require keeps there.
+    void requireBinderTookResult(Bun::JSCommonJSModule* record);
+    // Whether the innermost frame of `record` is the own fetch of a require that reads the file first (readsAsRequire).
+    bool requireBinderReads(const Bun::JSCommonJSModule* record) const;
 
     // node:crypto deprecation warnings are emitted at most once per realm, like Node, whose
     // flags live in per-realm module state (lib/internal/crypto/keys.js). They must not be

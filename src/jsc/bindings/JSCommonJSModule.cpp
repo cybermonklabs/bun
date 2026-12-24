@@ -1710,7 +1710,7 @@ std::optional<JSC::SourceCode> createCommonJSModule(
         sourceOrigin = sourceProvider->sourceOrigin();
         if (takes) {
             moduleObject->sourceCode = JSC::SourceCode(WTF::move(sourceProvider));
-            globalObject->requireBinderTookText(moduleObject);
+            globalObject->requireBinderTookResult(moduleObject);
         } else {
             moduleObject = createRequireMapModule(globalObject, graph, requireMap, requireMapKey, sourceURL, JSC::SourceCode(WTF::move(sourceProvider)));
             RETURN_IF_EXCEPTION(scope, {});
@@ -1877,7 +1877,7 @@ std::optional<JSC::SourceCode> createCommonJSModule(
 
     if (takesText(moduleObject, binder)) {
         moduleObject->sourceCode = JSC::SourceCode(WTF::move(sourceProvider));
-        globalObject->requireBinderTookText(moduleObject);
+        globalObject->requireBinderTookResult(moduleObject);
     } else if (!moduleObject) {
         moduleObject = createRequireMapModule(globalObject, graph, requireMap, requireMapKey, sourceURL, JSC::SourceCode(WTF::move(sourceProvider)));
         RETURN_IF_EXCEPTION(scope, {});

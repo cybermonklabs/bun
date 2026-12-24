@@ -939,6 +939,7 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
     // The loader the requirer's require() binds ES modules to (CommonJS.ts requireESM).
     auto* requirer = dynamicDowncast<Bun::JSCommonJSModule>(callFrame->argument(1));
     auto* requireRecord = dynamicDowncast<Bun::JSCommonJSModule>(callFrame->argument(2));
+    bool requireReads = requireRecord && std::exchange(requireRecord->bindsUnread, false);
     JSC::JSModuleLoader* loader = Bun::moduleLoaderOf(globalObject, scope, requirer ? requirer->moduleGraph() : nullptr);
     RETURN_IF_EXCEPTION(scope, {});
     bool entryExistedBefore = false;
@@ -958,10 +959,11 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         // That fetch is the require's own, so its text goes to the record that the require placed, the one Bun's
         // require cache holds for the key: a JavaScript parameters object of its own, which the loader hands to that
         // fetch alone, tells moduleLoaderFetch so. Where the loader is making the entry's record from the import's
-        // answer (LoadTables::recordInMaking), the require makes no such fetch: a decision or a text that the require
-        // gave the loader binds that entry, which takes no other source, as Bun's own `require` binds it, with the hooks
-        // asked no more.
-        if (requireRecord && !requireRecord->moduleGraph() && entry->status() == JSC::ModuleRegistryEntry::Status::Fetching && !globalObject->m_loadTables.recordInMaking(keyString)) {
+        // answer (LoadTables::recordInMaking), the require makes that fetch only to read the file, for a record that it
+        // bound without reading it (bindsUnread), as Bun's own `require` reads a file whose entry is not past Fetching
+        // (fetchCommonJSModule). A decision or a text that the require gave the loader binds that entry, which takes no
+        // other source, as Bun's own `require` binds it, with the hooks asked no more.
+        if (requireRecord && !requireRecord->moduleGraph() && entry->status() == JSC::ModuleRegistryEntry::Status::Fetching && (requireReads || !globalObject->m_loadTables.recordInMaking(keyString))) {
             JSValue placed = globalObject->requireMap()->get(globalObject, keyValue);
             RETURN_IF_EXCEPTION(scope, {});
             if (placed == JSValue(requireRecord))
@@ -969,19 +971,19 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         }
     }
 
-    Zig::GlobalObject::RequireBinderFrame frame { binderParameters.get(), requireRecord, keyString, globalObject->m_requireBinderFrames };
+    Zig::GlobalObject::RequireBinderFrame frame { binderParameters.get(), requireRecord, keyString, globalObject->m_requireBinderFrames, requireReads };
     if (binderParameters)
         globalObject->m_requireBinderFrames = &frame;
     auto removeFrame = WTF::makeScopeExit([&] {
         if (binderParameters)
             globalObject->m_requireBinderFrames = frame.prev;
     });
-    // The require's own fetch of a load's key is made here first. Where it gave the record its CommonJS text, whose body
-    // runs in the record now, the module loader never gets it, as Bun's own require compiles a file into its own record
-    // while an import of the file is only Fetching (fetchCommonJSModule): the import in flight is answered on its own,
-    // with this record where a load made the key by then (supersedingRecord). Any other result is what the loader's
-    // fetch for this require gives the import's entry (moduleLoaderFetch). A key of no load keeps that fetch where the
-    // loader makes it.
+    // The require's own fetch of a load's key is made here first. Where it gave the record what Bun's own require
+    // keeps there, a CommonJS text, whose body runs in the record now, a data value or a replaced handler's exports,
+    // the module loader never gets it, as Bun's own require gives a file to its own record while an import of the file
+    // is only Fetching (fetchCommonJSModule): the import in flight is answered on its own, with this record where a
+    // load made the key by then (supersedingRecord). Any other result is what the loader's fetch for this require
+    // gives the import's entry (moduleLoaderFetch). A key of no load keeps that fetch where the loader makes it.
     if (binderParameters && (globalObject->m_loadTables.tableOfKey(keyString) || globalObject->m_loadTables.isOwnedKey(keyString))) {
         JSC::VM::SynchronousModuleQueue queue;
         queue.prev = vm.m_synchronousModuleQueue;
@@ -991,7 +993,7 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
             JSC::JSModuleLoader::drainSynchronousModuleQueue(globalObject);
         vm.m_synchronousModuleQueue = queue.prev;
         RETURN_IF_EXCEPTION(scope, {});
-        if (frame.tookText) {
+        if (frame.tookResult) {
             requireRecord->load(vm, globalObject);
             RETURN_IF_EXCEPTION(scope, {});
             return JSValue::encode(requireRecord);
@@ -1065,7 +1067,7 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
 
     // CommonJS.ts requireResolved and requireESMFromHijackedExtension take the record itself as a CommonJS module
     // whose body ran.
-    if (frame.tookText)
+    if (frame.tookResult)
         return JSValue::encode(requireRecord);
 
     auto* ns = record->getModuleNamespace(globalObject, false);
@@ -3877,14 +3879,23 @@ static JSC::JSPromise* resolvedInternalPromise(JSC::JSGlobalObject* globalObject
     return promise;
 }
 
-void GlobalObject::requireBinderTookText(Bun::JSCommonJSModule* record)
+void GlobalObject::requireBinderTookResult(Bun::JSCommonJSModule* record)
 {
     for (auto* frame = m_requireBinderFrames; frame; frame = frame->prev) {
         if (frame->record == record) {
-            frame->tookText = true;
+            frame->tookResult = true;
             return;
         }
     }
+}
+
+bool GlobalObject::requireBinderReads(const Bun::JSCommonJSModule* record) const
+{
+    for (auto* frame = m_requireBinderFrames; frame; frame = frame->prev) {
+        if (frame->record == record)
+            return frame->readsAsRequire;
+    }
+    return false;
 }
 
 JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
