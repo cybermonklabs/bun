@@ -817,6 +817,9 @@ public:
         // That fetch gave `record` its CommonJS text (createCommonJSModule), whose body then ran there, so the require
         // goes on with the record as Bun's own require of a CommonJS file does.
         bool tookText { false };
+        // That fetch's result, where functionEsmLoadSync made the fetch before the loader asked for it: the loader's
+        // fetch for the require gets it (moduleLoaderFetch).
+        JSC::JSPromise* fetched { nullptr };
     };
     RequireBinderFrame* m_requireBinderFrames { nullptr };
     // Marks the innermost frame of `record` once its require's own fetch gave it its text (takesText).

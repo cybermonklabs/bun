@@ -617,9 +617,11 @@ static ScriptFetchParameters::Type fetchTypeOf(const String& type)
 
 // The record that another request of `fetch.key` installed while this fetch's hook answer was pending, which then
 // supersedes the fetch: the record of the fetch's own entry once it is past Fetching, which the module loader keeps
-// whatever the fetch gives, or, for an untyped fetch of a key that a load had made when the fetch began, the CommonJS
-// record that Bun's require cache holds for it in whatever state, bridged as record reuse binds it
-// (requiredCommonJSModuleSource). nullopt for none.
+// whatever the fetch gives, or, for an untyped fetch of a key that a load has made by now, as the settled answer is
+// served, the CommonJS record that Bun's require cache holds for it in whatever state, bridged as record reuse binds it
+// (requiredCommonJSModuleSource), but for one that a `require` of the key, before any load made it, filled from a
+// hook's decision (JSCommonJSModule::decidedUnmade), which Bun's own `require` keeps apart from the import already
+// loading the file. nullopt for none.
 static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject, const KeyedFetch& fetch)
 {
     auto& vm = globalObject->vm();
@@ -631,13 +633,19 @@ static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject,
             return JSValue(record);
         return jsUndefined();
     }
-    if (!fetch.type.isNull() || !fetch.made)
+    if (!fetch.type.isNull() || !globalObject->m_loadTables.isOwnedKey(fetch.key))
         return std::nullopt;
     auto* required = requiredCommonJSModule(globalObject, jsString(vm, fetch.key));
     RETURN_IF_EXCEPTION(scope, std::nullopt);
-    if (!required)
+    if (!required || required->decidedUnmade)
         return std::nullopt;
     return JSValue(JSSourceCode::create(vm, requiredCommonJSModuleSource(fetch.key)));
+}
+
+void markDecidedUnmade(Zig::GlobalObject* globalObject, JSCommonJSModule* record, const String& key)
+{
+    if (!globalObject->m_loadTables.isOwnedKey(key))
+        record->decidedUnmade = true;
 }
 
 // An import's fetch once the pending answer of the user's hooks settled with `value`. A fetch that another request's
@@ -1480,17 +1488,29 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
     BunString keyZ = Bun::toString(key);
     // The user's hooks may have dropped the table.
     table = tables.tableOfId(fetch.tableId);
+    // A table's own answer makes the key (loadUnderTable), so a `require`'s record that an answer filled while the key
+    // stays unmade holds the user's hooks' decision.
+    auto noteDecided = [&](JSValue served) {
+        if (target && decision && served == JSValue(target))
+            markDecidedUnmade(globalObject, target, key);
+    };
     if (!table) {
         if (!decision)
             return {};
         JSValue served = serveAnswer<allowPromise>(globalObject, *decision, { &keyZ, referrer, target });
         RETURN_IF_EXCEPTION(scope, {});
+        noteDecided(served);
         RELEASE_AND_RETURN(scope, target ? requireResultOf(globalObject, served, target) : served);
     }
-    if (!fetch.type.isNull())
-        RELEASE_AND_RETURN(scope, serveTypedRequest<allowPromise>(globalObject, fetch, table, decision, target));
+    if (!fetch.type.isNull()) {
+        JSValue served = serveTypedRequest<allowPromise>(globalObject, fetch, table, decision, target);
+        RETURN_IF_EXCEPTION(scope, {});
+        noteDecided(served);
+        return served;
+    }
     JSValue loaded = loadUnderTable<allowPromise>(globalObject, fetch, table, decision, target);
     RETURN_IF_EXCEPTION(scope, {});
+    noteDecided(loaded);
     RELEASE_AND_RETURN(scope, target ? requireResultOf(globalObject, loaded, target) : loaded);
 }
 
