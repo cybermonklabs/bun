@@ -4,6 +4,7 @@
 #include "headers-handwritten.h"
 #include "BunLoaderPlainLoad.h"
 #include <JavaScriptCore/PrivateName.h>
+#include <wtf/HashCountedSet.h>
 #include <wtf/HashMap.h>
 #include <wtf/HashSet.h>
 #include <wtf/Lock.h>
@@ -49,6 +50,11 @@ public:
     // This realm's number, unique in the process: a table id is unique only in its realm, and a text that an earlier
     // realm numbered, such as one `bun test --isolate` replaced, can outlive it.
     uint64_t realm() const { return m_realm; }
+    // The next place in this realm's one order of the starts of a load's requests, each begun while a live table held
+    // the key's query (KeyedFetch::began), and of the decisions that fill a `require`'s record while no load made its
+    // key (JSCommonJSModule::decidedUnmadeAt), so that the requests and records of any two loads of the realm compare,
+    // also once the table of either is dropped.
+    uint64_t nextOrder() { return ++m_lastOrder; }
     bool holds(const WTF::String& query) const { return m_byQuery.contains(query); }
     bool splitsEveryKeyAtFirst() const { return m_madeKeys.isEmpty() && m_pathArgument.isNull(); }
     // Records `key`, which Bun received as a table's answer or as a key given to a `bun:loader` function, as made by a
@@ -107,6 +113,17 @@ public:
     // and nothing is recorded for it, so a later import of the same string splits as any other string does.
     WTF::String& pathArgument() { return m_pathArgument; }
 
+    // The keys whose JavaScript entry's module record the realm's module loader is making from an object answer's
+    // exports, whose getters run then (createObjectModuleSourceCode), counted once per making: a getter can make
+    // another key's record, and a `require` that binds the entry makes the same key's record again inside the first. A
+    // typed import's or a Bun.ModuleGraph's record of the key is another entry and is not counted. Such a key's
+    // entry has no finished record, so a `require` of the key meanwhile gets Bun's own outcome, with the user's hooks
+    // asked once: the hooks' decision in its own record, or the entry itself for an ES module that it hands the module
+    // loader (requireImportedRecord, requireUnderKey, functionEsmLoadSync).
+    bool recordInMaking(const WTF::String& key) const { return m_recordsInMaking.contains(key); }
+    void beginRecord(const WTF::String& key) { m_recordsInMaking.add(key); }
+    void endRecord(const WTF::String& key) { m_recordsInMaking.remove(key); }
+
     // The keys that Bun's own virtual-module path serves although a live load holds their query
     // (servesVirtualModule). The fetch and a `require` of such a key, and the requests of its module's own text, read
     // this record, as the key's text names the load.
@@ -142,11 +159,13 @@ private:
     // once the load is dropped, since a key outlives its table.
     WTF::HashMap<WTF::String, unsigned> m_madeKeys;
     uint64_t m_lastId { 0 };
+    uint64_t m_lastOrder { 0 };
     uint64_t m_realm { 0 };
     std::optional<PendingImport> m_pendingImport;
     PlainTable m_plainTable;
     bool m_routedResolve { false };
     WTF::String m_pathArgument;
+    WTF::HashCountedSet<WTF::String> m_recordsInMaking;
     // Kept for the realm, as JSC keeps the module that the key's first fetch gave and Bun's require cache the module
     // that its first require made.
     WTF::HashSet<WTF::String> m_virtualKeys;
@@ -268,8 +287,9 @@ JSC::JSValue fetchRequiredRecord(Zig::GlobalObject*, JSC::JSString* specifier, c
 
 // fetchCommonJSModule, before any table, for an untyped `require` of `key`, a key that a load made: whether the module
 // loader holds an entry of the key, the ES record that an import made or the entry that an import is still fetching,
-// which the `require` then binds; an entry still fetching gets its record from the key's own fetch. No table is asked
-// here. The user's `file` `onLoad` hooks run once where Bun's own `require` would run them, as for
+// which the `require` then binds; an entry still fetching gets its record from the key's own fetch. An entry whose
+// record the module loader is making now (LoadTables::recordInMaking) is none: the `require` gets Bun's own outcome. No
+// table is asked here. The user's `file` `onLoad` hooks run once where Bun's own `require` would run them, as for
 // fetchRequiredRecord: a pending answer is refused (refusePendingRequire), and a settled one goes through Bun's own
 // handling for a `require` (serveForLiveRecord), whose error, a refusal, code that does not compile or a throwing
 // getter, is thrown; otherwise the entry answers. `referrer` is as Bun's own `require` passes it.
@@ -294,8 +314,15 @@ void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF:
 // source to provide (requireResultOf). Given `binder`, the record that a `require` placed, the fetch is that require's
 // own fetch of the import entry it binds (functionEsmLoadSync): it gives the entry its source, refuses a pending answer
 // as a `require` does, and gives a CommonJS text to `binder` (createCommonJSModule).
+// An import's fetch gives a record of the key that supersedes it in place of its answer (supersedingRecord).
 template<bool allowPromise>
 JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, JSCommonJSModule* target, JSCommonJSModule* binder);
+
+// fetchKeyedSource, requireLoadRecord and fetchCommonJSModule, as a `require`'s record takes its result from a user
+// hook's decision (on fetchCommonJSModule's route also from a `build.module()` module): stamps `record` with the realm's
+// next order (JSCommonJSModule::decidedUnmadeAt) when no load has made `key` by then. answer-boundary.test.ts refuses
+// that read in fetchKeyedSource and requireLoadRecord, so that no fetch carries a snapshot of it, and allows it here.
+void markDecidedUnmade(Zig::GlobalObject*, JSCommonJSModule* record, const WTF::String& key);
 
 namespace KeyedLoad {
 // The module key of the load `tableId`'s own `node:module` record, which every `{ boundModule: true }` answer binds.

@@ -113,6 +113,10 @@ struct PlainRequireAnswer {
     std::optional<CheckedAnswer> user;
     std::optional<CheckedAnswer> table;
     const CheckedAnswer* served { nullptr };
+
+    // Whether Bun serves the user's hooks' decision, which the table passes on with a null answer or by answering that
+    // object itself (askPlainTable, checkTableAnswer).
+    bool servesDecision() const { return user && served == &*user; }
 };
 
 }

@@ -1,5 +1,9 @@
 #include "ObjectModule.h"
+#include <JavaScriptCore/JSModuleLoader.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
+#include <JavaScriptCore/ModuleRegistryEntry.h>
+#include <JavaScriptCore/ScriptFetchParameters.h>
+#include <wtf/Scope.h>
 
 namespace Zig {
 
@@ -37,7 +41,19 @@ JSC::JSSourceCode* createObjectModuleSourceCode(GlobalObject* globalObject, JSC:
 {
     JSC::SyntheticSourceProvider::SyntheticSourceGenerator generator = [object](JSC::JSGlobalObject* lexicalGlobalObject, JSC::Identifier moduleKey, Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues) -> void {
         JSC::EnsureStillAliveScope stillAlive(object);
-        objectModuleExports(defaultGlobalObject(lexicalGlobalObject), object, exportNames, exportValues);
+        auto* global = defaultGlobalObject(lexicalGlobalObject);
+        // Only a making of the key's JavaScript entry in the realm's loader, which is Fetching while it is made, is
+        // counted (LoadTables::recordInMaking): a typed import's or a Bun.ModuleGraph's record of the same key is
+        // another entry, and its making says nothing about the one that an untyped `require` binds.
+        auto* scriptEntry = global->moduleLoader()->getRegisteredMayBeNull(moduleKey, JSC::ScriptFetchParameters::Type::JavaScript);
+        WTF::String key = scriptEntry && scriptEntry->status() == JSC::ModuleRegistryEntry::Status::Fetching ? moduleKey.string() : WTF::String();
+        if (!key.isNull())
+            global->m_loadTables.beginRecord(key);
+        auto endRecord = WTF::makeScopeExit([&] {
+            if (!key.isNull())
+                global->m_loadTables.endRecord(key);
+        });
+        objectModuleExports(global, object, exportNames, exportValues);
     };
     return createSourceCode(globalObject, object, WTF::move(generator), WTF::move(sourceURL));
 }
