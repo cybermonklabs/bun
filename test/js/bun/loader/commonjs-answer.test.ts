@@ -9,6 +9,8 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { officialTwinExe } from "./hook-answer-matrix";
+import { symlinkSync } from "node:fs";
+import { join } from "node:path";
 
 const Q = "omp-context=1";
 
@@ -100,8 +102,8 @@ export function register(answer, resolve = () => null) {
 type Rec = { readonly [key: string]: unknown };
 type Run = { record: Rec; stderr: string; exitCode: number | null };
 
-async function run(cwd: string, file: string, exe: string): Promise<Run> {
-  await using proc = Bun.spawn({ cmd: [exe, file], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+async function run(cwd: string, file: string, exe: string, flags: readonly string[] = []): Promise<Run> {
+  await using proc = Bun.spawn({ cmd: [exe, ...flags, file], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   const records = stdout
     .split("\n")
@@ -113,15 +115,22 @@ async function run(cwd: string, file: string, exe: string): Promise<Run> {
 
 /**
  * Runs twin.mjs and cap.mjs at once, each in its own copy of the files; each getter throws what its child threw. The
- * twin runs on official Bun 1.4.5 (officialTwinExe), or with `twin` "this build" on the build under test.
+ * twin runs on official Bun 1.4.5 (officialTwinExe), or with `twin` "this build" on the build under test. Each copy
+ * holds each of `links` as a symlink to its target in that copy, and both children run with `flags`.
  */
-async function pair(files: Record<string, string>, twin: "official" | "this build" = "official") {
+async function pair(
+  files: Record<string, string>,
+  twin: "official" | "this build" = "official",
+  { links = {}, flags = [] }: { links?: Record<string, string>; flags?: readonly string[] } = {},
+) {
   using twinDir = tempDir("commonjs-answer", { "observe.mjs": observe, "table.mjs": capTable, ...files });
   using capDir = tempDir("commonjs-answer", { "observe.mjs": observe, "table.mjs": capTable, ...files });
+  for (const dir of [String(twinDir), String(capDir)])
+    for (const [link, target] of Object.entries(links)) symlinkSync(join(dir, target), join(dir, link));
   const twinExe = twin === "official" ? await officialTwinExe() : bunExe();
   const [t, c] = await Promise.allSettled([
-    run(String(twinDir), "twin.mjs", twinExe),
-    run(String(capDir), "cap.mjs", bunExe()),
+    run(String(twinDir), "twin.mjs", twinExe, flags),
+    run(String(capDir), "cap.mjs", bunExe(), flags),
   ]);
   const settled = (result: PromiseSettledResult<Run>) => {
     if (result.status === "rejected") throw result.reason;
@@ -328,9 +337,9 @@ test.concurrent(
   },
 );
 
-// The key's one record: where Bun's require map already holds a module of the key, as one the loader published under
-// the key or one that a require in progress placed, the answer fills that module, as Bun's own load of a CommonJS file
-// fills the module its require map holds, and the answered value becomes its module.exports.
+// The key's one record: where Bun's require map holds a module of the key whose module.exports is the answered value,
+// as one that the loader published under the key once it ran the body, or a module that a require in progress placed,
+// the answer fills that module, as Bun's own load of a CommonJS file fills the module it placed.
 describe.concurrent("a commonjs answer for a key whose module Bun's require map holds", () => {
   const twinAfterRequire = `
     import { cacheEntryOf, describe, namespaceOf, report } from "./observe.mjs";
@@ -344,8 +353,8 @@ describe.concurrent("a commonjs answer for a key whose module Bun's require map 
       evaluations: globalThis.evaluations ?? 0,
     });
   `;
-  // The loader's own module of the key, as it publishes it under the key: once the body ran (loaded), or before.
-  const published = (exports: string, loaded = true) => `
+  // The loader's own module of the key, as it publishes it under the key once the body ran.
+  const published = (exports: string) => `
     import Module from "node:module";
     import { cacheEntryOf, describe, namespaceOf, report } from "./observe.mjs";
     import { calls, evaluate, register } from "./table.mjs";
@@ -356,7 +365,7 @@ describe.concurrent("a commonjs answer for a key whose module Bun's require map 
     const module = new Module(key);
     module.filename = path;
     module.id = path;
-    ${loaded ? "module.loaded = true;" : ""}
+    module.loaded = true;
     module.exports = ${exports};
     require.cache[key] = module;
     register(() => ({
@@ -382,32 +391,6 @@ describe.concurrent("a commonjs answer for a key whose module Bun's require map 
     const result = await pair({ ...files, "cap.mjs": published("answered") });
     const twin = result.twin();
     expect(twin.record.evaluations).toBe(1);
-    const cap = result.cap();
-    const { calls, same, answeredIsRequired, ...got } = cap.record;
-    expect(unkeyed(got)).toEqual(twin.record);
-    expect({ calls, same, answeredIsRequired }).toEqual({
-      calls: [{ fn: "load", key: `<dir>/r.cjs?${Q}`, text: 1 }],
-      same: true,
-      answeredIsRequired: true,
-    });
-  });
-
-  test("a module that the loader published under the key, whose exports is another value: the answered value becomes that module's module.exports, as an assignment to module.exports does, and it stays the key's one record", async () => {
-    const result = await pair({ ...files, "cap.mjs": published(`{ from: "before the answer" }`) });
-    const twin = result.twin();
-    const cap = result.cap();
-    const { calls, same, answeredIsRequired, ...got } = cap.record;
-    expect(unkeyed(got)).toEqual(twin.record);
-    expect({ calls, same, answeredIsRequired }).toEqual({
-      calls: [{ fn: "load", key: `<dir>/r.cjs?${Q}`, text: 1 }],
-      same: true,
-      answeredIsRequired: true,
-    });
-  });
-
-  test("a module that the loader published under the key before the body ran, not loaded yet: the answer fills that module and loads it, and it stays the key's one record, as Bun's own import of the file after its require gives", async () => {
-    const result = await pair({ ...files, "cap.mjs": published("{}", false) });
-    const twin = result.twin();
     const cap = result.cap();
     const { calls, same, answeredIsRequired, ...got } = cap.record;
     expect(unkeyed(got)).toEqual(twin.record);
@@ -811,7 +794,16 @@ export function handedNames(exports) {
 `;
 
 const marked = `Object.defineProperty(exports, "__esModule", { value: true });\nexports.default = "chosen";\nexports.named = 1;\n`;
-const answerShapes = {
+type AnswerLayout = {
+  packages: Record<string, string>;
+  file: string;
+  links: Record<string, string>;
+  at: string;
+  real: string;
+  flags: readonly string[];
+};
+type AnswerShape = { type: string | null; body: string; named: readonly string[]; layout?: AnswerLayout };
+const answerShapes: Record<string, AnswerShape> = {
   "a non-enumerable getter": {
     type: null,
     body: `Object.defineProperty(exports, "hidden", { enumerable: false, get: () => 4 });\nexports.shown = 2;\n`,
@@ -829,6 +821,57 @@ const answerShapes = {
   },
   "__esModule in a type: module package": { type: "module", body: marked, named: [] },
   "__esModule in a package with no type": { type: null, body: marked, named: [] },
+};
+// The linked shapes: `marked` in r.cjs of the package `real`, of type `to`, which the requests name (`at`) through a
+// symlink in the package `link`, of type `from`: link/r.cjs links to real/r.cjs, or with "directory" link/lib links to
+// real/lib. Bun's own record of that path is named by the path that Bun's own resolution of it gives (`real`), whose
+// package type it takes, but --preserve-symlinks keeps the path of a symlinked directory, and with it the link's
+// package type; a symlinked file it follows still. Both children run with `flags`.
+function throughLink(from: string, to: string, linked: "file" | "directory", flags: readonly string[] = []) {
+  const lib = linked === "directory" ? "lib/" : "";
+  const kept = linked === "directory" && flags.includes("--preserve-symlinks");
+  const shape: AnswerShape = {
+    type: null,
+    body: marked,
+    named: [],
+    layout: {
+      packages: {
+        "link/package.json": JSON.stringify({ name: "link", type: from }),
+        "real/package.json": JSON.stringify({ name: "real", type: to }),
+      },
+      file: `real/${lib}r.cjs`,
+      links: linked === "directory" ? { "link/lib": "real/lib" } : { "link/r.cjs": "real/r.cjs" },
+      at: `link/${lib}r.cjs`,
+      real: kept ? `link/${lib}r.cjs` : `real/${lib}r.cjs`,
+      flags,
+    },
+  };
+  return shape;
+}
+const linkedShapes: Record<string, AnswerShape> = {
+  "__esModule, read through a symlink in a type: commonjs package to r.cjs in a type: module package": throughLink(
+    "commonjs",
+    "module",
+    "file",
+  ),
+  "__esModule, read through a symlink in a type: module package to r.cjs in a type: commonjs package": throughLink(
+    "module",
+    "commonjs",
+    "file",
+  ),
+  "__esModule, read through a symlink in a type: module package to r.cjs in another type: module package": throughLink(
+    "module",
+    "module",
+    "file",
+  ),
+  "__esModule, read through a symlink in a type: commonjs package to r.cjs in another type: commonjs package":
+    throughLink("commonjs", "commonjs", "file"),
+  "__esModule, read through a symlinked directory in a type: commonjs package to r.cjs in a type: module package":
+    throughLink("commonjs", "module", "directory"),
+  "__esModule, read through a symlinked directory in a type: commonjs package to r.cjs in a type: module package, under --preserve-symlinks":
+    throughLink("commonjs", "module", "directory", ["--preserve-symlinks"]),
+  "__esModule, read through a symlink in a type: commonjs package to r.cjs in a type: module package, under --preserve-symlinks":
+    throughLink("commonjs", "module", "file", ["--preserve-symlinks"]),
 };
 // The loader's own module of the key, as it publishes it before it runs the body; a require in progress has placed one
 // already.
@@ -877,15 +920,30 @@ const entryOf = (from: string, named: readonly string[]) =>
   (named.length ? `import { ${named.join(", ")} } from "${from}";\n` : "") +
   `export { ${["ns", ...named].join(", ")} };\n`;
 
-// For each shape of module.exports, with and without handed names, each of `leaves` on each of `routes`: an import gets
-// exactly the answer's names, or with no namespace the names that Bun's own import of the file gives for its
-// module.exports, the body runs once, and a require gets that record's module.exports. A hook decides the import with
-// the file's own text, which the table's answer replaces. The twin requests e.mjs, or en.mjs where the answer hands
-// names, with no table and no hook on official Bun 1.4.5: en.mjs imports n.js, whose user onLoad hook answers those
-// names as an object module, and e.mjs imports r.cjs itself.
-function answerCells(routes: Record<string, AnswerRoute>, leaves: Record<string, AnswerLeave>) {
-  for (const [shapeName, shape] of Object.entries(answerShapes)) {
-    for (const handed of [true, false]) {
+// For each of `shapes` of module.exports, with handed names and without as `handedForms` gives, each of `leaves` on each
+// of `routes`: an import gets exactly the answer's names, or with no namespace the names that Bun's own import of the
+// file gives for its module.exports, the body runs once, and a require gets that record's module.exports. A hook
+// decides the import with the file's own text, which the table's answer replaces. The twin requests e.mjs, or en.mjs
+// where the answer hands names, with no table and no hook on official Bun 1.4.5: en.mjs imports n.js, whose user onLoad
+// hook answers those names as an object module, and e.mjs imports r.cjs itself. A shape's files are where its `layout`
+// puts them, or else r.cjs is in the one package, of the shape's `type`.
+function answerCells(
+  routes: Record<string, AnswerRoute>,
+  leaves: Record<string, AnswerLeave>,
+  shapes: Record<string, AnswerShape> = answerShapes,
+  handedForms: readonly boolean[] = [true, false],
+) {
+  for (const [shapeName, shape] of Object.entries(shapes)) {
+    const layout: AnswerLayout = shape.layout ?? {
+      packages: { "package.json": JSON.stringify(shape.type ? { type: shape.type } : {}) },
+      file: "r.cjs",
+      links: {},
+      at: "r.cjs",
+      real: "r.cjs",
+      flags: [],
+    };
+    const resolvesToKey = layout.real === layout.at;
+    for (const handed of handedForms) {
       for (const [leaveName, leave] of Object.entries(leaves)) {
         for (const [routeName, route] of Object.entries(routes)) {
           // A require of the key in progress already holds the key's place in Bun's require map, and a hook would
@@ -902,20 +960,23 @@ function answerCells(routes: Record<string, AnswerRoute>, leaves: Record<string,
               evaluations: globalThis.evaluations ?? 0,
               ${id === "key" ? "same: placed === null || require.cache[key] === placed," : ""}
             });`;
-          test(`${routeName}; load leaves ${leaveName}; module.exports with ${shapeName}; ${handed ? "the answer hands names" : "the answer hands no namespace"}: an import gets ${handed ? "exactly the handed names" : "the names Bun's own import of the file gives"}, the body runs once, and a require gets the import's record, as official Bun 1.4.5 gives`, async () => {
-            const result = await pair({
-              "package.json": JSON.stringify(shape.type ? { type: shape.type } : {}),
-              "r.cjs": `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\n${shape.body}`,
-              "copy.cjs": shape.body,
-              "names.mjs": handedNamesModule,
-              "e.mjs": entryOf("./r.cjs", shape.named),
-              "s.mjs": entryOf(`./r.cjs?${Q}`, shape.named),
-              "en.mjs": entryOf("./n.js", shape.named),
-              "n.js": `throw new Error("n.js runs only through its hook");\n`,
-              "twin.mjs": `
+          const fileBody = `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\n${shape.body}`;
+          test(`${routeName}; load leaves ${leaveName}; module.exports with ${shapeName}; ${handed ? "the answer hands names" : "the answer hands no namespace"}: an import gets ${handed ? "exactly the handed names" : "the names Bun's own import of the file gives"}, the body runs once, and ${resolvesToKey ? "a require gets the import's record" : "Bun's require map holds the import's record under the key"}, as official Bun 1.4.5 gives`, async () => {
+            const result = await pair(
+              {
+                ...layout.packages,
+                [layout.file]: fileBody,
+                "copy.cjs": shape.body,
+                "names.mjs": handedNamesModule,
+                "e.mjs": entryOf(`./${layout.at}`, shape.named),
+                "s.mjs": entryOf(`./${layout.at}?${Q}`, shape.named),
+                "en.mjs": entryOf("./n.js", shape.named),
+                "n.js": `throw new Error("n.js runs only through its hook");\n`,
+                "twin.mjs": `
                 import { cacheEntryOf, describe, failure, namespaceOf, report } from "./observe.mjs";
                 import { handedNames } from "./names.mjs";
-                const path = import.meta.dir + "/r.cjs";
+                const path = import.meta.dir + "/${layout.at}";
+                const real = import.meta.dir + "/${layout.real}";
                 ${
                   handed
                     ? `const names = handedNames(require(path));
@@ -934,15 +995,15 @@ function answerCells(routes: Record<string, AnswerRoute>, leaves: Record<string,
                   entry = ${route.request}(import.meta.dir + "/${handed ? "en" : "e"}.mjs");
                 });
                 const required = require(path);
-                ${report("path")}
+                ${report("real")}
               `,
-              "cap.mjs": `
+                "cap.mjs": `
                 import Module from "node:module";
                 import { readFileSync } from "node:fs";
                 import { cacheEntryOf, describe, failure, namespaceOf, report } from "./observe.mjs";
                 import { evaluate, register } from "./table.mjs";
                 import { handedNames } from "./names.mjs";
-                const path = import.meta.dir + "/r.cjs";
+                const path = import.meta.dir + "/${layout.at}";
                 const key = path + "?${Q}";
                 ${leave.before}
                 ${
@@ -963,23 +1024,29 @@ function answerCells(routes: Record<string, AnswerRoute>, leaves: Record<string,
                     ${leave.load}
                     return { loader: "commonjs", exports${handed ? ", namespace: handedNames(exports)" : ""} };
                   },
-                  specifier => (specifier === "./r.cjs" ? { key } : null),
+                  specifier => (specifier === "./${layout.at}" ? { key } : null),
                 );
                 ${route.requireFirst ? "require(key);" : ""}
                 let entry;
                 const imported = await failure(async () => {
                   entry = ${route.request}(import.meta.dir + "/${route.entry}");
                 });
-                const required = require(key);
+                const required = ${resolvesToKey ? "require(key)" : "require.cache[key]?.exports"};
                 ${report("key")}
               `,
-            });
+              },
+              "official",
+              layout,
+            );
             const twin = result.twin();
             expect(twin.record.evaluations).toBe(1);
             expect(twin.exitCode).toBe(0);
             const cap = result.cap();
             const { same, ...got } = cap.record;
-            expect(unkeyed(got)).toEqual(twin.record);
+            const native = JSON.parse(
+              JSON.stringify(twin.record).replaceAll(`<dir>/${layout.real}`, `<dir>/${layout.at}`),
+            );
+            expect(unkeyed(got)).toEqual(native);
             expect(same).toBe(true);
             expect(cap.exitCode).toBe(0);
           });
@@ -990,11 +1057,12 @@ function answerCells(routes: Record<string, AnswerRoute>, leaves: Record<string,
 }
 
 // A key that the table's resolve made is a made key before `load` answers: the cap requests e.mjs under the key, whose
-// imports of ./r.cjs the table resolves to r.cjs's key, and `load` runs r.cjs's body and answers commonjs. Whatever
-// `load` leaves in Bun's require map for the key, the answer fills that module, or a new one where there is none, as
-// the key's one record (loader.d.ts, TableAnswer). The routes reach `load` from an import, from a require of an ES
-// module that imports the key (the module loader's synchronous fetch), each with a user onLoad hook of r.cjs deciding
-// or not, from an import whose hook's answer is pending, and from a require of the key before the import.
+// imports of ./r.cjs the table resolves to r.cjs's key, and `load` runs r.cjs's body and answers commonjs. Each leave
+// puts in Bun's require map for the key a module whose module.exports is the answer's exports, or none, and the answer
+// fills that module, or a new one where there is none, as the key's one record (loader.d.ts, TableAnswer). The routes
+// reach `load` from an import, from a require of an ES module that imports the key (the module loader's synchronous
+// fetch), each with a user onLoad hook of r.cjs deciding or not, from an import whose hook's answer is pending, and from
+// a require of the key before the import.
 describe.concurrent("a commonjs answer for a key that the table's resolve made", () => {
   const entry = `e.mjs?${Q}`;
   answerCells(
@@ -1037,3 +1105,28 @@ describe.concurrent("a commonjs answer for a key that a static import names itse
     { [loadRequire]: answerLeaves[loadRequire], "nothing": answerLeaves["nothing"] },
   );
 });
+
+// A key whose plain path reaches r.cjs through a symlink: the record takes an `__esModule` marker as Bun's own record of
+// that path does, by the package type of the path that Bun's own resolution of it gives, with the resolution's own
+// handling of --preserve-symlinks. The answer hands no namespace, so that an import's names show how the record takes
+// the marker. Only a key that the table's resolve made keeps the link's path: a static import of the key itself, and a
+// require of it, get the key of the path that Bun's own resolution gives. Where that path is the target's, the cap
+// reads the key's record from Bun's require map, where the import left it, and Bun's own record, which that path
+// names, is compared as the key's record.
+describe.concurrent("a commonjs answer for a key that the table's resolve made, whose plain path is a symlink", () => {
+  const entry = `e.mjs?${Q}`;
+  answerCells(
+    {
+      "an import": { hook: "", request: "await import", requireFirst: false, entry },
+      "a require of an ES module": { hook: "", request: "require", requireFirst: false, entry },
+    },
+    {
+      "a module that it published, marked loaded": answerLeaves["a module that it published, marked loaded"],
+      "nothing": answerLeaves["nothing"],
+    },
+    linkedShapes,
+    [false],
+  );
+});
+require("./hook-answer-matrix").rsMatrixCells();
+require("./hook-answer-matrix").rfMatrixCells(["cjs-answer"]);

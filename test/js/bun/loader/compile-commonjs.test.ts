@@ -1244,3 +1244,5 @@ describe("require-route saved builtin controls", () => {
     }
   }
 });
+
+require("./hook-answer-matrix").rfMatrixCells(["compile"]);
