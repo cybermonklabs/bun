@@ -622,11 +622,12 @@ static JSValue inPlaceOfSource(Zig::GlobalObject* globalObject, JSValue value)
 // that is any such record but one that a hook's decision filled for a `require` of the key while no load had made it,
 // after this fetch began (JSCommonJSModule::decidedUnmadeAt), as Bun's own `require` keeps that record apart from an
 // import already loading; where none did, any such record that an import of a made key does not read the file for
-// itself for (readsFileForItself). A fetch superseded here asks no table from then on: as Bun's own fetch handles an
-// answer that settles after another request installed the record, the hooks' decision gets Bun's handling for an
-// import of the plain path, compile included, whose error fails the fetch, and an accepted result is dropped for that
-// record.
-static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, const CheckedAnswer* decision)
+// itself for (readsFileForItself). None supersedes a table's own commonjs answer (`commonJSAnswer`): that answer fills
+// the module that Bun's require cache holds for the key, the key's one record (createCommonJSAnswerModule). A fetch
+// superseded here asks no table from then on: as Bun's own fetch handles an answer that settles after another request
+// installed the record, the hooks' decision gets Bun's handling for an import of the plain path, compile included,
+// whose error fails the fetch, and an accepted result is dropped for that record.
+static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, const CheckedAnswer* decision, bool commonJSAnswer)
 {
     if (fetch.require || fetch.binder)
         return std::nullopt;
@@ -639,7 +640,7 @@ static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject,
         // promise (fetchKeyedSource).
         auto* record = entry->record();
         superseding = record ? JSValue(record) : jsUndefined();
-    } else if (fetch.type.isNull() && globalObject->m_loadTables.isOwnedKey(fetch.key)) {
+    } else if (!commonJSAnswer && fetch.type.isNull() && globalObject->m_loadTables.isOwnedKey(fetch.key)) {
         auto* required = requiredCommonJSModule(globalObject, jsString(vm, fetch.key));
         RETURN_IF_EXCEPTION(scope, std::nullopt);
         if (required && required->decidedUnmadeAt <= fetch.began && (decision || !readsFileForItself(required)))
@@ -688,7 +689,8 @@ static JSValue loadUnderTable(Zig::GlobalObject* globalObject, const KeyedFetch&
         served = checkTableAnswer(globalObject, fetch.plainPath, answer, decision, owned, true);
         RETURN_IF_EXCEPTION(scope, {});
     }
-    auto superseding = supersedingRecord(globalObject, fetch, decision);
+    bool commonJSAnswer = served && served != decision && served->checked.type == OnLoadResultTypeCommonJS;
+    auto superseding = supersedingRecord(globalObject, fetch, decision, commonJSAnswer);
     RETURN_IF_EXCEPTION(scope, {});
     if (superseding)
         return *superseding;
@@ -718,7 +720,7 @@ static JSValue loadSettled(Zig::GlobalObject* globalObject, const KeyedFetch& fe
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     CheckedAnswer decision = settleUserHooks(globalObject, fetch.plainPath, value);
     RETURN_IF_EXCEPTION(scope, {});
-    auto superseding = supersedingRecord(globalObject, fetch, &decision);
+    auto superseding = supersedingRecord(globalObject, fetch, &decision, false);
     RETURN_IF_EXCEPTION(scope, {});
     if (superseding)
         return *superseding;
@@ -1612,7 +1614,7 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
         RELEASE_AND_RETURN(scope, JSPromise::resolvedPromise(globalObject, loaded));
     }
     const CheckedAnswer* decision = user.settled ? &*user.settled : nullptr;
-    auto superseding = supersedingRecord(globalObject, fetch, decision);
+    auto superseding = supersedingRecord(globalObject, fetch, decision, false);
     RETURN_IF_EXCEPTION(scope, {});
     if (superseding)
         return inPlaceOfSource<allowPromise>(globalObject, *superseding);
