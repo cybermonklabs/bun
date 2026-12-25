@@ -95,6 +95,9 @@ declare module "bun:loader" {
    * or while user code replaced `Module.prototype.require`, it is the plain call of `nativeRequire` with `specifier`
    * and the arguments after `loadKey`. Throws a TypeError, before any other read, for an `ownerKey` that is not a
    * string, a `nativeRequire` that is no such function, or a `loadKey` that is not a function.
+   * A throw of `loadKey` that is Bun's own resolution failure of the key, as a `require` of the key gives, fails as
+   * Bun's own `require` of `specifier` from the base fails, where the key's plain path named no file when the owner's
+   * `table.resolve` answered it and that `require` still finds none; any other throw is thrown as it is.
    */
   export function requireWithOwner(
     ownerKey: string,
@@ -115,7 +118,7 @@ declare module "bun:loader" {
    * What {@link LoadTable.load} may answer: Bun's own settled `onLoad` answer shapes ({@link Contents}), or, for a key
    * whose CommonJS body the loader has already run, `{ loader: "commonjs", exports, namespace }`. The key's record
    * then becomes a CommonJS record whose `module.exports` is `exports`, any value, and whose body Bun does not run: a
-   * `require` of the key gets `exports`. With `namespace`, an import gets an ES namespace of exactly the own enumerable
+   * `require` of it gets `exports`. With `namespace`, an import gets an ES namespace of exactly the own enumerable
    * string names of `namespace`, whose names and values Bun both reads when it makes the module record, as an `object`
    * answer's `exports` gives them. Bun reads `namespace` once, when it makes an import's record, and never when `load`
    * answers or at a `require`, so a names object may derive its names on that first read. With no `namespace`, or
@@ -123,9 +126,15 @@ declare module "bun:loader" {
    * `module.exports`: `default` is `exports`, with the names Bun derives from it. Handed
    * names hold until Bun's own handling replaces the record's `module.exports`, as `mock.module()` does, or runs a body
    * in it; an import made after that gets the names Bun derives from `module.exports`. The record is the key's one
-   * record, whichever request comes first: a Bun module object that `require.cache[key]` already holds, one that user
-   * code put there or one that a `require` in progress placed, takes the answer, and `exports` becomes its
-   * `module.exports`, as an assignment to `module.exports` does; any other value there, or none, gets a new module of
+   * record, whichever request comes first: a Bun module object that `require.cache[key]` holds when `load` starts, one
+   * that user code put there or one that a `require` in progress placed, takes the answer even if `load` replaces it
+   * there, and `exports` becomes its `module.exports`, as an assignment to `module.exports` does. With no Bun module
+   * object there then, one that `load` leaves there takes the answer where its `module.exports` is already the answer's
+   * `exports`, as a module that the load published and ran the body in has; where its `module.exports` is another
+   * value, the answer goes into a new record of the key that is not put in `require.cache`, and that module, its
+   * `module.exports` and its `loaded` stay as user code left them, as Bun's own `require` or import of a CommonJS file
+   * leaves a module that a `Module._extensions` handler or the file's body puts there. The request gets its record, and
+   * a later `require` gets what `require.cache[key]` then holds. Any other value there, or none, gets a new module of
    * the key in its place, as Bun's own import of a CommonJS file puts one there. Only `load` may answer the commonjs
    * shape: an answer of it from a user `onLoad` hook or from the plain table's `load` is refused as Bun refuses a
    * loader it does not know. A `namespace` that is neither an object nor `undefined` is refused with a TypeError, and
@@ -212,6 +221,9 @@ declare module "bun:loader" {
      * `_compile` that it calls compiles under the key; a file of an extension Bun has no loader for compiles as
      * TypeScript, a CommonJS body runs in the `require`'s module inside an overriding `Module.wrapper`, and a data
      * file's value is the `require`'s `module.exports`; {@link registerLoad} says what a later import of the key gets.
+     * A read that fails, for a key that `resolve` answered while its plain path named no file, a symlink counting as
+     * its target, fails as Bun's own resolution of the specifier that request wrote fails, from its referrer, where
+     * that resolution still finds no file; any other read that fails throws the error of Bun's own read.
      * Bun asks synchronously: an answer that is a promise is refused with a TypeError, and nothing is loaded. Text that
      * `load` answers while no hook decided gets the module type that Bun's own load of the key's plain path gives it,
      * so a CommonJS text is a CommonJS module whose body runs, for a `require` in the `require`'s module inside an
@@ -485,6 +497,8 @@ declare module "bun:loader" {
    * into the key's module goes to `table.compiled` with `by` `"require"`, before that module runs; a text that does
    * not compile, a file's own CommonJS body, and a text that goes to an entry of the key still being loaded go
    * nowhere.
+   * A read of the file that fails, for a key that `resolve` answered while its plain path named no file, fails as
+   * Bun's own resolution of what that request wrote fails, as for `load`.
    */
   export function requireUnderKey(
     key: string,

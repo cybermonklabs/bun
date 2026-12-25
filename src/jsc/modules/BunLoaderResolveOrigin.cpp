@@ -22,6 +22,9 @@
 #include <JavaScriptCore/ModuleRegistryEntry.h>
 #include <JavaScriptCore/ScriptFetchParameters.h>
 
+// src/runtime/bun_loader.rs
+extern "C" bool BunLoader__resolveFailureOf(JSC::EncodedJSValue, const BunString* specifier);
+
 namespace Bun {
 
 using namespace JSC;
@@ -118,6 +121,7 @@ JSValue resolveOwnedRequire(Zig::GlobalObject* globalObject, OwnedRequire& owned
         if (!answer.isUndefinedOrNull()) {
             String key = KeyedLoad::keyOfResolveAnswer(globalObject, owned.tableId, answer);
             RETURN_IF_EXCEPTION(scope, {});
+            tables.recordAnswer(key, { resolving, from, user, true });
             return jsString(vm, key);
         }
     }
@@ -260,6 +264,15 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
             WTF::Locker locker { parentModule->cellLock() };
             parentModule->m_children.append(WriteBarrier<Unknown>());
             parentModule->m_children.last().set(vm, parentModule, child);
+        }
+        BunString resolvedZ = Bun::toString(resolved);
+        if (BunLoader__resolveFailureOf(JSValue::encode(exception->value()), &resolvedZ)) {
+            EncodedJSValue failure = absentFileFailure(globalObject, resolved);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (failure) {
+                throwException(globalObject, scope, JSValue::decode(failure));
+                return {};
+            }
         }
         throwException(globalObject, scope, exception);
         return {};

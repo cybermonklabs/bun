@@ -7223,8 +7223,10 @@ export function windowEdgeCells() {
 // - `entry-sync-queue-load`: the same queue, where the import's `table.load` runs that `require`, so the fetch decides
 //   after `load` (decision point 2). Its twin has no table, so its `require` runs before the import.
 //   In both, the static import's first fetch is still running when the `require` comes, so the key's entry is New.
-//   Every table call while that `require` runs is recorded (`reachCalls`) and compared with the twin's, which has none:
-//   the `require`'s hook decides it, so Bun's own path reads no file, and the table is asked no more often.
+//   Every call of each method of the table is recorded with its phase (`tableCalls`) and compared with the twin's,
+//   which has none, but for entry-sync-queue-load's own `load`: the `require`'s hook decides it, so Bun's own path
+//   reads no file, and the table is asked no more often. A control of each adds one call of the table's `require` or
+//   `keyOf` while the `require` runs, which must fail the edge at `tableCalls`.
 // - `typed`: two JSON-typed imports of the key, which run no user code between them; the first's answer is pending
 //   until the second has its module, which the first then shares.
 // - `typed-saved-builtin`: the import, of an ES file, runs in a synchronous queue, and its callback loads a JSON-typed
@@ -7263,38 +7265,53 @@ const failure = error => ({ error: { name: error?.name ?? null, message: rel(Str
 globalThis.bodies = 0;
 globalThis.evaluations = [];
 const out = { hookCalls: 0, importCalls: [] };
-// The table calls while the import's require runs in the entry-sync-queue edges.
-if (c.scenario.startsWith("entry-sync-queue")) out.reachCalls = [];
+// Every call of each method of the table in the entry-sync-queue edges, with the phase it falls in.
+if (c.scenario.startsWith("entry-sync-queue")) out.tableCalls = [];
 // The saved builtin's own table calls in typed-saved-builtin.
 if (c.scenario === "typed-saved-builtin") out.builtinCalls = [];
 // "reach" while the import's hook runs a require, "import" otherwise until the import settles.
 let phase = "setup";
-const drop = c.cap
-  ? L.registerLoad({
+const noteCall = call => out.tableCalls?.push({ phase, ...rel(call) });
+const table = c.cap
+  ? {
       queries: ["omp-context=1"],
       boundModule: {},
-      resolve: () => null,
+      resolve(specifier, referrer, type, user, mode, site) {
+        noteCall({ fn: "resolve", specifier, referrer, type, user, mode, site });
+        return null;
+      },
       load(key, user, text) {
+        noteCall({ fn: "load", key, user: user ? "decision" : null, text });
         if (phase === "import") out.importCalls.push({ fn: "load", user: user ? "decision" : null, text });
         if (phase === "builtin") out.builtinCalls.push({ fn: "load", user: user ? "decision" : null, text });
-        if (phase === "reach" && out.reachCalls) out.reachCalls.push({ fn: "load", user: user ? "decision" : null, text });
         if (phase === "import" && c.scenario === "entry-sync-queue-load") reachWithHook();
         return phase === "reach" && c.file.endsWith(".cjs") ? { contents: c.tableText, loader: "js" } : null;
       },
-      require: key => createRequire(key.split("?")[0]),
+      require(key) {
+        noteCall({ fn: "require", key });
+        return createRequire(key.split("?")[0]);
+      },
       compiled(key, text, source, by) {
+        noteCall({ fn: "compiled", key, text, by });
         if (phase === "import") out.importCalls.push({ fn: "compiled", text, by });
         if (phase === "builtin") out.builtinCalls.push({ fn: "compiled", text, by });
-        if (phase === "reach" && out.reachCalls) out.reachCalls.push({ fn: "compiled", text, by });
       },
-      builtin: () => false,
-      keyOf: () => null,
-    })
+      builtin(key, text, line, column) {
+        noteCall({ fn: "builtin", key, text, line, column });
+        return false;
+      },
+      keyOf(path) {
+        noteCall({ fn: "keyOf", path });
+        return null;
+      },
+    }
   : null;
+const drop = table ? L.registerLoad(table) : null;
 let reached;
 let record = null;
 function reach() {
   phase = "reach";
+  if (table && c.extra) table[c.extra](c.extra === "keyOf" ? dir + "/" + c.file : A);
   try {
     reached = require(A);
     out.required = { value: rel(reached) };
@@ -7420,7 +7437,7 @@ out.evaluations = globalThis.evaluations;
 console.log(JSON.stringify({ record: out }));
 `;
 
-async function runSupersedeEdge(scenario: keyof typeof SUPERSEDE_EDGES) {
+async function runSupersedeEdge(scenario: keyof typeof SUPERSEDE_EDGES, extra: "require" | "keyOf" | null = null) {
   const file = SUPERSEDE_EDGES[scenario];
   const cjs = file.endsWith(".cjs");
   const files = (role: "cap" | "twin") => ({
@@ -7433,7 +7450,7 @@ async function runSupersedeEdge(scenario: keyof typeof SUPERSEDE_EDGES) {
         : role === "twin"
           ? SUPERSEDE_TABLE_TEXT
           : 'module.exports = { from: "file" };\n',
-    "cell.json": JSON.stringify({ scenario, file, cap: role === "cap", tableText: SUPERSEDE_TABLE_TEXT }),
+    "cell.json": JSON.stringify({ scenario, file, cap: role === "cap", tableText: SUPERSEDE_TABLE_TEXT, extra }),
     [`${role}.mjs`]: SUPERSEDE_CHILD,
   });
   const [twin, cap] = await Promise.all([
@@ -7454,13 +7471,22 @@ async function runSupersedeEdge(scenario: keyof typeof SUPERSEDE_EDGES) {
     );
     return;
   }
-  if (scenario === "entry-sync-queue-load") {
+  if (scenario === "entry-sync-queue" || scenario === "entry-sync-queue-load") {
+    same("twin self-check", "tableCalls", twin.record?.tableCalls, [], "no table");
+    const { tableCalls, ...got } = (cap.record ?? {}) as Record<string, unknown>;
+    const { tableCalls: twinCalls, ...want } = (twin.record ?? {}) as Record<string, unknown>;
+    if (scenario === "entry-sync-queue") {
+      same("cap", "record", got, want);
+      same("cap", "tableCalls", tableCalls, twinCalls);
+      return;
+    }
     // The import's own `load`, which runs the `require`, comes before the fetch decides.
+    same("cap", "record", got, { ...want, importCalls: [{ fn: "load", user: null, text: 1 }] }, "the rulings");
     same(
       "cap",
-      "record",
-      cap.record,
-      { ...twin.record, importCalls: [{ fn: "load", user: null, text: 1 }] },
+      "tableCalls",
+      tableCalls,
+      [{ phase: "import", fn: "load", key: "<dir>/subject.js?omp-context=1", user: null, text: 1 }],
       "the rulings",
     );
     return;
@@ -7479,10 +7505,47 @@ async function runSupersedeEdge(scenario: keyof typeof SUPERSEDE_EDGES) {
   );
 }
 
-/** Registers one test per supersede edge, named `supersede edge [<scenario>]`. */
+// A control of each entry-sync-queue edge: with the table's `require`, or its `keyOf`, called once more while the
+// import's `require` runs, as Bun would call it, the edge fails at `tableCalls` alone, which holds that call. The edge
+// compares its table calls after the rest of its record, so that one call more or less fails there alone.
+const supersedeControls = [
+  {
+    scenario: "entry-sync-queue",
+    extra: "require",
+    tableCalls: [{ phase: "reach", fn: "require", key: "<dir>/subject.json?omp-context=1" }],
+  },
+  {
+    scenario: "entry-sync-queue-load",
+    extra: "keyOf",
+    tableCalls: [
+      { phase: "import", fn: "load", key: "<dir>/subject.js?omp-context=1", user: null, text: 1 },
+      { phase: "reach", fn: "keyOf", path: "<dir>/subject.js" },
+    ],
+  },
+] as const;
+async function runSupersedeControl({ scenario, extra, tableCalls }: (typeof supersedeControls)[number]) {
+  const refused = await runSupersedeEdge(scenario, extra).then(
+    () => null,
+    (error: unknown) => error,
+  );
+  if (!(refused instanceof Unequal) || refused.category !== "cap" || refused.field !== "tableCalls")
+    throw refused ?? new Error(`one more table.${extra} call passed the edge`);
+  same("cap", "refused tableCalls", refused.got, tableCalls, `the edge's calls and one more table.${extra} call`);
+}
+
+/**
+ * Registers one test per supersede edge, named `supersede edge [<scenario>]`, and one per control of an
+ * entry-sync-queue edge, named `supersede edge [<scenario>/control: one more table.<method> call]`.
+ */
 export function supersedeEdgeCells() {
   for (const scenario of Object.keys(SUPERSEDE_EDGES) as (keyof typeof SUPERSEDE_EDGES)[])
     test.concurrent(`supersede edge [${scenario}]`, () => runSupersedeEdge(scenario), 60_000);
+  for (const control of supersedeControls)
+    test.concurrent(
+      `supersede edge [${control.scenario}/control: one more table.${control.extra} call]`,
+      () => runSupersedeControl(control),
+      60_000,
+    );
 }
 
 // ---------- A reach of a key while another entry of the key is being made ----------
