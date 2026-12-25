@@ -14,7 +14,7 @@ use bun_core::strings;
 use bun_jsc::resolved_source::Tag as ResolvedSourceTag;
 use bun_jsc::virtual_machine::{ResolveMode, VirtualMachine};
 use bun_jsc::{
-    ErrorableResolvedSource, ErrorableString, JSGlobalObject, JSValue, ResolveMessage,
+    ErrorableResolvedSource, ErrorableString, JSGlobalObject, JSValue, JsResult, ResolveMessage,
     ResolvedSource,
 };
 use bun_options_types::LoaderExt as _;
@@ -233,6 +233,62 @@ extern "C" fn BunLoader__readFile(
     };
     *source = text;
     true
+}
+
+fn loaded_path(
+    global: &JSGlobalObject,
+    key: &bun_core::String,
+    mode: ResolveMode,
+) -> JsResult<Option<bun_core::String>> {
+    let resolved =
+        match VirtualMachine::resolve_after_on_resolve::<true>(global, key, key, None, mode, None)?
+        {
+            Ok(path) => path,
+            Err(_) => return Ok(None),
+        };
+    let key_utf8 = key.to_utf8();
+    let key_bytes = key_utf8.slice();
+    let plain = match bun_jsc::virtual_machine::key_query_start(global, key_bytes) {
+        Some(query) => &key_bytes[..query],
+        None => key_bytes,
+    };
+    let unchanged = resolved.to_utf8().slice() == plain;
+    Ok((!unchanged).then_some(resolved))
+}
+
+/// Whether the `package.json` nearest the file that Bun's own import of the plain path of `key` reads has
+/// `"type": "module"`, as Bun's own transpile reads it for a CommonJS file there, which it then tags
+/// `PackageJsonTypeModule` so that its record ignores an `__esModule` marker
+/// (`JSCommonJSModule::ignoreESModuleAnnotation`). That file is the one that Bun's own resolution of `key` gives
+/// ([`loaded_path`]), which follows a symlink as Bun's own import does, under its `--preserve-symlinks` setting; where
+/// that resolution gives the plain path unchanged or finds no file, the plain path is read, split as Bun splits `key`.
+/// False with an exception pending where the resolution threw.
+#[unsafe(no_mangle)]
+extern "C" fn BunLoader__packageTypeModule(
+    global: &JSGlobalObject,
+    key: &bun_core::String,
+) -> bool {
+    bun_jsc::mark_binding();
+    let Ok(loaded) = loaded_path(global, key, ResolveMode::Esm) else {
+        return false;
+    };
+    let path_utf8 = loaded.as_ref().unwrap_or(key).to_utf8();
+    let mut virtual_source: Option<bun_ast::Source> = None;
+    let mut blob: Option<crate::webcore::Blob> = None;
+    // SAFETY: `global`'s VM is the live per-thread VM.
+    match unsafe {
+        get_loader_and_virtual_source(
+            path_utf8.slice(),
+            global.bun_vm_ptr(),
+            global,
+            &mut virtual_source,
+            &mut blob,
+            None,
+        )
+    } {
+        Ok(lr) => package_module_type(&lr) == ModuleType::Esm,
+        Err(_) => false,
+    }
 }
 
 /// `requireStep` answers with the loader Bun's own `require` compiles the file with.
