@@ -3,6 +3,7 @@
 // fixtures dynamically because hooks and tables must be installed before Bun resolves those modules.
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { officialTwinExe } from "./hook-answer-matrix";
 
 const QUERY = "owner=one";
 const HELPER = String.raw`
@@ -150,9 +151,9 @@ const FILES: Record<string, string> = {
 type RecordValue = Record<string, any>;
 type Run = { result: RecordValue; capability: RecordValue | null; stdout: string; stderr: string; exitCode: number | null };
 
-async function child(cwd: string, entry: string): Promise<Run> {
+async function child(cwd: string, entry: string, exe = bunExe()): Promise<Run> {
   await using proc = Bun.spawn({
-    cmd: [bunExe(), entry],
+    cmd: [exe, entry],
     cwd,
     env: bunEnv,
     stdout: "pipe",
@@ -170,7 +171,10 @@ async function child(cwd: string, entry: string): Promise<Run> {
 
 async function pair(files: Record<string, string>, twin: string, cap: string) {
   using dir = tempDir("resolve-origin", { ...FILES, ...files, "h.mjs": HELPER, "twin.mjs": TWIN + twin, "cap.mjs": CAP + cap });
-  const [t, c] = await Promise.all([child(String(dir), "twin.mjs"), child(String(dir), "cap.mjs")]);
+  const [t, c] = await Promise.all([
+    child(String(dir), "twin.mjs", await officialTwinExe()),
+    child(String(dir), "cap.mjs"),
+  ]);
   return { twin: t, cap: c };
 }
 
@@ -505,6 +509,65 @@ describe.concurrent("owned require keeps owner and effective base separate", () 
     expect(twin.result.failure.error.message).toContain("<dir>/foreign/entry.mjs");
     finish(twin, cap, { failure: twin.result.failure, hooks: users("./missing.cjs", "<dir>/foreign/entry.mjs") }, {
       ...twin.result, routes: [route("./missing.cjs", "<dir>/foreign/entry.mjs")], graph: [],
+    });
+  });
+});
+
+// An owned require whose `loadKey` throws, with owner.cjs's own require as nativeRequire and a table that answers a key
+// of the request's file: owner.cjs's module gets no child edge, as Bun's own require of the file adds none when it
+// finds no file or the body throws. A key whose plain path names no file fails as Bun's own require of what the request
+// wrote fails, with the `paths` it gave: natively, ./same.cjs with paths that hold no same.cjs fails, though the base
+// holds one.
+describe.concurrent("an owned require that fails", () => {
+  const files = {
+    "owner.cjs": "module.exports = { require, module };\n",
+    "throws.cjs": 'throw new Error("body");\n',
+    "throws.mjs": 'throw new Error("body");\nexport {};\n',
+    "same.cjs": 'module.exports = { kind: "base" };\n',
+    "away/readme.txt": "",
+  };
+  const notFound = (specifier: string) => ({
+    name: "ResolveMessage",
+    code: "MODULE_NOT_FOUND",
+    message: `Cannot find module '${specifier}'\nRequire stack:\n- <dir>/owner.cjs`,
+  });
+  const body = { name: "Error", code: null, message: "body" };
+  const cases: Record<string, { specifier: string; key: string; loadKey: string; error: Record<string, unknown> }> = {
+    "a file that is missing, whose loadKey runs requireUnderKey": { specifier: "./gone.cjs", key: "gone.cjs", loadKey: "h.esGraph(loader)", error: notFound("./gone.cjs") },
+    "a file that is missing, whose loadKey runs Bun's own require of the key": { specifier: "./gone.cjs", key: "gone.cjs", loadKey: "key => require(key)", error: notFound("./gone.cjs") },
+    "a CommonJS body that throws": { specifier: "./throws.cjs", key: "throws.cjs", loadKey: "h.commonJSGraph(loader)", error: body },
+    "an ES body that throws": { specifier: "./throws.mjs", key: "throws.mjs", loadKey: "h.esGraph(loader)", error: body },
+  };
+  test.each(Object.keys(cases))("%s: the failure is Bun's own, and the requiring module gets no child edge", async name => {
+    const { specifier, key, loadKey, error } = cases[name];
+    const { twin, cap } = await pair(
+      files,
+      String.raw`const o = h.native("./owner.cjs");
+       const failure = h.attempt(() => o.require(${JSON.stringify(specifier)}));
+       h.emit({ failure, children: o.module.children.map(child => child.id) });`,
+      String.raw`const o = h.native("./owner.cjs");
+       h.table(loader, { resolve: specifier => specifier === ${JSON.stringify(specifier)} ? { key: h.key(${JSON.stringify(key)}) } : null });
+       const failure = h.attempt(() => h.own(loader, h.key("entry.mjs"), o.require, ${JSON.stringify(specifier)}, ${loadKey}));
+       h.emit({ failure, children: o.module.children.map(child => child.id), routes: h.routes }, loader);`,
+    );
+    const native = { failure: { error }, children: [] };
+    finish(twin, cap, native, { ...native, routes: [route(specifier, "<dir>/owner.cjs")] });
+  });
+
+  test("a file that is missing, with paths that hold no file of the specifier: the failure is Bun's own require's with those paths", async () => {
+    const { twin, cap } = await pair(
+      files,
+      String.raw`const o = h.native("./owner.cjs");
+       const failure = h.attempt(() => o.require("./same.cjs", { paths: [h.at("away")] }));
+       h.emit({ failure, withoutPaths: o.require("./same.cjs").kind });`,
+      String.raw`const o = h.native("./owner.cjs");
+       h.table(loader, { resolve: specifier => specifier === "./same.cjs" ? { key: h.key("gone.cjs") } : null });
+       const failure = h.attempt(() => h.own(loader, h.key("entry.mjs"), o.require, "./same.cjs", h.esGraph(loader), { paths: [h.at("away")] }));
+       h.emit({ failure, routes: h.routes, graph: h.graph }, loader);`,
+    );
+    const failure = { error: notFound("./same.cjs") };
+    finish(twin, cap, { failure, withoutPaths: "base" }, {
+      failure, routes: [route("./same.cjs", "<dir>/owner.cjs")], graph: [{ key: `<dir>/gone.cjs?${QUERY}`, nativePlaceholder: false }],
     });
   });
 });
