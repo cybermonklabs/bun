@@ -12,6 +12,7 @@
 // tail calls on purpose.
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { officialTwinExe } from "./hook-answer-matrix";
 
 const Q = "omp-context=1";
 const R_QUERY = "omp-context=2";
@@ -159,8 +160,8 @@ type Seen = { file: string; line: number; column: number };
 type Rec = { readonly [key: string]: unknown };
 type Run = { record: Rec; stderr: string; exitCode: number | null };
 
-async function run(cwd: string, file: string): Promise<Run> {
-  await using proc = Bun.spawn({ cmd: [bunExe(), file], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+async function run(cwd: string, file: string, exe = bunExe()): Promise<Run> {
+  await using proc = Bun.spawn({ cmd: [exe, file], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   const records = stdout.split("\n").filter(line => line.startsWith("{"));
   if (records.length === 0) throw new Error(`${file} wrote no record (exit code ${exitCode}):\n${stderr}`);
@@ -170,7 +171,10 @@ async function run(cwd: string, file: string): Promise<Run> {
 /** Runs the twin and the capability child at once; each getter throws what its child threw. */
 async function pair(files: Record<string, string>, cap: string, twin: string) {
   using dir = tempDir("call-site", { "h.mjs": HELPER, ...files, "cap.mjs": cap, "twin.mjs": twin });
-  const [t, c] = await Promise.allSettled([run(String(dir), "twin.mjs"), run(String(dir), "cap.mjs")]);
+  const [t, c] = await Promise.allSettled([
+    run(String(dir), "twin.mjs", await officialTwinExe()),
+    run(String(dir), "cap.mjs"),
+  ]);
   const settled = (result: PromiseSettledResult<Run>) => {
     if (result.status === "rejected") throw result.reason;
     return result.value;
