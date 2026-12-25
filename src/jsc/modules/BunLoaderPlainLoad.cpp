@@ -114,7 +114,7 @@ static JSValue loadPlain(Zig::GlobalObject* globalObject, const PlainFetch& fetc
     }
     BunString path = Bun::toString(fetch.path);
     BunString referrer = Bun::toString(fetch.referrer);
-    RELEASE_AND_RETURN(scope, serveAnswer<allowPromise>(globalObject, *served, { &path, &referrer }));
+    RELEASE_AND_RETURN(scope, serveAnswer<allowPromise>(globalObject, *served, { &path, &referrer, nullptr, nullptr }));
 }
 
 // An import's module once a pending answer of the user's hooks settled with `value`, which is a decision, so the plain
@@ -333,7 +333,7 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     }
     if (user.settled) {
         BunString pathZ = Bun::toString(path);
-        JSValue served = serveAnswer<true>(globalObject, *user.settled, { &pathZ, referrer, target });
+        JSValue served = serveAnswer<true>(globalObject, *user.settled, { &pathZ, referrer, target, nullptr });
         RETURN_IF_EXCEPTION(scope, {});
         JSValue result = requireResultOf(globalObject, served, target);
         RETURN_IF_EXCEPTION(scope, {});
