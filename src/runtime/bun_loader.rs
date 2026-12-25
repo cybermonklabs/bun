@@ -14,8 +14,7 @@ use bun_core::strings;
 use bun_jsc::resolved_source::Tag as ResolvedSourceTag;
 use bun_jsc::virtual_machine::{ResolveMode, VirtualMachine};
 use bun_jsc::{
-    ErrorableResolvedSource, ErrorableString, JSGlobalObject, JSValue, ResolveMessage,
-    ResolvedSource,
+    ErrorableResolvedSource, ErrorableString, JSGlobalObject, JSValue, ResolvedSource,
 };
 use bun_options_types::LoaderExt as _;
 use bun_options_types::schema::api;
@@ -71,9 +70,7 @@ extern "C" fn BunLoader__runOnResolve(
 /// Bun's own resolution of `specifier` from `source` once the `onResolve` hooks
 /// answered `answer` (null when none did), as `Zig__GlobalObject__resolve` gives it
 /// for an `import`, or as `Bun__resolveSync` gives it for a `require` (`require`);
-/// with `paths`, as `Bun__resolveSyncWithPaths` searches them. A resolution that
-/// fails sets `res` to its `ResolveMessage`; an answer of the hooks that Bun refuses
-/// is thrown, as a throw of theirs is.
+/// with `paths`, as `Bun__resolveSyncWithPaths` searches them.
 ///
 /// # Safety
 /// `paths` must be null or point to `paths_len` initialized strings that outlive the call.
@@ -117,12 +114,7 @@ unsafe extern "C" fn BunLoader__resolveAfterOnResolve(
         answer.cloned(),
     ) {
         Ok(Ok(path)) => *res = ErrorableString::ok(path),
-        Ok(Err(value)) if value.as_class_ref::<ResolveMessage>().is_some() => {
-            *res = ErrorableString::err(value)
-        }
-        Ok(Err(value)) => {
-            let _ = global.throw_value(value);
-        }
+        Ok(Err(value)) => *res = ErrorableString::err(value),
         Err(_) => debug_assert!(global.has_exception()),
     }
 }
@@ -137,10 +129,9 @@ const READ_FAILED: i32 = -1;
 /// `Bun__transpileFile` gives it.
 const REQUIRE_HANDLER: i32 = 2;
 
-/// The loader Bun's own `import`, or with `require` its own `require`, of `key` with `type_attribute`, the request's
-/// `type` attribute (none for an untyped request), uses, and, when it is a JavaScript-family loader, the text Bun's own
-/// read of the key's plain path gives. A `require` picks as Bun's own `require` of the plain path does
-/// ([`require_loader`]).
+/// The loader Bun's own `import`, or with `require` its own `require`, of `key` with `type_attribute` uses, and, when
+/// it is a JavaScript-family loader, the text Bun's own read of the key's plain path gives. A `require` picks as Bun's
+/// own `require` of the plain path does ([`require_loader`]).
 #[unsafe(no_mangle)]
 extern "C" fn BunLoader__readKeyedFile(
     global: &JSGlobalObject,
@@ -154,6 +145,7 @@ extern "C" fn BunLoader__readKeyedFile(
     bun_jsc::mark_binding();
     let jsc_vm: *mut VirtualMachine = global.bun_vm_ptr();
     let key_utf8 = key.to_utf8();
+    let type_attribute_str: Option<&[u8]> = type_attribute.and_then(|s| s.as_utf8());
     let mut virtual_source: Option<bun_ast::Source> = None;
     let mut blob: Option<crate::webcore::Blob> = None;
     // SAFETY: `jsc_vm` is the live per-thread VM.
@@ -164,7 +156,7 @@ extern "C" fn BunLoader__readKeyedFile(
             global,
             &mut virtual_source,
             &mut blob,
-            type_attribute.and_then(|s| s.as_utf8()),
+            type_attribute_str,
         )
     }) else {
         return OTHER_LOADER;
@@ -314,12 +306,11 @@ const TEXT_MODULE_TYPE: i32 = 3;
 
 /// Transpiles `source_code` with `loader` as the text of `key`, under the key, with the module type that
 /// `module_type_from` names: [`PACKAGE_MODULE_TYPE`], [`COMMON_JS_MODULE_TYPE`], [`TEXT_MODULE_TYPE`], or else (0)
-/// the one Bun gives the key's plain path ([`module_type_of`]), as Bun's own `require` does; each as Bun's own `import`
-/// with `type_attribute`, the request's `type` attribute (none for an untyped request), reads the plain path. A text
-/// that parses empty, of a `.cjs` or `.cts` plain path, is the synthetic CommonJS module where the plain path's own
-/// module type applies, as Bun's own load on the JS thread gives it ([`takes_empty_commonjs`]). `written` receives
-/// what [`note_written_specifiers`] found, as `linked`, NUL, `written`, NUL, `site`, NUL, ..., where `site` is
-/// `line:column` for an `import()` and empty for any other record (empty when the linker renamed nothing).
+/// the one Bun gives the key's plain path ([`module_type_of`]), as Bun's own `require` does. A text that parses empty,
+/// of a `.cjs` or `.cts` plain path, is the synthetic CommonJS module where the plain path's own module type applies,
+/// as Bun's own load on the JS thread gives it ([`takes_empty_commonjs`]). `written` receives what
+/// [`note_written_specifiers`] found, as `linked`, NUL, `written`, NUL, `site`, NUL, ..., where `site` is `line:column`
+/// for an `import()` and empty for any other record (empty when the linker renamed nothing).
 #[unsafe(no_mangle)]
 extern "C" fn BunLoader__transpileKeyed(
     global: &JSGlobalObject,
@@ -328,7 +319,6 @@ extern "C" fn BunLoader__transpileKeyed(
     source_code: &bun_core::EncodedSlice,
     loader: api::Loader,
     module_type_from: i32,
-    type_attribute: Option<&bun_core::String>,
     ret: &mut ErrorableResolvedSource,
     written: &mut bun_core::String,
 ) {
@@ -350,7 +340,7 @@ extern "C" fn BunLoader__transpileKeyed(
                 global,
                 &mut virtual_source,
                 &mut blob,
-                type_attribute.and_then(|s| s.as_utf8()),
+                None,
             )
         } {
             Ok(lr) if module_type_from == PACKAGE_MODULE_TYPE => {

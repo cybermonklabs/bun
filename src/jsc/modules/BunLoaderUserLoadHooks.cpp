@@ -236,7 +236,7 @@ static JSValue serveLoader(Zig::GlobalObject* globalObject, const String& key, u
     }
     String source = read.transferToWTFString();
     String written;
-    transpileKeyedText(globalObject, key, tableId, String(), Zig::toEncodedSlice(source.impl()), loader, res, KeyedModuleType::Path, String(), &written);
+    transpileKeyedText(globalObject, key, tableId, String(), Zig::toEncodedSlice(source.impl()), loader, res, KeyedModuleType::Path, &written);
     RETURN_IF_EXCEPTION(scope, {});
     // The text takes a number, is reported and keeps what its imports wrote only once the key's ES entry takes it: not
     // a text that does not compile, a file's own CommonJS body, which serveTranspiled refuses, or a text for an entry

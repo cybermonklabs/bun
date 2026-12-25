@@ -86,7 +86,6 @@ export default {
     "resolve-origin",
     "plain-record",
     "key-split",
-    "mixed-form",
     "commonjs-answer",
     "own-hooks",
   ]),

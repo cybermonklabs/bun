@@ -166,7 +166,7 @@ BoundBuiltinLoad builtinLoaderUnderLoad(Zig::GlobalObject* globalObject, JSCommo
     String source = read.transferToWTFString();
     ErrorableResolvedSource res;
     String written;
-    transpileKeyedText(globalObject, key, tableId, String(), Zig::toEncodedSlice(source.impl()), loader, res, KeyedModuleType::Path, String(), &written);
+    transpileKeyedText(globalObject, key, tableId, String(), Zig::toEncodedSlice(source.impl()), loader, res, KeyedModuleType::Path, &written);
     RETURN_IF_EXCEPTION(scope, BoundBuiltinLoad::Served);
     if (!res.success) {
         Zig::throwException(scope, res.result.err, globalObject);

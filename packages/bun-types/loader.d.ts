@@ -38,7 +38,6 @@ declare module "bun:loader" {
     | "resolve-origin"
     | "plain-record"
     | "key-split"
-    | "mixed-form"
     | "commonjs-answer"
     | "own-hooks"
   )[];
@@ -181,13 +180,6 @@ declare module "bun:loader" {
      * comment before its `import` keyword itself holds text such as `import (//`, which can make Bun place the call at
      * that text instead of at its own keyword.
      *
-     * A specifier that the importing text requests with two or more `type`s, one of them maybe none, is asked about
-     * once, with a null `type`, since Bun is not told which request it resolves. Every request of it then gets one
-     * module. An answer's key whose plain path is an absolute path serves when that path, with symlinks resolved, is
-     * the file of Bun's own resolution of `specifier`, or when that resolution fails. Bun's own resolution serves
-     * otherwise, also for a `{ boundModule: true }` answer, a key of another namespace, an answer that Bun refuses and
-     * a throw of `resolve`.
-     *
      * It is not asked about a request whose user `onResolve` hook answered another namespace or the name of a
      * `build.module()` or `mock.module()` module: that answer decides, as in Bun's own resolution.
      */
@@ -218,11 +210,8 @@ declare module "bun:loader" {
      * overriding `Module.wrapper`, as Bun's own `require` runs a file's body; with a decision, Bun serves the text as
      * it serves a hook's text: one ES record of what Bun printed, whose CommonJS body does not run. Bun reads a hook's
      * answer once: `user` is that answer object, and when `load` answers that same object Bun serves it from that
-     * read. `text` is the number Bun gives the text this call settles, counted from 1 per key. Bun asks only for a
-     * request with no `type` attribute: a typed request of a key gets what Bun's own import of its plain path with
-     * that `type` gives, the hooks' decision first. A `require` given a `type` is a typed request of its key too: it
-     * gets what Bun's own `require` gives for that asset, one asset per key and type. For a key whose CommonJS body the
-     * loader has run itself, `load` may answer the commonjs shape of {@link TableAnswer}.
+     * read. `text` is the number Bun gives the text this call settles, counted from 1 per key. For a key whose
+     * CommonJS body the loader has run itself, `load` may answer the commonjs shape of {@link TableAnswer}.
      *
      * Bun does not ask about a key that is the name of a `build.module()` or `mock.module()` module, unless a load
      * made the key or `keyOf` gives it for its plain path: that module serves the key for every request, also where it
@@ -248,10 +237,8 @@ declare module "bun:loader" {
      * it goes to is still loading or already holds a record, is not reported and changes no written-specifier answer of
      * the key; one that `load` answered keeps the number that `load` was asked with, and any other takes none. An
      * `import` or a `require` reports the text Bun's own read of the plain path gives after a null `load` answer, under
-     * that load's number, and the JavaScript-family text that a request with a `type` attribute, which `load` is not
-     * asked about, runs under the next number: the code that a user `file` hook decided for it, or else the text Bun's
-     * own read of the plain path gives with the loader of Bun's own import or `require` with that `type`; each with
-     * `by` naming the request. A user hook's decision that `load` returns unchanged, as that same object, or
+     * that load's number, with `by` naming the request. A user hook's decision that `load` returns unchanged, as that
+     * same object, or
      * leaves standing with a null answer is reported when its text is JavaScript-family, from Bun's one read of the
      * answer, under `load`'s number, with `by` naming Bun's path that compiles it: `"require"` where Bun's own
      * `require` of the key compiles it for its CommonJS module, which it does when the module loader holds nothing for

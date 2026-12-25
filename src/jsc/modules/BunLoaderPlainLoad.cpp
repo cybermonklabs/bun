@@ -449,6 +449,10 @@ std::optional<Identifier> bindPlainImport(Zig::GlobalObject* globalObject, JSMod
         referrer = referrerValue.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, std::nullopt);
     }
+    // An import in a keyed module's own text is owned also when resolveKeyedImport, which did not know its type, left
+    // it to Bun's own resolution.
+    if (globalObject->m_loadTables.tableOfKey(referrer))
+        return std::nullopt;
     String type;
     if (dynamicImport)
         type = dynamicImport->type;
