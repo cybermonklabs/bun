@@ -181,8 +181,9 @@ public:
     }
     void setExportsObject(JSC::JSValue exportsObject);
     // A `bun:loader` table's commonjs answer: `exports` becomes `module.exports` and `names`, or with none the names Bun
-    // derives, the import's namespace, and the record counts as evaluated, as the loader already ran its body.
-    void setCommonJSAnswer(JSC::VM&, JSC::JSValue exports, JSC::JSObject* names);
+    // derives, the import's namespace, and the record counts as evaluated, as the loader already ran its body. Bun
+    // derives the names with an `__esModule` marker ignored as `ignoreESModuleAnnotation` says.
+    void setCommonJSAnswer(JSC::VM&, JSC::JSValue exports, JSC::JSObject* names, bool ignoreESModuleAnnotation);
     JSValue filename() { return m_filename.get(); }
 
     bool load(JSC::VM& vm, Zig::GlobalObject* globalObject);
@@ -285,7 +286,7 @@ JSC::JSSourceCode* requiredCommonJSModuleSourceReadingAnswer(Zig::GlobalObject*,
 // The record of a `bun:loader` table's commonjs answer for an import of `requireMapKey`: the module of the global require
 // map under that key, or a new one put there as createCommonJSModule puts one, given the answer (setCommonJSAnswer);
 // the module source that binds the import to it, or nullopt with an exception pending.
-std::optional<JSC::SourceCode> createCommonJSAnswerModule(Zig::GlobalObject*, JSC::JSString* requireMapKey, JSC::JSValue exports, JSC::JSObject* names);
+std::optional<JSC::SourceCode> createCommonJSAnswerModule(Zig::GlobalObject*, JSC::JSString* requireMapKey, JSC::JSValue exports, JSC::JSObject* names, bool ignoreESModuleAnnotation);
 
 inline std::optional<JSC::SourceCode> createCommonJSModule(
     Zig::GlobalObject* globalObject,
