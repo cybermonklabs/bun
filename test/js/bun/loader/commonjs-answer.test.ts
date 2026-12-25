@@ -1,13 +1,14 @@
 // commonjs-answer: a table's `load` answers `{ loader: "commonjs", exports, namespace }` for a key whose CommonJS body
 // the loader on top of Bun has already run. The key's record is then a CommonJS record whose `module.exports` is
 // `exports`, which Bun does not evaluate, and an import of it gets the namespace of `namespace`'s own enumerable
-// names, as an object answer does. Each case runs a native twin and the capability child, each in its own process,
-// and compares what they print: the twin requires and imports the CommonJS file r.cjs in the cap's order, and where
-// the namespace is one the loader hands Bun, its namespace is that of n.js, whose user onLoad hook answers the same
-// names as an object module. A commonjs answer with no namespace object, which no native request can give, runs the
-// capability child alone.
+// names, as an object answer does. Each case runs a native twin on official Bun 1.4.5 and the capability child, each in
+// its own process, and compares what they print: the twin requires and imports the CommonJS file r.cjs in the cap's
+// order, and where the namespace is one the loader hands Bun, its namespace is that of n.js, whose user onLoad hook
+// answers the same names as an object module. A commonjs answer with no namespace object, which no native request can
+// give, runs the capability child alone. A case whose twin needs a table compares two paths of this build and says so.
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { officialTwinExe } from "./hook-answer-matrix";
 
 const Q = "omp-context=1";
 
@@ -98,8 +99,8 @@ export function register(answer) {
 type Rec = { readonly [key: string]: unknown };
 type Run = { record: Rec; stderr: string; exitCode: number | null };
 
-async function run(cwd: string, file: string): Promise<Run> {
-  await using proc = Bun.spawn({ cmd: [bunExe(), file], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+async function run(cwd: string, file: string, exe: string): Promise<Run> {
+  await using proc = Bun.spawn({ cmd: [exe, file], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   const records = stdout
     .split("\n")
@@ -109,11 +110,18 @@ async function run(cwd: string, file: string): Promise<Run> {
   return { record: records[records.length - 1], stderr, exitCode };
 }
 
-/** Runs twin.mjs and cap.mjs at once, each in its own copy of the files; each getter throws what its child threw. */
-async function pair(files: Record<string, string>) {
+/**
+ * Runs twin.mjs and cap.mjs at once, each in its own copy of the files; each getter throws what its child threw. The
+ * twin runs on official Bun 1.4.5 (officialTwinExe), or with `twin` "this build" on the build under test.
+ */
+async function pair(files: Record<string, string>, twin: "official" | "this build" = "official") {
   using twinDir = tempDir("commonjs-answer", { "observe.mjs": observe, "table.mjs": capTable, ...files });
   using capDir = tempDir("commonjs-answer", { "observe.mjs": observe, "table.mjs": capTable, ...files });
-  const [t, c] = await Promise.allSettled([run(String(twinDir), "twin.mjs"), run(String(capDir), "cap.mjs")]);
+  const twinExe = twin === "official" ? await officialTwinExe() : bunExe();
+  const [t, c] = await Promise.allSettled([
+    run(String(twinDir), "twin.mjs", twinExe),
+    run(String(capDir), "cap.mjs", bunExe()),
+  ]);
   const settled = (result: PromiseSettledResult<Run>) => {
     if (result.status === "rejected") throw result.reason;
     return result.value;
@@ -559,7 +567,7 @@ describe.concurrent("a commonjs answer's namespace read", () => {
           });
         `,
       });
-      const cap = await run(String(dir), "cap.mjs");
+      const cap = await run(String(dir), "cap.mjs", bunExe());
       expect(cap.record).toEqual({
         log: expected[order as keyof typeof expected],
         names: ["a", "b", "default"],
@@ -594,7 +602,7 @@ describe.concurrent("a commonjs answer of table.load whose namespace is not an o
           report({ imported, required, cached: Object.hasOwn(require.cache, key), evaluations: globalThis.evaluations ?? 0, calls });
         `,
       });
-      const cap = await run(String(dir), "cap.mjs");
+      const cap = await run(String(dir), "cap.mjs", bunExe());
       const refusal = {
         name: "TypeError",
         message: "table.load's commonjs answer has a namespace that is not an object",
@@ -657,9 +665,10 @@ test.concurrent(
 
 // Bun's own handling that replaces the record's module.exports, as mock.module() does, ends the handed names: an import
 // after it gets the names that Bun derives from module.exports. The twin's table answers the file's text, so its key is
-// a key that a load made, whose CommonJS record Bun made itself and an import gets as that record, mock or not.
+// a key that a load made, whose CommonJS record Bun made itself and an import gets as that record, mock or not. A table
+// needs this build, so the twin runs here: the case compares two paths of this build, not this build with native Bun.
 test.concurrent(
-  "a commonjs answer, then mock.module() of the key: an import gets the names Bun derives from the mock's exports, as for the key's record that Bun made from the table's code answer",
+  "two paths of this build, a commonjs answer and a code answer, then mock.module() of the key: an import gets the names Bun derives from the mock's exports for both",
   async () => {
     const child = (answer: string) => `
       import { mock } from "bun:test";
@@ -674,14 +683,17 @@ test.concurrent(
       const ns = await import(key);
       report({ required: describe(required), namespace: namespaceOf(ns, require(key)) });
     `;
-    const result = await pair({
-      "r.cjs": body(`{ a: 1 }`),
-      "twin.mjs": child(`({ contents: readFileSync(path, "utf8"), loader: "js" })`),
-      "cap.mjs": child(`{
+    const result = await pair(
+      {
+        "r.cjs": body(`{ a: 1 }`),
+        "twin.mjs": child(`({ contents: readFileSync(path, "utf8"), loader: "js" })`),
+        "cap.mjs": child(`{
         const exports = evaluate(path);
         return { loader: "commonjs", exports, namespace: { from: "names", default: exports } };
       }`),
-    });
+      },
+      "this build",
+    );
     const twin = result.twin();
     expect(twin.record.namespace).toEqual([
       ["default", { type: "object", json: `{"mocked":1}` }, true],
@@ -691,11 +703,10 @@ test.concurrent(
   },
 );
 
-// Once user code marks the answered record not loaded, the record has neither run a body nor got a text. While the
-// require cache keeps it, record reuse gives the import that record and asks no table (loader.d.ts, registerLoad), and
-// the import binds it as Bun's own import binds the record of a file that a require loaded, so it fails with Bun's error
-// and the body does not run again. No hook decides the import, so the record leaves the require cache, as Bun's own
-// import evicts it.
+// Once user code marks the answered record not loaded, the record holds no text and is not marked loaded. With no hook
+// deciding it, the import reads the file for itself and asks no table (loader.d.ts, registerLoad), and binds the record
+// as Bun's own import binds the record of a file that a require loaded, so it fails with Bun's error and the body does
+// not run again. No hook decides the import, so the record leaves the require cache, as Bun's own import evicts it.
 test.concurrent(
   "a commonjs answer, then module.loaded = false and an import: the import fails with Bun's error, the body does not run again, load is asked once and the record leaves the require cache, as Bun's own require and import of the file give",
   async () => {

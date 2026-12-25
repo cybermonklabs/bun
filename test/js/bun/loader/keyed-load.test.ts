@@ -5,6 +5,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
+import { officialTwinExe } from "./hook-answer-matrix";
 
 const Q = "omp-context=1";
 
@@ -138,14 +139,11 @@ async function run(cwd: string, args: string[], env: Record<string, string> = {}
   return { record: records[records.length - 1], records, stderr, exitCode };
 }
 
-// Only a twin on official Bun 1.4.5 shows native parity: the build under test's own paths share the code that a load
-// changes. The iteration Jobs name it in BUN_LOADER_TWIN_EXE.
-const twinExe = process.env.BUN_LOADER_TWIN_EXE || bunExe();
-
 /**
  * Runs the twin and the capability child at once, with `env` added to each one's, each in its own copy of the files so
  * that neither reads what the other writes, the cap's copy with `capFiles` over `files`; each getter throws what its
- * child threw.
+ * child threw. Only a twin on official Bun 1.4.5 shows native parity, since the build under test's own paths share the
+ * code that a load changes, so the twin runs on BUN_LOADER_TWIN_EXE, which must be that build (officialTwinExe).
  */
 async function pair(
   files: Record<string, string>,
@@ -156,6 +154,7 @@ async function pair(
 ) {
   using twinDir = tempDir("keyed-load", { "observe.mjs": observe, ...files });
   using capDir = tempDir("keyed-load", { "observe.mjs": observe, ...files, ...capFiles });
+  const twinExe = await officialTwinExe();
   const [t, c] = await Promise.allSettled([run(String(twinDir), twin, env, twinExe), run(String(capDir), cap, env)]);
   const settled = (result: PromiseSettledResult<Run>) => {
     if (result.status === "rejected") throw result.reason;
@@ -164,14 +163,17 @@ async function pair(
   return { twin: () => settled(t), cap: () => settled(c) };
 }
 
-/** As `pair`, for hosts that `bun build --compile` makes of twin.mjs and cap.mjs, run as their own executables. */
+/**
+ * As `pair`, for hosts that `bun build --compile` makes of twin.mjs and cap.mjs, run as their own executables: the twin
+ * built by official Bun 1.4.5, the cap by the build under test.
+ */
 async function compiledPair(files: Record<string, string>) {
-  const host = async (name: string): Promise<Run> => {
+  const host = async (name: string, exe: string): Promise<Run> => {
     using dir = tempDir("keyed-load-compiled", { "observe.mjs": observe, ...files });
     const cwd = String(dir);
     {
       await using build = Bun.spawn({
-        cmd: [bunExe(), "build", "--compile", `./${name}.mjs`, "--outfile", `./${name}`],
+        cmd: [exe, "build", "--compile", `./${name}.mjs`, "--outfile", `./${name}`],
         cwd,
         env: bunEnv,
         stdout: "pipe",
@@ -189,7 +191,7 @@ async function compiledPair(files: Record<string, string>) {
     if (records.length === 0) throw new Error(`${name} wrote no record (exit code ${exitCode}):\n${stderr}`);
     return { record: records[records.length - 1], records, stderr, exitCode };
   };
-  const [t, c] = await Promise.allSettled([host("twin"), host("cap")]);
+  const [t, c] = await Promise.allSettled([host("twin", await officialTwinExe()), host("cap", bunExe())]);
   const settled = (result: PromiseSettledResult<Run>) => {
     if (result.status === "rejected") throw result.reason;
     return result.value;
@@ -212,27 +214,30 @@ const capPrelude = `import { registerLoad } from "bun:loader";\n`;
 // The control of the stack comparison (observe.mjs frames): only the harness file's own frames are left out, by their
 // exact path, so two errors thrown at one place whose callers differ in a module of the test still differ in their
 // frames, and the comparison of a twin with the capability child would fail on them.
-test.concurrent("the stack comparison leaves out only the harness's frames: a caller frame that differs still differs", async () => {
-  using dir = tempDir("keyed-load", {
-    "observe.mjs": observe,
-    "m.mjs": `function boom() {\n  throw new Error("boom");\n}\nexport function first() {\n  boom();\n}\nexport function second() {\n\n  boom();\n}\n`,
-    "cap.mjs": `
+test.concurrent(
+  "the stack comparison leaves out only the harness's frames: a caller frame that differs still differs",
+  async () => {
+    using dir = tempDir("keyed-load", {
+      "observe.mjs": observe,
+      "m.mjs": `function boom() {\n  throw new Error("boom");\n}\nexport function first() {\n  boom();\n}\nexport function second() {\n\n  boom();\n}\n`,
+      "cap.mjs": `
       import { capture, report } from "./observe.mjs";
       import { first, second } from "./m.mjs";
       report({ first: await capture(() => first()), second: await capture(() => second()) });
     `,
-  });
-  const { record, exitCode } = await run(String(dir), ["cap.mjs"]);
-  const { first, second } = record as { first: Rec; second: Rec };
-  expect(first.frames).not.toEqual(second.frames);
-  expect({ ...first, frames: null }).toEqual({ ...second, frames: null });
-  const files = (error: Rec) => (error.frames as Rec[]).map(frame => frame.file);
-  expect([files(first), files(second)]).toEqual([
-    ["<dir>/m.mjs", "<dir>/m.mjs"],
-    ["<dir>/m.mjs", "<dir>/m.mjs"],
-  ]);
-  expect(exitCode).toBe(0);
-});
+    });
+    const { record, exitCode } = await run(String(dir), ["cap.mjs"]);
+    const { first, second } = record as { first: Rec; second: Rec };
+    expect(first.frames).not.toEqual(second.frames);
+    expect({ ...first, frames: null }).toEqual({ ...second, frames: null });
+    const files = (error: Rec) => (error.frames as Rec[]).map(frame => frame.file);
+    expect([files(first), files(second)]).toEqual([
+      ["<dir>/m.mjs", "<dir>/m.mjs"],
+      ["<dir>/m.mjs", "<dir>/m.mjs"],
+    ]);
+    expect(exitCode).toBe(0);
+  },
+);
 
 test.concurrent("a load registered under two queries and dropped in one call", async () => {
   const keys = `
@@ -2670,7 +2675,7 @@ describe.concurrent("a key whose load returns null runs its file as Bun's own im
       `,
     });
     const [twin, cap] = await Promise.all([
-      run(String(twinDir), ["twin.mjs"], {}, twinExe),
+      run(String(twinDir), ["twin.mjs"], {}, await officialTwinExe()),
       run(String(capDir), ["cap.mjs"]),
     ]);
     expect(twin.record).toMatchObject({ error: { name: "BuildMessage" } });
@@ -3278,9 +3283,10 @@ describe("require-route native continuation", () => {
             ["unknown", "ts"],
           ] as const) {
             test(`${route}, ${reach}, ${suffix}, ${wrapper ? "custom" : "default"} Module.wrapper, ${extension ? "replaced" : "native"} Module._extensions: body, identity, compiled by and invalid text match Bun`, async () => {
-              const body = suffix === "unknown"
-                ? `globalThis.__routeBodies++;\nconst value: { nested: { x: number } } = globalThis.__routeValue;\nmodule.exports = value;\n`
-                : `globalThis.__routeBodies++;\nmodule.exports = globalThis.__routeValue;\n`;
+              const body =
+                suffix === "unknown"
+                  ? `globalThis.__routeBodies++;\nconst value: { nested: { x: number } } = globalThis.__routeValue;\nmodule.exports = value;\n`
+                  : `globalThis.__routeBodies++;\nmodule.exports = globalThis.__routeValue;\n`;
               const broken = `module.exports = (;\n`;
               const setup = `
                 import Module, { createRequire } from "node:module";
@@ -4789,7 +4795,13 @@ describe("require-route native handler delegation", () => {
             "cap.mjs": capPrelude + script(true),
           });
           const twin = result.twin();
-          expect(twin.record.outcome).toMatchObject({ token: true, dependency: "dependency", same: true, cache: true, bodies: 1 });
+          expect(twin.record.outcome).toMatchObject({
+            token: true,
+            dependency: "dependency",
+            same: true,
+            cache: true,
+            bodies: 1,
+          });
           const cap = result.cap();
           expect(unkeyed(cap.record.outcome)).toEqual(twin.record.outcome);
           expect(((cap.record.outcome as Rec).seen as Rec[]).map(({ filename }) => filename)).toEqual(
@@ -4806,5 +4818,294 @@ describe("require-route native handler delegation", () => {
   }
 });
 
+// Under `bun test`, Bun's own require serves a hook's answer from the copy of fetchCommonJSModule's virtual-module block
+// that only `bun test` runs, which the hook-answer matrix's children, run as `bun <role>.mjs`, never reach.
+test.concurrent(
+  "under bun test, a require that a hook decides after the import's table is dropped leaves the import in flight its own module, as natively",
+  async () => {
+    const child = String.raw`
+import { test } from "bun:test";
+import { createRequire } from "node:module";
+test("order", async () => {
+  const cap = process.env.ORDER_ROLE === "cap";
+  const L = cap ? await import("bun:loader") : null;
+  const plain = import.meta.dir + "/v.mjs";
+  const K = cap ? plain + "?omp-context=1" : plain;
+  const require = createRequire(import.meta.url);
+  globalThis.log = [];
+  const decided = new Set();
+  let hookCalls = 0;
+  let release;
+  const entered = Promise.withResolvers();
+  const drop = cap
+    ? L.registerLoad({
+        queries: ["omp-context=1"],
+        boundModule: {},
+        resolve: () => null,
+        load: () => null,
+        require: key => createRequire(key.split("?")[0]),
+        compiled() {},
+        builtin: () => false,
+        keyOf: () => null,
+      })
+    : () => {};
+  Bun.plugin({
+    name: "order",
+    setup(build) {
+      build.onLoad({ filter: /\/v\.mjs(\?.*)?$/ }, () => {
+        const n = ++hookCalls;
+        if (n > 1) {
+          const value = { from: "answer " + n };
+          decided.add(value);
+          return { exports: { __esModule: true, default: value }, loader: "object" };
+        }
+        const answer = Promise.withResolvers();
+        release = () =>
+          answer.resolve({ contents: 'globalThis.log.push("answer:1");\nexport default { from: "answer 1" };\n', loader: "js" });
+        entered.resolve();
+        return answer.promise;
+      });
+    },
+  });
+  const imported = import(K);
+  await entered.promise;
+  drop();
+  const required = require(K);
+  if (cap) L.runText(K, 1);
+  release();
+  const ns = await imported;
+  console.log(JSON.stringify({
+    required: required.from,
+    requiredIsDecided: decided.has(required),
+    imported: ns.default?.from ?? null,
+    importedIsRequired: ns.default === required,
+    evaluations: globalThis.log,
+    hookCalls,
+  }));
+});
+`;
+    using dir = tempDir("keyed-load-bun-test-dropped", {
+      "v.mjs": 'export default { from: "the file" };\n',
+      "order.test.mjs": child,
+    });
+    const run = async (exe: string, role: string) => {
+      await using proc = Bun.spawn({
+        cmd: [exe, "test", "./order.test.mjs"],
+        cwd: String(dir),
+        env: { ...bunEnv, ORDER_ROLE: role },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const line = stdout.split("\n").find(text => text.startsWith("{"));
+      if (!line || exitCode !== 0)
+        throw new Error(`${role} exited with ${exitCode}, record ${line ? "" : "not "}printed:\n${stderr}`);
+      return JSON.parse(line);
+    };
+    const [twin, cap] = await Promise.all([run(await officialTwinExe(), "twin"), run(bunExe(), "cap")]);
+    expect(twin).toEqual({
+      required: "answer 2",
+      requiredIsDecided: true,
+      imported: "answer 1",
+      importedIsRequired: false,
+      evaluations: ["answer:1"],
+      hookCalls: 2,
+    });
+    expect(cap).toEqual(twin);
+  },
+);
+
+// Three orders of a require whose hook decides while no load made the key, each beside an import of the key, run on
+// the build and on official Bun 1.4.5. The hook decides with an object whose __esModule default is labelled, and
+// answers an import with code that logs its evaluation, held until the order releases it in (a) and (b).
+describe("a record that a hook decided while no load had made the key, and imports of the key around it", () => {
+  const child = String.raw`
+import { createRequire } from "node:module";
+const [role, order] = process.argv.slice(2);
+const cap = role === "cap";
+const L = cap ? await import("bun:loader") : null;
+const dir = import.meta.dir;
+const K = cap ? dir + "/v.mjs?omp-context=1" : dir + "/v.mjs";
+const require = createRequire(import.meta.url);
+globalThis.log = [];
+const hookCalls = [];
+const tableCalls = [];
+const labels = new Map();
+const drop = cap
+  ? L.registerLoad({
+      queries: ["omp-context=1"],
+      boundModule: {},
+      resolve: () => null,
+      load(key, user, text) {
+        tableCalls.push({ fn: "load", key: key.replace(dir, "<dir>"), text });
+        return null;
+      },
+      require: key => createRequire(key.split("?")[0]),
+      compiled(key, text) {
+        tableCalls.push({ fn: "compiled", key: key.replace(dir, "<dir>"), text });
+      },
+      builtin: () => false,
+      keyOf: () => null,
+    })
+  : () => {};
+const held = new Map();
+const entered = new Map();
+const enteredCall = n => (entered.get(n) ?? entered.set(n, Promise.withResolvers()).get(n)).promise;
+const decides = order === "a" ? new Set([2]) : new Set([1]);
+Bun.plugin({
+  name: "orders",
+  setup(build) {
+    build.onLoad({ filter: /\/v\.mjs(\?.*)?$/ }, args => {
+      const n = hookCalls.push(args.path.replace(dir, "<dir>"));
+      (entered.get(n) ?? entered.set(n, Promise.withResolvers()).get(n)).resolve();
+      if (decides.has(n)) {
+        const value = { from: "answer " + n };
+        labels.set(value, "answer[" + n + "].default");
+        return { exports: { __esModule: true, default: value }, loader: "object" };
+      }
+      const code = {
+        contents: 'globalThis.log.push("answer:' + n + '");\nexport default { from: "answer ' + n + '" };\n',
+        loader: "js",
+      };
+      if (order === "c") return code;
+      const answer = Promise.withResolvers();
+      held.set(n, () => answer.resolve(code));
+      return answer.promise;
+    });
+  },
+});
+const named = value => labels.get(value) ?? value;
+const out = {};
+if (order === "a") {
+  const A = import(K);
+  await enteredCall(1);
+  out.required = named(require(K));
+  const B = import(K);
+  await enteredCall(3);
+  if (cap) L.runText(K, 1);
+  held.get(3)();
+  const b = await B;
+  held.get(1)();
+  const a = await A;
+  out.importedB = named(b.default);
+  out.importedA = named(a.default);
+  out.sameNamespace = a === b;
+} else if (order === "b") {
+  out.required = named(require(K));
+  drop();
+  const imported = import(K);
+  await enteredCall(2);
+  if (cap) L.runText(K, 1);
+  held.get(2)();
+  out.imported = named((await imported).default);
+} else {
+  out.required = named(require(K));
+  if (cap) L.runText(K, 1);
+  drop();
+  out.imported = named((await import(K)).default);
+}
+out.evaluations = globalThis.log;
+out.hookCalls = hookCalls;
+out.tableCalls = tableCalls;
+console.log(JSON.stringify(out));
+`;
+  const runBoth = async (order: "a" | "b" | "c") => {
+    using dir = tempDir(`keyed-load-orders-${order}`, {
+      "v.mjs": 'export default { from: "the file" };\n',
+      "orders.mjs": child,
+    });
+    const run = async (exe: string, role: string) => {
+      await using proc = Bun.spawn({
+        cmd: [exe, "orders.mjs", role, order],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const line = stdout.split("\n").find(text => text.startsWith("{"));
+      if (!line || exitCode !== 0)
+        throw new Error(`${role} exited with ${exitCode}, record ${line ? "" : "not "}printed:\n${stderr}`);
+      return JSON.parse(line);
+    };
+    const [twin, cap] = await Promise.all([run(await officialTwinExe(), "twin"), run(bunExe(), "cap")]);
+    return { twin, cap };
+  };
+  const loadOfKey = { fn: "load", key: `<dir>/v.mjs?${Q}`, text: 1 };
+
+  test.concurrent(
+    "(a) an import that began before the decision shares the module that a later import, which binds the record, already bound",
+    async () => {
+      const { twin, cap } = await runBoth("a");
+      expect(twin).toEqual({
+        required: "answer[2].default",
+        importedB: { from: "answer 3" },
+        importedA: { from: "answer 3" },
+        sameNamespace: true,
+        evaluations: ["answer:3"],
+        hookCalls: ["<dir>/v.mjs", "<dir>/v.mjs", "<dir>/v.mjs"],
+        tableCalls: [],
+      });
+      // record-reuse: B, which began after the decision, binds the record of a key that runText made before B settled.
+      expect(cap).toEqual({
+        required: "answer[2].default",
+        importedB: "answer[2].default",
+        importedA: "answer[2].default",
+        sameNamespace: true,
+        evaluations: [],
+        hookCalls: ["<dir>/v.mjs", "<dir>/v.mjs", "<dir>/v.mjs"],
+        tableCalls: [loadOfKey],
+      });
+    },
+  );
+
+  test.concurrent(
+    "(b) an import that began with no live table holding the key's query gets Bun's own outcome, its hook asked about the key itself",
+    async () => {
+      const { twin, cap } = await runBoth("b");
+      expect(twin).toEqual({
+        required: "answer[1].default",
+        imported: { from: "answer 2" },
+        evaluations: ["answer:2"],
+        hookCalls: ["<dir>/v.mjs", "<dir>/v.mjs"],
+        tableCalls: [],
+      });
+      expect(cap).toEqual({
+        ...twin,
+        hookCalls: ["<dir>/v.mjs", `<dir>/v.mjs?${Q}`],
+        tableCalls: [loadOfKey],
+      });
+    },
+  );
+
+  test.concurrent(
+    "(c) an import that began after a load made the key binds the hook-decided record, also once every table is dropped",
+    async () => {
+      const { twin, cap } = await runBoth("c");
+      expect(twin).toEqual({
+        required: "answer[1].default",
+        imported: { from: "answer 2" },
+        evaluations: ["answer:2"],
+        hookCalls: ["<dir>/v.mjs", "<dir>/v.mjs"],
+        tableCalls: [],
+      });
+      // record-reuse: a load made the key before the import began, so the import binds the require's record
+      // (fetchRequiredRecord) with no table live, and the code that the hook answers about the key itself never runs.
+      expect(cap).toEqual({
+        ...twin,
+        imported: "answer[1].default",
+        evaluations: [],
+        hookCalls: ["<dir>/v.mjs", `<dir>/v.mjs?${Q}`],
+        tableCalls: [loadOfKey],
+      });
+    },
+  );
+});
+
 require("./hook-answer-matrix").hookAnswerCells("keyed-load");
 require("./hook-answer-matrix").recordMatrixCells();
+require("./hook-answer-matrix").reentryMatrixCells();
+require("./hook-answer-matrix").provenanceMatrixCells();
+require("./hook-answer-matrix").windowEdgeCells();
+require("./hook-answer-matrix").supersedeEdgeCells();
+require("./hook-answer-matrix").overlapMatrixCells();

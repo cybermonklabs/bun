@@ -3,9 +3,11 @@
 // its body runs. Each case runs a native twin (the same files loaded by Bun's own `import`, no table
 // registered) and the capability child, each in its own process, and compares what they print.
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isDebug, tempDir } from "harness";
+import { officialTwinExe, withoutDebugFrames, type StackFrame } from "./hook-answer-matrix";
 
 const Q = "omp-context=1";
+const DEBUG_FRAMES: StackFrame[] = [{ fn: "capture", file: "<dir>/observe.mjs", line: 37, column: 5 }];
 
 // Shared by both children: records every call a table receives and prints one JSON line with the
 // temporary directory replaced by "<dir>".
@@ -90,8 +92,8 @@ type Rec = { readonly [key: string]: unknown };
 type Run = { record: Rec; stderr: string; exitCode: number | null };
 type Pair = { twin: () => Run; cap: () => Run };
 
-async function run(cwd: string, file: string): Promise<Run> {
-  await using proc = Bun.spawn({ cmd: [bunExe(), file], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+async function run(cwd: string, file: string, exe = bunExe()): Promise<Run> {
+  await using proc = Bun.spawn({ cmd: [exe, file], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   const records = stdout
     .split("\n")
@@ -104,7 +106,10 @@ async function run(cwd: string, file: string): Promise<Run> {
 /** Runs the twin and the capability child at once; each getter throws what its child threw. */
 async function pair(files: Record<string, string>): Promise<Pair> {
   using dir = tempDir("load-require", { "observe.mjs": observe, ...files });
-  const [t, c] = await Promise.allSettled([run(String(dir), "twin.mjs"), run(String(dir), "cap.mjs")]);
+  const [t, c] = await Promise.allSettled([
+    run(String(dir), "twin.mjs", await officialTwinExe()),
+    run(String(dir), "cap.mjs"),
+  ]);
   const settled = (result: PromiseSettledResult<Run>) => {
     if (result.status === "rejected") throw result.reason;
     return result.value;
@@ -182,10 +187,17 @@ describe.concurrent("an ES module under a registered key using", () => {
   test("typeof require, with every compared position equal to native", async () => {
     const pairResult = await result();
     const twin = pairResult.twin();
-    expect(twin.record).toMatchObject({ kind: "function", error: { message: "after typeof require", at: "<dir>/m.mjs" } });
+    expect(twin.record).toMatchObject({
+      kind: "function",
+      error: { message: "after typeof require", at: "<dir>/m.mjs" },
+    });
     const cap = pairResult.cap();
     const error = JSON.parse(JSON.stringify(cap.record.error).replaceAll(`?${Q}`, ""));
-    expect({ kind: cap.record.kind, error }).toEqual({ kind: twin.record.kind, error: twin.record.error });
+    const compared = { kind: cap.record.kind, error };
+    expect(isDebug ? withoutDebugFrames(compared, DEBUG_FRAMES) : compared).toEqual({
+      kind: twin.record.kind,
+      error: twin.record.error,
+    });
     expect(cap.record.error).toMatchObject({ at: key, sourceURL: key });
     expect(cap.exitCode).toBe(0);
   });
@@ -195,7 +207,11 @@ describe.concurrent("an ES module under a registered key using", () => {
     const twin = pairResult.twin();
     expect(twin.record).toHaveProperty("metaKeys");
     const cap = pairResult.cap();
-    expect({ metaIsTable: cap.record.metaIsTable, freeIsMeta: cap.record.freeIsMeta, metaKeys: cap.record.metaKeys }).toEqual({
+    expect({
+      metaIsTable: cap.record.metaIsTable,
+      freeIsMeta: cap.record.freeIsMeta,
+      metaKeys: cap.record.metaKeys,
+    }).toEqual({
       metaIsTable: true,
       freeIsMeta: twin.record.freeIsMeta,
       metaKeys: twin.record.metaKeys,
@@ -217,9 +233,39 @@ describe.concurrent("an ES module under a registered key using", () => {
     const twin = pairResult.twin();
     expect(twin.record.cached).toBe(true);
     const cap = pairResult.cap();
-    expect({ cached: cap.record.cached, dep: cap.record.dep }).toEqual({ cached: twin.record.cached, dep: twin.record.dep });
+    expect({ cached: cap.record.cached, dep: cap.record.dep }).toEqual({
+      cached: twin.record.cached,
+      dep: twin.record.dep,
+    });
     expect(cap.exitCode).toBe(0);
   });
+});
+
+test("a debug run leaves out only the frame that a debug build adds, and every other frame stays compared", () => {
+  const twin: StackFrame[] = [
+    { fn: "boom", file: "<dir>/m.mjs", line: 11, column: 48 },
+    { fn: "capture", file: "<dir>/observe.mjs", line: 25, column: 11 },
+  ];
+  const debugRun = (frames: StackFrame[]) => ({ error: { frames: [...frames, DEBUG_FRAMES[0]] } });
+  const compared = { error: { frames: twin } };
+  expect(withoutDebugFrames(debugRun(twin), DEBUG_FRAMES)).toEqual(compared);
+  const otherFrames = twin.flatMap((frame, n) => [
+    twin.with(n, { ...frame, line: frame.line + 1 }),
+    twin.with(n, { ...frame, column: frame.column + 1 }),
+    twin.with(n, { ...frame, file: "<dir>/other.mjs" }),
+    twin.with(n, { ...frame, fn: "other" }),
+    twin.toSpliced(n, 1),
+    twin.toSpliced(n, 0, { ...frame, fn: "added" }),
+  ]);
+  for (const frames of otherFrames) expect(withoutDebugFrames(debugRun(frames), DEBUG_FRAMES)).not.toEqual(compared);
+  const unnamed = DEBUG_FRAMES.flatMap(debug => [
+    { ...debug, line: debug.line + 1 },
+    { ...debug, column: debug.column + 1 },
+    { ...debug, file: "<dir>/other.mjs" },
+    { ...debug, fn: "other" },
+  ]);
+  for (const frame of unnamed)
+    expect(withoutDebugFrames({ error: { frames: [...twin, frame] } }, DEBUG_FRAMES)).not.toEqual(compared);
 });
 
 test.concurrent("one module record reached twice asks table.require once", async () => {
