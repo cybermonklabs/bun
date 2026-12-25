@@ -291,8 +291,12 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
         return {};
     auto* loader = globalObject->moduleLoader();
     Identifier keyIdentifier = Identifier::fromString(vm, key);
-    // Bun's own typed `require` asks the user's hooks before its registry check (fetchKeyedSource).
+    // Bun's own typed `require` asks the user's hooks before its registry check (fetchKeyedSource). That check finds
+    // the key's JavaScript entry, or else a typed asset of the key once it is fetched (fetchCommonJSModule): a typed
+    // entry still Fetching, as while its record is made, is not the key's module yet.
     auto* entry = typeAttribute ? nullptr : loader->registryEntry(keyIdentifier);
+    if (entry && entry->moduleType() != ScriptFetchParameters::Type::JavaScript && entry->status() < ModuleRegistryEntry::Status::Fetched)
+        entry = nullptr;
     // The module loader takes a source only for a New entry of the key, as Bun's own `require` hands it one.
     auto provide = [&](JSValue source) -> JSValue {
         JSC::VM::SynchronousModuleQueue queue;
@@ -336,8 +340,10 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
         RETURN_IF_EXCEPTION(scope, {});
         JSValue result = requireResultOf(globalObject, served, target);
         RETURN_IF_EXCEPTION(scope, {});
-        if (result == JSValue(target))
-            return target;
+        if (result == JSValue(target)) {
+            markDecidedUnmade(globalObject, target, key);
+            RELEASE_AND_RETURN(scope, target);
+        }
         // The key's JavaScript entry takes the decision only when the entry found was a typed asset of the key.
         return provide(result);
     }
