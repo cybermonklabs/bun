@@ -235,22 +235,37 @@ extern "C" fn BunLoader__readFile(
     true
 }
 
-/// Whether the `package.json` nearest the plain path of `key` has `"type": "module"`, as Bun's own transpile reads it
-/// for a CommonJS file there, which it then tags `PackageJsonTypeModule` so that its record ignores an `__esModule`
-/// marker (`JSCommonJSModule::ignoreESModuleAnnotation`).
+/// Whether the `package.json` nearest the file that Bun's own import of the plain path of `key` resolves to has
+/// `"type": "module"`, as Bun's own transpile reads it for a CommonJS file there, which it then tags
+/// `PackageJsonTypeModule` so that its record ignores an `__esModule` marker
+/// (`JSCommonJSModule::ignoreESModuleAnnotation`). That resolution follows a symlink as Bun's own import does, under
+/// its `--preserve-symlinks` setting; where it finds no file, the plain path itself is read. False with an exception
+/// pending where the resolution threw.
 #[unsafe(no_mangle)]
 extern "C" fn BunLoader__packageTypeModule(
     global: &JSGlobalObject,
     key: &bun_core::String,
 ) -> bool {
     bun_jsc::mark_binding();
-    let key_utf8 = key.to_utf8();
+    let resolved = match VirtualMachine::resolve_after_on_resolve::<true>(
+        global,
+        key,
+        key,
+        None,
+        ResolveMode::Esm,
+        None,
+    ) {
+        Ok(Ok(path)) => Some(path),
+        Ok(Err(_)) => None,
+        Err(_) => return false,
+    };
+    let path_utf8 = resolved.as_ref().unwrap_or(key).to_utf8();
     let mut virtual_source: Option<bun_ast::Source> = None;
     let mut blob: Option<crate::webcore::Blob> = None;
     // SAFETY: `global`'s VM is the live per-thread VM.
     match unsafe {
         get_loader_and_virtual_source(
-            key_utf8.slice(),
+            path_utf8.slice(),
             global.bun_vm_ptr(),
             global,
             &mut virtual_source,

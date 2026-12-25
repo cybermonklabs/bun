@@ -622,11 +622,11 @@ static JSValue inPlaceOfSource(Zig::GlobalObject* globalObject, JSValue value)
 // that is any such record but one that a hook's decision filled for a `require` of the key while no load had made it,
 // after this fetch began (JSCommonJSModule::decidedUnmadeAt), as Bun's own `require` keeps that record apart from an
 // import already loading; where none did, any such record that an import of a made key does not read the file for
-// itself for (readsFileForItself). None supersedes a table's own commonjs answer (`commonJSAnswer`): that answer fills
-// the module that Bun's require cache holds for the key, the key's one record (createCommonJSAnswerModule). A fetch
-// superseded here asks no table from then on: as Bun's own fetch handles an answer that settles after another request
-// installed the record, the hooks' decision gets Bun's handling for an import of the plain path, compile included,
-// whose error fails the fetch, and an accepted result is dropped for that record.
+// itself for (readsFileForItself). None supersedes a table's own commonjs answer (`commonJSAnswer`): its record is the
+// one that createCommonJSAnswerModule picks from what Bun's require cache held for the key when `load` was asked and
+// holds when it answers. A fetch superseded here asks no table from then on: as Bun's own fetch handles an answer that
+// settles after another request installed the record, the hooks' decision gets Bun's handling for an import of the
+// plain path, compile included, whose error fails the fetch, and an accepted result is dropped for that record.
 static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, const CheckedAnswer* decision, bool commonJSAnswer)
 {
     if (fetch.require || fetch.binder)
@@ -675,6 +675,14 @@ static JSValue loadUnderTable(Zig::GlobalObject* globalObject, const KeyedFetch&
     unsigned text = table->nextText(fetch.key);
     // `load` may drop the table, so nothing below reads it but through this object.
     JSObject* tableObject = table->object.get();
+    // A commonjs answer for this request fills the CommonJS module that Bun's require cache holds for the key now, even
+    // where `load` puts another one there, as Bun's own record of a CommonJS file is the module that Bun placed before
+    // its body ran (createCommonJSAnswerModule). A `require`'s target takes the answer itself.
+    JSCommonJSModule* held = nullptr;
+    if (!target) {
+        held = requiredCommonJSModule(globalObject, jsString(vm, fetch.key));
+        RETURN_IF_EXCEPTION(scope, {});
+    }
 
     MarkedArgumentBuffer arguments;
     arguments.append(jsString(vm, fetch.key));
@@ -700,6 +708,7 @@ static JSValue loadUnderTable(Zig::GlobalObject* globalObject, const KeyedFetch&
     ASCIILiteral report = forwarded ? (fetch.require ? "require"_s : "import"_s) : ASCIILiteral();
     bool entryTakes = !forwarded || !fetch.require || requireEntryTakes(globalObject, fetch.key);
     KeyedText keyed { fetch.key, fetch.tableId, text, report, decision ? KeyedModuleType::Text : keyedModuleTypeOf(globalObject, fetch), fetch.referrer, entryTakes, fetch.binder };
+    keyed.heldAtLoad = held;
     BunString key = Bun::toString(fetch.key);
     BunString referrer = Bun::toString(fetch.referrer);
     JSValue result = serveAnswer<allowPromise>(globalObject, *served, { &key, &referrer, target, &keyed });

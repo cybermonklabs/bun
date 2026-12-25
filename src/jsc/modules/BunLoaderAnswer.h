@@ -73,6 +73,10 @@ struct KeyedText {
     // A `require`'s own fetch of the import entry it binds: the record that it placed takes a CommonJS text, or a data
     // value of a table's own answer (KeyedFetch::binder); null for every other text.
     JSCommonJSModule* binder;
+    // The CommonJS module that Bun's require cache held for the key when `table.load` was asked for this text, which a
+    // commonjs answer fills even where `load` replaced it (createCommonJSAnswerModule); null for none, and for a text
+    // that no `load` was asked for. Only loadUnderTable sets it.
+    JSCommonJSModule* heldAtLoad { nullptr };
 };
 
 // Bun's transpile of `code` as the keyed text `keyed` (transpileKeyedText): the module source of what Bun printed, or
