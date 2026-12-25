@@ -98,10 +98,11 @@ bool plainRequireDecision(Zig::GlobalObject*, JSCommonJSModule* target, const WT
 // and returns it; any other answer goes to the key's JavaScript entry, which takes it only while that entry is New:
 // where the module loader held a typed asset alone, or where the JavaScript entry's first fetch, a static import's, is
 // the one running now. Then -1 binds the `require` to that entry. With no answer of the hooks, a JavaScript entry still
-// New is the module loader holding nothing, as above; any other entry binds the `require`. A typed `require`
-// (`typeAttribute`) goes to the key's typed route whatever the module loader holds (fetchKeyedSource): the user's hooks
-// run first, and with no decision a module the module loader fetched for the key gives -1, as Bun's own typed `require`
-// of the plain path does.
+// New is the module loader holding nothing, as above; any other entry binds the `require`, and `target` is marked as
+// bound without the read of the file that Bun's own `require` makes (JSCommonJSModule::bindsUnread) and as needing no
+// second ask of the hooks (JSCommonJSModule::hooksUnmatched). A typed `require` (`typeAttribute`) goes to the key's
+// typed route whatever the module loader holds (fetchKeyedSource): the user's hooks run first, and with no decision a
+// module the module loader fetched for the key gives -1, as Bun's own typed `require` of the plain path does.
 JSC::JSValue requireLoadRecord(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& key, BunString* referrer, BunString* typeAttribute);
 
 // `$resolveSync` for an unowned `require` once Bun's own resolution gave `resolved`, a build.module() or mock.module()
