@@ -4416,6 +4416,68 @@ describe("require of a made key while an import of it is fetching", () => {
       expect(cap.exitCode).toBe(0);
     });
   }
+
+  // A static import's first fetch of the key runs the user's onLoad callback before the module loader marks the key's
+  // entry Fetching, and that callback requires the key, then decides with the file's text; the table's load answers
+  // null throughout, so Bun serves the decision. The cap's parent is under the key, so that the table's resolve makes
+  // the subject's key, or imports the key itself, unmade. The require is Bun's own require of a file whose entry is not
+  // past Fetching: it gets what Bun's own require gives there, and the import goes on to the outcome of Bun's own import.
+  for (const made of [true, false]) {
+    test(`a static import whose onLoad callback requires the key, the key ${made ? "made by the table's resolve" : "unmade"}: the require, the import and the body match Bun`, async () => {
+      const script = (cap: boolean) => `
+        import { createRequire } from "node:module";
+        import { readFileSync } from "node:fs";
+        import { makeTable, report } from "./observe.mjs";
+        const require = createRequire(import.meta.url);
+        const file = import.meta.dir + "/subject.cjs";
+        const id = file + ${JSON.stringify(cap ? "?" + Q : "")};
+        globalThis.__subjectBodies = 0;
+        const failure = caught => ({ error: { name: caught.name, message: caught.message } });
+        let required = null;
+        Bun.plugin({
+          name: "requires the key",
+          setup(build) {
+            build.onLoad({ filter: /subject\\.cjs$/ }, () => {
+              if (required === null) {
+                required = "requiring";
+                try { required = { keys: Object.keys(require(id)) }; }
+                catch (caught) { required = failure(caught); }
+              }
+              return { contents: readFileSync(file, "utf8"), loader: "js" };
+            });
+          },
+        });
+        ${cap ? `registerLoad(makeTable(${made ? `{ resolve: specifier => (specifier === "./subject.cjs" ? { key: id } : null) }` : ""}));` : ""}
+        const imported = await import("./parent.mjs${cap && made ? "?" + Q : ""}").then(ns => ({ names: Object.keys(ns.ns) }), failure);
+        const record = require.cache[id];
+        report({
+          record: {
+            required,
+            imported,
+            bodies: globalThis.__subjectBodies,
+            cached: record ? { loaded: record.loaded, exports: Object.keys(record.exports ?? {}) } : null,
+          },
+        });
+      `;
+      const result = await pair(
+        {
+          "subject.cjs": `globalThis.__subjectBodies++;\nmodule.exports = { v: 1 };\n`,
+          "parent.mjs": `import * as ns from "./subject.cjs";\nexport { ns };\n`,
+          "twin.mjs": script(false),
+          "cap.mjs": capPrelude + script(true),
+        },
+        undefined,
+        undefined,
+        {},
+        made ? {} : { "parent.mjs": `import * as ns from "./subject.cjs?${Q}";\nexport { ns };\n` },
+      );
+      const twin = result.twin();
+      expect(twin.exitCode).toBe(0);
+      const cap = result.cap();
+      expect(unkeyed(cap.record.record)).toEqual(twin.record.record);
+      expect(cap.exitCode).toBe(0);
+    });
+  }
 });
 
 // A throw of table.compiled for an import's CommonJS text fails the request, and the text goes nowhere: the record that

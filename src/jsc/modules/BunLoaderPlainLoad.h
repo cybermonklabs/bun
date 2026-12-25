@@ -92,10 +92,11 @@ bool plainRequireDecision(Zig::GlobalObject*, JSCommonJSModule* target, const WT
 // `target`, which is returned, a table's commonjs answer fills `target`, which is returned, and any other module goes
 // to the module loader and gives -1, which binds the `require` to that ES module (CommonJS.ts requireResolved). When
 // the user's hooks decided, a CommonJS text goes to the module loader as well, as Bun's own `require` hands it a hook's
-// text, and gives -1; a pending answer of theirs is refused (refusePendingRequire), and nothing is loaded. When the
-// module loader holds the key, with its record, while an import fetches it, or as a typed asset of it that it fetched,
-// the user's hooks run for the key's plain path once first, as Bun's own `require` runs them before its registry check:
-// a pending answer of theirs is refused (refusePendingRequire), and a settled one is served for `target` (serveAnswer),
+// text, and gives -1; a pending answer of theirs is refused (refusePendingRequire), and nothing is loaded. A JavaScript
+// entry of the key still New, whose first fetch, a static import's, is running now, counts as nothing. When the module
+// loader holds the key, with its record, while an import fetches it, or as a typed asset of it that it fetched, the
+// user's hooks run for the key's plain path once first, as Bun's own `require` runs them before its registry check: a
+// pending answer of theirs is refused (refusePendingRequire), and a settled one is served for `target` (serveAnswer),
 // so a refusal or a compile error is thrown and an object answer with an __esModule default gives `target` its exports
 // and returns it; any other answer goes to the key's JavaScript entry, which takes it only where the module loader held
 // a typed asset alone. Then -1 binds the `require` to that entry; with no answer of the hooks, `target` is marked as

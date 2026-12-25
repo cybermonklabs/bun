@@ -51,6 +51,7 @@ using namespace Zig;
 using namespace WebCore;
 
 extern "C" BunLoaderType Bun__getDefaultLoader(JSC::JSGlobalObject*, const BunString* specifier);
+extern "C" bool BunLoader__packageTypeModule(JSC::JSGlobalObject*, const BunString* key);
 
 static JSC::JSPromise* rejectedInternalPromise(JSC::JSGlobalObject* globalObject, JSC::JSValue value)
 {
@@ -526,14 +527,16 @@ JSValue serveOnLoadResult(
     }
 
     // The loader already ran the body. Filling the module that Bun's require map holds for the key, which a `require`'s
-    // own record is, gives the key one record in either order, as createCommonJSModule reuses that module.
+    // own record is, gives the key one record in either order, as createCommonJSModule reuses that module. The record
+    // takes an `__esModule` marker as Bun's own record of the key's plain path does, from its package type.
     case OnLoadResultTypeCommonJS: {
         const auto& answer = onLoadResult.value.commonJS;
+        bool ignoreESModuleAnnotation = BunLoader__packageTypeModule(globalObject, specifier);
         if (commonJSModule) {
-            commonJSModule->setCommonJSAnswer(vm, answer.exports, answer.names);
+            commonJSModule->setCommonJSAnswer(vm, answer.exports, answer.names, ignoreESModuleAnnotation);
             return commonJSModule;
         }
-        auto source = createCommonJSAnswerModule(globalObject, jsString(vm, specifier->toWTFString()), answer.exports, answer.names);
+        auto source = createCommonJSAnswerModule(globalObject, jsString(vm, specifier->toWTFString()), answer.exports, answer.names, ignoreESModuleAnnotation);
         if (scope.exception()) [[unlikely]] {
             return rejectOrResolve({});
         }

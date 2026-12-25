@@ -308,9 +308,12 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     Identifier keyIdentifier = Identifier::fromString(vm, key);
     // Bun's own typed `require` asks the user's hooks before its registry check (fetchKeyedSource). That check finds
     // the key's JavaScript entry, or else a typed asset of the key once it is fetched (fetchCommonJSModule): a typed
-    // entry still Fetching, as while its record is made, is not the key's module yet.
+    // entry still Fetching, as while its record is made, is not the key's module yet. Nor is a JavaScript entry still
+    // New, whose first fetch, a static import's, is the one running now: the module loader marks it Fetching only once
+    // that fetch returns (JSModuleLoader::hostLoadImportedModule), so the `require` gets the file as with no entry, as
+    // Bun's own `require` does for an entry not past Fetching.
     auto* entry = typeAttribute ? nullptr : loader->registryEntry(keyIdentifier);
-    if (entry && entry->moduleType() != ScriptFetchParameters::Type::JavaScript && entry->status() < ModuleRegistryEntry::Status::Fetched)
+    if (entry && entry->status() < ModuleRegistryEntry::Status::Fetched && (entry->moduleType() != ScriptFetchParameters::Type::JavaScript || entry->status() == ModuleRegistryEntry::Status::New))
         entry = nullptr;
     // The module loader takes a source only for a New entry of the key, as Bun's own `require` hands it one.
     auto provide = [&](JSValue source) -> JSValue {
