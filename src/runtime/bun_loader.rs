@@ -139,8 +139,9 @@ const REQUIRE_HANDLER: i32 = 2;
 
 /// The loader Bun's own `import`, or with `require` its own `require`, of `key` with `type_attribute`, the request's
 /// `type` attribute (none for an untyped request), uses, and, when it is a JavaScript-family loader, the text Bun's own
-/// read of the key's plain path gives. A `require` picks as Bun's own `require` of the plain path does
-/// ([`require_loader`]).
+/// read of the key's plain path gives: of the file that Bun's own resolution of `key` in that request's mode gives,
+/// as for `BunLoader__packageTypeModule` ([`loaded_path`]). A `require` picks as Bun's own `require` of that file does
+/// ([`require_loader`]). An exception that the resolution throws is left pending.
 #[unsafe(no_mangle)]
 extern "C" fn BunLoader__readKeyedFile(
     global: &JSGlobalObject,
@@ -153,13 +154,21 @@ extern "C" fn BunLoader__readKeyedFile(
 ) -> i32 {
     bun_jsc::mark_binding();
     let jsc_vm: *mut VirtualMachine = global.bun_vm_ptr();
-    let key_utf8 = key.to_utf8();
+    let mode = if require {
+        ResolveMode::Require
+    } else {
+        ResolveMode::Esm
+    };
+    let Ok(loaded) = loaded_path(global, key, mode) else {
+        return OTHER_LOADER;
+    };
+    let path_utf8 = loaded.as_ref().unwrap_or(key).to_utf8();
     let mut virtual_source: Option<bun_ast::Source> = None;
     let mut blob: Option<crate::webcore::Blob> = None;
     // SAFETY: `jsc_vm` is the live per-thread VM.
     let Ok(lr) = (unsafe {
         get_loader_and_virtual_source(
-            key_utf8.slice(),
+            path_utf8.slice(),
             jsc_vm,
             global,
             &mut virtual_source,
@@ -298,7 +307,8 @@ const STEP_HANDLER: i32 = 1;
 
 /// What Bun's own `require` of `path` does once the user's `onLoad` hooks did not decide: calls the handler that
 /// user code assigned to `Module._extensions`, written into `handler`, or compiles the file with the loader named in
-/// `loader`.
+/// `loader`. The file is the one that Bun's own resolution of `path` in its `require` mode gives, as for
+/// `BunLoader__packageTypeModule` ([`loaded_path`]), where `path` is all path, as the caller holds it for this call.
 #[unsafe(no_mangle)]
 extern "C" fn BunLoader__requireStep(
     global: &JSGlobalObject,
@@ -308,7 +318,10 @@ extern "C" fn BunLoader__requireStep(
 ) -> i32 {
     bun_jsc::mark_binding();
     let jsc_vm: *mut VirtualMachine = global.bun_vm_ptr();
-    let path_utf8 = path.to_utf8();
+    let Ok(loaded) = loaded_path(global, path, ResolveMode::Require) else {
+        return THREW;
+    };
+    let path_utf8 = loaded.as_ref().unwrap_or(path).to_utf8();
     let mut virtual_source: Option<bun_ast::Source> = None;
     let mut blob: Option<crate::webcore::Blob> = None;
     // SAFETY: `jsc_vm` is the live per-thread VM.
@@ -371,11 +384,13 @@ const TEXT_MODULE_TYPE: i32 = 3;
 /// Transpiles `source_code` with `loader` as the text of `key`, under the key, with the module type that
 /// `module_type_from` names: [`PACKAGE_MODULE_TYPE`], [`COMMON_JS_MODULE_TYPE`], [`TEXT_MODULE_TYPE`], or else (0)
 /// the one Bun gives the key's plain path ([`module_type_of`]), as Bun's own `require` does; each as Bun's own `import`
-/// with `type_attribute`, the request's `type` attribute (none for an untyped request), reads the plain path. A text
+/// with `type_attribute`, the request's `type` attribute (none for an untyped request), reads the plain path, which is
+/// the file that Bun's own resolution of `key` gives, as for `BunLoader__packageTypeModule` ([`loaded_path`]). A text
 /// that parses empty, of a `.cjs` or `.cts` plain path, is the synthetic CommonJS module where the plain path's own
 /// module type applies, as Bun's own load on the JS thread gives it ([`takes_empty_commonjs`]). `written` receives
 /// what [`note_written_specifiers`] found, as `linked`, NUL, `written`, NUL, `site`, NUL, ..., where `site` is
-/// `line:column` for an `import()` and empty for any other record (empty when the linker renamed nothing).
+/// `line:column` for an `import()` and empty for any other record (empty when the linker renamed nothing). An
+/// exception that the resolution throws is left pending, and nothing is transpiled.
 #[unsafe(no_mangle)]
 extern "C" fn BunLoader__transpileKeyed(
     global: &JSGlobalObject,
@@ -390,7 +405,6 @@ extern "C" fn BunLoader__transpileKeyed(
 ) {
     bun_jsc::mark_binding();
     let jsc_vm: *mut VirtualMachine = global.bun_vm_ptr();
-    let key_utf8 = key.to_utf8();
     let loader = Loader::from_api(loader);
     let mut virtual_source: Option<bun_ast::Source> = None;
     let mut blob: Option<crate::webcore::Blob> = None;
@@ -398,10 +412,14 @@ extern "C" fn BunLoader__transpileKeyed(
     let mut module_type = if module_type_from == TEXT_MODULE_TYPE {
         ModuleType::Unknown
     } else {
+        let Ok(loaded) = loaded_path(global, key, ResolveMode::Esm) else {
+            return;
+        };
+        let path_utf8 = loaded.as_ref().unwrap_or(key).to_utf8();
         // SAFETY: `jsc_vm` is the live per-thread VM.
         match unsafe {
             get_loader_and_virtual_source(
-                key_utf8.slice(),
+                path_utf8.slice(),
                 jsc_vm,
                 global,
                 &mut virtual_source,
