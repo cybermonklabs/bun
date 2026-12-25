@@ -954,11 +954,16 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         // reach loadModuleSync: Link() and Evaluate() reject that status.
         if (isModuleEvaluating(entry->record()))
             return throwVMTypeError(globalObject, scope, makeString("require() async module \""_s, globalObject->m_loadTables.fileNameOfKey(keyString), "\" is unsupported. use \"await import()\" instead."_s));
-        // The loader fetches a key that an import is still fetching again for this require (fetchSynchronously).
-        // That fetch is the require's own, so its text goes to the record that the require placed, the one Bun's
-        // require cache holds for the key: a JavaScript parameters object of its own, which the loader hands to that
-        // fetch alone, tells moduleLoaderFetch so.
-        if (requireRecord && !requireRecord->moduleGraph() && entry->status() == JSC::ModuleRegistryEntry::Status::Fetching) {
+        // The loader fetches a key whose JavaScript entry an import is still fetching again for this require
+        // (fetchSynchronously); a typed entry of the key still Fetching is not the one the require binds. That fetch is
+        // the require's own, so its text goes to the record that the require placed, the one Bun's require cache holds
+        // for the key: a JavaScript parameters object of its own, which the loader hands to that fetch alone, tells
+        // moduleLoaderFetch so. Where the loader is making that entry's record from the import's answer
+        // (LoadTables::recordInMaking), the require makes no such fetch: a decision or a text that the require gave
+        // the loader binds that entry, which takes no other source, as Bun's own `require` binds it, with the hooks
+        // asked no more.
+        auto* scriptEntry = requireRecord && !requireRecord->moduleGraph() ? loader->getRegisteredMayBeNull(key, JSC::ScriptFetchParameters::Type::JavaScript) : nullptr;
+        if (scriptEntry && scriptEntry->status() == JSC::ModuleRegistryEntry::Status::Fetching && !globalObject->m_loadTables.recordInMaking(keyString)) {
             JSValue placed = globalObject->requireMap()->get(globalObject, keyValue);
             RETURN_IF_EXCEPTION(scope, {});
             if (placed == JSValue(requireRecord))
@@ -973,6 +978,28 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         if (binderParameters)
             globalObject->m_requireBinderFrames = frame.prev;
     });
+    // The require's own fetch of a load's key is made here first. Where it gave the record its CommonJS text, whose body
+    // runs in the record now, the module loader never gets it, as Bun's own require compiles a file into its own record
+    // while an import of the file is only Fetching (fetchCommonJSModule): the import in flight is answered on its own,
+    // with this record where a load made the key by then (supersedingRecord). Any other result is what the loader's
+    // fetch for this require gives the import's entry (moduleLoaderFetch). A key of no load keeps that fetch where the
+    // loader makes it.
+    if (binderParameters && (globalObject->m_loadTables.tableOfKey(keyString) || globalObject->m_loadTables.isOwnedKey(keyString))) {
+        JSC::VM::SynchronousModuleQueue queue;
+        queue.prev = vm.m_synchronousModuleQueue;
+        vm.m_synchronousModuleQueue = &queue;
+        JSPromise* fetched = Zig::GlobalObject::moduleLoaderFetch(globalObject, loader, JSC::jsString(vm, keyString), WTF::String(), RefPtr<JSC::ScriptFetchParameters> { binderParameters }, nullptr);
+        if (!scope.exception())
+            JSC::JSModuleLoader::drainSynchronousModuleQueue(globalObject);
+        vm.m_synchronousModuleQueue = queue.prev;
+        RETURN_IF_EXCEPTION(scope, {});
+        if (frame.tookText) {
+            requireRecord->load(vm, globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+            return JSValue::encode(requireRecord);
+        }
+        frame.fetched = fetched;
+    }
     JSPromise* promise = loader->loadModuleSync(globalObject, key, RefPtr<JSC::ScriptFetchParameters> { binderParameters }, nullptr);
     RETURN_IF_EXCEPTION(scope, {});
 
@@ -3906,10 +3933,13 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     // JSModuleLoader::loadModuleSync / VM::m_synchronousModuleQueue).
     Bun::JSModuleGraph* graph = Bun::moduleGraphOfLoader(globalObject, loader);
     if (vm.m_synchronousModuleQueue) {
-        // A require's own fetch of the key whose import entry it binds (functionEsmLoadSync).
+        // A require's own fetch of the key whose import entry it binds (functionEsmLoadSync), or that fetch's result
+        // where the require made it first.
         Bun::JSCommonJSModule* binder = nullptr;
         for (auto* frame = static_cast<Zig::GlobalObject*>(globalObject)->m_requireBinderFrames; frame && parameters; frame = frame->prev) {
             if (frame->parameters == parameters.get() && frame->key == moduleKey) {
+                if (frame->fetched)
+                    return frame->fetched;
                 binder = frame->record;
                 break;
             }

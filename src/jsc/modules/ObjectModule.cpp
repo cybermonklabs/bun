@@ -1,5 +1,11 @@
 #include "ObjectModule.h"
+#include <JavaScriptCore/JSModuleLoader.h>
+#include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
+#include <JavaScriptCore/ModuleRegistryEntry.h>
+#include <JavaScriptCore/ScriptFetchParameters.h>
+#include <wtf/Box.h>
+#include <wtf/Scope.h>
 
 namespace Zig {
 
@@ -33,13 +39,42 @@ void objectModuleExports(JSC::JSGlobalObject* globalObject, JSC::JSObject* objec
     }
 }
 
+// Whether `entry` is being made from the source of `provider`: the module loader makes an entry's record from the
+// source its fetch gave, while the entry is still Fetching (ModuleRegistryEntry::fetchComplete follows).
+static bool makesEntry(JSC::JSGlobalObject* globalObject, JSC::ModuleRegistryEntry* entry, const JSC::SourceProvider* provider)
+{
+    if (!entry || entry->status() != JSC::ModuleRegistryEntry::Status::Fetching)
+        return false;
+    auto* fetched = entry->ensureFetchPromise(globalObject);
+    if (fetched->status() != JSC::JSPromise::Status::Fulfilled)
+        return false;
+    auto* source = dynamicDowncast<JSC::JSSourceCode>(fetched->result());
+    return source && source->sourceCode().provider() == provider;
+}
+
 JSC::JSSourceCode* createObjectModuleSourceCode(GlobalObject* globalObject, JSC::JSObject* object, WTF::String&& sourceURL)
 {
-    JSC::SyntheticSourceProvider::SyntheticSourceGenerator generator = [object](JSC::JSGlobalObject* lexicalGlobalObject, JSC::Identifier moduleKey, Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues) -> void {
+    auto provider = Box<const JSC::SourceProvider*>::create(nullptr);
+    JSC::SyntheticSourceProvider::SyntheticSourceGenerator generator = [object, provider](JSC::JSGlobalObject* lexicalGlobalObject, JSC::Identifier moduleKey, Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues) -> void {
         JSC::EnsureStillAliveScope stillAlive(object);
-        objectModuleExports(defaultGlobalObject(lexicalGlobalObject), object, exportNames, exportValues);
+        auto* global = defaultGlobalObject(lexicalGlobalObject);
+        // Only the making of the key's JavaScript entry in the realm's loader from this source is counted
+        // (LoadTables::recordInMaking): a typed import's or a Bun.ModuleGraph's record of the same key is another
+        // entry, and so is the JavaScript entry while it waits for a source of its own, as a static import's entry does
+        // while that import's answer is pending.
+        auto* scriptEntry = global->moduleLoader()->getRegisteredMayBeNull(moduleKey, JSC::ScriptFetchParameters::Type::JavaScript);
+        WTF::String key = makesEntry(global, scriptEntry, *provider) ? moduleKey.string() : WTF::String();
+        if (!key.isNull())
+            global->m_loadTables.beginRecord(key);
+        auto endRecord = WTF::makeScopeExit([&] {
+            if (!key.isNull())
+                global->m_loadTables.endRecord(key);
+        });
+        objectModuleExports(global, object, exportNames, exportValues);
     };
-    return createSourceCode(globalObject, object, WTF::move(generator), WTF::move(sourceURL));
+    auto* sourceCode = createSourceCode(globalObject, object, WTF::move(generator), WTF::move(sourceURL));
+    *provider = sourceCode->sourceCode().provider();
+    return sourceCode;
 }
 
 static JSC::JSSourceCode* createObjectModuleSourceCodeForJSON(GlobalObject* globalObject, JSC::JSObject* object, WTF::String&& sourceURL)

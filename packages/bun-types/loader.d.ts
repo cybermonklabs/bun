@@ -470,13 +470,15 @@ declare module "bun:loader" {
    * load holds throws a TypeError. Otherwise an ES record of the key that already exists serves the require, but a
    * decision first goes to Bun's own handling of a hook's answer, as with Bun's `require`: a refusal, a compile error
    * or a throwing getter is thrown, and for a key that no load made an object answer's `__esModule` default is the
-   * result; for a key that a load made, whose record an import still loading also serves, the decision is handled for
-   * its errors alone (see {@link registerLoad}). A decision's text is one ES record of what Bun printed, whatever its
-   * kind, as Bun's `require` serves a hook's text, so a CommonJS body in it never runs. A file's own CommonJS body is
-   * refused before it runs. Any other loader's result is what Bun's `require` gives. Each JavaScript-family text that
-   * it compiles into the key's module goes to `table.compiled` with `by` `"require"`, before that module runs; a text
-   * that does not compile, a file's own CommonJS body, and a text that goes to an entry of the key still being loaded
-   * go nowhere.
+   * result, in a module of the `require`'s own, which an import of the key already loading does not get unless another
+   * import of the key bound it first, as imports of one key share one module, as with Bun's `require`; for a key that a
+   * load made, whose record an import still loading also serves, the decision is handled for its errors alone (see
+   * {@link registerLoad}). A decision's text is one ES record of what Bun printed, whatever its kind, as Bun's
+   * `require` serves a hook's text, so a CommonJS body in it never runs. A file's own CommonJS body is refused before
+   * it runs. Any other loader's result is what Bun's `require` gives. Each JavaScript-family text that it compiles
+   * into the key's module goes to `table.compiled` with `by` `"require"`, before that module runs; a text that does
+   * not compile, a file's own CommonJS body, and a text that goes to an entry of the key still being loaded go
+   * nowhere.
    */
   export function requireUnderKey(
     key: string,
