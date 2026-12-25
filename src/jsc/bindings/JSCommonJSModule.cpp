@@ -1313,11 +1313,12 @@ void JSCommonJSModule::setExportsObject(JSC::JSValue exportsObject)
     this->putDirect(vm(), JSC::PropertyName(clientData(vm())->builtinNames().exportsPublicName()), exportsObject, 0);
 }
 
-void JSCommonJSModule::setCommonJSAnswer(JSC::VM& vm, JSC::JSValue exports, JSC::JSObject* names)
+void JSCommonJSModule::setCommonJSAnswer(JSC::VM& vm, JSC::JSValue exports, JSC::JSObject* names, bool ignoreESModuleAnnotation)
 {
     setExportsObject(exports);
     m_answerNamespace.setMayBeNull(vm, this, names);
     hasEvaluated = true;
+    this->ignoreESModuleAnnotation = ignoreESModuleAnnotation;
 }
 
 Structure* createCommonJSModuleStructure(
@@ -1729,7 +1730,7 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     return commonJSModuleSyntheticSourceCode(sourceOrigin, sourceURL, graph);
 }
 
-std::optional<JSC::SourceCode> createCommonJSAnswerModule(Zig::GlobalObject* globalObject, JSString* requireMapKey, JSValue exports, JSObject* names)
+std::optional<JSC::SourceCode> createCommonJSAnswerModule(Zig::GlobalObject* globalObject, JSString* requireMapKey, JSValue exports, JSObject* names, bool ignoreESModuleAnnotation)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1745,7 +1746,7 @@ std::optional<JSC::SourceCode> createCommonJSAnswerModule(Zig::GlobalObject* glo
         moduleObject = createRequireMapModule(globalObject, nullptr, requireMap, requireMapKey, key, JSC::SourceCode());
         RETURN_IF_EXCEPTION(scope, std::nullopt);
     }
-    moduleObject->setCommonJSAnswer(vm, exports, names);
+    moduleObject->setCommonJSAnswer(vm, exports, names, ignoreESModuleAnnotation);
     return commonJSModuleSyntheticSourceCode(Zig::toSourceOrigin(key, false), key, nullptr);
 }
 
