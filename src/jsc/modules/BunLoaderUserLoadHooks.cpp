@@ -379,10 +379,11 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalG
         // own handling of a hook's answer before that check, which throws a refusal or a compile error and makes an
         // object answer's __esModule default the require's exports. For a key that a load made, whose entry answers
         // every later request of it, also while an import still loads it, the decision gets that handling only for
-        // its errors (serveForLiveRecord).
+        // its errors (serveForLiveRecord); an entry whose record the module loader is making now answers none
+        // (LoadTables::recordInMaking).
         auto* entry = globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(vm, key), ScriptFetchParameters::Type::JavaScript);
         bool fetched = entry && entry->status() >= ModuleRegistryEntry::Status::Fetched;
-        if (made && (fetched || (entry && hasDecision))) {
+        if (made && !globalObject->m_loadTables.recordInMaking(key) && (fetched || (entry && hasDecision))) {
             if (hasDecision) {
                 const CheckedAnswer* read = readDecision();
                 RETURN_IF_EXCEPTION(exportsScope, {});
@@ -399,8 +400,11 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalG
                 RETURN_IF_EXCEPTION(exportsScope, {});
                 JSValue result = requireResultOf(globalObject, served, module);
                 RETURN_IF_EXCEPTION(exportsScope, {});
-                if (result == JSValue(module))
+                if (result == JSValue(module)) {
+                    if (!made)
+                        module->decidedUnmadeAt = globalObject->m_loadTables.nextOrder();
                     RELEASE_AND_RETURN(exportsScope, module->exportsObject());
+                }
             }
             RELEASE_AND_RETURN(exportsScope, requireKeyedRecord(globalObject, key, module));
         }
@@ -416,8 +420,11 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalG
         RETURN_IF_EXCEPTION(exportsScope, {});
         JSValue result = requireResultOf(globalObject, served, module);
         RETURN_IF_EXCEPTION(exportsScope, {});
-        if (result == JSValue(module))
+        if (result == JSValue(module)) {
+            if (!made)
+                module->decidedUnmadeAt = globalObject->m_loadTables.nextOrder();
             RELEASE_AND_RETURN(exportsScope, module->exportsObject());
+        }
         provideKeyedSource(globalObject, key, uncheckedDowncast<JSSourceCode>(result));
         RETURN_IF_EXCEPTION(exportsScope, {});
         RELEASE_AND_RETURN(exportsScope, requireKeyedRecord(globalObject, key, module));
