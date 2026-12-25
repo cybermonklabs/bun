@@ -5,13 +5,14 @@
 // each in its own process, and compares the records, evaluations and hook calls they print.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { officialTwinExe } from "./hook-answer-matrix";
 
 /** One JSON line a child printed; each test checks the fields it reads with the assertion that reads them. */
 type Rec = { readonly [key: string]: unknown };
 type Run = { record: Rec; stderr: string; exitCode: number | null };
 
-async function run(cwd: string, file: string): Promise<Run> {
-  await using proc = Bun.spawn({ cmd: [bunExe(), file], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+async function run(cwd: string, file: string, exe = bunExe()): Promise<Run> {
+  await using proc = Bun.spawn({ cmd: [exe, file], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   const records = stdout
     .split("\n")
@@ -185,7 +186,7 @@ async function children(twin: string | null, cap: string, hooks = true): Promise
       "\n",
   });
   const [t, c] = await Promise.allSettled([
-    twin === null ? Promise.resolve(null) : run(String(dir), "twin.mjs"),
+    twin === null ? Promise.resolve(null) : run(String(dir), "twin.mjs", await officialTwinExe()),
     run(String(dir), "cap.mjs"),
   ]);
   if (t.status === "rejected") throw t.reason;
@@ -1009,3 +1010,4 @@ for (const { writer, bodies, twin: twinReaches, cap: capReaches, asked, ...rest 
 }
 
 require("./hook-answer-matrix").hookAnswerCells("plain-record");
+require("./hook-answer-matrix").staleDataCells();
