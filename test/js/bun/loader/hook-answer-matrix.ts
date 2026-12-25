@@ -7222,6 +7222,9 @@ export function windowEdgeCells() {
 //   nothing, as the asynchronous queue does.
 // - `entry-sync-queue-load`: the same queue, where the import's `table.load` runs that `require`, so the fetch decides
 //   after `load` (decision point 2). Its twin has no table, so its `require` runs before the import.
+//   In both, the static import's first fetch is still running when the `require` comes, so the key's entry is New.
+//   Every table call while that `require` runs is recorded (`reachCalls`) and compared with the twin's, which has none:
+//   the `require`'s hook decides it, so Bun's own path reads no file, and the table is asked no more often.
 // - `typed`: two JSON-typed imports of the key, which run no user code between them; the first's answer is pending
 //   until the second has its module, which the first then shares.
 // - `typed-saved-builtin`: the import, of an ES file, runs in a synchronous queue, and its callback loads a JSON-typed
@@ -7260,6 +7263,8 @@ const failure = error => ({ error: { name: error?.name ?? null, message: rel(Str
 globalThis.bodies = 0;
 globalThis.evaluations = [];
 const out = { hookCalls: 0, importCalls: [] };
+// The table calls while the import's require runs in the entry-sync-queue edges.
+if (c.scenario.startsWith("entry-sync-queue")) out.reachCalls = [];
 // The saved builtin's own table calls in typed-saved-builtin.
 if (c.scenario === "typed-saved-builtin") out.builtinCalls = [];
 // "reach" while the import's hook runs a require, "import" otherwise until the import settles.
@@ -7272,6 +7277,7 @@ const drop = c.cap
       load(key, user, text) {
         if (phase === "import") out.importCalls.push({ fn: "load", user: user ? "decision" : null, text });
         if (phase === "builtin") out.builtinCalls.push({ fn: "load", user: user ? "decision" : null, text });
+        if (phase === "reach" && out.reachCalls) out.reachCalls.push({ fn: "load", user: user ? "decision" : null, text });
         if (phase === "import" && c.scenario === "entry-sync-queue-load") reachWithHook();
         return phase === "reach" && c.file.endsWith(".cjs") ? { contents: c.tableText, loader: "js" } : null;
       },
@@ -7279,6 +7285,7 @@ const drop = c.cap
       compiled(key, text, source, by) {
         if (phase === "import") out.importCalls.push({ fn: "compiled", text, by });
         if (phase === "builtin") out.builtinCalls.push({ fn: "compiled", text, by });
+        if (phase === "reach" && out.reachCalls) out.reachCalls.push({ fn: "compiled", text, by });
       },
       builtin: () => false,
       keyOf: () => null,

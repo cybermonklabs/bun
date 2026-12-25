@@ -290,14 +290,14 @@ JSC::JSValue fetchRequiredRecord(Zig::GlobalObject*, JSC::JSString* specifier, c
 // fetchCommonJSModule, before any table, for an untyped `require` of `key`, a key that a load made: whether the module
 // loader holds an entry of the key, the ES record that an import made or the entry that an import is still fetching,
 // which the `require` then binds; an entry still fetching gets its record from the key's own fetch. An entry whose
-// record the module loader is making now (LoadTables::recordInMaking) is none: the `require` gets Bun's own outcome. No
-// table is asked here. The user's `file` `onLoad` hooks run once where Bun's own `require` would run them, as for
-// fetchRequiredRecord: a pending answer is refused (refusePendingRequire), and a settled one goes through Bun's own
-// handling for a `require` (serveForLiveRecord), whose error, a refusal, code that does not compile or a throwing
-// getter, is thrown; otherwise the entry answers, and `target`, the `require`'s record, is marked as bound without the
-// read of the file that Bun's own `require` makes (JSCommonJSModule::bindsUnread), and, where no hook matched, as
-// needing no second ask of the hooks (JSCommonJSModule::hooksUnmatched). `referrer` is as Bun's own `require` passes
-// it.
+// record the module loader is making now (LoadTables::recordInMaking) is none, and so is one still New, whose first
+// fetch, a static import's, is running now: the `require` gets Bun's own outcome. No table is asked here. The user's
+// `file` `onLoad` hooks run once where Bun's own `require` would run them, as for fetchRequiredRecord: a pending answer
+// is refused (refusePendingRequire), and a settled one goes through Bun's own handling for a `require`
+// (serveForLiveRecord), whose error, a refusal, code that does not compile or a throwing getter, is thrown; otherwise
+// the entry answers, and `target`, the `require`'s record, is marked as bound without the read of the file that Bun's
+// own `require` makes (JSCommonJSModule::bindsUnread), and, where no hook matched, as needing no second ask of the hooks
+// (JSCommonJSModule::hooksUnmatched). `referrer` is as Bun's own `require` passes it.
 bool requireImportedRecord(Zig::GlobalObject*, JSC::JSModuleLoader*, JSCommonJSModule* target, const WTF::String& key, BunString* referrer);
 
 // For a `require` that met `answer`, a pending answer of the user's `file` `onLoad` hooks about `path`: throws Bun's own

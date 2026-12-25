@@ -381,10 +381,14 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalG
         // object answer's __esModule default the require's exports. For a key that a load made, whose entry answers
         // every later request of it, also while an import still loads it, the decision gets that handling only for
         // its errors (serveForLiveRecord); an entry whose record the module loader is making now answers none
-        // (LoadTables::recordInMaking).
+        // (LoadTables::recordInMaking), nor does one still New, whose first fetch, a static import's, is the one
+        // running now: the module loader marks it Fetching only once that fetch returns
+        // (JSModuleLoader::hostLoadImportedModule), so the decision goes to that entry below, as for a key that no load
+        // made.
         auto* entry = globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(vm, key), ScriptFetchParameters::Type::JavaScript);
         bool fetched = entry && entry->status() >= ModuleRegistryEntry::Status::Fetched;
-        if (made && !globalObject->m_loadTables.recordInMaking(key) && (fetched || (entry && hasDecision))) {
+        bool started = entry && entry->status() != ModuleRegistryEntry::Status::New;
+        if (made && !globalObject->m_loadTables.recordInMaking(key) && (fetched || (started && hasDecision))) {
             if (hasDecision) {
                 const CheckedAnswer* read = readDecision();
                 RETURN_IF_EXCEPTION(exportsScope, {});

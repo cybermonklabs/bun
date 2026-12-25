@@ -97,8 +97,10 @@ bool plainRequireDecision(Zig::GlobalObject*, JSCommonJSModule* target, const WT
 // the user's hooks run for the key's plain path once first, as Bun's own `require` runs them before its registry check:
 // a pending answer of theirs is refused (refusePendingRequire), and a settled one is served for `target` (serveAnswer),
 // so a refusal or a compile error is thrown and an object answer with an __esModule default gives `target` its exports
-// and returns it; any other answer goes to the key's JavaScript entry, which takes it only where the module loader held
-// a typed asset alone. Then -1 binds the `require` to that entry; with no answer of the hooks, `target` is marked as
+// and returns it; any other answer goes to the key's JavaScript entry, which takes it only while that entry is New:
+// where the module loader held a typed asset alone, or where the JavaScript entry's first fetch, a static import's, is
+// the one running now. Then -1 binds the `require` to that entry. With no answer of the hooks, a JavaScript entry still
+// New is the module loader holding nothing, as above; any other entry binds the `require`, and `target` is marked as
 // bound without the read of the file that Bun's own `require` makes (JSCommonJSModule::bindsUnread) and as needing no
 // second ask of the hooks (JSCommonJSModule::hooksUnmatched). A typed `require` (`typeAttribute`) goes to the key's
 // typed route whatever the module loader holds (fetchKeyedSource): the user's hooks run first, and with no decision a

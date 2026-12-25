@@ -235,6 +235,34 @@ extern "C" fn BunLoader__readFile(
     true
 }
 
+/// Whether the `package.json` nearest the plain path of `key` has `"type": "module"`, as Bun's own transpile reads it
+/// for a CommonJS file there, which it then tags `PackageJsonTypeModule` so that its record ignores an `__esModule`
+/// marker (`JSCommonJSModule::ignoreESModuleAnnotation`).
+#[unsafe(no_mangle)]
+extern "C" fn BunLoader__packageTypeModule(
+    global: &JSGlobalObject,
+    key: &bun_core::String,
+) -> bool {
+    bun_jsc::mark_binding();
+    let key_utf8 = key.to_utf8();
+    let mut virtual_source: Option<bun_ast::Source> = None;
+    let mut blob: Option<crate::webcore::Blob> = None;
+    // SAFETY: `global`'s VM is the live per-thread VM.
+    match unsafe {
+        get_loader_and_virtual_source(
+            key_utf8.slice(),
+            global.bun_vm_ptr(),
+            global,
+            &mut virtual_source,
+            &mut blob,
+            None,
+        )
+    } {
+        Ok(lr) => package_module_type(&lr) == ModuleType::Esm,
+        Err(_) => false,
+    }
+}
+
 /// `requireStep` answers with the loader Bun's own `require` compiles the file with.
 const STEP_LOADER: i32 = 0;
 /// `requireStep` answers with the handler Bun's own `require` calls in place of a loader.
