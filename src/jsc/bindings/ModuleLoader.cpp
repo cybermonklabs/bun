@@ -474,6 +474,22 @@ JSValue serveOnLoadResult(
             RELEASE_AND_RETURN(scope, reject(JSValue::decode(res->result.err)));
         }
 
+        // A table's own data answer is what Bun's own request of a file holding its text gives: the parsed value as a
+        // `require`'s exports, or the data module. A `require` of a path whose ES module the module loader already
+        // fetched never gets here (plainRequireDecision).
+        if (onLoadResult.fromTable && Bun::isDataModule(res->result.value)) {
+            String path = specifier->toWTFString();
+            if (!commonJSModule)
+                RELEASE_AND_RETURN(scope, rejectOrResolve(Bun::dataModuleSource(globalObject, res->result.value, path)));
+            requireTranspiledSource<false>(globalObject->bunVM(), vm, globalObject, globalObject->moduleLoader(), res, commonJSModule, path, jsString(vm, path), nullptr, nullptr, scope);
+            if (scope.exception()) [[unlikely]] {
+                return rejectOrResolve({});
+            }
+            // The value is the table's answer, no read of the file by Bun's own `require`.
+            commonJSModule->fromOwnRead = false;
+            return commonJSModule;
+        }
+
         auto provider = Zig::SourceProvider::create(globalObject, res->result.value);
         return resolve(JSC::JSSourceCode::create(vm, JSC::SourceCode(provider)));
     }

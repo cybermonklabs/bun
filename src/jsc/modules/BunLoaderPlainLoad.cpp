@@ -233,6 +233,12 @@ static JSValue requireOfPath(Zig::GlobalObject* globalObject, const String& path
     return jsString(vm, key.isNull() ? path : key);
 }
 
+// The loaders of a table's answer whose text Bun's transpile makes a data value (isDataModule).
+static bool isDataLoader(BunLoaderType loader)
+{
+    return loader == BunLoaderTypeJSON || loader == BunLoaderTypeTOML || loader == BunLoaderTypeYAML || loader == BunLoaderTypeXML;
+}
+
 } // namespace PlainLoad
 
 template<bool allowPromise>
@@ -278,6 +284,15 @@ bool plainRequireDecision(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     }
     answer.served = PlainLoad::askPlainTable(globalObject, path, answer.user ? &*answer.user : nullptr, answer.table);
     RETURN_IF_EXCEPTION(scope, false);
+    // A table's own data answer stands for a file holding its text, which Bun's own `require` does not read where the
+    // module loader already fetched an ES module of the path: none is served, so the answer is not parsed, and Bun's own
+    // registry check binds that module (fetchCommonJSModule).
+    const CheckedAnswer* served = answer.served;
+    if (served && served->checked.fromTable && served->checked.type == OnLoadResultTypeCode && PlainLoad::isDataLoader(served->checked.value.sourceText.loader)) {
+        auto* entry = globalObject->moduleLoader()->registryEntry(Identifier::fromString(globalObject->vm(), path));
+        if (entry && entry->status() >= ModuleRegistryEntry::Status::Fetched)
+            answer.served = nullptr;
+    }
     return true;
 }
 
