@@ -62,15 +62,16 @@ struct KeyedText {
     uint64_t tableId;
     // The number `load` was asked with; 0: the next number of the key's table, taken when an entry takes the text.
     unsigned text;
-    // `by` of the `table.compiled` report of a JavaScript-family text that an entry takes; null for none.
+    // `by` of the `table.compiled` report of a JavaScript-family text that an entry takes; null for none, which only a
+    // table's own answer gets (loadUnderTable).
     ASCIILiteral report;
     KeyedModuleType moduleType;
     WTF::String referrer;
     // Whether the entry that gets the compiled text takes it: only then does the text take its number, make its report
     // and keep what its imports wrote, before its module runs. Any other text is compiled for its errors only.
     bool entryTakes;
-    // A `require`'s own fetch of the import entry it binds: the record that it placed takes a CommonJS text
-    // (KeyedFetch::binder); null for every other text.
+    // A `require`'s own fetch of the import entry it binds: the record that it placed takes a CommonJS text, or a data
+    // value of a table's own answer (KeyedFetch::binder); null for every other text.
     JSCommonJSModule* binder;
 };
 
@@ -82,7 +83,9 @@ struct KeyedText {
 // CommonJS module binds the record that Bun's require cache already holds for the key, and then the text is not
 // reported and keeps no written specifiers, unless that record is the one whose own `require` made the fetch
 // (`keyed.binder`); a new record is made before the report, so that a `require` of the key from `table.compiled` meets
-// it.
+// it. A data value of a table's own answer goes to the record of a `require`, `target` or `keyed.binder`, as Bun's own
+// `require` of a file holding the text keeps it there (requireTranspiledSource, requireBinderTakes); a hook's data
+// answer keeps Bun's own handling.
 JSC::JSValue keyedTranspile(Zig::GlobalObject*, const KeyedText& keyed, const CodeString& code, ErrorableResolvedSource& res, JSCommonJSModule* target);
 
 // The request that serveAnswer serves an answer for. Its constructor has no default, so each construction names
