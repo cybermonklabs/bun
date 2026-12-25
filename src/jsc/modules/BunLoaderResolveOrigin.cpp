@@ -277,13 +277,15 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
         requireMap->set(globalObject, id, module);
         RETURN_IF_EXCEPTION(scope, {});
     }
-    // The child edge that Bun's own require adds for a first load, which it adds for a CommonJS body or an object's
-    // __esModule default and not for an ES module (CommonJS.ts requireResolved): its map hit adds the same edge. The
-    // record of the key's JavaScript entry tells an ES module, since user code can mark the module loaded meanwhile.
+    // The child edge that Bun's own require adds for a first load, which it adds for the CommonJS module that it
+    // returns, whether a body, a value or a replaced `Module._extensions` handler filled it, and not for an ES module
+    // (CommonJS.ts requireResolved): its map hit adds the same edge. The record of the key's JavaScript entry tells an
+    // ES module, since user code can mark the module loaded meanwhile; a module that is not marked loaded is an ES
+    // module's wherever that entry holds any record.
     auto* esEntry = globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(vm, resolved), ScriptFetchParameters::Type::JavaScript);
     auto* esRecord = esEntry ? esEntry->record() : nullptr;
     bool esModule = esRecord && dynamicDowncast<JSModuleRecord>(esRecord);
-    if (module && module->hasEvaluated && !esModule) {
+    if (module && !esModule && (module->hasEvaluated || !esRecord)) {
         requireAsBun();
         RETURN_IF_EXCEPTION(scope, {});
     }
