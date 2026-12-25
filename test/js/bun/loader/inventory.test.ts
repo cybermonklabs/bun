@@ -159,6 +159,13 @@ const rows: Record<string, readonly Case[]> = {
         "under --preserve-symlinks",
       ],
       ["a path whose directory q?x holds ?", "with no link"],
+      ...[
+        "a symlink m.js to d.json, both in type: module packages",
+        "a symlink d.json to m.js, both in type: module packages",
+        "a symlink d.json to c.toml, both in type: module packages",
+      ].flatMap(link => [[link], [link, "under --preserve-symlinks"]]),
+      ["a symlink m.js to m.js in a directory q?x of a type: module package"],
+      ["a symlink q?y/m.js to m.js in a directory q?x of a type: module package"],
     ].flatMap(link =>
       [
         "an import of an ES module that imports it",
@@ -205,6 +212,21 @@ const rows: Record<string, readonly Case[]> = {
       `requireWithOwner, whose ${control}`,
       "the throw passes through unchanged",
     ]),
+    [
+      "made key whose plain path is a symlink",
+      "control: an expected import failure whose code is MODULE_NOT_FOUND",
+      "differs from Bun's own in the code field alone",
+    ],
+    ...crossed(
+      ["a path d.json with no file, with no link", "a symlink d.json whose target is missing"],
+      [
+        "a static import with type json",
+        "an import() with type json",
+        "a static import with type js",
+        "a static untyped import and a static import with type json of the path",
+        "an untyped import() and an import() with type json of the path",
+      ],
+    ).map(([layout, request]) => ["made key whose plain path is a symlink", layout, request, "fails as Bun's own"]),
     ["key of the load", "build.module() name", "load's own import", "load's record"],
     ["host's import and require", "build.module() name that ends in the load's query", "load is not asked"],
     [
@@ -848,6 +870,30 @@ const rows: Record<string, readonly Case[]> = {
       "an owned require that fails",
       "a file that is missing, with paths that hold no file of the specifier",
       "Bun's own require's with those paths",
+    ],
+    ...["Bun's own require of the key", "requireUnderKey with the step that requireStep gave before it"].map(then => [
+      "an owned require that fails",
+      "whose loadKey answers the key for another request",
+      then,
+      "Bun's own require's of the first request",
+    ]),
+    [
+      "an owned require that fails",
+      "whose key the table's load answers for another request",
+      "Bun's own import's of the first request",
+    ],
+    ["an owned require that fails", "a file that is missing", "after it dropped its load", "Bun's own require's"],
+    ["an owned require that fails", "control: a file that exists", "after it dropped its load", "loads as today"],
+    [
+      "an owned require that fails",
+      "an import of a file that is missing",
+      "after it dropped its load",
+      "Bun's own import's",
+    ],
+    [
+      "an owned require that fails",
+      "control: an import of a missing file that a user onLoad hook serves",
+      "loads as today",
     ],
     ...["Module.prototype.require replacement", "Module._resolveFilename replacement", "Module._load"].map(reach => [
       "never infer an owner",

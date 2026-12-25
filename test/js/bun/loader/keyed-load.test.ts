@@ -2760,18 +2760,22 @@ describe.concurrent(
 // which imports the path itself, or requires the path. requireUnderKey with requireStep's step stands for the twin's
 // require; it refuses a file's own CommonJS body, so the two compare by the kind of module that each gives. A static
 // import of the key itself and a require of the key get the key of the path that Bun's own resolution gives, the
-// target's. A path whose directory holds `?` compares with Bun's own load of the same file under a directory without
-// it, since Bun's own load cuts a path at its first `?`. A key whose plain path names no file, through a link whose
-// target is missing or with no link, fails as Bun's own request of what the request wrote fails where the table's
-// resolve answered the key: natively, for requireWithOwner, a require of that specifier from o.cjs, whatever its loadKey
-// runs. A throw of loadKey other than Bun's own resolution failure of the key passes through unchanged, as does that
-// failure once Bun's own resolution of what the request wrote finds a file. requireUnderKey with requireStep's step,
-// whose key no resolve answered, fails as the read of a made key's missing file fails, which its cells pin without a
-// twin.
+// target's. A link to a file of another loader, data or JavaScript, gets the target's loader on every route. A path
+// whose directory holds `?` compares with Bun's own load of the same file under a directory without it, since Bun's own
+// load cuts a path at its first `?`; so does a link whose target's directory, or whose own directory, holds `?`, which
+// Bun's own resolution of the link follows to a path whose `?` belongs to it. A key whose plain path names no file,
+// through a link whose target is missing or with no link, fails as Bun's own request of what the request wrote fails
+// where the table's resolve answered the key, typed, untyped or both: natively, for requireWithOwner, a require of that
+// specifier from o.cjs, whatever its loadKey runs. A throw of loadKey other than Bun's own resolution failure of the
+// key passes through unchanged, as does that failure once Bun's own resolution of what the request wrote finds a file.
+// requireUnderKey with requireStep's step, whose key no resolve answered, fails as the read of a made key's missing file
+// fails, which its cells pin without a twin. Each failure compares its code and require stack too.
 describe.concurrent("a made key whose plain path is a symlink", () => {
   const esModule = { ran: ["undefined"], names: [] };
   const commonJS = { ran: ["object"], names: ["default"] };
-  const unparsed = { error: { name: "BuildMessage", message: "Unexpected <" } };
+  const unparsed = { error: { name: "BuildMessage", code: null, message: "Unexpected <", requireStack: null } };
+  const fromFile = { ran: [], names: ["default", "from"] };
+  const data = { json: '{ "from": "file" }\n', toml: 'from = "file"\n' };
   const jsx = "globalThis.ran.push(typeof <b />);\n";
   const pkg = (name: string, type: string | null) => JSON.stringify(type ? { name, type } : { name });
   type Outcome = Record<string, unknown>;
@@ -2781,9 +2785,20 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
     at: string;
     capAt?: string;
     capFiles?: Record<string, string>;
+    capLinks?: Record<string, string>;
     flags?: string[];
   };
   type LinkCase = Layout & { answers: readonly string[]; import: Outcome; esmRequire: Outcome; require: Outcome };
+  // Each case again under --preserve-symlinks, which leaves a symlinked file followed (Bun's own resolution).
+  const alsoUnderPreserveSymlinks = (linked: Record<string, LinkCase>): Record<string, LinkCase> => ({
+    ...linked,
+    ...Object.fromEntries(
+      Object.entries(linked).map(([label, c]) => [
+        `${label}, under --preserve-symlinks`,
+        { ...c, flags: ["--preserve-symlinks"] },
+      ]),
+    ),
+  });
   const packages = (from: string | null, to: string | null, target: string, body = neutral) => ({
     "link/package.json": pkg("link", from),
     "real/package.json": pkg("real", to),
@@ -2893,6 +2908,67 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
       esmRequire: commonJS,
       require: kinds.commonJS,
     },
+    ...alsoUnderPreserveSymlinks({
+      "a symlink m.js to d.json, both in type: module packages": {
+        files: packages("module", "module", "d.json", data.json),
+        links: { "link/m.js": "real/d.json" },
+        at: "link/m.js",
+        answers: ["null"],
+        import: fromFile,
+        esmRequire: fromFile,
+        require: kinds.commonJS,
+      },
+      "a symlink d.json to m.js, both in type: module packages": {
+        files: packages("module", "module", "m.js"),
+        links: { "link/d.json": "real/m.js" },
+        at: "link/d.json",
+        answers: ["null"],
+        import: esModule,
+        esmRequire: esModule,
+        require: kinds.es,
+      },
+      "a symlink d.json to c.toml, both in type: module packages": {
+        files: packages("module", "module", "c.toml", data.toml),
+        links: { "link/d.json": "real/c.toml" },
+        at: "link/d.json",
+        answers: ["null"],
+        import: fromFile,
+        esmRequire: fromFile,
+        require: kinds.commonJS,
+      },
+    }),
+    "a symlink m.js to m.js in a directory q?x of a type: module package, both under type: commonjs packages": {
+      files: { ...packages("commonjs", "commonjs", "qx/m.js"), "real/qx/package.json": pkg("qx", "module") },
+      links: { "link/m.js": "real/qx/m.js" },
+      at: "link/m.js",
+      capFiles: { "real/q?x/package.json": pkg("qx", "module"), "real/q?x/m.js": neutral },
+      capLinks: { "link/m.js": "real/q?x/m.js" },
+      answers: ["null"],
+      import: esModule,
+      esmRequire: esModule,
+      require: kinds.es,
+    },
+    "a symlink q?y/m.js to m.js in a directory q?x of a type: module package, both under type: commonjs packages": {
+      files: {
+        "qy/package.json": pkg("qy", "commonjs"),
+        "real/package.json": pkg("real", "commonjs"),
+        "real/qx/package.json": pkg("qx", "module"),
+        "real/qx/m.js": neutral,
+      },
+      links: { "qy/m.js": "real/qx/m.js" },
+      at: "qy/m.js",
+      capAt: "q?y/m.js",
+      capFiles: {
+        "q?y/package.json": pkg("qy", "commonjs"),
+        "real/q?x/package.json": pkg("qx", "module"),
+        "real/q?x/m.js": neutral,
+      },
+      capLinks: { "q?y/m.js": "real/q?x/m.js" },
+      answers: ["null"],
+      import: esModule,
+      esmRequire: esModule,
+      require: kinds.es,
+    },
   };
   const missing: Record<string, Layout> = {
     "a symlink m.js whose target is missing": {
@@ -2959,7 +3035,7 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
     import { readFileSync, symlinkSync } from "node:fs";
     import { ${cap ? "makeTable, " : ""}report } from "./observe.mjs";
     const dir = import.meta.dir;
-    for (const [link, target] of Object.entries(${JSON.stringify(c.links)})) symlinkSync(dir + "/" + target, dir + "/" + link);
+    for (const [link, target] of Object.entries(${JSON.stringify(cap ? (c.capLinks ?? c.links) : c.links)})) symlinkSync(dir + "/" + target, dir + "/" + link);
     const path = dir + "/${cap ? (c.capAt ?? c.at) : c.at}";
     const key = path + "?${Q}";
     const kindOf = value => (Object.prototype.toString.call(value) === "[object Module]" ? "ES module" : "CommonJS module");
@@ -2978,7 +3054,14 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
         ${request}
       })();
     } catch (error) {
-      out = { error: { name: error?.name ?? null, message: error?.message ?? String(error) } };
+      out = {
+        error: {
+          name: error?.name ?? null,
+          code: error?.code ?? null,
+          message: error?.message ?? String(error),
+          requireStack: error?.requireStack ?? null,
+        },
+      };
     }
     report(out);
   `;
@@ -3063,10 +3146,20 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
   type MissingRoute = { twin: string; cap: string; failure: Outcome; request: string };
   const missingRoutes = (at: string): Record<string, MissingRoute> => {
     const importFailure = {
-      error: { name: "ResolveMessage", message: `Cannot find module './${at}' imported from <dir>/e.mjs` },
+      error: {
+        name: "ResolveMessage",
+        code: "ERR_MODULE_NOT_FOUND",
+        message: `Cannot find module './${at}' imported from <dir>/e.mjs`,
+        requireStack: null,
+      },
     };
     const requireFailure = {
-      error: { name: "ResolveMessage", message: `Cannot find module './${at}'\nRequire stack:\n- <dir>/o.cjs` },
+      error: {
+        name: "ResolveMessage",
+        code: "MODULE_NOT_FOUND",
+        message: `Cannot find module './${at}'\nRequire stack:\n- <dir>/o.cjs`,
+        requireStack: ["<dir>/o.cjs"],
+      },
     };
     const request = `require of ./${at} from o.cjs`;
     return {
@@ -3117,7 +3210,9 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
         ...capFilesOf(layout),
       });
       const cap = await run(String(dir), ["cap.mjs"]);
-      expect(cap.record).toEqual({ error: { name: "BuildMessage", message: `ENOENT reading "<dir>/${layout.at}"` } });
+      expect(cap.record).toEqual({
+        error: { name: "BuildMessage", code: null, message: `ENOENT reading "<dir>/${layout.at}"`, requireStack: null },
+      });
       expect(cap.exitCode).toBe(0);
     });
   }
@@ -3126,14 +3221,16 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
   const passedThrough: Record<string, [string, Outcome]> = {
     "loadKey throws its own error": [
       owned(linked.at, `k => { throw new Error("loadKey's own"); }`),
-      { error: { name: "Error", message: "loadKey's own" } },
+      { error: { name: "Error", code: null, message: "loadKey's own", requireStack: null } },
     ],
     "loadKey throws Bun's own resolution failure of the key's plain path": [
       owned(linked.at, "k => require(path)"),
       {
         error: {
           name: "ResolveMessage",
+          code: "MODULE_NOT_FOUND",
           message: "Cannot find module '<dir>/link/m.js'\nRequire stack:\n- <dir>/cap.mjs",
+          requireStack: ["<dir>/cap.mjs"],
         },
       },
     ],
@@ -3151,7 +3248,9 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
       {
         error: {
           name: "ResolveMessage",
+          code: "MODULE_NOT_FOUND",
           message: `Cannot find module '<dir>/link/m.js?${Q}'\nRequire stack:\n- <dir>/cap.mjs`,
+          requireStack: ["<dir>/cap.mjs"],
         },
       },
     ],
@@ -3165,6 +3264,97 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
       });
       const cap = await run(String(dir), ["cap.mjs"]);
       expect(cap.record).toEqual(failure);
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+
+  test("control: an expected import failure whose code is MODULE_NOT_FOUND differs from Bun's own in the code field alone", async () => {
+    const layout = missing["a path m.js with no file, with no link"];
+    const route = routes["an import of an ES module that imports it"];
+    using dir = tempDir("keyed-load", { "observe.mjs": observe, ...filesOf(layout, route.twin, route.cap, "null") });
+    const twin = await run(String(dir), ["twin.mjs"], {}, await officialTwinExe());
+    const failure = {
+      name: "ResolveMessage",
+      code: "ERR_MODULE_NOT_FOUND",
+      message: "Cannot find module './link/m.js' imported from <dir>/e.mjs",
+      requireStack: null,
+    };
+    expect(twin.record).toEqual({ error: failure });
+    expect(twin.record).not.toEqual({ error: { ...failure, code: "MODULE_NOT_FOUND" } });
+  });
+
+  // Typed and mixed requests of a missing file whose made key the table's resolve answered: each fails as Bun's own
+  // import of what it wrote fails, as an untyped one does. `with { type: "js" }` reads the file as JavaScript, the others
+  // transpile it as data; one record that imports the path untyped and typed asks the table once, with no type.
+  const typedFailure = {
+    error: {
+      name: "ResolveMessage",
+      code: "ERR_MODULE_NOT_FOUND",
+      message: "Cannot find module './link/d.json' imported from <dir>/e.mjs",
+      requireStack: null,
+    },
+  };
+  const typedEntries: Record<string, string> = {
+    "a static import with type json":
+      'import data from "./link/d.json" with { type: "json" };\nexport const ns = { data };\n',
+    "an import() with type json": 'export const ns = await import("./link/d.json", { with: { type: "json" } });\n',
+    "a static import with type js":
+      'import data from "./link/d.json" with { type: "js" };\nexport const ns = { data };\n',
+    "a static untyped import and a static import with type json of the path":
+      'import a from "./link/d.json";\nimport b from "./link/d.json" with { type: "json" };\nexport const ns = { a, b };\n',
+  };
+  const bothForms = [
+    'const settled = await Promise.allSettled([import("./link/d.json"), import("./link/d.json", { with: { type: "json" } })]);',
+    "export const failures = settled.map(s =>",
+    '  s.status === "rejected" ? { name: s.reason?.name ?? null, code: s.reason?.code ?? null, message: s.reason?.message ?? null } : "loaded",',
+    ");",
+    "",
+  ].join("\n");
+  const dataLayouts = ["a path d.json with no file, with no link", "a symlink d.json whose target is missing"];
+  for (const layoutLabel of dataLayouts) {
+    const layout = missing[layoutLabel];
+    const route = routes["an import of an ES module that imports it"];
+    for (const [request, entry] of Object.entries(typedEntries)) {
+      test(`${layoutLabel}; ${request}, whose key the table's resolve answered: the import fails as Bun's own import of that ES module fails`, async () => {
+        const result = await pair(
+          { ...filesOf(layout, route.twin, route.cap, "null"), "e.mjs": entry },
+          undefined,
+          undefined,
+          {},
+          { ...capFilesOf(layout), "e.mjs": entry },
+        );
+        const twin = result.twin();
+        expect(twin.record).toEqual(typedFailure);
+        const cap = result.cap();
+        expect(unkeyed(cap.record)).toEqual(twin.record);
+        expect(cap.exitCode).toBe(0);
+      });
+    }
+    test(`${layoutLabel}; an untyped import() and an import() with type json of the path, whose key the table's resolve answered for each: each fails as Bun's own import() of the path fails`, async () => {
+      const result = await pair(
+        {
+          ...filesOf(
+            layout,
+            'const { failures } = await import(dir + "/e.mjs");\n      return { failures };',
+            `const { failures } = await import(dir + "/e.mjs?${Q}");\n      return { failures };`,
+            "null",
+          ),
+          "e.mjs": bothForms,
+        },
+        undefined,
+        undefined,
+        {},
+        { ...capFilesOf(layout), "e.mjs": bothForms },
+      );
+      const twin = result.twin();
+      const failure = {
+        name: "ResolveMessage",
+        code: "ERR_MODULE_NOT_FOUND",
+        message: "Cannot find module './link/d.json' imported from <dir>/e.mjs",
+      };
+      expect(twin.record).toEqual({ failures: [failure, failure] });
+      const cap = result.cap();
+      expect(unkeyed(cap.record)).toEqual(twin.record);
       expect(cap.exitCode).toBe(0);
     });
   }
