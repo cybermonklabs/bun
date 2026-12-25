@@ -223,6 +223,12 @@ static JSValue serveLoader(Zig::GlobalObject* globalObject, const String& key, u
         BunString referrer = Zig::BunStringEmpty;
         Bun__transpileFile(globalObject->bunVM(), globalObject, &keyZ, &referrer, nullptr, &res, false, false, loader);
         RETURN_IF_EXCEPTION(scope, {});
+        if (!res.success) {
+            EncodedJSValue failure = absentFileFailure(globalObject, key);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (failure)
+                res.result.err = failure;
+        }
         RELEASE_AND_RETURN(scope, serveTranspiled(globalObject, key, res, tableId, 0, module));
     }
 
@@ -231,7 +237,9 @@ static JSValue serveLoader(Zig::GlobalObject* globalObject, const String& key, u
     BunString read = Zig::BunStringEmpty;
     ErrorableResolvedSource readError;
     if (!BunLoader__readFile(globalObject, &plainPath, &read, &readError)) {
-        Zig::throwException(scope, readError.result.err, globalObject);
+        EncodedJSValue failure = absentFileFailure(globalObject, key);
+        RETURN_IF_EXCEPTION(scope, {});
+        Zig::throwException(scope, failure ? failure : readError.result.err, globalObject);
         return {};
     }
     String source = read.transferToWTFString();
