@@ -513,6 +513,65 @@ describe.concurrent("owned require keeps owner and effective base separate", () 
   });
 });
 
+// An owned require whose `loadKey` throws, with owner.cjs's own require as nativeRequire and a table that answers a key
+// of the request's file: owner.cjs's module gets no child edge, as Bun's own require of the file adds none when it
+// finds no file or the body throws. A key whose plain path names no file fails as Bun's own require of what the request
+// wrote fails, with the `paths` it gave: natively, ./same.cjs with paths that hold no same.cjs fails, though the base
+// holds one.
+describe.concurrent("an owned require that fails", () => {
+  const files = {
+    "owner.cjs": "module.exports = { require, module };\n",
+    "throws.cjs": 'throw new Error("body");\n',
+    "throws.mjs": 'throw new Error("body");\nexport {};\n',
+    "same.cjs": 'module.exports = { kind: "base" };\n',
+    "away/readme.txt": "",
+  };
+  const notFound = (specifier: string) => ({
+    name: "ResolveMessage",
+    code: "MODULE_NOT_FOUND",
+    message: `Cannot find module '${specifier}'\nRequire stack:\n- <dir>/owner.cjs`,
+  });
+  const body = { name: "Error", code: null, message: "body" };
+  const cases: Record<string, { specifier: string; key: string; loadKey: string; error: Record<string, unknown> }> = {
+    "a file that is missing, whose loadKey runs requireUnderKey": { specifier: "./gone.cjs", key: "gone.cjs", loadKey: "h.esGraph(loader)", error: notFound("./gone.cjs") },
+    "a file that is missing, whose loadKey runs Bun's own require of the key": { specifier: "./gone.cjs", key: "gone.cjs", loadKey: "key => require(key)", error: notFound("./gone.cjs") },
+    "a CommonJS body that throws": { specifier: "./throws.cjs", key: "throws.cjs", loadKey: "h.commonJSGraph(loader)", error: body },
+    "an ES body that throws": { specifier: "./throws.mjs", key: "throws.mjs", loadKey: "h.esGraph(loader)", error: body },
+  };
+  test.each(Object.keys(cases))("%s: the failure is Bun's own, and the requiring module gets no child edge", async name => {
+    const { specifier, key, loadKey, error } = cases[name];
+    const { twin, cap } = await pair(
+      files,
+      String.raw`const o = h.native("./owner.cjs");
+       const failure = h.attempt(() => o.require(${JSON.stringify(specifier)}));
+       h.emit({ failure, children: o.module.children.map(child => child.id) });`,
+      String.raw`const o = h.native("./owner.cjs");
+       h.table(loader, { resolve: specifier => specifier === ${JSON.stringify(specifier)} ? { key: h.key(${JSON.stringify(key)}) } : null });
+       const failure = h.attempt(() => h.own(loader, h.key("entry.mjs"), o.require, ${JSON.stringify(specifier)}, ${loadKey}));
+       h.emit({ failure, children: o.module.children.map(child => child.id), routes: h.routes }, loader);`,
+    );
+    const native = { failure: { error }, children: [] };
+    finish(twin, cap, native, { ...native, routes: [route(specifier, "<dir>/owner.cjs")] });
+  });
+
+  test("a file that is missing, with paths that hold no file of the specifier: the failure is Bun's own require's with those paths", async () => {
+    const { twin, cap } = await pair(
+      files,
+      String.raw`const o = h.native("./owner.cjs");
+       const failure = h.attempt(() => o.require("./same.cjs", { paths: [h.at("away")] }));
+       h.emit({ failure, withoutPaths: o.require("./same.cjs").kind });`,
+      String.raw`const o = h.native("./owner.cjs");
+       h.table(loader, { resolve: specifier => specifier === "./same.cjs" ? { key: h.key("gone.cjs") } : null });
+       const failure = h.attempt(() => h.own(loader, h.key("entry.mjs"), o.require, "./same.cjs", h.esGraph(loader), { paths: [h.at("away")] }));
+       h.emit({ failure, routes: h.routes, graph: h.graph }, loader);`,
+    );
+    const failure = { error: notFound("./same.cjs") };
+    finish(twin, cap, { failure, withoutPaths: "base" }, {
+      failure, routes: [route("./same.cjs", "<dir>/owner.cjs")], graph: [{ key: `<dir>/gone.cjs?${QUERY}`, nativePlaceholder: false }],
+    });
+  });
+});
+
 describe.concurrent("one resolution continues with the resolved target", () => {
   test.each(["native file", "namespace", "namespace query", "table namespace query"])("%s", async kind => {
     const namespace = kind !== "native file";
