@@ -112,6 +112,14 @@ public:
     // CommonJS.ts requireResolved (jsFunctionRequireCommonJS) or requireUnderKey. User code cannot set it, so a record
     // that user code made and put in require.cache is never taken for one (hasNoBody).
     bool placedByRequire { false };
+    // Its `require` bound the key's import entry without reading the file (requireLoadRecord, requireImportedRecord),
+    // which Bun's own `require` reads before the module loader fetches it, so that require's own fetch of the entry
+    // makes that read (functionEsmLoadSync takes the mark for its frame).
+    bool bindsUnread { false };
+    // Its `require` asked the user's hooks about the key and none matched (requireLoadRecord, requireImportedRecord),
+    // so that require's own fetch of the entry does not ask them again, as Bun's own `require` asks them once before it
+    // reads the file. Where a hook decided, that fetch asks them (functionEsmLoadSync takes the mark for its frame).
+    bool hooksUnmatched { false };
     // Where, in its realm's order of fetch starts and decisions (LoadTables::nextOrder), a user hook's decision filled
     // the record for its `require` while no load had made the key (requireUnderKey, markDecidedUnmade); 0 for none.
     // Bun's own `require` fills such a record apart from an import of the file already loading, so an import of the key
