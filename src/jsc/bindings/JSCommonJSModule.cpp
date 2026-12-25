@@ -1730,24 +1730,49 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     return commonJSModuleSyntheticSourceCode(sourceOrigin, sourceURL, graph);
 }
 
-std::optional<JSC::SourceCode> createCommonJSAnswerModule(Zig::GlobalObject* globalObject, JSString* requireMapKey, JSValue exports, JSObject* names, bool ignoreESModuleAnnotation)
+JSC::JSSourceCode* createCommonJSAnswerModule(Zig::GlobalObject* globalObject, JSString* requireMapKey, JSValue exports, JSObject* names, bool ignoreESModuleAnnotation, JSCommonJSModule* heldAtLoad)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     String key = requireMapKey->value(globalObject);
-    RETURN_IF_EXCEPTION(scope, std::nullopt);
+    RETURN_IF_EXCEPTION(scope, nullptr);
     JSMap* requireMap = globalObject->requireMap();
     JSValue entry = requireMap->get(globalObject, requireMapKey);
-    RETURN_IF_EXCEPTION(scope, std::nullopt);
-    // The key's one record: a module object that Bun's require map holds for the key, published there or placed by a
-    // require in progress, takes the answer, and any other value there is replaced, as createCommonJSModule does.
-    JSCommonJSModule* moduleObject = entry ? dynamicDowncast<JSCommonJSModule>(entry) : nullptr;
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    // The key's one record, as Bun's own record of a CommonJS file is the module that Bun placed under its path before
+    // the body ran, whatever the body puts in the require cache: the module that Bun's require map held for the key when
+    // `load` was asked, published there or placed by a `require` in progress, also where `load` put another one there.
+    // Else the module there now whose module.exports is the answer's exports, which the loader published while `load`
+    // ran and ran the body into. Else a module that `load` left there keeps its place, its exports and its `loaded`,
+    // and the answer goes to a record of its own outside the map. With no module there, a new one replaces whatever
+    // value is there, as createCommonJSModule puts one there.
+    JSCommonJSModule* mapped = entry ? dynamicDowncast<JSCommonJSModule>(entry) : nullptr;
+    JSCommonJSModule* moduleObject = heldAtLoad;
+    if (!moduleObject && mapped) {
+        JSValue mappedExports = mapped->exportsObject();
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        moduleObject = mappedExports == exports ? mapped : JSCommonJSModule::create(globalObject, requireMapKey, JSC::constructEmptyObject(globalObject), false, JSValue());
+        RETURN_IF_EXCEPTION(scope, nullptr);
+    }
     if (!moduleObject) {
         moduleObject = createRequireMapModule(globalObject, nullptr, requireMap, requireMapKey, key, JSC::SourceCode());
-        RETURN_IF_EXCEPTION(scope, std::nullopt);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        mapped = moduleObject;
     }
     moduleObject->setCommonJSAnswer(vm, exports, names, ignoreESModuleAnnotation);
-    return commonJSModuleSyntheticSourceCode(Zig::toSourceOrigin(key, false), key, nullptr);
+    if (moduleObject == mapped)
+        return JSC::JSSourceCode::create(vm, commonJSModuleSyntheticSourceCode(Zig::toSourceOrigin(key, false), key, nullptr));
+    // A record outside the map is one that no read of the map finds, so the source holds it. The generator references
+    // it without rooting it, and the weak map keeps it as long as the source, as an object answer's module source keeps
+    // its value (ObjectModule.cpp createSourceCode).
+    auto* sourceCode = JSC::JSSourceCode::create(vm,
+        JSC::SourceCode(JSC::SyntheticSourceProvider::create(
+            [moduleObject](JSC::JSGlobalObject* lexicalGlobalObject, const JSC::Identifier& moduleKey, Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues) -> void {
+                moduleObject->toSyntheticSource(lexicalGlobalObject, moduleKey, exportNames, exportValues);
+            },
+            Zig::toSourceOrigin(key, false), key)));
+    globalObject->moduleSourceValueMap()->set(vm, sourceCode, moduleObject);
+    return sourceCode;
 }
 
 // The module is the entry for the record's key in the require cache of the loader that fetched

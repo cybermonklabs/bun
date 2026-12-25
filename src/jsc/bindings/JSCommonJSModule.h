@@ -283,10 +283,12 @@ JSC::SourceCode requiredCommonJSModuleSource(const WTF::String& key);
 // the making of the import's module record, which the module loader then keeps for the key.
 JSC::JSSourceCode* requiredCommonJSModuleSourceReadingAnswer(Zig::GlobalObject*, const WTF::String& key, JSC::JSObject* answerExports);
 
-// The record of a `bun:loader` table's commonjs answer for an import of `requireMapKey`: the module of the global require
-// map under that key, or a new one put there as createCommonJSModule puts one, given the answer (setCommonJSAnswer);
-// the module source that binds the import to it, or nullopt with an exception pending.
-std::optional<JSC::SourceCode> createCommonJSAnswerModule(Zig::GlobalObject*, JSC::JSString* requireMapKey, JSC::JSValue exports, JSC::JSObject* names, bool ignoreESModuleAnnotation);
+// The record of a `bun:loader` table's commonjs answer for a request of `requireMapKey` that is no `require`'s own, given
+// the answer (setCommonJSAnswer): `heldAtLoad`, the module that the global require map held under that key when `load`
+// was asked; else the module there whose module.exports is `exports`; else, where `load` left another module there, a
+// new module outside the map; else a new one put there as createCommonJSModule puts one. Returns the module source that
+// binds the request to it, or null with an exception pending.
+JSC::JSSourceCode* createCommonJSAnswerModule(Zig::GlobalObject*, JSC::JSString* requireMapKey, JSC::JSValue exports, JSC::JSObject* names, bool ignoreESModuleAnnotation, JSCommonJSModule* heldAtLoad);
 
 inline std::optional<JSC::SourceCode> createCommonJSModule(
     Zig::GlobalObject* globalObject,
