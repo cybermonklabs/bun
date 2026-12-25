@@ -526,9 +526,11 @@ JSValue serveOnLoadResult(
         RELEASE_AND_RETURN(scope, handlePendingVirtualModuleResult(globalObject, uncheckedDowncast<JSC::JSPromise>(onLoadResult.value.promise), specifier, referrer, wasModuleMock));
     }
 
-    // The loader already ran the body. Filling the module that Bun's require map holds for the key, which a `require`'s
-    // own record is, gives the key one record in either order, as createCommonJSModule reuses that module. The record
-    // takes an `__esModule` marker as Bun's own record of the key's plain path does, from its package type.
+    // The loader already ran the body. A `require`'s own record takes the answer. For any other request,
+    // createCommonJSAnswerModule picks the record, first the module that Bun's require map held for the key when `load`
+    // was asked (KeyedText::heldAtLoad), as Bun's own record of a CommonJS file is the module that Bun placed before the
+    // body ran, whatever the body puts in the require cache. The record takes an `__esModule` marker as Bun's own record
+    // of the key's plain path does, from its package type.
     case OnLoadResultTypeCommonJS: {
         const auto& answer = onLoadResult.value.commonJS;
         bool ignoreESModuleAnnotation = BunLoader__packageTypeModule(globalObject, specifier);
@@ -539,11 +541,11 @@ JSValue serveOnLoadResult(
             commonJSModule->setCommonJSAnswer(vm, answer.exports, answer.names, ignoreESModuleAnnotation);
             return commonJSModule;
         }
-        auto source = createCommonJSAnswerModule(globalObject, jsString(vm, specifier->toWTFString()), answer.exports, answer.names, ignoreESModuleAnnotation);
+        auto* source = createCommonJSAnswerModule(globalObject, jsString(vm, specifier->toWTFString()), answer.exports, answer.names, ignoreESModuleAnnotation, keyed ? keyed->heldAtLoad : nullptr);
         if (scope.exception()) [[unlikely]] {
             return rejectOrResolve({});
         }
-        RELEASE_AND_RETURN(scope, rejectOrResolve(JSC::JSSourceCode::create(vm, WTF::move(*source))));
+        RELEASE_AND_RETURN(scope, rejectOrResolve(source));
     }
     default: {
         __builtin_unreachable();
