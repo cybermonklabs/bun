@@ -300,6 +300,33 @@ extern "C" fn BunLoader__packageTypeModule(
     }
 }
 
+/// Whether `path` names a file now, a symlink counting as its target, as `LoadTables::recordAnswer` asks about the
+/// plain path of a key that `table.resolve` answered.
+#[unsafe(no_mangle)]
+extern "C" fn BunLoader__namesFile(path: &bun_core::String) -> bool {
+    bun_jsc::mark_binding();
+    let path_utf8 = path.to_utf8();
+    let zpath = bun_core::ZBox::from_bytes(path_utf8.slice());
+    matches!(
+        bun_sys::exists_at_type(bun_sys::Fd::cwd(), &zpath),
+        Ok(bun_sys::ExistsAtType::File)
+    )
+}
+
+/// Whether `value` is the error of Bun's own resolution failure of `specifier`: a `ResolveMessage` whose resolve
+/// metadata names exactly that specifier.
+#[unsafe(no_mangle)]
+extern "C" fn BunLoader__resolveFailureOf(value: JSValue, specifier: &bun_core::String) -> bool {
+    bun_jsc::mark_binding();
+    let Some(message) = value.as_class_ref::<ResolveMessage>() else {
+        return false;
+    };
+    let bun_ast::Metadata::Resolve(resolve) = &message.msg.metadata else {
+        return false;
+    };
+    resolve.specifier.slice(&message.msg.data.text) == specifier.to_utf8().slice()
+}
+
 /// `requireStep` answers with the loader Bun's own `require` compiles the file with.
 const STEP_LOADER: i32 = 0;
 /// `requireStep` answers with the handler Bun's own `require` calls in place of a loader.

@@ -22,6 +22,9 @@
 #include <JavaScriptCore/ModuleRegistryEntry.h>
 #include <JavaScriptCore/ScriptFetchParameters.h>
 
+// src/runtime/bun_loader.rs
+extern "C" bool BunLoader__resolveFailureOf(JSC::EncodedJSValue, const BunString* specifier);
+
 namespace Bun {
 
 using namespace JSC;
@@ -118,6 +121,11 @@ JSValue resolveOwnedRequire(Zig::GlobalObject* globalObject, OwnedRequire& owned
         if (!answer.isUndefinedOrNull()) {
             String key = KeyedLoad::keyOfResolveAnswer(globalObject, owned.tableId, answer);
             RETURN_IF_EXCEPTION(scope, {});
+            Vector<String> searched;
+            searched.reserveInitialCapacity(paths.size());
+            for (auto& path : paths)
+                searched.append(path.toWTFString());
+            tables.recordAnswer(key, { resolving, from, user, true, WTF::move(searched) });
             return jsString(vm, key);
         }
     }
@@ -250,16 +258,17 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
             requireMap->remove(globalObject, id);
             RETURN_IF_EXCEPTION(scope, {});
         }
-        // Bun's own require adds the child edge of a CommonJS body before the body runs, so the edge stays when it
-        // throws, while its children are not read yet (jsFunctionEvaluateCommonJSModule); an ES module whose body
-        // threw keeps its registry entry and gets none.
-        auto* parentModule = dynamicDowncast<JSCommonJSModule>(parent);
-        if (parentModule && !parentModule->m_childrenValue && !globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(vm, resolved), ScriptFetchParameters::Type::JavaScript)) {
-            auto* child = JSCommonJSModule::create(globalObject, resolved, constructEmptyObject(globalObject), false, parent);
+        // A require that throws gets no child edge: Bun's own require adds none, whether the body threw or it found
+        // no file. Bun's own resolution failure of the key, for a key whose plain path named no file when the table
+        // answered it, fails as Bun's own require of what this request wrote fails.
+        BunString resolvedZ = Bun::toString(resolved);
+        if (BunLoader__resolveFailureOf(JSValue::encode(exception->value()), &resolvedZ)) {
+            EncodedJSValue failure = absentFileFailure(globalObject, resolved);
             RETURN_IF_EXCEPTION(scope, {});
-            WTF::Locker locker { parentModule->cellLock() };
-            parentModule->m_children.append(WriteBarrier<Unknown>());
-            parentModule->m_children.last().set(vm, parentModule, child);
+            if (failure) {
+                throwException(globalObject, scope, JSValue::decode(failure));
+                return {};
+            }
         }
         throwException(globalObject, scope, exception);
         return {};
