@@ -344,6 +344,7 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
         // The key's JavaScript entry takes the decision only when the entry found was a typed asset of the key.
         return provide(result);
     }
+    target->bindsUnread = true;
     return jsNumber(-1);
 }
 
