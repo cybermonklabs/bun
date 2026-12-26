@@ -5814,3 +5814,4 @@ require("./hook-answer-matrix").provenanceMatrixCells();
 require("./hook-answer-matrix").windowEdgeCells();
 require("./hook-answer-matrix").supersedeEdgeCells();
 require("./hook-answer-matrix").overlapMatrixCells();
+require("./hook-answer-matrix").observerControlCells();
