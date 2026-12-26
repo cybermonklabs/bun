@@ -3030,7 +3030,7 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
     },
   };
   const entryOf = (at: string) => `import * as ns from "./${at}";\nexport { ns };\n`;
-  const child = (c: Layout, request: string, cap: boolean, answer: string) => `
+  const child = (c: Layout, request: string, cap: boolean, answer: string, written = `./${c.capAt ?? c.at}`) => `
     ${cap ? `import { registerLoad, requireStep, requireUnderKey, requireWithOwner } from "bun:loader";` : ""}
     import { readFileSync, symlinkSync } from "node:fs";
     import { ${cap ? "makeTable, " : ""}report } from "./observe.mjs";
@@ -3042,7 +3042,7 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
     ${
       cap
         ? `registerLoad(makeTable({
-      resolve: specifier => (specifier === "./${c.capAt ?? c.at}" ? { key } : null),
+      resolve: specifier => (specifier === ${JSON.stringify(written)} ? { key } : null),
       load: answered => (${answer === "its file's text"} && answered === key ? { contents: readFileSync(path, "utf8"), loader: "js" } : null),
     }));`
         : ""
@@ -3065,11 +3065,11 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
     }
     report(out);
   `;
-  const filesOf = (c: Layout, twin: string, cap: string, answer: string) => ({
+  const filesOf = (c: Layout, twin: string, cap: string, answer: string, written?: string) => ({
     ...c.files,
     "e.mjs": entryOf(c.at),
     "twin.mjs": child(c, twin, false, answer),
-    "cap.mjs": child(c, cap, true, answer),
+    "cap.mjs": child(c, cap, true, answer, written),
   });
   const capFilesOf = (c: Layout) => ({
     ...c.capFiles,
@@ -3218,13 +3218,33 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
   }
 
   const linked = missing["a symlink m.js whose target is missing"];
-  const passedThrough: Record<string, [string, Outcome]> = {
+  // A request's outcome beside loadKey's calls and whether real/m.js exists after it. The pass-through controls'
+  // owned resolve meets the three conditions for rejecting it at resolution (K is the dangling link's key, and Bun's own require of
+  // ./link/m.js from o.cjs fails), so each fails as that require fails and loadKey is never called. Each control keeps
+  // an admitted twin, on which loadKey's own throw passes through unchanged: for its own error, a link whose target
+  // exists; for Bun's resolution failure and the one-time target, which need K's file missing, a written specifier
+  // (./o2.cjs) that Bun's own require resolves to another file while the table maps it to the missing key.
+  const tracked = (request: string) => `const owner = (await import("node:module")).createRequire(dir + "/o.cjs");
+      const failureOf = error => ({ name: error?.name ?? null, code: error?.code ?? null, message: error?.message ?? String(error), requireStack: error?.requireStack ?? null });
+      let outcome;
+      try {
+        outcome = { value: ${request} };
+      } catch (error) {
+        outcome = { error: failureOf(error) };
+      }
+      return { ...outcome, loadKeyCalls: globalThis.loadKeyCalls ?? 0, target: (await import("node:fs")).existsSync(dir + "/real/m.js") };`;
+  const ownedBy = (written: string, loadKey: string) =>
+    tracked(`requireWithOwner(dir + "/o.cjs?${Q}", owner, ${JSON.stringify(written)}, k => {
+          globalThis.loadKeyCalls = (globalThis.loadKeyCalls ?? 0) + 1;
+          return (${loadKey})(k);
+        })`);
+  const controls: Record<string, [string, Outcome]> = {
     "loadKey throws its own error": [
-      owned(linked.at, `k => { throw new Error("loadKey's own"); }`),
-      { error: { name: "Error", code: null, message: "loadKey's own", requireStack: null } },
+      `k => { throw new Error("loadKey's own"); }`,
+      { error: { name: "Error", code: null, message: "loadKey's own", requireStack: null }, loadKeyCalls: 1, target: true },
     ],
     "loadKey throws Bun's own resolution failure of the key's plain path": [
-      owned(linked.at, "k => require(path)"),
+      "k => require(path)",
       {
         error: {
           name: "ResolveMessage",
@@ -3232,19 +3252,18 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
           message: "Cannot find module '<dir>/link/m.js'\nRequire stack:\n- <dir>/cap.mjs",
           requireStack: ["<dir>/cap.mjs"],
         },
+        loadKeyCalls: 1,
+        target: false,
       },
     ],
     "loadKey makes the target once Bun's own resolution of the key failed": [
-      owned(
-        linked.at,
-        `k => {
+      `k => {
         try {
           return require(k);
         } finally {
           require("node:fs").writeFileSync(dir + "/real/m.js", "");
         }
       }`,
-      ),
       {
         error: {
           name: "ResolveMessage",
@@ -3252,18 +3271,62 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
           message: `Cannot find module '<dir>/link/m.js?${Q}'\nRequire stack:\n- <dir>/cap.mjs`,
           requireStack: ["<dir>/cap.mjs"],
         },
+        loadKeyCalls: 1,
+        target: true,
       },
     ],
   };
-  for (const [control, [request, failure]] of Object.entries(passedThrough)) {
-    test(`a symlink m.js whose target is missing; requireWithOwner, whose ${control}, whose key the table's resolve answered: the throw passes through unchanged`, async () => {
-      using dir = tempDir("keyed-load", {
-        "observe.mjs": observe,
-        ...filesOf(linked, fromOwner(linked.at), request, "null"),
-        ...capFilesOf(linked),
+  for (const [control, [loadKey]] of Object.entries(controls)) {
+    test(`a symlink m.js whose target is missing; requireWithOwner, whose ${control}, whose key the table's resolve answered: the request fails as Bun's own require of ./link/m.js from o.cjs fails, and loadKey is not called`, async () => {
+      const result = await pair(
+        filesOf(linked, tracked(`owner("./${linked.at}")`), ownedBy(`./${linked.at}`, loadKey), "null"),
+        undefined,
+        undefined,
+        {},
+        capFilesOf(linked),
+      );
+      const twin = result.twin();
+      expect(twin.record).toEqual({
+        error: {
+          name: "ResolveMessage",
+          code: "MODULE_NOT_FOUND",
+          message: `Cannot find module './${linked.at}'\nRequire stack:\n- <dir>/o.cjs`,
+          requireStack: ["<dir>/o.cjs"],
+        },
+        loadKeyCalls: 0,
+        target: false,
       });
-      const cap = await run(String(dir), ["cap.mjs"]);
-      expect(cap.record).toEqual(failure);
+      const cap = result.cap();
+      expect(unkeyed(cap.record)).toEqual(twin.record);
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+  const present: Layout = {
+    files: {
+      "link/package.json": pkg("link", "module"),
+      "real/package.json": pkg("real", "module"),
+      "real/m.js": "export default 1;\n",
+    },
+    links: { "link/m.js": "real/m.js" },
+    at: "link/m.js",
+  };
+  const admitted: [string, Layout, string][] = [
+    ["a symlink m.js whose target exists; requireWithOwner", present, `./${present.at}`],
+    [
+      "a symlink m.js whose target is missing; requireWithOwner of ./o2.cjs, which Bun's own require resolves to another file",
+      linked,
+      "./o2.cjs",
+    ],
+  ];
+  for (const [control, [loadKey, outcome]] of Object.entries(controls)) {
+    const [label, layout, written] = admitted[control === "loadKey throws its own error" ? 0 : 1];
+    test(`${label}, whose ${control}, whose key the table's resolve answered: B admits the request, and the throw passes through unchanged`, async () => {
+      const files = { ...filesOf(layout, tracked(`owner(${JSON.stringify(written)})`), ownedBy(written, loadKey), "null", written), "o2.cjs": 'module.exports = { from: "o2" };\n' };
+      const result = await pair(files, undefined, undefined, {}, capFilesOf(layout));
+      // Bun's own require of the written specifier finds a file, so the request is admitted at resolution.
+      expect(result.twin().record).toMatchObject({ value: expect.anything(), loadKeyCalls: 0 });
+      const cap = result.cap();
+      expect(cap.record).toEqual(outcome);
       expect(cap.exitCode).toBe(0);
     });
   }
@@ -5814,3 +5877,5 @@ require("./hook-answer-matrix").provenanceMatrixCells();
 require("./hook-answer-matrix").windowEdgeCells();
 require("./hook-answer-matrix").supersedeEdgeCells();
 require("./hook-answer-matrix").overlapMatrixCells();
+require("./hook-answer-matrix").observerControlCells();
+require("./hook-answer-matrix").missingFileMatrixCells();

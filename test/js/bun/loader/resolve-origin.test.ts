@@ -585,9 +585,8 @@ describe.concurrent("an owned require that fails", () => {
        h.emit({ failure, routes: h.routes, graph: h.graph }, loader);`,
     );
     const failure = { error: notFound("./same.cjs") };
-    finish(twin, cap, { failure, withoutPaths: "base" }, {
-      failure, routes: [route("./same.cjs", "<dir>/owner.cjs")], graph: [{ key: `<dir>/gone.cjs?${QUERY}`, nativePlaceholder: false }],
-    });
+    // The request meets the three conditions for rejecting it at resolution, so loadKey is never called and the graph stays empty.
+    finish(twin, cap, { failure, withoutPaths: "base" }, { failure, routes: [route("./same.cjs", "<dir>/owner.cjs")], graph: [] });
   });
 
   // loadKey, or the table's load during the import's fetch of the key, first makes an owned require of ./second, which
@@ -610,7 +609,8 @@ describe.concurrent("an owned require that fails", () => {
        h.emit({ failure, routes: h.routes }, loader);`,
     );
     const failure = { error: notFound("./first.cjs") };
-    finish(twin, cap, { failure }, { failure, routes: [route("./first.cjs", "<dir>/owner.cjs"), route("./second.cjs", "<dir>/owner.cjs")] });
+    // The request meets the three conditions for rejecting it at resolution, so loadKey, and the request of ./second.cjs it would make, never run.
+    finish(twin, cap, { failure }, { failure, routes: [route("./first.cjs", "<dir>/owner.cjs")] });
   });
 
   test("an import of a file that is missing, whose key the table's load answers for another request before it answers null: the failure is Bun's own import's of the first request", async () => {
@@ -627,7 +627,8 @@ describe.concurrent("an owned require that fails", () => {
        h.emit({ failure, routes: h.routes }, loader);`,
     );
     const failure = { error: notImported("./first.mjs", "first-importer.mjs") };
-    finish(twin, cap, { failure }, { failure, routes: [route("./first.mjs", "<dir>/first-importer.mjs"), route("./second.cjs", "<dir>/owner.cjs")] });
+    // The request meets the three conditions for rejecting it at resolution, so table.load, and the request of ./second.cjs it would make, never run.
+    finish(twin, cap, { failure }, { failure, routes: [route("./first.mjs", "<dir>/first-importer.mjs")] });
   });
 
   // The table's resolve drops its load, then answers a key of the load: the key is still made.
