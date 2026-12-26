@@ -3986,22 +3986,50 @@ pub(crate) struct LoaderResult<'a> {
     pub(crate) package_json: Option<&'a bun_resolver::package_json::PackageJSON>,
 }
 
+pub(crate) struct FilePath<'a>(pub(crate) &'a [u8]);
+
+pub(crate) enum LoaderInput<'a> {
+    Key(&'a [u8]),
+    File {
+        path: FilePath<'a>,
+        query: &'a [u8],
+        package_json: Option<&'a bun_resolver::package_json::PackageJSON>,
+    },
+}
+
+impl<'a> From<&'a [u8]> for LoaderInput<'a> {
+    fn from(key: &'a [u8]) -> Self {
+        Self::Key(key)
+    }
+}
+
 /// `options.getLoaderAndVirtualSource` — high-tier body.
 ///
 /// # Safety
 /// `jsc_vm` is the live per-thread VM; the returned borrows live as long as
-/// the input `specifier_str` / the VM's resolver caches.
+/// the input path storage / the VM's resolver caches.
 pub(crate) unsafe fn get_loader_and_virtual_source<'a>(
-    specifier_str: &'a [u8],
+    input: impl Into<LoaderInput<'a>>,
     jsc_vm: *mut VirtualMachine,
     global: &JSGlobalObject,
     virtual_source_to_use: &'a mut Option<bun_ast::Source>,
     blob_to_deinit: &mut Option<crate::webcore::Blob>,
     type_attribute_str: Option<&[u8]>,
 ) -> crate::Result<LoaderResult<'a>> {
-    let (normalized_file_path_from_specifier, specifier, query) =
-        // SAFETY: per fn contract.
-        unsafe { normalize_specifier_for_loader(jsc_vm, global, specifier_str) };
+    let (normalized_file_path_from_specifier, specifier, query, package_facts) = match input.into()
+    {
+        LoaderInput::Key(key) => {
+            // SAFETY: per fn contract.
+            let (path, specifier, query) =
+                unsafe { normalize_specifier_for_loader(jsc_vm, global, key) };
+            (path, specifier, query, None)
+        }
+        LoaderInput::File {
+            path,
+            query,
+            package_json,
+        } => (path.0, path.0, query, Some(package_json)),
+    };
     let mut path = Fs::Path::init(normalized_file_path_from_specifier);
 
     // SAFETY: per fn contract — `transpiler.options` is a value field of the VM.
@@ -4107,7 +4135,11 @@ pub(crate) unsafe fn get_loader_and_virtual_source<'a>(
     // package.json sniff for `.js`/`.ts` module-type.
     let dir = path.name().dir;
     let is_js_like = loader.map(|l| l.is_java_script_like()).unwrap_or(true);
-    let package_json = if is_js_like && bun_paths::is_absolute(dir) {
+    let package_json = if !is_js_like {
+        None
+    } else if let Some(package_json) = package_facts {
+        package_json
+    } else if bun_paths::is_absolute(dir) {
         // SAFETY: per fn contract — `transpiler.resolver` is a value field of
         // the VM; `read_dir_info` is re-entrant on the JS thread.
         match unsafe { (*jsc_vm).transpiler.resolver.read_dir_info(dir) } {

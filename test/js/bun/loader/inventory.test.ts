@@ -168,6 +168,17 @@ const rows: Record<string, readonly Case[]> = {
     ),
     ...crossed(
       [
+        ...["m.js-to-d.json", "d.json-to-m.js", "d.json-to-c.toml"].flatMap(link => [
+          `link-loader/${link}`,
+          `link-loader/${link}/preserve-symlinks`,
+        ]),
+        "question-directory/link-to-target-under-q?x",
+        "question-directory/link-under-q?y-to-target-under-q?x",
+      ],
+      ["import", "esm-require", "require-step"],
+    ).map(([cell, route]) => ["rf matrix", `${cell}/${route}`]),
+    ...crossed(
+      [
         "a symlink in a type: commonjs package to m.js in a type: module package",
         "a symlink in a type: module package to m.js in a type: commonjs package",
       ],
@@ -203,8 +214,23 @@ const rows: Record<string, readonly Case[]> = {
       "made key whose plain path is a symlink",
       "a symlink m.js whose target is missing",
       `requireWithOwner, whose ${control}`,
-      "the throw passes through unchanged",
+      "the request fails as Bun's own require of ./link/m.js from o.cjs fails, and loadKey is not called",
     ]),
+    [
+      "made key whose plain path is a symlink",
+      "control: an expected import failure whose code is MODULE_NOT_FOUND",
+      "differs from Bun's own in the code field alone",
+    ],
+    ...crossed(
+      ["a path d.json with no file, with no link", "a symlink d.json whose target is missing"],
+      [
+        "a static import with type json",
+        "an import() with type json",
+        "a static import with type js",
+        "a static untyped import and a static import with type json of the path",
+        "an untyped import() and an import() with type json of the path",
+      ],
+    ).map(([layout, request]) => ["made key whose plain path is a symlink", layout, request, "fails as Bun's own"]),
     ["key of the load", "build.module() name", "load's own import", "load's record"],
     ["host's import and require", "build.module() name that ends in the load's query", "load is not asked"],
     [
@@ -849,6 +875,30 @@ const rows: Record<string, readonly Case[]> = {
       "a file that is missing, with paths that hold no file of the specifier",
       "Bun's own require's with those paths",
     ],
+    ...["Bun's own require of the key", "requireUnderKey with the step that requireStep gave before it"].map(then => [
+      "an owned require that fails",
+      "whose loadKey answers the key for another request",
+      then,
+      "Bun's own require's of the first request",
+    ]),
+    [
+      "an owned require that fails",
+      "whose key the table's load answers for another request",
+      "Bun's own import's of the first request",
+    ],
+    ["an owned require that fails", "a file that is missing", "after it dropped its load", "Bun's own require's"],
+    ["an owned require that fails", "control: a file that exists", "after it dropped its load", "loads as today"],
+    [
+      "an owned require that fails",
+      "an import of a file that is missing",
+      "after it dropped its load",
+      "Bun's own import's",
+    ],
+    [
+      "an owned require that fails",
+      "control: an import of a missing file that a user onLoad hook serves",
+      "loads as today",
+    ],
     ...["Module.prototype.require replacement", "Module._resolveFilename replacement", "Module._load"].map(reach => [
       "never infer an owner",
       reach,
@@ -1057,19 +1107,9 @@ const rows: Record<string, readonly Case[]> = {
     ]),
     ["commonjs answer", "native derivation would drop a name", "keeps that name of the names object"],
     ["require map holds", "published under the key", "exports is the answered value", "key's one record"],
-    [
-      "require map holds",
-      "published under the key",
-      "exports is another value",
-      "answered value becomes that module's module.exports",
-    ],
+    ["rs matrix", "import/publish/before-load/namespace/loaded"],
     ["require map holds", "require in progress", "filled in place"],
-    [
-      "require map holds",
-      "published under the key before the body ran",
-      "not loaded yet",
-      "fills that module and loads it",
-    ],
+    ["rs matrix", "import/publish/before-load/namespace/not-loaded"],
     ["names object only the record holds", "collection before the import", "gets those names"],
     ["mock.module() of the key", "names Bun derives from the mock's exports"],
     [
