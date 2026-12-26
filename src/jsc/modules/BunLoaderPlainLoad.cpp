@@ -304,6 +304,7 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     RETURN_IF_EXCEPTION(scope, {});
     if (virtualModule || !globalObject->m_loadTables.tableOfKey(key))
         return {};
+    std::optional<ResolvedFile> file;
     auto* loader = globalObject->moduleLoader();
     Identifier keyIdentifier = Identifier::fromString(vm, key);
     // Bun's own typed `require` asks the user's hooks before its registry check (fetchKeyedSource). That check finds
@@ -326,7 +327,7 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     };
     auto loadOwn = [&]() -> JSValue {
         BunString keyZ = Bun::toString(key);
-        JSValue source = fetchKeyedSource<true>(globalObject, &keyZ, referrer, typeAttribute, target, nullptr);
+        JSValue source = fetchKeyedSource<true>(globalObject, &keyZ, referrer, typeAttribute, target, nullptr, &file);
         RETURN_IF_EXCEPTION(scope, {});
         // The require is done: `target` holds what Bun's own `require` gives (requireTranspiledSource), or -1 binds an
         // ES module that the module loader took.
@@ -343,7 +344,9 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     // fetching (fetchCommonJSModule): a pending answer is refused, and a settled one is served for the require's
     // record, so a refusal or a compile error is thrown, an object answer's __esModule default is the require's
     // exports, and any other answer leaves the import's entry to bind.
-    String path = globalObject->m_loadTables.plainPathOfKey(key);
+    file.emplace(resolveFile(globalObject, key, true));
+    RETURN_IF_EXCEPTION(scope, {});
+    String path = file->path.toWTFString();
     UserHooksAnswer user = askUserHooks(globalObject, path);
     RETURN_IF_EXCEPTION(scope, {});
     if (user.state == UserHooksAnswer::State::Pending) {

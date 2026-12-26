@@ -3,7 +3,9 @@
 #include "root.h"
 #include "headers-handwritten.h"
 #include "BunLoaderPlainLoad.h"
+#include "BunLoaderResolvedFile.h"
 #include <JavaScriptCore/PrivateName.h>
+#include <JavaScriptCore/Strong.h>
 #include <wtf/HashCountedSet.h>
 #include <wtf/HashMap.h>
 #include <wtf/HashSet.h>
@@ -25,6 +27,8 @@ class GlobalObject;
 }
 
 namespace Bun {
+
+enum class HookCallFailure : uint8_t;
 
 // Where an import() in a text that a load numbered is: the text's number, and the line and column that a stack trace
 // shows for the frame that calls it, as `table.builtin` is asked.
@@ -62,23 +66,7 @@ public:
     // `?`, and the key is a load's for the realm (isOwnedKey). A key that ends in no such query carries no load's
     // query, so it keeps Bun's own split at its first `?`.
     void recordMadeKey(const WTF::String& key);
-    // The request that `table.resolve` answered with a key of a load's file while the key's plain path named no file:
-    // the specifier that it wrote, as Bun's own resolution reads it, the path that it resolved from, what the user's
-    // `onResolve` hooks answered for it (null: none did), whether it is a `require`, and the `paths` that the
-    // `require` searches in place of its own (requireWithOwner's `options.paths`).
-    struct AbsentFileRequest {
-        WTF::String specifier;
-        WTF::String referrer;
-        WTF::String user;
-        bool require { false };
-        WTF::Vector<WTF::String> paths;
-    };
-    // Records `request`, whose `table.resolve` answered `key` (resolveKeyedImport, resolveOwnedRequire), where the
-    // key's plain path names no file now, a symlink counting as its target; where it names one, the key keeps no
-    // record. Kept for the realm, also once the load is dropped.
-    void recordAnswer(const WTF::String& key, AbsentFileRequest&& request);
-    // The request that recordAnswer keeps for `key`, or null.
-    const AbsentFileRequest* absentFileRequest(const WTF::String& key) const;
+    bool isFileKey(const WTF::String& key, std::span<const WTF::String> resolvingQueries) const;
     // Where the query of `key` starts: where its record puts it for a key that a load made, also once the load is
     // dropped, nowhere for the path argument that requireStep is reading, and at its first `?` for any other string, as
     // Bun's own loading splits a module path; notFound for none.
@@ -176,7 +164,6 @@ private:
     // The length of the path of each key that a load made, for a key that its first `?` would split elsewhere; kept
     // once the load is dropped, since a key outlives its table.
     WTF::HashMap<WTF::String, unsigned> m_madeKeys;
-    WTF::HashMap<WTF::String, AbsentFileRequest> m_absentFileRequests;
     uint64_t m_lastId { 0 };
     uint64_t m_lastOrder { 0 };
     uint64_t m_realm { 0 };
@@ -233,12 +220,14 @@ std::optional<WTF::String> virtualModuleOfAnswer(Zig::GlobalObject*, const WTF::
 // registrations as runUserResolveHooks.
 WTF::String resolveAfterUserHooks(Zig::GlobalObject*, const WTF::String& specifier, const WTF::String& importer, const WTF::String& user, bool require, std::span<const BunString> paths = {});
 
-// The error of Bun's own resolution failure of the request that `table.resolve` answered with `key` while the key's
-// plain path named no file (LoadTables::absentFileRequest): what Bun's own import, or `require`, of that specifier
-// from that referrer throws once the user's hooks answered what they answered for it, as resolveAfterUserHooks resolves
-// it. The empty value where `key` has no such request, or where that resolution now gives a file. An exception that the
-// resolution throws is left pending.
-JSC::EncodedJSValue absentFileFailure(Zig::GlobalObject*, const WTF::String& key);
+struct NativeResolution {
+    WTF::String path;
+    WTF::String query;
+    JSC::Strong<JSC::Unknown> failure;
+};
+
+NativeResolution resolvePathAfterUserHooks(Zig::GlobalObject*, const WTF::String& specifier, const WTF::String& importer, const WTF::String& user, bool require, std::span<const BunString> paths = {});
+void rejectMissingFileKey(Zig::GlobalObject*, const WTF::String& key, std::span<const WTF::String> resolvingQueries, const WTF::String& specifier, const WTF::String& importer, const WTF::String& user, bool require, std::span<const BunString> paths, std::optional<NativeResolution>&);
 
 // `table.compiled(key, text, source, by, loader)`: Bun is about to compile `source`, the text of `key` numbered `text`,
 // with the JavaScript loader `loader`, for an `import` or a `require` (`by`); with no loader for Bun's own `_compile`.
@@ -258,11 +247,7 @@ enum class KeyedModuleType : int32_t {
     Text = 3,
 };
 
-// Bun's transpile of `source`, a text of `key` in the load `tableId`, with `loader`, under the key, with the module
-// type that `moduleType` names for the key's plain path imported with `typeAttribute`, the request's type attribute
-// (null: none). What the text's imports wrote is kept with the table for resolveKeyedImport, or, given `written`, set
-// there for the caller to keep once an entry takes the text.
-void transpileKeyedText(Zig::GlobalObject*, const WTF::String& key, uint64_t tableId, const WTF::String& referrer, const EncodedSlice& source, BunLoaderType, ErrorableResolvedSource&, KeyedModuleType moduleType = KeyedModuleType::Path, const WTF::String& typeAttribute = WTF::String(), WTF::String* written = nullptr);
+void transpileKeyedText(Zig::GlobalObject*, const WTF::String& key, const ResolvedFile*, uint64_t tableId, const WTF::String& referrer, const EncodedSlice& source, BunLoaderType, ErrorableResolvedSource&, KeyedModuleType moduleType = KeyedModuleType::Path, const WTF::String& typeAttribute = WTF::String(), WTF::String* written = nullptr);
 
 // GlobalObject::moduleLoaderResolve: the key that an import in the own text of a module under a registered key
 // resolves to, or nullopt for Bun's own resolution. A key that Bun's own virtual-module path serves
@@ -296,9 +281,8 @@ bool servesVirtualModule(Zig::GlobalObject*, const WTF::String& key);
 // fetchESMSourceCode, before any table, for an untyped request of `key`, a key that a load made
 // (LoadTables::isOwnedKey): while Bun's require cache holds the CommonJS record that a `require` made for it, the
 // source that binds the request to that record, or a promise of it while a user hook's answer is pending; the empty
-// value when the cache holds no such record. No table is asked. The user's `file` `onLoad` hooks run where Bun's own
-// load of the key would run them, for its plain path while a live load holds its query and for the key itself with
-// none, and their answer, once settled, goes through Bun's own handling for an import (serveForLiveRecord): a throw, a
+// value when the cache holds no such record. No table is asked. File hooks use the resolved file while a live load
+// holds the query and keep the key itself with none. Their settled answer keeps native import handling: a throw, a
 // rejected answer, one that Bun refuses or code that does not compile fails the request, as it fails Bun's own load;
 // otherwise the record answers, and one that is not marked loaded and holds no text fails the request with Bun's error
 // and stays in the require cache (requiredCommonJSModuleSource). An object answer's exports are read when the
@@ -310,7 +294,7 @@ bool servesVirtualModule(Zig::GlobalObject*, const WTF::String& key);
 // holds no text, `ownRead` is set and the empty value given: the import reads the file for itself and asks no table,
 // as Bun's own import of the file does, so a CommonJS result binds the record, which fails the import where it is not
 // marked loaded and holds no text, and any other result is the import's own module.
-JSC::JSValue fetchRequiredRecord(Zig::GlobalObject*, JSC::JSString* specifier, const WTF::String& key, BunString* referrer, bool& ownRead);
+JSC::JSValue fetchRequiredRecord(Zig::GlobalObject*, JSC::JSString* specifier, const WTF::String& key, BunString* referrer, bool& ownRead, std::optional<ResolvedFile>&, HookCallFailure* = nullptr);
 
 // fetchCommonJSModule, before any table, for an untyped `require` of `key`, a key that a load made: whether the module
 // loader holds an entry of the key, the ES record that an import made or the entry that an import is still fetching,
@@ -349,7 +333,7 @@ void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF:
 // `require` bound the entry without reading it (GlobalObject::requireBinderReads), and gives the entry anything else.
 // An import's fetch gives a record of the key that supersedes it in place of its answer (supersedingRecord).
 template<bool allowPromise>
-JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, JSCommonJSModule* target, JSCommonJSModule* binder);
+JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, JSCommonJSModule* target, JSCommonJSModule* binder, std::optional<ResolvedFile>* = nullptr, HookCallFailure* = nullptr, bool* retiredToVirtual = nullptr);
 
 // fetchKeyedSource, requireLoadRecord and fetchCommonJSModule, as a `require`'s record takes its result from a user
 // hook's decision (on fetchCommonJSModule's route also from a `build.module()` module): stamps `record` with the realm's
@@ -371,7 +355,7 @@ struct LoadTextIdentity;
 // a data value, or the exports of a handler that user code assigned to `Module._extensions`. Then the `require` takes
 // its record back (requireBinderTookResult), and the caller gives the fetch the bridge to it
 // (requiredCommonJSModuleSource). False, taking nothing, for any other result, which the key's entry takes.
-bool requireBinderTakes(Zig::GlobalObject*, JSCommonJSModule* binder, const WTF::String& key, ErrorableResolvedSource& res, const LoadTextIdentity* identity);
+bool requireBinderTakes(Zig::GlobalObject*, JSCommonJSModule* binder, const WTF::String& key, ErrorableResolvedSource& res, const LoadTextIdentity* identity, const ResolvedFile* file = nullptr);
 
 namespace KeyedLoad {
 // The module key of the load `tableId`'s own `node:module` record, which every `{ boundModule: true }` answer binds.

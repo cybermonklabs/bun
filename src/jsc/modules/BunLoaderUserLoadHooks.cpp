@@ -26,7 +26,7 @@
 #include <wtf/SetForScope.h>
 #include <wtf/text/MakeString.h>
 
-extern "C" int32_t BunLoader__requireStep(JSC::JSGlobalObject*, const BunString* path, JSC::EncodedJSValue* handler, BunString* loader);
+extern "C" int32_t BunLoader__requireStep(JSC::JSGlobalObject*, const Bun::ResolvedFile*, JSC::EncodedJSValue* handler, BunString* loader);
 extern "C" BunLoaderType BunLoader__loaderNamed(const BunString* name);
 extern "C" bool BunLoader__readFile(JSC::JSGlobalObject*, const BunString* path, BunString* source, ErrorableResolvedSource*);
 
@@ -217,34 +217,27 @@ static JSValue serveLoader(Zig::GlobalObject* globalObject, const String& key, u
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
+    ResolvedFile file = resolveFile(globalObject, key, true);
+    RETURN_IF_EXCEPTION(scope, {});
     ErrorableResolvedSource res;
     if (!isJavaScriptLoader(loader)) {
         BunString keyZ = Bun::toString(key);
         BunString referrer = Zig::BunStringEmpty;
-        Bun__transpileFile(globalObject->bunVM(), globalObject, &keyZ, &referrer, nullptr, &res, false, false, loader);
+        BunLoader__transpileFile(globalObject, &keyZ, &file, &referrer, nullptr, loader, &res);
         RETURN_IF_EXCEPTION(scope, {});
-        if (!res.success) {
-            EncodedJSValue failure = absentFileFailure(globalObject, key);
-            RETURN_IF_EXCEPTION(scope, {});
-            if (failure)
-                res.result.err = failure;
-        }
         RELEASE_AND_RETURN(scope, serveTranspiled(globalObject, key, res, tableId, 0, module));
     }
 
-    String plainPathString = globalObject->m_loadTables.plainPathOfKey(key);
-    BunString plainPath = Bun::toString(plainPathString);
+    BunString plainPath = file.path;
     BunString read = Zig::BunStringEmpty;
     ErrorableResolvedSource readError;
     if (!BunLoader__readFile(globalObject, &plainPath, &read, &readError)) {
-        EncodedJSValue failure = absentFileFailure(globalObject, key);
-        RETURN_IF_EXCEPTION(scope, {});
-        Zig::throwException(scope, failure ? failure : readError.result.err, globalObject);
+        Zig::throwException(scope, readError.result.err, globalObject);
         return {};
     }
     String source = read.transferToWTFString();
     String written;
-    transpileKeyedText(globalObject, key, tableId, String(), Zig::toEncodedSlice(source.impl()), loader, res, KeyedModuleType::Path, String(), &written);
+    transpileKeyedText(globalObject, key, &file, tableId, String(), Zig::toEncodedSlice(source.impl()), loader, res, KeyedModuleType::Path, String(), &written);
     RETURN_IF_EXCEPTION(scope, {});
     // The text takes a number, is reported and keeps what its imports wrote only once the key's ES entry takes it: not
     // a text that does not compile, a file's own CommonJS body, which serveTranspiled refuses, or a text for an entry
@@ -293,14 +286,15 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireStep, (JSGlobalObject * lexicalGloba
         return JSValue::encode(step);
     }
 
-    BunString pathZ = Bun::toString(path);
-
+    ResolvedFile file;
+    {
+        SetForScope pathOnly { globalObject->m_loadTables.pathArgument(), path };
+        file = resolveFile(globalObject, path, true);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
     EncodedJSValue handler = JSValue::encode(jsUndefined());
     BunString loader = Zig::BunStringEmpty;
-    // Only Bun's own read below takes the argument as all path: an import that a user hook above started split the
-    // same string as Bun splits any string.
-    SetForScope pathOnly { globalObject->m_loadTables.pathArgument(), path };
-    int32_t step = BunLoader__requireStep(globalObject, &pathZ, &handler, &loader);
+    int32_t step = BunLoader__requireStep(globalObject, &file, &handler, &loader);
     RETURN_IF_EXCEPTION(scope, {});
     if (step == stepHandler)
         return JSValue::encode(stepOf(globalObject, "handler"_s, JSValue::decode(handler)));
@@ -428,7 +422,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalG
         RETURN_IF_EXCEPTION(exportsScope, {});
         // The module loader takes a source only for an entry that no import started loading (provideFetch), so a
         // decision for an entry still being loaded is compiled for its errors alone.
-        KeyedText keyed { key, tableId, 0, "require"_s, KeyedModuleType::Text, String(), !entry || entry->status() == ModuleRegistryEntry::Status::New, nullptr };
+        KeyedText keyed { key, nullptr, tableId, 0, "require"_s, KeyedModuleType::Text, String(), !entry || entry->status() == ModuleRegistryEntry::Status::New, nullptr };
         JSValue served = serveAnswer<true>(globalObject, *read, { &keyZ, &referrer, module, &keyed });
         RETURN_IF_EXCEPTION(exportsScope, {});
         JSValue result = requireResultOf(globalObject, served, module);

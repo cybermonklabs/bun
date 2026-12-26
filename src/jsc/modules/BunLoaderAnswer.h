@@ -3,6 +3,7 @@
 #include "root.h"
 #include "BunLoaderKeyedLoad.h"
 #include "ModuleLoader.h"
+#include "BunLoaderResolvedFile.h"
 #include <optional>
 
 namespace Bun {
@@ -33,21 +34,20 @@ struct UserHooksAnswer {
     std::optional<CheckedAnswer> settled;
 };
 
-// Runs the user's `file` `onLoad` hooks about `path` once (Bun__runVirtualModule): no hook, a settled answer that Bun's
-// validator accepted, or a pending one. A throw of a hook and the runner's refusal propagate, and the validator's
-// refusal of a settled answer is thrown with Bun's own error.
-UserHooksAnswer askUserHooks(Zig::GlobalObject*, const WTF::String& path);
+enum class HookCallFailure : uint8_t { None,
+    CallThrew };
+
+UserHooksAnswer askUserHooks(Zig::GlobalObject*, const WTF::String& path, HookCallFailure* = nullptr);
 // The validator's read of a pending answer's value, once it settled; its refusal is thrown.
 CheckedAnswer settleUserHooks(Zig::GlobalObject*, const WTF::String& path, JSC::JSValue value);
 // The validator's read of an answer of the user's hooks that Bun's own `require` asked for (fetchCommonJSModule); its
 // refusal is thrown.
 CheckedAnswer checkUserAnswer(Zig::GlobalObject*, const WTF::String& path, JSC::JSValue value);
 
-// A text that serveOnLoadResult compiles under a key in place of Bun__transpileVirtualModule (keyedTranspile). Its
-// constructor has no default, so each construction names `binder`, and one that leaves it out does not compile.
 struct KeyedText {
-    KeyedText(const WTF::String& key, uint64_t tableId, unsigned text, ASCIILiteral report, KeyedModuleType moduleType, const WTF::String& referrer, bool entryTakes, JSCommonJSModule* binder)
+    KeyedText(const WTF::String& key, const ResolvedFile* file, uint64_t tableId, unsigned text, ASCIILiteral report, KeyedModuleType moduleType, const WTF::String& referrer, bool entryTakes, JSCommonJSModule* binder)
         : key(key)
+        , file(file)
         , tableId(tableId)
         , text(text)
         , report(report)
@@ -59,6 +59,7 @@ struct KeyedText {
     }
 
     WTF::String key;
+    const ResolvedFile* file;
     uint64_t tableId;
     // The number `load` was asked with; 0: the next number of the key's table, taken when an entry takes the text.
     unsigned text;
@@ -123,7 +124,7 @@ JSC::JSValue serveAnswer(Zig::GlobalObject*, const CheckedAnswer& answer, const 
 // synchronously; else the read to serve. That is `user`, the read of the user's hooks' answer, when the table answered
 // that object; otherwise the validator's read of the table's answer, which `owned` holds, with its refusal thrown. Null
 // with an exception pending. Only a load table's answer (`loadTable`), not the plain table's, may be a commonjs answer.
-const CheckedAnswer* checkTableAnswer(Zig::GlobalObject*, const WTF::String& path, JSC::JSValue answer, const CheckedAnswer* user, std::optional<CheckedAnswer>& owned, bool loadTable);
+const CheckedAnswer* checkTableAnswer(Zig::GlobalObject*, const WTF::String& path, JSC::JSValue answer, const CheckedAnswer* user, std::optional<CheckedAnswer>& owned, bool loadTable, BunLoaderType defaultLoader = BunLoaderTypeNone);
 
 // What Bun's own `require` makes of `served`, which serveAnswer<true> gave for `target` (fetchCommonJSModule): `target`
 // when an object answer gave it its exports or a commonjs answer filled it, the module source to provide, or a refusal

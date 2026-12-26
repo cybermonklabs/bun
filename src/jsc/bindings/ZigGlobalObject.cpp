@@ -3974,6 +3974,7 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
             &moduleKeyBun,
             &source,
             typeAttributeString.isEmpty() ? nullptr : &typeAttribute,
+            parameters ? parameters->type() : ScriptFetchParameters::Type::JavaScript,
             binder);
         RETURN_IF_EXCEPTION(scope, rejectedInternalPromise(globalObject, scope.exception()->value()));
         if (auto* promise = dynamicDowncast<JSC::JSPromise>(result))
@@ -3990,7 +3991,8 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
         &res,
         &moduleKeyBun,
         &source,
-        typeAttributeString.isEmpty() ? nullptr : &typeAttribute);
+        typeAttributeString.isEmpty() ? nullptr : &typeAttribute,
+        parameters ? parameters->type() : ScriptFetchParameters::Type::JavaScript);
 
     RETURN_IF_EXCEPTION(scope, rejectedInternalPromise(globalObject, scope.exception()->value()));
     ASSERT(result);
@@ -4012,7 +4014,7 @@ static JSSourceCode* fetchSourceSync(Zig::GlobalObject* globalObject, JSModuleLo
     ErrorableResolvedSource res;
     auto keyBun = Bun::toString(key.string());
     auto source = Bun::toString(vm.propertyNames->undefinedKeyword.string());
-    JSValue result = Bun::fetchESMSourceCodeSync(globalObject, Bun::moduleGraphOfLoader(globalObject, loader), jsString(vm, key.string()), &res, &keyBun, &source, nullptr, nullptr);
+    JSValue result = Bun::fetchESMSourceCodeSync(globalObject, Bun::moduleGraphOfLoader(globalObject, loader), jsString(vm, key.string()), &res, &keyBun, &source, nullptr, ScriptFetchParameters::Type::JavaScript, nullptr);
     RETURN_IF_EXCEPTION(scope, nullptr);
     return result ? dynamicDowncast<JSSourceCode>(result) : nullptr;
 }

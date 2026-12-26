@@ -137,7 +137,9 @@ BoundBuiltinLoad builtinLoaderUnderLoad(Zig::GlobalObject* globalObject, JSCommo
     auto scope = DECLARE_THROW_SCOPE(vm);
     uint64_t tableId = record->m_loadTableId;
     String key = record->m_loadKey;
-    if (path != globalObject->m_loadTables.plainPathOfKey(key)) {
+    const ResolvedFile* capturedFile = record->m_keyedReadFile;
+    bool usesCapturedFile = capturedFile && path == capturedFile->path.toWTFString();
+    if (!usesCapturedFile && path != globalObject->m_loadTables.plainPathOfKey(key)) {
         MarkedArgumentBuffer arguments;
         arguments.append(jsString(vm, path));
         ASSERT(!arguments.hasOverflowed());
@@ -156,7 +158,13 @@ BoundBuiltinLoad builtinLoaderUnderLoad(Zig::GlobalObject* globalObject, JSCommo
         }
     }
 
-    BunString pathZ = Bun::toString(path);
+    std::optional<ResolvedFile> ownFile;
+    if (!usesCapturedFile) {
+        ownFile.emplace(resolveFile(globalObject, key, true));
+        RETURN_IF_EXCEPTION(scope, BoundBuiltinLoad::Served);
+    }
+    const ResolvedFile& file = usesCapturedFile ? *capturedFile : *ownFile;
+    BunString pathZ = file.path;
     BunString read = Zig::BunStringEmpty;
     ErrorableResolvedSource readError;
     if (!BunLoader__readFile(globalObject, &pathZ, &read, &readError)) {
@@ -166,7 +174,7 @@ BoundBuiltinLoad builtinLoaderUnderLoad(Zig::GlobalObject* globalObject, JSCommo
     String source = read.transferToWTFString();
     ErrorableResolvedSource res;
     String written;
-    transpileKeyedText(globalObject, key, tableId, String(), Zig::toEncodedSlice(source.impl()), loader, res, KeyedModuleType::Path, String(), &written);
+    transpileKeyedText(globalObject, key, &file, tableId, String(), Zig::toEncodedSlice(source.impl()), loader, res, KeyedModuleType::Path, String(), &written);
     RETURN_IF_EXCEPTION(scope, BoundBuiltinLoad::Served);
     if (!res.success) {
         Zig::throwException(scope, res.result.err, globalObject);
@@ -291,9 +299,11 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_compileCommonJS, (JSGlobalObject * lexicalG
             THROW_AND_RETURN_IF_CODE_GENERATION_FROM_STRINGS_IS_STRICT(globalObject, scope, {});
     }
 
+    ResolvedFile file = resolveFile(globalObject, key, reach == "require"_s);
+    RETURN_IF_EXCEPTION(scope, {});
     uint64_t tableId = globalObject->m_loadTables.idOfKey(key);
     ErrorableResolvedSource res;
-    transpileKeyedText(globalObject, key, tableId, String(), Zig::toEncodedSlice(source.impl()), loader, res, KeyedModuleType::CommonJS);
+    transpileKeyedText(globalObject, key, &file, tableId, String(), Zig::toEncodedSlice(source.impl()), loader, res, KeyedModuleType::CommonJS);
     RETURN_IF_EXCEPTION(scope, {});
     if (!res.success) {
         Zig::throwException(scope, res.result.err, globalObject);

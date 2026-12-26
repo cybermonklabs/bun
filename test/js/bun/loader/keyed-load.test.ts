@@ -2761,17 +2761,17 @@ describe.concurrent(
 // require; it refuses a file's own CommonJS body, so the two compare by the kind of module that each gives. A static
 // import of the key itself and a require of the key get the key of the path that Bun's own resolution gives, the
 // target's. A path whose directory holds `?` compares with Bun's own load of the same file under a directory without
-// it, since Bun's own load cuts a path at its first `?`. A key whose plain path names no file, through a link whose
-// target is missing or with no link, fails as Bun's own request of what the request wrote fails where the table's
-// resolve answered the key: natively, for requireWithOwner, a require of that specifier from o.cjs, whatever its loadKey
-// runs. A throw of loadKey other than Bun's own resolution failure of the key passes through unchanged, as does that
-// failure once Bun's own resolution of what the request wrote finds a file. requireUnderKey with requireStep's step,
-// whose key no resolve answered, fails as the read of a made key's missing file fails, which its cells pin without a
-// twin.
+// it, since Bun's own load cuts a path at its first `?`. A key whose plain path names no file,
+// through a link whose target is missing or with no link, fails as Bun's own request of what the request wrote fails
+// where the table's resolve answered the key, typed, untyped or both: natively, for requireWithOwner, a require of that
+// specifier from o.cjs, whatever its loadKey runs. A throw of loadKey other than Bun's own resolution failure of the
+// key passes through unchanged, as does that failure once Bun's own resolution of what the request wrote finds a file.
+// requireUnderKey with requireStep's step, whose key no resolve answered, fails as the read of a made key's missing file
+// fails, which its cells pin without a twin. Each failure compares its code and require stack too.
 describe.concurrent("a made key whose plain path is a symlink", () => {
   const esModule = { ran: ["undefined"], names: [] };
   const commonJS = { ran: ["object"], names: ["default"] };
-  const unparsed = { error: { name: "BuildMessage", message: "Unexpected <" } };
+  const unparsed = { error: { name: "BuildMessage", code: null, message: "Unexpected <", requireStack: null } };
   const jsx = "globalThis.ran.push(typeof <b />);\n";
   const pkg = (name: string, type: string | null) => JSON.stringify(type ? { name, type } : { name });
   type Outcome = Record<string, unknown>;
@@ -2781,6 +2781,7 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
     at: string;
     capAt?: string;
     capFiles?: Record<string, string>;
+    capLinks?: Record<string, string>;
     flags?: string[];
   };
   type LinkCase = Layout & { answers: readonly string[]; import: Outcome; esmRequire: Outcome; require: Outcome };
@@ -2954,19 +2955,19 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
     },
   };
   const entryOf = (at: string) => `import * as ns from "./${at}";\nexport { ns };\n`;
-  const child = (c: Layout, request: string, cap: boolean, answer: string) => `
+  const child = (c: Layout, request: string, cap: boolean, answer: string, written = `./${c.capAt ?? c.at}`) => `
     ${cap ? `import { registerLoad, requireStep, requireUnderKey, requireWithOwner } from "bun:loader";` : ""}
     import { readFileSync, symlinkSync } from "node:fs";
     import { ${cap ? "makeTable, " : ""}report } from "./observe.mjs";
     const dir = import.meta.dir;
-    for (const [link, target] of Object.entries(${JSON.stringify(c.links)})) symlinkSync(dir + "/" + target, dir + "/" + link);
+    for (const [link, target] of Object.entries(${JSON.stringify(cap ? (c.capLinks ?? c.links) : c.links)})) symlinkSync(dir + "/" + target, dir + "/" + link);
     const path = dir + "/${cap ? (c.capAt ?? c.at) : c.at}";
     const key = path + "?${Q}";
     const kindOf = value => (Object.prototype.toString.call(value) === "[object Module]" ? "ES module" : "CommonJS module");
     ${
       cap
         ? `registerLoad(makeTable({
-      resolve: specifier => (specifier === "./${c.capAt ?? c.at}" ? { key } : null),
+      resolve: specifier => (specifier === ${JSON.stringify(written)} ? { key } : null),
       load: answered => (${answer === "its file's text"} && answered === key ? { contents: readFileSync(path, "utf8"), loader: "js" } : null),
     }));`
         : ""
@@ -2978,15 +2979,22 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
         ${request}
       })();
     } catch (error) {
-      out = { error: { name: error?.name ?? null, message: error?.message ?? String(error) } };
+      out = {
+        error: {
+          name: error?.name ?? null,
+          code: error?.code ?? null,
+          message: error?.message ?? String(error),
+          requireStack: error?.requireStack ?? null,
+        },
+      };
     }
     report(out);
   `;
-  const filesOf = (c: Layout, twin: string, cap: string, answer: string) => ({
+  const filesOf = (c: Layout, twin: string, cap: string, answer: string, written?: string) => ({
     ...c.files,
     "e.mjs": entryOf(c.at),
     "twin.mjs": child(c, twin, false, answer),
-    "cap.mjs": child(c, cap, true, answer),
+    "cap.mjs": child(c, cap, true, answer, written),
   });
   const capFilesOf = (c: Layout) => ({
     ...c.capFiles,
@@ -3063,10 +3071,20 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
   type MissingRoute = { twin: string; cap: string; failure: Outcome; request: string };
   const missingRoutes = (at: string): Record<string, MissingRoute> => {
     const importFailure = {
-      error: { name: "ResolveMessage", message: `Cannot find module './${at}' imported from <dir>/e.mjs` },
+      error: {
+        name: "ResolveMessage",
+        code: "ERR_MODULE_NOT_FOUND",
+        message: `Cannot find module './${at}' imported from <dir>/e.mjs`,
+        requireStack: null,
+      },
     };
     const requireFailure = {
-      error: { name: "ResolveMessage", message: `Cannot find module './${at}'\nRequire stack:\n- <dir>/o.cjs` },
+      error: {
+        name: "ResolveMessage",
+        code: "MODULE_NOT_FOUND",
+        message: `Cannot find module './${at}'\nRequire stack:\n- <dir>/o.cjs`,
+        requireStack: ["<dir>/o.cjs"],
+      },
     };
     const request = `require of ./${at} from o.cjs`;
     return {
@@ -3117,54 +3135,221 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
         ...capFilesOf(layout),
       });
       const cap = await run(String(dir), ["cap.mjs"]);
-      expect(cap.record).toEqual({ error: { name: "BuildMessage", message: `ENOENT reading "<dir>/${layout.at}"` } });
+      expect(cap.record).toEqual({
+        error: { name: "BuildMessage", code: null, message: `ENOENT reading "<dir>/${layout.at}"`, requireStack: null },
+      });
       expect(cap.exitCode).toBe(0);
     });
   }
 
   const linked = missing["a symlink m.js whose target is missing"];
-  const passedThrough: Record<string, [string, Outcome]> = {
+  // A request's outcome beside loadKey's calls and whether real/m.js exists after it. The pass-through controls'
+  // owned resolve meets the three conditions for rejecting it at resolution (K is the dangling link's key, and Bun's own require of
+  // ./link/m.js from o.cjs fails), so each fails as that require fails and loadKey is never called. Each control keeps
+  // an admitted twin, on which loadKey's own throw passes through unchanged: for its own error, a link whose target
+  // exists; for Bun's resolution failure and the one-time target, which need K's file missing, a written specifier
+  // (./o2.cjs) that Bun's own require resolves to another file while the table maps it to the missing key.
+  const tracked = (request: string) => `const owner = (await import("node:module")).createRequire(dir + "/o.cjs");
+      const failureOf = error => ({ name: error?.name ?? null, code: error?.code ?? null, message: error?.message ?? String(error), requireStack: error?.requireStack ?? null });
+      let outcome;
+      try {
+        outcome = { value: ${request} };
+      } catch (error) {
+        outcome = { error: failureOf(error) };
+      }
+      return { ...outcome, loadKeyCalls: globalThis.loadKeyCalls ?? 0, target: (await import("node:fs")).existsSync(dir + "/real/m.js") };`;
+  const ownedBy = (written: string, loadKey: string) =>
+    tracked(`requireWithOwner(dir + "/o.cjs?${Q}", owner, ${JSON.stringify(written)}, k => {
+          globalThis.loadKeyCalls = (globalThis.loadKeyCalls ?? 0) + 1;
+          return (${loadKey})(k);
+        })`);
+  const controls: Record<string, [string, Outcome]> = {
     "loadKey throws its own error": [
-      owned(linked.at, `k => { throw new Error("loadKey's own"); }`),
-      { error: { name: "Error", message: "loadKey's own" } },
+      `k => { throw new Error("loadKey's own"); }`,
+      {
+        error: { name: "Error", code: null, message: "loadKey's own", requireStack: null },
+        loadKeyCalls: 1,
+        target: true,
+      },
     ],
     "loadKey throws Bun's own resolution failure of the key's plain path": [
-      owned(linked.at, "k => require(path)"),
+      "k => require(path)",
       {
         error: {
           name: "ResolveMessage",
+          code: "MODULE_NOT_FOUND",
           message: "Cannot find module '<dir>/link/m.js'\nRequire stack:\n- <dir>/cap.mjs",
+          requireStack: ["<dir>/cap.mjs"],
         },
+        loadKeyCalls: 1,
+        target: false,
       },
     ],
     "loadKey makes the target once Bun's own resolution of the key failed": [
-      owned(
-        linked.at,
-        `k => {
+      `k => {
         try {
           return require(k);
         } finally {
           require("node:fs").writeFileSync(dir + "/real/m.js", "");
         }
       }`,
-      ),
       {
         error: {
           name: "ResolveMessage",
+          code: "MODULE_NOT_FOUND",
           message: `Cannot find module '<dir>/link/m.js?${Q}'\nRequire stack:\n- <dir>/cap.mjs`,
+          requireStack: ["<dir>/cap.mjs"],
         },
+        loadKeyCalls: 1,
+        target: true,
       },
     ],
   };
-  for (const [control, [request, failure]] of Object.entries(passedThrough)) {
-    test(`a symlink m.js whose target is missing; requireWithOwner, whose ${control}, whose key the table's resolve answered: the throw passes through unchanged`, async () => {
-      using dir = tempDir("keyed-load", {
-        "observe.mjs": observe,
-        ...filesOf(linked, fromOwner(linked.at), request, "null"),
-        ...capFilesOf(linked),
+  for (const [control, [loadKey]] of Object.entries(controls)) {
+    test(`a symlink m.js whose target is missing; requireWithOwner, whose ${control}, whose key the table's resolve answered: the request fails as Bun's own require of ./link/m.js from o.cjs fails, and loadKey is not called`, async () => {
+      const result = await pair(
+        filesOf(linked, tracked(`owner("./${linked.at}")`), ownedBy(`./${linked.at}`, loadKey), "null"),
+        undefined,
+        undefined,
+        {},
+        capFilesOf(linked),
+      );
+      const twin = result.twin();
+      expect(twin.record).toEqual({
+        error: {
+          name: "ResolveMessage",
+          code: "MODULE_NOT_FOUND",
+          message: `Cannot find module './${linked.at}'\nRequire stack:\n- <dir>/o.cjs`,
+          requireStack: ["<dir>/o.cjs"],
+        },
+        loadKeyCalls: 0,
+        target: false,
       });
-      const cap = await run(String(dir), ["cap.mjs"]);
-      expect(cap.record).toEqual(failure);
+      const cap = result.cap();
+      expect(unkeyed(cap.record)).toEqual(twin.record);
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+  const present: Layout = {
+    files: {
+      "link/package.json": pkg("link", "module"),
+      "real/package.json": pkg("real", "module"),
+      "real/m.js": "export default 1;\n",
+    },
+    links: { "link/m.js": "real/m.js" },
+    at: "link/m.js",
+  };
+  const admitted: [string, Layout, string][] = [
+    ["a symlink m.js whose target exists; requireWithOwner", present, `./${present.at}`],
+    [
+      "a symlink m.js whose target is missing; requireWithOwner of ./o2.cjs, which Bun's own require resolves to another file",
+      linked,
+      "./o2.cjs",
+    ],
+  ];
+  for (const [control, [loadKey, outcome]] of Object.entries(controls)) {
+    const [label, layout, written] = admitted[control === "loadKey throws its own error" ? 0 : 1];
+    test(`${label}, whose ${control}, whose key the table's resolve answered: B admits the request, and the throw passes through unchanged`, async () => {
+      const files = {
+        ...filesOf(layout, tracked(`owner(${JSON.stringify(written)})`), ownedBy(written, loadKey), "null", written),
+        "o2.cjs": 'module.exports = { from: "o2" };\n',
+      };
+      const result = await pair(files, undefined, undefined, {}, capFilesOf(layout));
+      // Bun's own require of the written specifier finds a file, so the request is admitted at resolution.
+      expect(result.twin().record).toMatchObject({ value: expect.anything(), loadKeyCalls: 0 });
+      const cap = result.cap();
+      expect(cap.record).toEqual(outcome);
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+
+  test("control: an expected import failure whose code is MODULE_NOT_FOUND differs from Bun's own in the code field alone", async () => {
+    const layout = missing["a path m.js with no file, with no link"];
+    const route = routes["an import of an ES module that imports it"];
+    using dir = tempDir("keyed-load", { "observe.mjs": observe, ...filesOf(layout, route.twin, route.cap, "null") });
+    const twin = await run(String(dir), ["twin.mjs"], {}, await officialTwinExe());
+    const failure = {
+      name: "ResolveMessage",
+      code: "ERR_MODULE_NOT_FOUND",
+      message: "Cannot find module './link/m.js' imported from <dir>/e.mjs",
+      requireStack: null,
+    };
+    expect(twin.record).toEqual({ error: failure });
+    expect(twin.record).not.toEqual({ error: { ...failure, code: "MODULE_NOT_FOUND" } });
+  });
+
+  // Typed and mixed requests of a missing file whose made key the table's resolve answered: each fails as Bun's own
+  // import of what it wrote fails, as an untyped one does. `with { type: "js" }` reads the file as JavaScript, the others
+  // transpile it as data; one record that imports the path untyped and typed asks the table once, with no type.
+  const typedFailure = {
+    error: {
+      name: "ResolveMessage",
+      code: "ERR_MODULE_NOT_FOUND",
+      message: "Cannot find module './link/d.json' imported from <dir>/e.mjs",
+      requireStack: null,
+    },
+  };
+  const typedEntries: Record<string, string> = {
+    "a static import with type json":
+      'import data from "./link/d.json" with { type: "json" };\nexport const ns = { data };\n',
+    "an import() with type json": 'export const ns = await import("./link/d.json", { with: { type: "json" } });\n',
+    "a static import with type js":
+      'import data from "./link/d.json" with { type: "js" };\nexport const ns = { data };\n',
+    "a static untyped import and a static import with type json of the path":
+      'import a from "./link/d.json";\nimport b from "./link/d.json" with { type: "json" };\nexport const ns = { a, b };\n',
+  };
+  const bothForms = [
+    'const settled = await Promise.allSettled([import("./link/d.json"), import("./link/d.json", { with: { type: "json" } })]);',
+    "export const failures = settled.map(s =>",
+    '  s.status === "rejected" ? { name: s.reason?.name ?? null, code: s.reason?.code ?? null, message: s.reason?.message ?? null } : "loaded",',
+    ");",
+    "",
+  ].join("\n");
+  const dataLayouts = ["a path d.json with no file, with no link", "a symlink d.json whose target is missing"];
+  for (const layoutLabel of dataLayouts) {
+    const layout = missing[layoutLabel];
+    const route = routes["an import of an ES module that imports it"];
+    for (const [request, entry] of Object.entries(typedEntries)) {
+      test(`${layoutLabel}; ${request}, whose key the table's resolve answered: the import fails as Bun's own import of that ES module fails`, async () => {
+        const result = await pair(
+          { ...filesOf(layout, route.twin, route.cap, "null"), "e.mjs": entry },
+          undefined,
+          undefined,
+          {},
+          { ...capFilesOf(layout), "e.mjs": entry },
+        );
+        const twin = result.twin();
+        expect(twin.record).toEqual(typedFailure);
+        const cap = result.cap();
+        expect(unkeyed(cap.record)).toEqual(twin.record);
+        expect(cap.exitCode).toBe(0);
+      });
+    }
+    test(`${layoutLabel}; an untyped import() and an import() with type json of the path, whose key the table's resolve answered for each: each fails as Bun's own import() of the path fails`, async () => {
+      const result = await pair(
+        {
+          ...filesOf(
+            layout,
+            'const { failures } = await import(dir + "/e.mjs");\n      return { failures };',
+            `const { failures } = await import(dir + "/e.mjs?${Q}");\n      return { failures };`,
+            "null",
+          ),
+          "e.mjs": bothForms,
+        },
+        undefined,
+        undefined,
+        {},
+        { ...capFilesOf(layout), "e.mjs": bothForms },
+      );
+      const twin = result.twin();
+      const failure = {
+        name: "ResolveMessage",
+        code: "ERR_MODULE_NOT_FOUND",
+        message: "Cannot find module './link/d.json' imported from <dir>/e.mjs",
+      };
+      expect(twin.record).toEqual({ failures: [failure, failure] });
+      const cap = result.cap();
+      expect(unkeyed(cap.record)).toEqual(twin.record);
       expect(cap.exitCode).toBe(0);
     });
   }
@@ -5331,6 +5516,241 @@ describe("require-route native handler delegation", () => {
       }
     }
   }
+
+  for (const link of ["file", "directory"] as const) {
+    for (const preserve of [false, true]) {
+      for (const anotherFile of [false, true]) {
+        test.concurrent(`${link} symlink, ${preserve ? "preserve" : "resolve"} directory links, saved builtin delegates to ${anotherFile ? "another file" : "the handler filename"}: canonical handler filename keeps the keyed record`, async () => {
+          const written = link === "file" ? "link/d.json" : "linked-dir/m.js";
+          const resolved = link === "directory" ? "linked-dir/m.js" : "real/m.js";
+          const script = (cap: boolean) => `
+            import Module, { createRequire } from "node:module";
+            import { symlinkSync } from "node:fs";
+            import { callsOf, makeTable, report } from "./observe.mjs";
+            ${cap ? `import { registerLoad, runText } from "bun:loader";` : ""}
+            const dir = import.meta.dir;
+            ${
+              link === "file"
+                ? 'symlinkSync(dir + "/real/m.js", dir + "/link/d.json");'
+                : 'symlinkSync(dir + "/real", dir + "/linked-dir", "dir");'
+            }
+            const require = createRequire(import.meta.url);
+            const path = dir + "/${written}";
+            const resolved = require.resolve(path);
+            const id = ${cap ? `path + "?${Q}"` : "resolved"};
+            globalThis.handlerBodies = 0;
+            globalThis.handlerToken = {};
+            const own = Module._extensions[".js"];
+            const handled = [];
+            Module._extensions[".json"] = () => { throw new Error("the link extension selected the handler"); };
+            Module._extensions[".js"] = function(module, filename) {
+              handled.push({ filename, id: module.id, cached: require.cache[id] === module });
+              own(module, ${anotherFile ? 'dir + "/other.js"' : "filename"});
+            };
+            ${cap ? "registerLoad(makeTable()); runText(id, 1);" : ""}
+            const priorResolve = Module._resolveFilename;
+            Module._resolveFilename = function(specifier, ...args) {
+              return specifier === path ? id : priorResolve.call(this, specifier, ...args);
+            };
+            const first = require(path);
+            const second = require(path);
+            report({
+              record: {
+                resolved, handled, from: first.from, bodyId: first.id,
+                token: first.token === globalThis.handlerToken,
+                same: first === second, cached: require.cache[id]?.exports === first,
+                bodies: globalThis.handlerBodies,
+              },
+              keyOf: callsOf("keyOf"),
+            });
+          `;
+          const flags = preserve ? ["--preserve-symlinks"] : [];
+          const result = await pair(
+            {
+              "package.json": '{"type":"commonjs"}',
+              "link/.keep": "",
+              "real/m.js": 'globalThis.handlerBodies++;\nmodule.exports = { from: "subject", id: module.id, token: globalThis.handlerToken };\n',
+              "other.js": 'globalThis.handlerBodies++;\nmodule.exports = { from: "other", id: module.id, token: globalThis.handlerToken };\n',
+              "twin.mjs": script(false),
+              "cap.mjs": script(true),
+            },
+            [...flags, "twin.mjs"],
+            [...flags, "cap.mjs"],
+          );
+          const twin = result.twin();
+          const filename = `<dir>/${resolved}`;
+          expect(twin.record).toEqual({
+            record: {
+              resolved: filename,
+              handled: [{ filename, id: filename, cached: true }],
+              from: anotherFile ? "other" : "subject",
+              bodyId: filename,
+              token: true,
+              same: true,
+              cached: true,
+              bodies: 1,
+            },
+            keyOf: [],
+          });
+          const cap = result.cap();
+          const key = `<dir>/${written}?${Q}`;
+          expect(cap.record).toEqual({
+            record: {
+              ...(twin.record.record as Rec),
+              handled: [{ filename, id: key, cached: true }],
+              bodyId: key,
+            },
+            keyOf: anotherFile ? [{ path: "<dir>/other.js" }] : [],
+          });
+          expect({ stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+          expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+        });
+      }
+    }
+  }
+
+  /**
+   * Same-record re-entry through BunLoaderUserLoadHooks.cpp's requireKeyedRecord reaches ZigGlobalObject.cpp's
+   * functionEsmLoadSync with JSCommonJSModule::bindsUnread false, so BunLoaderKeyedLoad.cpp's loadPlainPath selects
+   * the import reader, not a second handler. Two-record interleaving checks each handler's resolved-file borrow.
+   */
+  test.concurrent("custom handlers of two keyed records interleave: each saved builtin call borrows its own resolved file", async () => {
+    const script = (cap: boolean) => `
+      import Module, { createRequire } from "node:module";
+      import { symlinkSync } from "node:fs";
+      import { callsOf, makeTable, report } from "./observe.mjs";
+      ${cap ? `import { registerLoad, runText } from "bun:loader";` : ""}
+      const dir = import.meta.dir;
+      symlinkSync(dir + "/real/x.js", dir + "/link/x.js");
+      symlinkSync(dir + "/real/y.js", dir + "/link/y.js");
+      const require = createRequire(import.meta.url);
+      const key = name => dir + "/link/" + name + ".js" + ${JSON.stringify(cap ? "?" + Q : "")};
+      globalThis.bodies = [];
+      const own = Module._extensions[".js"];
+      const events = [];
+      let inner;
+      Module._extensions[".js"] = function(module, filename) {
+        const name = filename.endsWith("/x.js") ? "x" : "y";
+        events.push({ enter: name, filename, id: module.id });
+        if (name === "x") inner = require(dir + "/link/y.js");
+        own(module, filename);
+        events.push({ exit: name, cached: require.cache[module.id] === module });
+      };
+      const x = require.resolve(dir + "/link/x.js");
+      const y = require.resolve(dir + "/link/y.js");
+      ${cap ? 'registerLoad(makeTable()); runText(key("x"), 1); runText(key("y"), 1);' : ""}
+      const priorResolve = Module._resolveFilename;
+      Module._resolveFilename = function(specifier, ...args) {
+        if (specifier === dir + "/link/x.js") return ${cap ? 'key("x")' : "x"};
+        if (specifier === dir + "/link/y.js") return ${cap ? 'key("y")' : "y"};
+        return priorResolve.call(this, specifier, ...args);
+      };
+      const outer = require(dir + "/link/x.js");
+      report({ record: { events, outer, inner, bodies: globalThis.bodies }, keyOf: callsOf("keyOf") });
+    `;
+    const body = (name: string) =>
+      `globalThis.bodies.push(${JSON.stringify(name)});\nmodule.exports = { from: ${JSON.stringify(name)}, id: module.id };\n`;
+    const result = await pair({
+      "package.json": '{"type":"commonjs"}',
+      "link/.keep": "",
+      "real/x.js": body("x"),
+      "real/y.js": body("y"),
+      "twin.mjs": script(false),
+      "cap.mjs": script(true),
+    });
+    const record = (ids: { x: string; y: string }) => ({
+      record: {
+        events: [
+          { enter: "x", filename: "<dir>/real/x.js", id: ids.x },
+          { enter: "y", filename: "<dir>/real/y.js", id: ids.y },
+          { exit: "y", cached: true },
+          { exit: "x", cached: true },
+        ],
+        outer: { from: "x", id: ids.x },
+        inner: { from: "y", id: ids.y },
+        bodies: ["y", "x"],
+      },
+      keyOf: [],
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual(record({ x: "<dir>/real/x.js", y: "<dir>/real/y.js" }));
+    const cap = result.cap();
+    expect(cap.record).toEqual(record({ x: `<dir>/link/x.js?${Q}`, y: `<dir>/link/y.js?${Q}` }));
+    expect({ stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  });
+
+  for (const throwFirst of [false, true]) {
+    test.concurrent(`saved builtin called after ${throwFirst ? "a throwing" : "a returned"} symlink handler: the stashed record takes the independent filename path`, async () => {
+      const script = (cap: boolean) => `
+        import Module, { createRequire } from "node:module";
+        import { symlinkSync } from "node:fs";
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        ${cap ? `import { registerLoad, runText } from "bun:loader";` : ""}
+        const dir = import.meta.dir;
+        symlinkSync(dir + "/real/m.js", dir + "/link/m.js");
+        const require = createRequire(import.meta.url);
+        const R = dir + "/real/m.js";
+        const K = ${cap ? `dir + "/link/m.js?${Q}"` : "R"};
+        ${cap ? "registerLoad(makeTable()); runText(K, 1);" : ""}
+        const priorResolve = Module._resolveFilename;
+        Module._resolveFilename = function(specifier, ...args) {
+          return specifier === dir + "/link/m.js" ? K : priorResolve.call(this, specifier, ...args);
+        };
+        const own = Module._extensions[".js"];
+        const original = new Error("handler failed");
+        let record, calls = 0;
+        Module._extensions[".js"] = function(module, filename) {
+          record = module;
+          calls++;
+          if (${throwFirst}) throw original;
+          module.exports = { from: "handler" };
+        };
+        let first;
+        try { first = { value: require(dir + "/link/m.js") }; }
+        catch (error) { first = { error: error.message, original: error === original }; }
+        const before = callsOf("keyOf");
+        own(record, R);
+        const after = callsOf("keyOf");
+        report({
+          record: {
+            first, calls, id: record.id, value: record.exports,
+            cached: require.cache[K] === record,
+          },
+          before, after,
+        });
+      `;
+      const result = await pair({
+        "package.json": '{"type":"commonjs"}',
+        "link/.keep": "",
+        "real/m.js": 'module.exports = { from: "file" };\n',
+        "twin.mjs": script(false),
+        "cap.mjs": script(true),
+      });
+      const twin = result.twin();
+      expect(twin.record).toEqual({
+        record: {
+          first: throwFirst
+            ? { error: "handler failed", original: true }
+            : { value: { from: "handler" } },
+          calls: 1,
+          id: "<dir>/real/m.js",
+          value: { from: "file" },
+          cached: !throwFirst,
+        },
+        before: [],
+        after: [],
+      });
+      const cap = result.cap();
+      expect(cap.record).toEqual({
+        record: { ...(twin.record.record as Rec), id: `<dir>/link/m.js?${Q}` },
+        before: [],
+        after: [{ path: "<dir>/real/m.js" }],
+      });
+      expect({ stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    });
+  }
 });
 
 // Under `bun test`, Bun's own require serves a hook's answer from the copy of fetchCommonJSModule's virtual-module block
@@ -5617,6 +6037,632 @@ console.log(JSON.stringify(out));
   );
 });
 
+describe.concurrent("keyed exceptional fetch cleanup", () => {
+  const invalidLoaderMessage = 'Expected loader to be one of "js", "jsx", "object", "ts", "tsx", "toml", "yaml", "json", "xml", or "md"';
+  for (const mode of ["import", "require"] as const) {
+    for (const failure of ["call-throw", "invalid-settled"] as const) {
+      test(`cached owned CommonJS ${mode}: ${failure} stops or continues the graph natively and revisits the record`, async () => {
+        const retainedRejection = failure === "invalid-settled" && mode === "import";
+        const source = `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\nmodule.exports = { answer: 42 };\n`;
+        const script = (cap: boolean) => `
+          import { createRequire } from "node:module";
+          import { calls, makeTable, report } from "./observe.mjs";
+          ${cap ? `import { registerLoad, runText } from "bun:loader";` : ""}
+          const require = createRequire(import.meta.url);
+          const path = import.meta.dir + "/subject.cjs";
+          const id = path + ${JSON.stringify(cap ? "?" + Q : "")};
+          ${cap ? "registerLoad(makeTable()); runText(id, 1);" : ""}
+          const cached = require(id);
+          const record = require.cache[id];
+          const setupCalls = calls.length;
+          const original = new Error("cached hook");
+          const hooks = [];
+          let phase = 1, attempt = 0;
+          Bun.plugin({
+            name: "cached record failure",
+            setup(build) {
+              build.onLoad({ filter: /subject\\.cjs(?:\\?.*)?$/ }, () => {
+                hooks.push({ phase, attempt: ++attempt });
+                if (phase === 1 && attempt === 1) {
+                  ${failure === "call-throw" ? "throw original;" : `return { contents: "ignored", loader: "not-a-loader" };`}
+                }
+                return attempt === 1
+                  ? { exports: { default: cached }, loader: "object" }
+                  : { exports: { default: ${JSON.stringify(source)} }, loader: "object" };
+              });
+            },
+          });
+          async function request(name) {
+            try {
+              const ns = ${mode === "import" ? "await import(import.meta.dir + name)" : "require(import.meta.dir + name)"};
+              return { value: { sameCached: ns.value === cached, text: ns.text } };
+            } catch (error) {
+              return { error: { name: error.name, message: error.message }, original: error === original };
+            }
+          }
+          const first = await request("/e1.mjs");
+          phase = 2;
+          attempt = 0;
+          const second = await request("/e2.mjs");
+          ${
+            failure === "invalid-settled" && mode === "import"
+              ? "const recovered = (await import(id)).default === cached;"
+              : ""
+          }
+          report({
+            record: {
+              first, second, hooks, evaluations: globalThis.evaluations,
+              ${failure === "invalid-settled" && mode === "import" ? "recovered," : ""}
+              cacheUnchanged: require.cache[id] === record && record.exports === cached,
+            },
+            subjectCalls: calls.slice(setupCalls).filter(call => call.key === id),
+          });
+        `;
+        const importer = (cap: boolean) =>
+          `import value from "./subject.cjs${cap ? "?" + Q : ""}";\n` +
+          `import text from "./subject.cjs${cap ? "?" + Q : ""}" with { type: "text" };\nexport { value, text };\n`;
+        const result = await pair(
+          {
+            "subject.cjs": source,
+            "e1.mjs": importer(false),
+            "e2.mjs": importer(false),
+            "twin.mjs": script(false),
+            "cap.mjs": script(true),
+          },
+          undefined,
+          undefined,
+          {},
+          { "e1.mjs": importer(true), "e2.mjs": importer(true) },
+        );
+        const twin = result.twin();
+        expect(twin.record).toEqual({
+          record: {
+            first: {
+              error: {
+                name: "Error",
+                message: failure === "call-throw" ? "cached hook" : invalidLoaderMessage,
+              },
+              original: failure === "call-throw",
+            },
+            second: retainedRejection
+              ? {
+                  error: {
+                    name: "Error",
+                    message: invalidLoaderMessage,
+                  },
+                  original: false,
+                }
+              : { value: { sameCached: true, text: source } },
+            ...(retainedRejection ? { recovered: true } : {}),
+            hooks: [
+              { phase: 1, attempt: 1 },
+              ...(retainedRejection ? [{ phase: 1, attempt: 2 }] : []),
+              { phase: 2, attempt: 1 },
+              ...(retainedRejection ? [] : [{ phase: 2, attempt: 2 }]),
+            ],
+            evaluations: 1,
+            cacheUnchanged: true,
+          },
+          subjectCalls: [],
+        });
+        const cap = result.cap();
+        expect(cap.record).toEqual(twin.record);
+        expect({ stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+        expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      });
+    }
+  }
+
+  test("typed owned key without a live table: a synchronous admitted read failure revisits the recreated file", async () => {
+    const text = '{"answer":42}\n';
+    const script = (cap: boolean) => `
+      import { createRequire } from "node:module";
+      import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+      import { calls, makeTable, report } from "./observe.mjs";
+      ${cap ? `import { registerLoad, runText } from "bun:loader";` : ""}
+      const require = createRequire(import.meta.url);
+      const path = import.meta.dir + "/subject.json";
+      const id = path + ${JSON.stringify(cap ? "?" + Q : "")};
+      ${cap ? "const drop = registerLoad(makeTable()); runText(id, 1); drop();" : ""}
+      const present = existsSync(path);
+      const resolved = Bun.resolveSync("./subject.json" + ${JSON.stringify(cap ? "?" + Q : "")}, import.meta.dir);
+      const resolves = [];
+      Bun.plugin({
+        name: "admitted typed read",
+        setup(build) {
+          build.onResolve({ filter: /subject\\.json/ }, args => {
+            resolves.push({ path: args.path, importer: args.importer });
+          });
+        },
+      });
+      unlinkSync(path);
+      let first;
+      try { first = { value: require("./e1.mjs").value }; }
+      catch (error) { first = { error: { name: error.name, message: error.message, code: error.code ?? null } }; }
+      writeFileSync(path, ${JSON.stringify(text)});
+      const second = require("./e2.mjs").value;
+      report({ present, resolved, first, second, resolves, calls });
+    `;
+    const nativeImporter = 'import value from "./subject.json" with { type: "text" };\nexport { value };\n';
+    const keyedImporter = `import value from "./subject.json?${Q}" with { type: "text" };\nexport { value };\n`;
+    const result = await pair(
+      {
+        "subject.json": text,
+        "e1.mjs": nativeImporter,
+        "e2.mjs": nativeImporter,
+        "twin.mjs": script(false),
+        "cap.mjs": script(true),
+      },
+      undefined,
+      undefined,
+      {},
+      { "e1.mjs": keyedImporter, "e2.mjs": keyedImporter },
+    );
+    const twin = result.twin();
+    expect(twin.record).toEqual({
+      present: true,
+      resolved: "<dir>/subject.json",
+      first: {
+        error: { name: "BuildMessage", message: 'ENOENT reading "<dir>/subject.json"', code: null },
+      },
+      second: text,
+      resolves: [
+        { path: "./subject.json", importer: "<dir>/e1.mjs" },
+        { path: "./subject.json", importer: "<dir>/e2.mjs" },
+      ],
+      calls: [],
+    });
+    const cap = result.cap();
+    expect(unkeyed(cap.record)).toEqual(twin.record);
+    expect({ stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  });
+
+  for (const callback of ["keyOf", "boundModule"] as const) {
+    for (const mode of ["import", "require"] as const) {
+      test(`pre-KeyedFetch ${callback} ${mode}: callback rejection or throw revisits without asking a stale entry`, async () => {
+        const script = (cap: boolean) => `
+          import { createRequire } from "node:module";
+          import { makeTable, report } from "./observe.mjs";
+          ${cap ? `import { registerLoad } from "bun:loader";` : ""}
+          const require = createRequire(import.meta.url);
+          const path = import.meta.dir + "/subject.mjs";
+          const id = path + ${JSON.stringify(cap ? "?" + Q : "")};
+          const original = new Error("pre-fetch callback");
+          const value = { answer: 42 };
+          const events = [];
+          let phase = 1;
+          function callback() {
+            events.push("callback:" + phase);
+            if (phase === 1) throw original;
+            return ${callback === "keyOf" ? "id" : "{ default: value }"};
+          }
+          ${
+            cap
+              ? `
+          const table = makeTable({
+            resolve(specifier) {
+              if (specifier === "node:module") return { boundModule: true };
+              if (/^\\.\\/later[12]\\.txt$/.test(specifier))
+                return { key: import.meta.dir + specifier.slice(1) + "?${Q}" };
+              return null;
+            },
+            keyOf: ${callback === "keyOf" ? "callback" : "() => null"},
+          });
+          ${callback === "boundModule" ? `Object.defineProperty(table, "boundModule", { get: callback });` : ""}
+          registerLoad(table);
+          ${
+            callback === "keyOf"
+              ? `Bun.plugin({ name: "pre-fetch provider", setup(build) {
+                  build.module(id, () => { throw new Error("keyOf failed to claim the file"); });
+                } });`
+              : ""
+          }`
+              : ""
+          }
+          Bun.plugin({
+            name: "pre-fetch observers",
+            setup(build) {
+              ${
+                !cap
+                  ? `build.onLoad({ filter: /subject\\.mjs$/ }, () => ({
+                    get contents() {
+                      callback();
+                      return "export default globalThis.callbackValue;";
+                    },
+                    loader: "js",
+                  }));`
+                  : ""
+              }
+              build.onLoad({ filter: /later[12]\\.txt(?:\\?.*)?$/ }, args => {
+                events.push(args.path.replace(import.meta.dir + "/", "").replace("?${Q}", ""));
+                return { exports: { default: "later" }, loader: "object" };
+              });
+            },
+          });
+          globalThis.callbackValue = value;
+          async function request(name) {
+            try {
+              const ns = ${mode === "import" ? "await import(import.meta.dir + name)" : "require(import.meta.dir + name)"};
+              return { value: { same: ns.value === value, later: ns.later } };
+            } catch (error) {
+              return { error: { name: error.name, message: error.message }, original: error === original };
+            }
+          }
+          const first = await request("/e1.mjs${cap && callback === "boundModule" ? "?" + Q : ""}");
+          phase = 2;
+          const second = await request("/e2.mjs${cap && callback === "boundModule" ? "?" + Q : ""}");
+          report({ first, second, events });
+        `;
+        const importer = (cap: boolean, n: number) => {
+          const target = JSON.stringify(cap && callback === "boundModule" ? "node:module" : `./subject.mjs${cap ? "?" + Q : ""}`);
+          const later = `import later from "./later${n}.txt" with { type: "text" };\n`;
+          return mode === "import" && n === 2
+            ? later + `const { default: value } = await import(${target});\nexport { value, later };\n`
+            : `import value from ${target};\n` + later + "export { value, later };\n";
+        };
+        const result = await pair(
+          {
+            "subject.mjs": "export default globalThis.callbackValue;\n",
+            "later1.txt": "later",
+            "later2.txt": "later",
+            "e1.mjs": importer(false, 1),
+            "e2.mjs": importer(false, 2),
+            "twin.mjs": script(false),
+            "cap.mjs": script(true),
+          },
+          undefined,
+          undefined,
+          {},
+          { "e1.mjs": importer(true, 1), "e2.mjs": importer(true, 2) },
+        );
+        const twin = result.twin();
+        expect(twin.record).toEqual({
+          first: { error: { name: "Error", message: "pre-fetch callback" }, original: true },
+          second: { value: { same: true, later: "later" } },
+          events: [
+            "callback:1",
+            ...(mode === "import" ? ["later1.txt"] : []),
+            ...(mode === "import" ? ["later2.txt", "callback:2"] : ["callback:2", "later2.txt"]),
+          ],
+        });
+        const cap = result.cap();
+        expect(cap.record).toEqual(twin.record);
+        expect({ stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+        expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      });
+    }
+  }
+
+  for (const classified of [true, false]) {
+    for (const nestedType of ["text", "json"] as const) {
+      test(`${classified ? "classified" : "unclassified then registered"} outer text entry: caught same-key dynamic ${nestedType} failure preserves the outer namespace`, async () => {
+        const text = '{"answer":42}\n';
+        const script = (cap: boolean) => `
+          import { makeTable, report } from "./observe.mjs";
+          ${cap ? `import { registerLoad } from "bun:loader";` : ""}
+          const id = import.meta.dir + "/subject.json" + ${JSON.stringify(cap ? "?" + Q : "")};
+          const original = new Error("nested dynamic failure");
+          let hooks = 0, nested, inside = false;
+          ${cap && classified ? "registerLoad(makeTable());" : ""}
+          Bun.plugin({
+            name: "nested dynamic root",
+            setup(build) {
+              build.onLoad({ filter: /subject\\.json(?:\\?.*)?$/ }, () => {
+                hooks++;
+                if (hooks > 2) return { exports: { default: { answer: 42 } }, loader: "object" };
+                if (inside) throw original;
+                if (hooks === 1) {
+                  ${cap && !classified ? "registerLoad(makeTable());" : ""}
+                  inside = true;
+                  try {
+                    nested = import(id, { with: { type: "${nestedType}" } }).then(
+                      ns => ({ value: ns.default }),
+                      error => ({ error: { name: error.name, message: error.message }, original: error === original }),
+                    );
+                  } finally {
+                    inside = false;
+                  }
+                }
+                return { exports: { default: ${JSON.stringify(text)} }, loader: "object" };
+              });
+            },
+          });
+          const first = (await import("./e1.mjs")).subject;
+          const inner = await nested;
+          const distinct = ${nestedType === "json" ? '(await import(id, { with: { type: "json" } })).default' : "null"};
+          const second = (await import("./e2.mjs")).subject;
+          report({ first: first.default, inner, distinct, sameNamespace: first === second, hooks });
+        `;
+        const importer = (cap: boolean) =>
+          `import * as subject from "./subject.json${cap ? "?" + Q : ""}" with { type: "text" };\nexport { subject };\n`;
+        const result = await pair(
+          {
+            "subject.json": text,
+            "e1.mjs": importer(false),
+            "e2.mjs": importer(false),
+            "twin.mjs": script(false),
+            "cap.mjs": script(true),
+          },
+          undefined,
+          undefined,
+          {},
+          { "e1.mjs": importer(true), "e2.mjs": importer(true) },
+        );
+        const twin = result.twin();
+        expect(twin.record).toEqual({
+          first: text,
+          inner: { error: { name: "Error", message: "nested dynamic failure" }, original: true },
+          sameNamespace: true,
+          distinct: nestedType === "json" ? { answer: 42 } : null,
+          hooks: nestedType === "json" ? 3 : 2,
+        });
+        const cap = result.cap();
+        expect(cap.record).toEqual(twin.record);
+        expect({ stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+        expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      });
+    }
+  }
+
+  for (const replacement of [false, true]) {
+    test(`entry ${replacement ? "replacement" : "removal"} inside a throwing hook preserves the later typed fetch`, async () => {
+      const text = '{"answer":42}\n';
+      const script = (cap: boolean) => `
+        import { createRequire } from "node:module";
+        import { makeTable, report } from "./observe.mjs";
+        ${cap ? `import { registerLoad } from "bun:loader"; registerLoad(makeTable());` : ""}
+        const require = createRequire(import.meta.url);
+        const id = import.meta.dir + "/subject.json" + ${JSON.stringify(cap ? "?" + Q : "")};
+        const original = new Error("removed entry");
+        let hooks = 0, replacement, entered = false;
+        function install() {
+          Bun.plugin({
+            name: "entry replacement hook",
+            setup(build) {
+              build.onLoad({ filter: /subject\\.json(?:\\?.*)?$/ }, () => {
+                if (++hooks === 1) {
+                  Bun.plugin({ name: "remove old entry", setup(build) {
+                    build.module(id, () => ({ exports: {}, loader: "object" }));
+                  } });
+                  Bun.plugin.clearAll();
+                  install();
+                  ${
+                    replacement
+                      ? `replacement = require("./e2.mjs");`
+                      : ""
+                  }
+                  throw original;
+                }
+                entered = true;
+                return { exports: { default: ${JSON.stringify(text)} }, loader: "object" };
+              });
+            },
+          });
+        }
+        install();
+        let first;
+        try { first = { value: (await import("./e1.mjs")).subject.default }; }
+        catch (error) {
+          first = { error: { name: error.name, message: error.message }, original: error === original };
+        }
+        const enteredBeforeRelease = entered;
+        replacement ??= import("./e2.mjs");
+        const second = (await replacement).subject;
+        const third = (await import("./e3.mjs")).subject;
+        report({ first, enteredBeforeRelease, second: second.default, sameNamespace: second === third, hooks });
+      `;
+      const importer = (cap: boolean) =>
+        `import * as subject from "./subject.json${cap ? "?" + Q : ""}" with { type: "text" };\nexport { subject };\n`;
+      const result = await pair(
+        {
+          "subject.json": text,
+          "e1.mjs": importer(false),
+          "e2.mjs": importer(false),
+          "e3.mjs": importer(false),
+          "twin.mjs": script(false),
+          "cap.mjs": script(true),
+        },
+        undefined,
+        undefined,
+        {},
+        { "e1.mjs": importer(true), "e2.mjs": importer(true), "e3.mjs": importer(true) },
+      );
+      const twin = result.twin();
+      expect(twin.record).toEqual({
+        first: { error: { name: "Error", message: "removed entry" }, original: true },
+        enteredBeforeRelease: replacement,
+        second: text,
+        sameNamespace: true,
+        hooks: 2,
+      });
+      const cap = result.cap();
+      expect(cap.record).toEqual(twin.record);
+      expect({ stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    });
+  }
+
+  test("native virtual retirement: a throwing provider stops the graph and a dynamic root recovers natively", async () => {
+    const script = (cap: boolean) => `
+      import { callsOf, makeTable, report } from "./observe.mjs";
+      ${cap ? `import { registerLoad } from "bun:loader";` : ""}
+      const id = import.meta.dir + "/subject.mjs" + ${JSON.stringify(cap ? "?" + Q : "")};
+      const original = new Error("virtual provider");
+      const value = { answer: 42 };
+      let providers = 0, laterHooks = 0;
+      ${cap ? "registerLoad(makeTable({ keyOf: () => null }));" : ""}
+      Bun.plugin({
+        name: "native virtual retirement",
+        setup(build) {
+          build.module(id, () => {
+            if (++providers === 1) throw original;
+            return { exports: { default: value }, loader: "object" };
+          });
+          build.onLoad({ filter: /later\\.txt$/ }, () => {
+            laterHooks++;
+            return { exports: { default: "later" }, loader: "object" };
+          });
+        },
+      });
+      let first;
+      try { first = { value: (await import("./e1.mjs")).value }; }
+      catch (error) { first = { error: { name: error.name, message: error.message }, original: error === original }; }
+      const recovered = await import(id);
+      const again = await import(id);
+      report({
+        record: { first, providers, laterHooks, sameValue: recovered.default === value, sameNamespace: recovered === again },
+        keyOf: callsOf("keyOf"),
+        loads: callsOf("load"),
+      });
+    `;
+    const nativeImporter = 'import value from "./subject.mjs";\nimport later from "./later.txt" with { type: "text" };\nexport { value, later };\n';
+    const keyedImporter = `import value from "./subject.mjs?${Q}";\nimport later from "./later.txt" with { type: "text" };\nexport { value, later };\n`;
+    const result = await pair(
+      {
+        "subject.mjs": 'export default "disk";\n',
+        "later.txt": "later",
+        "e1.mjs": nativeImporter,
+        "twin.mjs": script(false),
+        "cap.mjs": script(true),
+      },
+      undefined,
+      undefined,
+      {},
+      { "e1.mjs": keyedImporter },
+    );
+    const twin = result.twin();
+    expect(twin.record).toEqual({
+      record: {
+        first: { error: { name: "Error", message: "virtual provider" }, original: true },
+        providers: 2,
+        laterHooks: 0,
+        sameValue: true,
+        sameNamespace: true,
+      },
+      keyOf: [],
+      loads: [],
+    });
+    const cap = result.cap();
+    expect(cap.record).toEqual({ ...twin.record, keyOf: [{ path: "<dir>/subject.mjs" }] });
+    expect({ stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  });
+
+  test("Worker termination inside a keyed hook runs no later table callbacks and leaves the next realm independent", async () => {
+    const worker = (cap: boolean) => `
+      import { workerData } from "node:worker_threads";
+      import { makeTable } from "./observe.mjs";
+      ${cap ? 'import { registerLoad } from "bun:loader";' : ""}
+      const { stop, shared } = workerData;
+      const cap = ${cap};
+      const state = new Int32Array(shared);
+      ${cap ? `
+        registerLoad(makeTable({
+          load() {
+            if (Atomics.load(state, 1)) Atomics.add(state, 0, 1);
+            return null;
+          },
+          compiled() {
+            if (Atomics.load(state, 1)) Atomics.add(state, 0, 1);
+          },
+          resolve: specifier => specifier === "./subject.mjs"
+            ? { key: import.meta.dir + "/subject.mjs?${Q}" } : null,
+        }));
+      ` : ""}
+      Bun.plugin({
+        name: "terminate during fetch",
+        setup(build) {
+          build.onLoad({ filter: /subject\\.mjs(?:\\?.*)?$/ }, () => {
+            Atomics.store(state, 1, stop ? 1 : 0);
+            if (stop) {
+              postMessage({ entered: true });
+              while (Atomics.load(state, 0) === 0) {}
+            }
+            return { contents: "export default 42;", loader: "js" };
+          });
+        },
+      });
+      onmessage = () => { Atomics.add(state, 0, 1); };
+      const value = (await import(import.meta.dir + "/e.mjs" + (cap ? "?${Q}" : ""))).value;
+      postMessage({ value });
+    `;
+    const script = (cap: boolean) => `
+      import { report } from "./observe.mjs";
+      const shared = new SharedArrayBuffer(8);
+      async function realm(stop) {
+        const worker = new Worker(import.meta.dir + "/${cap ? "cap-worker.mjs" : "twin-worker.mjs"}", {
+          workerData: { stop, shared },
+        });
+        const ready = Promise.withResolvers();
+        const closed = Promise.withResolvers();
+        const messages = [], errors = [];
+        let requested = false, closedBeforeRequest = false;
+        worker.addEventListener("message", event => {
+          messages.push(event.data);
+          ready.resolve();
+        });
+        worker.addEventListener("error", event => {
+          const error = { name: event.error?.name ?? null, message: event.message ?? null };
+          errors.push(error);
+          ready.reject(new Error(JSON.stringify(error)));
+        });
+        worker.addEventListener("close", event => {
+          closedBeforeRequest = !requested;
+          ready.reject(new Error("worker closed before reporting"));
+          closed.resolve(event.code ?? null);
+        }, { once: true });
+        try {
+          await ready.promise;
+          requested = true;
+          worker.terminate();
+          const code = await closed.promise;
+          return { messages, errors, requested, closedBeforeRequest, code };
+        } finally {
+          worker.terminate();
+        }
+      }
+      const terminated = await realm(true);
+      const afterTermination = Atomics.load(new Int32Array(shared), 0);
+      Atomics.store(new Int32Array(shared), 1, 0);
+      const fresh = await realm(false);
+      report({ terminated, afterTermination, fresh });
+    `;
+    const result = await pair({
+      "subject.mjs": "export default 42;\n",
+      "e.mjs": 'import value from "./subject.mjs";\nexport { value };\n',
+      "twin-worker.mjs": worker(false),
+      "cap-worker.mjs": worker(true),
+      "twin.mjs": script(false),
+      "cap.mjs": script(true),
+    });
+    const twin = result.twin();
+    const cap = result.cap();
+    for (const child of [twin, cap]) {
+      expect(child.record).toEqual({
+        terminated: {
+          messages: [{ entered: true }],
+          errors: [],
+          requested: true,
+          closedBeforeRequest: false,
+          code: expect.any(Number),
+        },
+        afterTermination: 0,
+        fresh: {
+          messages: [{ value: 42 }],
+          errors: [],
+          requested: true,
+          closedBeforeRequest: false,
+          code: expect.any(Number),
+        },
+      });
+      expect([0, 1]).toContain((child.record.terminated as Rec).code);
+      expect([0, 1]).toContain((child.record.fresh as Rec).code);
+      expect({ stderr: child.stderr, exitCode: child.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    }
+  });
+});
+
 require("./hook-answer-matrix").hookAnswerCells("keyed-load");
 require("./hook-answer-matrix").recordMatrixCells();
 require("./hook-answer-matrix").reentryMatrixCells();
@@ -5624,3 +6670,6 @@ require("./hook-answer-matrix").provenanceMatrixCells();
 require("./hook-answer-matrix").windowEdgeCells();
 require("./hook-answer-matrix").supersedeEdgeCells();
 require("./hook-answer-matrix").overlapMatrixCells();
+require("./hook-answer-matrix").observerControlCells();
+require("./hook-answer-matrix").missingFileMatrixCells();
+require("./hook-answer-matrix").rfMatrixCells(["import", "esm-require", "require", "require-step"]);

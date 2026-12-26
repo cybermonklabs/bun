@@ -20,6 +20,7 @@ class AbstractModuleRecord;
 namespace Bun {
 class JSModuleGraph;
 struct LoadTextIdentity;
+struct ResolvedFile;
 
 using namespace JSC;
 
@@ -86,6 +87,8 @@ public:
     // `m_loadKey` while the table `m_loadTableId` is registered.
     uint64_t m_loadTableId { 0 };
     WTF::String m_loadKey;
+    /// Borrowed from the keyed reader only during its synchronous custom-extension call; nested calls restore it.
+    const ResolvedFile* m_keyedReadFile { nullptr };
     // A load's CommonJS text of `m_keyedTextKey`, which an import's fetch (createCommonJSModule) or a `require`
     // (evaluate) of the key gave the record: its body's `require` is the load's `table.require(key)` at each evaluation
     // while the table `m_keyedTextTableId` is registered.

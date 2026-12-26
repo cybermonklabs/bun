@@ -15,6 +15,7 @@ class Identifier;
 class LazyClassStructure;
 class ScriptFetcher;
 class ScriptFetchParameters;
+class ModuleRegistryEntry;
 class WebAssemblyCompileOptions;
 enum class JSPromiseRejectionOperation : unsigned;
 } // namespace JSC
@@ -56,6 +57,7 @@ struct node_module;
 
 #include "root.h"
 #include "headers-handwritten.h"
+#include <JavaScriptCore/ScriptFetchParameters.h>
 #include <JavaScriptCore/TopExceptionScope.h>
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/JSTypeInfo.h>
@@ -830,6 +832,14 @@ public:
         JSC::JSPromise* fetched { nullptr };
     };
     RequireBinderFrame* m_requireBinderFrames { nullptr };
+    struct KeyedNewClaimFrame {
+        JSC::ModuleRegistryEntry* entry { nullptr };
+        WTF::String key;
+        JSC::ScriptFetchParameters::Type rawType { JSC::ScriptFetchParameters::Type::JavaScript };
+        KeyedNewClaimFrame* prev { nullptr };
+        bool cleanupEligible { false };
+    };
+    KeyedNewClaimFrame* m_keyedNewClaimFrames { nullptr };
     // Marks the innermost frame of `record` once its require's own fetch gave it what Bun's own require keeps there.
     void requireBinderTookResult(Bun::JSCommonJSModule* record);
     // Whether the innermost frame of `record` is the own fetch of a require that reads the file first (readsAsRequire).
