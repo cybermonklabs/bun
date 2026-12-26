@@ -159,13 +159,6 @@ const rows: Record<string, readonly Case[]> = {
         "under --preserve-symlinks",
       ],
       ["a path whose directory q?x holds ?", "with no link"],
-      ...[
-        "a symlink m.js to d.json, both in type: module packages",
-        "a symlink d.json to m.js, both in type: module packages",
-        "a symlink d.json to c.toml, both in type: module packages",
-      ].flatMap(link => [[link], [link, "under --preserve-symlinks"]]),
-      ["a symlink m.js to m.js in a directory q?x of a type: module package"],
-      ["a symlink q?y/m.js to m.js in a directory q?x of a type: module package"],
     ].flatMap(link =>
       [
         "an import of an ES module that imports it",
@@ -173,6 +166,17 @@ const rows: Record<string, readonly Case[]> = {
         "requireUnderKey with requireStep's step",
       ].map(route => ["made key whose plain path is a symlink", ...link, route, "loader and module type"]),
     ),
+    ...crossed(
+      [
+        ...["m.js-to-d.json", "d.json-to-m.js", "d.json-to-c.toml"].flatMap(link => [
+          `link-loader/${link}`,
+          `link-loader/${link}/preserve-symlinks`,
+        ]),
+        "question-directory/link-to-target-under-q?x",
+        "question-directory/link-under-q?y-to-target-under-q?x",
+      ],
+      ["import", "esm-require", "require-step"],
+    ).map(([cell, route]) => ["rf matrix", `${cell}/${route}`]),
     ...crossed(
       [
         "a symlink in a type: commonjs package to m.js in a type: module package",
@@ -210,7 +214,7 @@ const rows: Record<string, readonly Case[]> = {
       "made key whose plain path is a symlink",
       "a symlink m.js whose target is missing",
       `requireWithOwner, whose ${control}`,
-      "the throw passes through unchanged",
+      "the request fails as Bun's own require of ./link/m.js from o.cjs fails, and loadKey is not called",
     ]),
     [
       "made key whose plain path is a symlink",
@@ -1103,19 +1107,9 @@ const rows: Record<string, readonly Case[]> = {
     ]),
     ["commonjs answer", "native derivation would drop a name", "keeps that name of the names object"],
     ["require map holds", "published under the key", "exports is the answered value", "key's one record"],
-    [
-      "require map holds",
-      "published under the key",
-      "exports is another value",
-      "answered value becomes that module's module.exports",
-    ],
+    ["rs matrix", "import/publish/before-load/namespace/loaded"],
     ["require map holds", "require in progress", "filled in place"],
-    [
-      "require map holds",
-      "published under the key before the body ran",
-      "not loaded yet",
-      "fills that module and loads it",
-    ],
+    ["rs matrix", "import/publish/before-load/namespace/not-loaded"],
     ["names object only the record holds", "collection before the import", "gets those names"],
     ["mock.module() of the key", "names Bun derives from the mock's exports"],
     [
