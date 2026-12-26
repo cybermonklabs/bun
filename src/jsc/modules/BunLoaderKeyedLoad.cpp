@@ -6,6 +6,7 @@
 
 #include "BunLoaderCallSite.h"
 
+#include "BunLoaderResolvedFile.h"
 #include "helpers.h"
 #include "JSCommonJSModule.h"
 #include "ModuleGraph.h"
@@ -48,7 +49,6 @@ extern "C" int32_t BunLoader__runOnResolve(JSC::JSGlobalObject*, const BunString
 extern "C" void BunLoader__resolveAfterOnResolve(ErrorableString*, JSC::JSGlobalObject*, const BunString* specifier, const BunString* source, BunString* query, const BunString* answer, bool require, const BunString* paths, size_t pathsLength);
 extern "C" int32_t BunLoader__readKeyedFile(JSC::JSGlobalObject*, const BunString* key, const BunString* typeAttribute, bool require, BunLoaderType* loader, BunString* source, ErrorableResolvedSource*);
 extern "C" void BunLoader__transpileKeyed(JSC::JSGlobalObject*, const BunString* key, const BunString* referrer, const EncodedSlice* source, BunLoaderType loader, int32_t moduleType, const BunString* typeAttribute, ErrorableResolvedSource*, BunString* written);
-extern "C" bool BunLoader__namesFile(const BunString* path);
 
 namespace Bun {
 
@@ -467,15 +467,6 @@ static JSValue compileReadText(Zig::GlobalObject* globalObject, const KeyedFetch
     RELEASE_AND_RETURN(scope, sourceCodeOf(globalObject, fetch, res, text, nullptr));
 }
 
-// A null answer of `table.load` for an untyped request: Bun reads the key's plain path as its own import of the key
-// reads it, or given `target`, as its own `require` of the key does. Bun's own `require` reads the file before the
-// module loader fetches it (fetchCommonJSModule), so the own fetch of a `require` that bound the entry without that read
-// (requireBinderReads) reads it as that `require` does, and its record takes what Bun's own `require` keeps there
-// (sourceCodeOf). A JavaScript-family text goes to `table.compiled` once Bun compiled it under the key; any other file,
-// or a function that user code assigned to `Module._extensions`, Bun loads as that request of the key loads it. A read
-// that fails throws Bun's own read error, but for a key that `table.resolve` answered while its plain path named no
-// file, which fails as Bun's own resolution of what that request wrote fails, where that resolution still finds none
-// (absentFileFailure).
 static JSValue loadPlainPath(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, JSObject* table, unsigned text, JSCommonJSModule* target)
 {
     auto& vm = globalObject->vm();
@@ -490,9 +481,7 @@ static JSValue loadPlainPath(Zig::GlobalObject* globalObject, const KeyedFetch& 
     int32_t outcome = BunLoader__readKeyedFile(globalObject, &key, nullptr, require, &loader, &read, &readResult);
     RETURN_IF_EXCEPTION(scope, {});
     if (outcome == readFailed) {
-        EncodedJSValue failure = absentFileFailure(globalObject, fetch.key);
-        RETURN_IF_EXCEPTION(scope, {});
-        Zig::throwException(scope, failure ? failure : readResult.result.err, globalObject);
+        Zig::throwException(scope, readResult.result.err, globalObject);
         return {};
     }
     if (outcome == requireHandler) {
@@ -504,12 +493,6 @@ static JSValue loadPlainPath(Zig::GlobalObject* globalObject, const KeyedFetch& 
         ErrorableResolvedSource res;
         Bun__transpileFile(globalObject->bunVM(), globalObject, &key, &referrer, nullptr, &res, false, false, require ? loader : BunLoaderTypeNone);
         RETURN_IF_EXCEPTION(scope, {});
-        if (!res.success) {
-            EncodedJSValue failure = absentFileFailure(globalObject, fetch.key);
-            RETURN_IF_EXCEPTION(scope, {});
-            if (failure)
-                res.result.err = failure;
-        }
         if (target)
             RELEASE_AND_RETURN(scope, continueRequire(globalObject, fetch, res, text, target));
         RELEASE_AND_RETURN(scope, sourceCodeOf(globalObject, fetch, res, text, nullptr));
@@ -798,22 +781,19 @@ void LoadTables::recordMadeKey(const String& key)
         m_ownedKeys.add(key);
 }
 
-void LoadTables::recordAnswer(const String& key, AbsentFileRequest&& request)
+bool LoadTables::isFileKey(const String& key, std::span<const String> resolvingQueries) const
 {
-    if (!tableOfKey(key))
-        return;
-    String plainPath = plainPathOfKey(key);
-    BunString path = Bun::toString(plainPath);
-    if (BunLoader__namesFile(&path))
-        m_absentFileRequests.remove(key);
-    else
-        m_absentFileRequests.set(key, WTF::move(request));
-}
-
-const LoadTables::AbsentFileRequest* LoadTables::absentFileRequest(const String& key) const
-{
-    auto found = m_absentFileRequests.find(key);
-    return found == m_absentFileRequests.end() ? nullptr : &found->value;
+    if (!isAbsolutePath(key))
+        return false;
+    size_t query = queryStart(key);
+    if (query == notFound)
+        return false;
+    String keyQuery = key.substring(query + 1);
+    for (const auto& resolvingQuery : resolvingQueries) {
+        if (resolvingQuery == keyQuery)
+            return true;
+    }
+    return holds(keyQuery);
 }
 
 size_t LoadTables::queryStart(const String& key) const
@@ -1115,11 +1095,7 @@ bool requireImportedRecord(Zig::GlobalObject* globalObject, JSModuleLoader* load
     return true;
 }
 
-// resolveAfterUserHooks without the query that Bun's resolution keeps from `specifier`, which goes to `query`. A failed
-// resolution gives null with its error in `failure`, not thrown. When Bun's resolution offers a changed bare name to the
-// user's hooks again, a throw of theirs or an answer of theirs that Bun refuses comes back as a pending exception
-// instead (BunLoader__resolveAfterOnResolve).
-static String resolvePathAfterUserHooks(Zig::GlobalObject* globalObject, const String& specifier, const String& importer, const String& user, bool require, std::span<const BunString> paths, String& query, EncodedJSValue& failure)
+NativeResolution resolvePathAfterUserHooks(Zig::GlobalObject* globalObject, const String& specifier, const String& importer, const String& user, bool require, std::span<const BunString> paths)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     BunString specifierZ = Bun::toString(specifier);
@@ -1130,45 +1106,48 @@ static String resolvePathAfterUserHooks(Zig::GlobalObject* globalObject, const S
     SetForScope routed { globalObject->m_loadTables.routedResolve(), true };
     BunLoader__resolveAfterOnResolve(&res, globalObject, &specifierZ, &importerZ, &queryZ, user.isNull() ? nullptr : &userZ, require, paths.data(), paths.size());
     RETURN_IF_EXCEPTION(scope, {});
+    NativeResolution result;
     if (!res.success) {
-        failure = res.result.err;
-        return {};
+        result.failure.set(globalObject->vm(), JSValue::decode(res.result.err));
+        return result;
     }
-    query = queryZ.transferToWTFString();
-    return res.result.value.transferToWTFString();
+    result.query = queryZ.transferToWTFString();
+    result.path = res.result.value.transferToWTFString();
+    return result;
 }
 
 String resolveAfterUserHooks(Zig::GlobalObject* globalObject, const String& specifier, const String& importer, const String& user, bool require, std::span<const BunString> paths)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    String query;
-    EncodedJSValue failure {};
-    String resolved = resolvePathAfterUserHooks(globalObject, specifier, importer, user, require, paths, query, failure);
+    auto resolved = resolvePathAfterUserHooks(globalObject, specifier, importer, user, require, paths);
     RETURN_IF_EXCEPTION(scope, {});
-    if (failure) {
-        Zig::throwException(scope, failure, globalObject);
+    if (resolved.failure) {
+        Zig::throwException(scope, JSValue::encode(resolved.failure.get()), globalObject);
         return {};
     }
-    return query.isEmpty() ? resolved : makeString(resolved, query);
+    return resolved.query.isEmpty() ? resolved.path : makeString(resolved.path, resolved.query);
 }
 
-EncodedJSValue absentFileFailure(Zig::GlobalObject* globalObject, const String& key)
+void rejectMissingFileKey(Zig::GlobalObject* globalObject, const String& key, std::span<const String> resolvingQueries, const String& specifier, const String& importer, const String& user, bool require, std::span<const BunString> paths, std::optional<NativeResolution>& request)
 {
+    auto& tables = globalObject->m_loadTables;
+    if (!tables.isFileKey(key, resolvingQueries) || tables.isVirtualKey(key))
+        return;
+    auto& plugins = globalObject->onLoadPlugins;
+    if (plugins.hasVirtualModules() && (plugins.virtualModules->contains(key) || plugins.virtualModules->contains(tables.plainPathOfKey(key))))
+        return;
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    auto* recorded = globalObject->m_loadTables.absentFileRequest(key);
-    if (!recorded)
-        return {};
-    // A copy: the resolution can run the user's hooks again, whose requests can change the record.
-    auto request = *recorded;
-    Vector<BunString> paths;
-    paths.reserveInitialCapacity(request.paths.size());
-    for (auto& path : request.paths)
-        paths.append(Bun::toString(path));
-    String query;
+    BunString keyZ = Bun::toString(key);
+    ResolvedFile file;
     EncodedJSValue failure {};
-    resolvePathAfterUserHooks(globalObject, request.specifier, request.referrer, request.user, request.require, paths.span(), query, failure);
-    RETURN_IF_EXCEPTION(scope, {});
-    return failure;
+    FileResolution resolution = BunLoader__resolveFile(globalObject, &keyZ, require, &file, &failure);
+    RETURN_IF_EXCEPTION(scope, );
+    if (resolution != FileResolution::NotResolved)
+        return;
+    request.emplace(resolvePathAfterUserHooks(globalObject, specifier, importer, user, require, paths));
+    RETURN_IF_EXCEPTION(scope, );
+    if (request->failure)
+        Zig::throwException(scope, JSValue::encode(request->failure.get()), globalObject);
 }
 
 // `table.resolve(specifier, referrer, type, user, "import", site)` for one module request, about each specifier that
@@ -1233,26 +1212,18 @@ static String realPathOf(const String& path)
 #endif
 }
 
-// The one module of every request of a specifier that the referrer's record requests with two or more types, once the
-// table answered `key`, a key of the file `path`, for it. A typed request of `key` gets the asset of that file
-// (serveTypedRequest), so `key` serves only when it is the file that Bun's own resolution of the specifier finds,
-// symlinks resolved on both sides, or when that resolution fails, where the table's file is the only one. That
-// resolution runs on each call, as Bun's own does, so the user's hooks get a changed bare name offered again as often,
-// and a throw of theirs there, or an answer of theirs that Bun refuses, fails the import, as natively.
-static std::optional<Identifier> sharedAnswer(Zig::GlobalObject* globalObject, const String& key, const String& path, const String& specifier, const String& referrer, const String& user)
+static std::optional<Identifier> sharedAnswer(Zig::GlobalObject* globalObject, const String& key, const String& path, const String& specifier, const String& referrer, const String& user, std::optional<NativeResolution>& request)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    String query;
-    EncodedJSValue failure {};
-    String resolved = resolvePathAfterUserHooks(globalObject, specifier, referrer, user, false, {}, query, failure);
+    if (!request)
+        request.emplace(resolvePathAfterUserHooks(globalObject, specifier, referrer, user, false));
     RETURN_IF_EXCEPTION(scope, std::nullopt);
-    // Not thrown, so JSC caches no failure: it keeps only one that leaves its resolve.
-    if (failure)
+    if (request->failure)
         return Identifier::fromString(vm, key);
-    if (isAbsolutePath(resolved) && realPathOf(path) == realPathOf(resolved))
+    if (isAbsolutePath(request->path) && realPathOf(path) == realPathOf(request->path))
         return Identifier::fromString(vm, key);
-    return Identifier::fromString(vm, query.isEmpty() ? resolved : makeString(resolved, query));
+    return Identifier::fromString(vm, request->query.isEmpty() ? request->path : makeString(request->path, request->query));
 }
 
 std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JSModuleLoader* loader, JSValue specifierValue, JSValue referrerValue)
@@ -1270,6 +1241,7 @@ std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JS
         return std::nullopt;
     uint64_t tableId = table->id;
     JSObject* tableObject = table->object.get();
+    Vector<String> resolvingQueries = table->queries;
 
     String specifier = specifierValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, std::nullopt);
@@ -1339,15 +1311,17 @@ std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JS
             key = WTF::move(answered);
         }
         if (!key->isNull()) {
+            std::optional<NativeResolution> request;
+            rejectMissingFileKey(globalObject, *key, resolvingQueries.span(), resolving, referrer, user, false, {}, request);
+            RETURN_IF_EXCEPTION(scope, std::nullopt);
             if (!mixed) {
-                tables.recordAnswer(*key, { resolving, referrer, user, false, {} });
                 return Identifier::fromString(vm, *key);
             }
             // A key of no file, such as a bound module's or a plugin namespace's, has no asset for a typed request, so
             // every request gets Bun's own resolution.
             String path = tables.plainPathOfKey(*key);
             if (isAbsolutePath(path))
-                RELEASE_AND_RETURN(scope, sharedAnswer(globalObject, *key, path, resolving, referrer, user));
+                RELEASE_AND_RETURN(scope, sharedAnswer(globalObject, *key, path, resolving, referrer, user, request));
         }
     }
 

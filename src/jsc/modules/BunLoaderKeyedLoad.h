@@ -4,6 +4,7 @@
 #include "headers-handwritten.h"
 #include "BunLoaderPlainLoad.h"
 #include <JavaScriptCore/PrivateName.h>
+#include <JavaScriptCore/Strong.h>
 #include <wtf/HashCountedSet.h>
 #include <wtf/HashMap.h>
 #include <wtf/HashSet.h>
@@ -62,23 +63,7 @@ public:
     // `?`, and the key is a load's for the realm (isOwnedKey). A key that ends in no such query carries no load's
     // query, so it keeps Bun's own split at its first `?`.
     void recordMadeKey(const WTF::String& key);
-    // The request that `table.resolve` answered with a key of a load's file while the key's plain path named no file:
-    // the specifier that it wrote, as Bun's own resolution reads it, the path that it resolved from, what the user's
-    // `onResolve` hooks answered for it (null: none did), whether it is a `require`, and the `paths` that the
-    // `require` searches in place of its own (requireWithOwner's `options.paths`).
-    struct AbsentFileRequest {
-        WTF::String specifier;
-        WTF::String referrer;
-        WTF::String user;
-        bool require { false };
-        WTF::Vector<WTF::String> paths;
-    };
-    // Records `request`, whose `table.resolve` answered `key` (resolveKeyedImport, resolveOwnedRequire), where the
-    // key's plain path names no file now, a symlink counting as its target; where it names one, the key keeps no
-    // record. Kept for the realm, also once the load is dropped.
-    void recordAnswer(const WTF::String& key, AbsentFileRequest&& request);
-    // The request that recordAnswer keeps for `key`, or null.
-    const AbsentFileRequest* absentFileRequest(const WTF::String& key) const;
+    bool isFileKey(const WTF::String& key, std::span<const WTF::String> resolvingQueries) const;
     // Where the query of `key` starts: where its record puts it for a key that a load made, also once the load is
     // dropped, nowhere for the path argument that requireStep is reading, and at its first `?` for any other string, as
     // Bun's own loading splits a module path; notFound for none.
@@ -176,7 +161,6 @@ private:
     // The length of the path of each key that a load made, for a key that its first `?` would split elsewhere; kept
     // once the load is dropped, since a key outlives its table.
     WTF::HashMap<WTF::String, unsigned> m_madeKeys;
-    WTF::HashMap<WTF::String, AbsentFileRequest> m_absentFileRequests;
     uint64_t m_lastId { 0 };
     uint64_t m_lastOrder { 0 };
     uint64_t m_realm { 0 };
@@ -233,12 +217,14 @@ std::optional<WTF::String> virtualModuleOfAnswer(Zig::GlobalObject*, const WTF::
 // registrations as runUserResolveHooks.
 WTF::String resolveAfterUserHooks(Zig::GlobalObject*, const WTF::String& specifier, const WTF::String& importer, const WTF::String& user, bool require, std::span<const BunString> paths = {});
 
-// The error of Bun's own resolution failure of the request that `table.resolve` answered with `key` while the key's
-// plain path named no file (LoadTables::absentFileRequest): what Bun's own import, or `require`, of that specifier
-// from that referrer throws once the user's hooks answered what they answered for it, as resolveAfterUserHooks resolves
-// it. The empty value where `key` has no such request, or where that resolution now gives a file. An exception that the
-// resolution throws is left pending.
-JSC::EncodedJSValue absentFileFailure(Zig::GlobalObject*, const WTF::String& key);
+struct NativeResolution {
+    WTF::String path;
+    WTF::String query;
+    JSC::Strong<JSC::Unknown> failure;
+};
+
+NativeResolution resolvePathAfterUserHooks(Zig::GlobalObject*, const WTF::String& specifier, const WTF::String& importer, const WTF::String& user, bool require, std::span<const BunString> paths = {});
+void rejectMissingFileKey(Zig::GlobalObject*, const WTF::String& key, std::span<const WTF::String> resolvingQueries, const WTF::String& specifier, const WTF::String& importer, const WTF::String& user, bool require, std::span<const BunString> paths, std::optional<NativeResolution>&);
 
 // `table.compiled(key, text, source, by, loader)`: Bun is about to compile `source`, the text of `key` numbered `text`,
 // with the JavaScript loader `loader`, for an `import` or a `require` (`by`); with no loader for Bun's own `_compile`.

@@ -19,9 +19,6 @@ struct OwnedRequire {
     uint64_t tableId { 0 };
     JSC::JSObject* table { nullptr };
     WTF::Vector<WTF::String> queries;
-
-    // Whether `key` is the key of a file in a load: an absolute path and a query of the owner's table or of a live table.
-    bool isFileKey(Zig::GlobalObject*, const WTF::String& key) const;
 };
 
 // The callback an `onResolve` registration of `callback` registers in its place when `callback` is a wrapper that

@@ -4055,6 +4055,17 @@ pub struct PendingIpc {
     pub advanced: bool,
 }
 
+pub enum ResolveSpecifier<'a> {
+    Key(&'a bun_core::String),
+    FilePath(&'a bun_core::String),
+}
+
+impl<'a> From<&'a bun_core::String> for ResolveSpecifier<'a> {
+    fn from(key: &'a bun_core::String) -> Self {
+        Self::Key(key)
+    }
+}
+
 /// Caller intent for runtime module resolution.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ResolveMode {
@@ -5284,6 +5295,7 @@ impl VirtualMachine {
         is_esm: bool,
         is_a_file_path: bool,
         global_cache: bun_resolver::GlobalCache,
+        split_query: bool,
     ) -> crate::CrateResult<()> {
         use bun_js_parser::Macro;
         use bun_resolver::{ResultUnion, node_fallbacks};
@@ -5342,8 +5354,11 @@ impl VirtualMachine {
 
         let is_special_source = source == MAIN_FILE_NAME || Macro::is_macro_path(source);
         let mut query_string: &[u8] = b"";
-        let normalized_specifier =
-            normalize_specifier_for_resolution(global, specifier, &mut query_string);
+        let normalized_specifier = if split_query {
+            normalize_specifier_for_resolution(global, specifier, &mut query_string)
+        } else {
+            specifier
+        };
         let top_level_dir = self.top_level_dir();
         let source_to_use: &[u8] = if !is_special_source {
             if is_a_file_path {
@@ -5488,14 +5503,15 @@ impl VirtualMachine {
 
     /// The rest of [`Self::resolve_maybe_needs_trailing_slash`] once the `onResolve` hooks
     /// answered `answer` (`None` when none did).
-    pub fn resolve_after_on_resolve<const IS_A_FILE_PATH: bool>(
+    pub fn resolve_after_on_resolve<'a, const IS_A_FILE_PATH: bool>(
         global: &JSGlobalObject,
-        specifier: &bun_core::String,
+        specifier: impl Into<ResolveSpecifier<'a>>,
         source: &bun_core::String,
         query_string: Option<&mut bun_core::String>,
         mode: ResolveMode,
         answer: Option<bun_core::String>,
     ) -> JsResult<Result<bun_core::String, JSValue>> {
+        let specifier = specifier.into();
         let Some(answer) = answer else {
             return Self::resolve_without_on_resolve::<IS_A_FILE_PATH>(
                 global,
@@ -5505,6 +5521,9 @@ impl VirtualMachine {
                 mode,
                 global.bun_vm().transpiler.resolver.opts.global_cache,
             );
+        };
+        let specifier = match specifier {
+            ResolveSpecifier::Key(key) | ResolveSpecifier::FilePath(key) => key,
         };
         if let Some(name) = global.resolve_virtual_module(&answer, source) {
             return Ok(Ok(name));
@@ -5530,7 +5549,7 @@ impl VirtualMachine {
         };
         let resolved = Self::resolve_without_on_resolve::<IS_A_FILE_PATH>(
             global,
-            &answer,
+            ResolveSpecifier::Key(&answer),
             source,
             query_string,
             mode,
@@ -5545,12 +5564,16 @@ impl VirtualMachine {
 
     fn resolve_without_on_resolve<const IS_A_FILE_PATH: bool>(
         global: &JSGlobalObject,
-        specifier: &bun_core::String,
+        specifier: ResolveSpecifier<'_>,
         source: &bun_core::String,
         query_string: Option<&mut bun_core::String>,
         mode: ResolveMode,
         global_cache: bun_resolver::GlobalCache,
     ) -> JsResult<Result<bun_core::String, JSValue>> {
+        let (specifier, split_query) = match specifier {
+            ResolveSpecifier::Key(key) => (key, true),
+            ResolveSpecifier::FilePath(path) => (path, false),
+        };
         const MAX_LEN: usize = (bun_paths::MAX_PATH_BYTES as f64 * 1.5) as usize;
         // `data:` URLs carry the module source inline and never touch the
         // filesystem, so the path-length cap does not apply to them.
@@ -5697,6 +5720,7 @@ impl VirtualMachine {
             mode.is_esm(),
             IS_A_FILE_PATH,
             global_cache,
+            split_query,
         );
         if let Err(err) = resolve_result {
             let import_kind = mode.import_kind();

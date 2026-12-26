@@ -22,9 +22,6 @@
 #include <JavaScriptCore/ModuleRegistryEntry.h>
 #include <JavaScriptCore/ScriptFetchParameters.h>
 
-// src/runtime/bun_loader.rs
-extern "C" bool BunLoader__resolveFailureOf(JSC::EncodedJSValue, const BunString* specifier);
-
 namespace Bun {
 
 using namespace JSC;
@@ -62,17 +59,6 @@ static bool requireIsReplaced(Zig::GlobalObject* globalObject)
 } // namespace ResolveOrigin
 
 using namespace ResolveOrigin;
-
-bool OwnedRequire::isFileKey(Zig::GlobalObject* globalObject, const String& key) const
-{
-    if (!isAbsolutePath(key))
-        return false;
-    size_t query = globalObject->m_loadTables.queryStart(key);
-    if (query == notFound)
-        return false;
-    String keyQuery = key.substring(query + 1);
-    return queries.contains(keyQuery) || globalObject->m_loadTables.holds(keyQuery);
-}
 
 JSObject* nativeOnlyResolveCallback(JSObject* callback)
 {
@@ -121,11 +107,9 @@ JSValue resolveOwnedRequire(Zig::GlobalObject* globalObject, OwnedRequire& owned
         if (!answer.isUndefinedOrNull()) {
             String key = KeyedLoad::keyOfResolveAnswer(globalObject, owned.tableId, answer);
             RETURN_IF_EXCEPTION(scope, {});
-            Vector<String> searched;
-            searched.reserveInitialCapacity(paths.size());
-            for (auto& path : paths)
-                searched.append(path.toWTFString());
-            tables.recordAnswer(key, { resolving, from, user, true, WTF::move(searched) });
+            std::optional<NativeResolution> request;
+            rejectMissingFileKey(globalObject, key, owned.queries.span(), resolving, from, user, true, paths, request);
+            RETURN_IF_EXCEPTION(scope, {});
             return jsString(vm, key);
         }
     }
@@ -222,7 +206,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
     // A file of a load goes to the loader, unless Bun's require map holds a module of its key, which answers as it
     // answers Bun's own require. A key that Bun's own virtual-module path serves is that module's, which Bun's own
     // require serves.
-    bool fileOfLoad = owned.table && owned.isFileKey(globalObject, resolved);
+    bool fileOfLoad = owned.table && tables.isFileKey(resolved, owned.queries.span());
     if (fileOfLoad) {
         bool virtualModule = servesVirtualModule(globalObject, resolved);
         RETURN_IF_EXCEPTION(scope, {});
@@ -251,6 +235,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
     if (auto* exception = scope.exception()) {
         if (vm.isTerminationException(exception))
             return {};
+        JSC::Strong<JSC::Exception> original(vm, exception);
         (void)scope.tryClearException();
         JSValue entry = requireMap->get(globalObject, id);
         RETURN_IF_EXCEPTION(scope, {});
@@ -258,19 +243,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
             requireMap->remove(globalObject, id);
             RETURN_IF_EXCEPTION(scope, {});
         }
-        // A require that throws gets no child edge: Bun's own require adds none, whether the body threw or it found
-        // no file. Bun's own resolution failure of the key, for a key whose plain path named no file when the table
-        // answered it, fails as Bun's own require of what this request wrote fails.
-        BunString resolvedZ = Bun::toString(resolved);
-        if (BunLoader__resolveFailureOf(JSValue::encode(exception->value()), &resolvedZ)) {
-            EncodedJSValue failure = absentFileFailure(globalObject, resolved);
-            RETURN_IF_EXCEPTION(scope, {});
-            if (failure) {
-                throwException(globalObject, scope, JSValue::decode(failure));
-                return {};
-            }
-        }
-        throwException(globalObject, scope, exception);
+        throwException(globalObject, scope, original.get());
         return {};
     }
     JSValue entry = requireMap->get(globalObject, id);
