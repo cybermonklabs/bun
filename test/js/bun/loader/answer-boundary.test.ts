@@ -60,6 +60,7 @@ const boundaryCalls: BoundaryRule[] = [
       "BunLoaderKeyedLoad.cpp: keyedTranspile",
       "BunLoaderKeyedLoad.cpp: sourceCodeOf",
       "BunLoaderKeyedLoad.cpp: dataModuleSource",
+      "BunLoaderKeyedLoad.cpp: bodyThrewSource",
       "BunLoaderKeyedLoad.cpp: fetchRequiredRecord",
       "BunLoaderKeyedLoad.cpp: supersedingRecord",
       "BunLoaderUserLoadHooks.cpp: serveTranspiled",
