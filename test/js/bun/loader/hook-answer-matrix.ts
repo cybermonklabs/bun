@@ -1003,6 +1003,8 @@ interface Program {
   /** The producer hook's calls and Bun's reads of an accessor push `hook:<n>` and `read:<prop>` to the log. */
   orderLog?: boolean;
   keyOfStep?: Ref;
+  /** The requested key of the owned request whose OwnedLoad serves the hook file's key instead of its own. */
+  otherRequested?: Ref;
 }
 
 const throwing = (name: string, esm: boolean) =>
@@ -2506,20 +2508,33 @@ for (const form of ["import", "require"] as const) {
     setupMapByStep: true,
     // Oh My Pi requires the key through requireWithOwner, whose loadKey hands requireUnderKey a supplier that calls
     // requireStep only where no record stands; the map-first cell keeps the eager form, which loader.d.ts allows callers.
-    program: cell =>
-      keyedProgram(
+    // In the held-other cell the OwnedLoad is another requested key's, so requireWithOwner's own map check passes and
+    // requireUnderKey's map read is the one that answers, as on Oh My Pi's held === "other" path.
+    program: cell => {
+      const eager = cell.variant === "map-first";
+      const other = cell.variant === "held-other";
+      return keyedProgram(
         "v.mjs",
         [
-          before(cell.variant ? "step" : "underKeyLoader", "step[0]", "K:v.mjs", "v.mjs"),
+          before(eager ? "step" : "underKeyLoader", "step[0]", "K:v.mjs", "v.mjs"),
           HOOK,
-          cell.variant
+          eager
             ? request("step", "K:v.mjs")
-            : request("owned", "K:v.mjs", { spec: "./v.mjs", owner: "entry", loadKey: "step" }),
+            : request("owned", "K:v.mjs", {
+                spec: other ? "./w.mjs" : "./v.mjs",
+                twinSpec: "./v.mjs",
+                owner: "entry",
+                loadKey: other ? "step-other" : "step",
+              }),
         ],
-        { resolves: { "./v.mjs": "v.mjs" } },
-      )(),
+        {
+          resolves: { "./v.mjs": "v.mjs", "./w.mjs": "w.mjs" },
+          ...(other ? { files: { "w.mjs": 'export default { from: "w" };\n' }, otherRequested: "K:w.mjs" } : {}),
+        },
+      )();
+    },
   });
-  cross(slot, "reuse", (kind, mode) => ({
+  const standing = (kind: string, mode: Mode): Expected => ({
     ...twinRule(() => [exact("request", NONE, [], "K:v.mjs")], slot)(kind, mode),
     reaches: (["import", "require"] as const).map((form): Reach => ({
       form,
@@ -2527,7 +2542,9 @@ for (const form of ["import", "require"] as const) {
       gets: [rel("step[0].value", "value.is")],
       hooks: 0,
     })),
-  }));
+  });
+  cross(slot, "reuse", standing);
+  add(slot, "hook", "settled", "code-es", standing("code-es", "settled"), { variant: "held-other" });
   add(
     slot,
     "hook",
@@ -3815,6 +3832,12 @@ function loadKeyOf(kind) {
       loadKeyCalls.push(key);
       return load.requireUnderKey(key, (type, referrer) => L.requireStep(plainOf(key), type, referrer));
     };
+  else if (kind === "step-other")
+    loadKey = (key, load) => {
+      loadKeyCalls.push(key);
+      const served = T("K:" + cell.hookFile);
+      return load.requireUnderKey(served, (type, referrer) => L.requireStep(plainOf(served), type, referrer));
+    };
   else if (kind === "evaluate")
     // Oh My Pi's loadKey for a graph CommonJS file (legacy-pi-compat.ts): requireUnderKey refuses a CommonJS body that
     // Bun would compile, so the supplier compiles and runs an untyped JavaScript body itself.
@@ -4732,8 +4755,14 @@ function esRequireReference(cell: Cell): boolean {
   if (cell.kind !== "obj-esm-default" || cell.mode !== "settled" || cell.slot.key !== "made") return false;
   if (cell.expected.family === "set-aside" && cell.slot.form !== "import" && cell.slot.state.startsWith("es-"))
     return true;
-  return cell.slot.form === "import" && !cell.slot.state.startsWith("cjs-record") &&
-    !!cell.expected.reaches?.some(reach => reach.form === "require" && reach.expected === "record-reuse");
+  // A sync-dependency request's answer reaches the key through a static import inside the required module, not
+  // through a require over a standing ES record.
+  return (
+    cell.slot.form === "import" &&
+    cell.slot.fetch !== "sync-dependency" &&
+    !cell.slot.state.startsWith("cjs-record") &&
+    !!cell.expected.reaches?.some(reach => reach.form === "require" && reach.expected === "record-reuse")
+  );
 }
 
 function cjsImportReference(cell: Cell): { before: string; previous: string; noHook: boolean } | null {
@@ -6216,6 +6245,14 @@ function judge(cell: Cell, program: Program, runs: Runs) {
     same("setup", "tableCalls.keyOf", calls.map(call => call.path), [refPath(`P:${program.hookFile}`)],
       "owned options.paths resolves ./v.mjs, not the table's answered entry.mjs");
   }
+  if (program.otherRequested)
+    same(
+      "setup",
+      "loadKeyCalls",
+      capRaw.loadKeyCalls,
+      [refPath(program.otherRequested)],
+      "one OwnedLoad, of the other requested key, which serves the hook file's key",
+    );
   const e = cell.expected;
   const names = stepNames(program, cell).filter(name => !name.startsWith("reach["));
   const request = () => [stepOf(cap, program.request), stepOf(twin, program.request)] as const;
@@ -13623,7 +13660,7 @@ export function oracleCatalog() {
       slot: "S11-step-underkey-made",
       capOperation: "step[0]: L.requireUnderKey(K, L.requireStep(P)) before the hook is installed",
       requestOperation:
-        "Oh My Pi's supplier form (legacy-pi-compat.ts requireUnderKeyOf and evaluateGraphCommonJs, design v2 section 2.3): requireWithOwner(entryKey, req, './v.mjs', loadKey), whose loadKey runs load.requireUnderKey(K, (type, referrer) => L.requireStep(P, type, referrer)). Bun's require map holds K, so requireWithOwner answers it as Bun's own require before it calls loadKey (BunLoaderResolveOrigin.cpp:450-454), and requireUnderKey reads that map before it calls a supplier (BunLoaderUserLoadHooks.cpp:459-471, 495-509). Every field is compared with the aligned twin: no hook call, and the record's value.",
+        "Oh My Pi's supplier form (legacy-pi-compat.ts requireUnderKeyOf and evaluateGraphCommonJs, design v2 section 2.3): requireWithOwner(entryKey, req, './v.mjs', loadKey), whose loadKey runs load.requireUnderKey(K, (type, referrer) => L.requireStep(P, type, referrer)). Bun's require map holds K, so requireWithOwner answers it as Bun's own require before it calls loadKey (BunLoaderResolveOrigin.cpp:434-443), and requireUnderKey reads that map before it calls a supplier (BunLoaderUserLoadHooks.cpp:465-476, 501-516). Every field is compared with the aligned twin: no hook call, and the record's value.",
       twinOperation:
         "step[0]: req(T(x)) (native require(P), leaving P in require.cache with loaded: false and namespace exports); step[request]: req('./v.mjs'), a hit of that entry",
       eagerCell: {
@@ -13636,7 +13673,16 @@ export function oracleCatalog() {
         reference:
           "No native run is its reference: official Bun has no requireStep, and its cached require(P) runs no hook. step[request] is judged by these literals alone; step[0] and the reaches keep the aligned twin.",
       },
-      ruling: "ab8e2a93; d5180fab; 3a7dab96 item 1; 749ed87f",
+      heldOtherCell: {
+        id: "S11-step-underkey-made-held-other/hook/settled/code-es",
+        operation:
+          "requireWithOwner(entryKey, req, './w.mjs', loadKey), whose loadKey, given K:w.mjs, runs load.requireUnderKey(K, (type, referrer) => L.requireStep(P, type, referrer)) for K = K:v.mjs",
+        route:
+          "Oh My Pi's held === 'other' path (legacy-pi-compat.ts evaluateGraphCommonJs): an OwnedLoad of another requested key reaches requireUnderKey(metadata.key, supplier) while Bun's require map holds that key. K:w.mjs is not in the map, so requireWithOwner calls loadKey (BunLoaderResolveOrigin.cpp:434-443, 459), and requireUnderKey's own map read answers K before any supplier (BunLoaderUserLoadHooks.cpp:465-476, 501-516).",
+        expected:
+          "The aligned twin's step[request], req('./v.mjs'): a hit of P in require.cache, where official Bun asks no hook (ab8e2a93 part 1). No hook call, and the record's value, step[0].value. The setup proof requires one loadKey call, for K:w.mjs.",
+      },
+      ruling: "ab8e2a93; d5180fab; 3a7dab96 item 1; 749ed87f; 7b6ad2e4",
     },
     s13KeyOfSetup: {
       slot: "S13-step-underkey-during-import-keyOf",
