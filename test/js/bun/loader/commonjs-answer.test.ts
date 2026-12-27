@@ -2278,7 +2278,8 @@ describe.concurrent("a require that a user's hook answers while that hook holds 
 // No hook answers the require, so the table's commonjs answer makes the load's own record, a CommonJS module: the held
 // import takes its own hook's answer or error, as in official Bun, except that a load's own record standing at settle
 // answers in place of the hook's value. build.module() drops the record with the entry, so only a removal before the
-// require leaves it standing; there official Bun still gives the hook's value.
+// require leaves it standing; there official Bun still gives the hook's value. The require's take does not reach the
+// held import, so once its entry is removed its hook's decision is served without asking `load` again.
 describe.concurrent("a static import that a user's hook holds, a require that reads the file, and build.module() removing the key's entry", () => {
   const hookTrace = ["ask1", "require(", "body", ")", "release", "run1", "importer body", "settled"];
   const failedTrace = ["ask1", "require(", "body", ")", "release", "settled"];
@@ -2290,7 +2291,7 @@ describe.concurrent("a static import that a user's hook holds, a require that re
       cell: { via: "static", kind: "body", release: "answers", removal: "after" },
       twin: { ...answered, cacheAtRelease: false },
       cap: {},
-      loads: [null, "js"],
+      loads: [null],
     },
     {
       name: "removal after the require made the record, the held hook fails: the import is rejected with the hook's error",

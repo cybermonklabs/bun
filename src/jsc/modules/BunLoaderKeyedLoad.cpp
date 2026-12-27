@@ -733,16 +733,17 @@ static JSValue inPlaceOfSource(Zig::GlobalObject* globalObject, JSValue value)
 
 static bool keepsOwnDecision(Zig::GlobalObject* globalObject, const KeyedFetch& fetch)
 {
-    if (!fetch.type.isNull() || !fetch.lease || !fetch.lease->captured() || fetch.lease->take())
+    if (!fetch.type.isNull() || !fetch.lease || !fetch.lease->captured())
         return false;
     auto* captured = fetch.lease->entry();
     return !captured || captured != globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(globalObject->vm(), fetch.key), ScriptFetchParameters::Type::JavaScript);
 }
 
-// Contract (loader.d.ts TableAnswer): pre-table reuse follows native cache predicates; a qualifying CommonJS-answer
-// take marks captured entries and provisional untyped roots, selecting Bun's own keyed read under load's text number
-// when undecided with an empty cache. A made key's record that stands when a decided import settles answers, also once
-// that import's registry entry is gone: no plugin can remove the entry and leave the record.
+// Contract (loader.d.ts TableAnswer): pre-table reuse follows native cache predicates. A take is a table's CommonJS
+// answer to a `require`, which makes a CommonJS module, so it selects the cache module, or Bun's own keyed read under
+// load's text number when the cache is empty, only for a fetch that no user hook decided; an import that a hook holds
+// takes its hook's answer. A made key's record that stands when a decided import settles answers, also once that
+// import's registry entry is gone: no plugin can remove the entry and leave the record.
 static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, const CheckedAnswer* decision, bool commonJSAnswer, bool* ownRead = nullptr)
 {
     if (fetch.require || fetch.binder)
@@ -758,8 +759,8 @@ static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject,
         // promise (fetchKeyedSource).
         auto* record = entry->record();
         superseding = record ? JSValue(record) : jsUndefined();
-    } else if (commonJSAnswer && fetch.lease && fetch.lease->take()) {
-        if (!decision && ownRead) {
+    } else if (commonJSAnswer && !decision && fetch.lease && fetch.lease->take()) {
+        if (ownRead) {
             auto* required = requiredCommonJSModule(globalObject, jsString(vm, fetch.key));
             RETURN_IF_EXCEPTION(scope, std::nullopt);
             if (!required) {

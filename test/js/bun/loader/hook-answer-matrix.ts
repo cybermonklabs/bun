@@ -10157,18 +10157,7 @@ async function carrierPendingTake(remove = false, take = true) {
 }
 async function carrierSyncReadForItself() {
   S.extra.stages = [];
-  let refetching = false;
   hook(/\/r\.js$/, () => {
-    if (S.innerRequiring) {
-      captureA();
-      return;
-    }
-    if (refetching) {
-      placeB(false, { readForItself: true });
-      S.extra.stages.push({ at: "unanswered-sync-hook", loaded: S.B.loaded,
-        cacheIsB: observeRsCache("unanswered-sync-hook", entry => entry === S.B) });
-      return;
-    }
     const p = Promise.withResolvers();
     S.pendingCount++;
     S.pending.push(() => p.resolve({ contents: text(path), loader: "js" }));
@@ -10178,6 +10167,7 @@ async function carrierSyncReadForItself() {
     S.load = (key, user, n) => {
       if (key !== id) return null;
       if (S.innerRequiring) return freshLoad(key, user, n);
+      placeB(false, { readForItself: true });
       S.extra.stages.push({ at: "sync-outer-load", user: user?.loader ?? null,
         cacheIsB: observeRsCache("sync-outer-load", entry => entry === S.B), loaded: S.B?.loaded });
       delete require.cache[id];
@@ -10189,9 +10179,10 @@ async function carrierSyncReadForItself() {
   S.extra.pendingStatic = S.pendingCount;
   S.extra.cacheBeforeSyncFetch = !(id in require.cache);
   writeFileSync(dir + "/e2.mjs", "import * as ns from " + JSON.stringify(id) + ";\nexport { ns };\n");
-  refetching = true;
+  // Bun refuses a matched hook's undefined return, so the re-fetch of the key for e2.mjs's graph is undecided only
+  // where no hook is registered.
+  Bun.plugin.clearAll();
   const o = outcome(() => require(dir + "/e2.mjs"));
-  refetching = false;
   S.request = o.out;
   S.ns = o.raw?.ns;
   S.def = S.ns?.default;
@@ -11720,7 +11711,7 @@ export function resolveRsObservations(role: string, run: ChildRun, probes: Recor
 }
 
 const RS_CARRIER_CONTRACT =
-  "d6c2d5d8 and cfc3fb2b: ordinary pre-table reuse; a qualifying CommonJS-answer take on an exact captured JavaScript entry or provisional untyped dynamic root selects the cache module at record making (with a hook decision, a deferred bridge reads the cache even if empty; with no hook decision and an empty cache when load returns, Bun reads the key's file itself under load's text number without asking load again); 956f7990: consume each acquired require decision once, preserving native refetch";
+  "d6c2d5d8 and cfc3fb2b: ordinary pre-table reuse; 68d1bf7d and d67d5e8c: a qualifying CommonJS-answer take, a require's own or binder fetch taking a table's own CommonJS answer, on an exact captured JavaScript entry or provisional untyped dynamic root of a fetch that no user hook decided selects the cache module at record making, or, with an empty cache when load returns, Bun's own read of the key's file under load's text number without asking load again; an import that a user hook holds waits for that hook, and a load's own record that stands when it settles answers; 956f7990: consume each acquired require decision once, preserving native refetch";
 const RS_N2_CELLS = ["carrier/consumed/fetching-pending/table-data", "carrier/consumed/fetching-pending/lazy-cjs-text",
   "carrier/consumed/fetching-pending/lazy-cjs-throw"];
 const RS_N2_RULE =
@@ -12030,6 +12021,9 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
     "default~entry:exports": false, "default~answered": null, "B:exports~answered": null,
     "later~req": null, "later~B:exports": true, "later~answered": null,
   });
+  if (tableTake) Object.assign(identity, {
+    "default~req": false, "default~A:exports": false, "default~entry:exports": false, "default~answered": false,
+  });
   if (sync) Object.assign(identity, {
     "A~B": false, "B~entry": false, "req~B:exports": false,
     "default~B:exports": false, "B:exports~answered": false, "later~B:exports": false,
@@ -12049,24 +12043,21 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
     pendingStatic: 1, cacheBeforeSettle: true,
   };
   if (sync) extra = {
-    stages: [
-      { at: "unanswered-sync-hook", loaded: false, cacheIsB: true },
-      { at: "sync-outer-load", user: null, cacheIsB: true, loaded: false },
-    ],
+    stages: [{ at: "sync-outer-load", user: null, cacheIsB: true, loaded: false }],
     pendingStatic: 1, cacheBeforeSyncFetch: true, old: result(through(ns)),
   };
-  const hookCount = sync || refetch || dropped || never ? 3 :
+  const hookCount = refetch || dropped || never ? 3 :
     late || lateRejected || stale || beside || rejected ? 4 : two ? 3 :
-      tableTake ? 3 : noTake ? 1 : 2;
+      tableTake ? 3 : noTake || sync ? 1 : 2;
   return {
     request: never ? { pending: "pending" } :
-      rejected ? native?.request : result(staticRequest ? through(noTake ? outer : ns) : ns),
+      rejected ? native?.request : result(staticRequest ? through(noTake || tableTake ? outer : ns) : ns),
     inner: noTake ? null : result(value),
     nested: null,
     cache: { is: cacheName, ...carrierModule },
     later: result(value),
     importedAgain: never ? { skipped: true } : rejected ? { pending: "after 5000ms" } :
-      result(noTake ? outer : ns),
+      result(noTake || tableTake ? outer : ns),
     cacheAtEnd: { is: cacheName, ...carrierModule },
     modules: {
       A: noTake ? null : carrierModule,
