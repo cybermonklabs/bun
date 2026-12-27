@@ -319,6 +319,15 @@ declare module "bun:loader" {
      * gets what Bun's own `require` gives for that asset, one asset per key and type. For a key whose CommonJS body the
      * loader has run itself, `load` may answer the commonjs shape of {@link TableAnswer}.
      *
+     * `record` is the module of the `require` that this call serves, whatever `require.cache` holds under `key` then:
+     * the module that Bun's own `require` made and placed for the request, also where that `require` binds the key's
+     * import entry by a fetch of its own that reads the file. It is null for an import, and for the fetch by which a
+     * `require` that a user hook already decided binds the import entry, which does not read. A getter that Bun's
+     * `require` reads after it placed its module, such as `type` of its second argument, can remove or replace the
+     * cache entry under `key`. Where no user hook decides and the key has no import entry, or one that is still being
+     * fetched, that `require` then reads the file into its own module, which `record` is, as Bun's own does; where the
+     * import entry is past fetching, the `require` binds it as Bun's own does, and `load` is not asked.
+     *
      * Bun does not ask about a key that is the name of a `build.module()` or `mock.module()` module unless a load
      * already made the key: that module serves the key for every request without calling `keyOf` or `load`, also where
      * the name ends in one of `queries`, as in Bun's own load, and the module's own imports and `require` resolve as
@@ -328,7 +337,7 @@ declare module "bun:loader" {
      * keeps the decision for the realm, also once this table is dropped. Nor does Bun ask again about a key that a load
      * made while it keeps the record that a request of the key made (see {@link registerLoad}).
      */
-    load(key: string, user: Contents | null, text: number): TableAnswer | null;
+    load(key: string, user: Contents | null, text: number, record: NodeJS.Module | null): TableAnswer | null;
 
     /**
      * The `require` of the module that runs under `key`: an ES module's lexical `require` and `import.meta.require`,

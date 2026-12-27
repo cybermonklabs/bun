@@ -113,9 +113,9 @@ export function makeTable(spec = {}) {
       note({ fn: "resolve", specifier, referrer, type, user });
       return spec.resolve ? spec.resolve(specifier, referrer, type, user) : null;
     },
-    load(key, user, text) {
+    load(key, user, text, record) {
       note({ fn: "load", key, user: contents(user), text });
-      return spec.load ? spec.load(key, user, text) : null;
+      return spec.load ? spec.load(key, user, text, record) : null;
     },
     require(key) {
       note({ fn: "require", key });
@@ -7167,6 +7167,315 @@ try {
     expect(cap.loadKeys).toEqual([key]);
     expect(cap.calls!.filter(call => call.fn === "load").map(call => call.key)).toEqual(["<dir>/e.mjs" + query]);
   });
+});
+
+// `table.load`'s fourth argument, the module of the `require` whose fetch reads the file, by identity, and the requests
+// that a getter on the `require`'s second argument changes after Bun's `require` placed that module. Each cell runs one
+// request of c.cjs (or t.cjs, whose body throws) from unowned code: the cap with a table that answers null for K, the
+// twin on official Bun with the plain path, the same steps and no table. A held import is one whose `onLoad` answer a
+// hook holds while the `require` runs; only the `require`'s own fields are compared there.
+describe("table.load record", () => {
+  const driver = String.raw`
+import Module, { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
+import { makeTable, report } from "./observe.mjs";
+const [role, kase] = process.argv.slice(2);
+const cap = role === "cap";
+const require = createRequire(import.meta.url);
+const dir = import.meta.dir;
+const P = dir + (kase.startsWith("throw-") ? "/t.cjs" : "/c.cjs");
+const K = cap ? P + "?omp-context=1" : P;
+const text = readFileSync(P, "utf8");
+// outer: the module that Bun's require placed for the request; replaced: the module that a getter put in its place.
+const marks = { outer: undefined, replaced: undefined };
+const which = value =>
+  value === undefined ? "absent" : value === null ? null : (Object.keys(marks).find(name => marks[name] === value) ?? "other");
+const loads = [];
+if (cap) {
+  // The twin runs on official Bun, which has no bun:loader.
+  const { registerLoad } = await import("bun:loader");
+  registerLoad(makeTable({
+    resolve: specifier => (specifier === "./c.cjs" ? { key: K } : null),
+    load(key, user, _text, record) {
+      if (key === K) loads.push({ user: user ? user.loader : null, record: which(record) });
+      return /\/e2\.mjs\?/.test(key) ? { contents: readFileSync(dir + "/e2.mjs", "utf8"), loader: "js" } : null;
+    },
+  }));
+}
+const exportsOf = value =>
+  marks.outer && value === marks.outer.exports ? "outer" : marks.replaced && value === marks.replaced.exports ? "replaced" : (value?.from ?? null);
+const shape = value => {
+  if (value === null || typeof value !== "object") return { primitive: String(value) };
+  if (Object.prototype.toString.call(value) === "[object Module]")
+    return { namespace: Object.keys(value).sort(), default: "default" in value ? exportsOf(value.default) : null };
+  return { keys: Object.keys(value).sort(), exports: exportsOf(value) };
+};
+let hooks = 0;
+const answer = () => ({ contents: text, loader: "js" });
+function hook(onCall) {
+  Bun.plugin({ name: "record", setup: build => build.onLoad({ filter: /\/c\.cjs$/ }, () => (++hooks, onCall())) });
+}
+// The hook holds its first call, the fetch of the import that start() makes; a decided hook answers every later call,
+// and an undecided one is removed once that fetch waits.
+async function hold(decided, start) {
+  const asked = Promise.withResolvers();
+  const held = Promise.withResolvers();
+  hook(() => (decided && hooks > 1 ? answer() : (asked.resolve(), held.promise)));
+  const inner = start();
+  await asked.promise;
+  if (!decided) Bun.plugin.clearAll();
+  return async () => {
+    held.resolve(answer());
+    await inner.catch(() => {});
+  };
+}
+const getters = {
+  read: () => {},
+  delete: () => delete require.cache[K],
+  replace: () => {
+    const module = new Module(K);
+    module.filename = P;
+    module.loaded = true;
+    module.exports = { from: "replaced" };
+    require.cache[K] = marks.replaced = module;
+  },
+};
+const requireWith = change =>
+  require(K, {
+    get type() {
+      marks.outer ??= require.cache[K];
+      change();
+      return undefined;
+    },
+  });
+let first;
+let out;
+// One request, and what it leaves right after it ends, before a held import goes on.
+async function request(fn) {
+  const loadsBefore = loads.length;
+  const hooksBefore = hooks;
+  let result;
+  try {
+    result = { value: shape(await fn()) };
+  } catch (error) {
+    result = { error: { name: error?.name ?? null, message: String(error?.message ?? error) }, isFirst: first !== undefined && error === first };
+  }
+  out = {
+    request: result,
+    runs: globalThis.__runs ?? 0,
+    bodies: (globalThis.__bodies ?? []).map(which),
+    cacheAfter: which(require.cache[K]),
+    hooks: hooks - hooksBefore,
+    ...(cap ? { loads: loads.slice(loadsBefore) } : {}),
+  };
+}
+const e2 = dir + "/e2.mjs" + (cap ? "?omp-context=1" : "");
+const [form, getter] = /^(.*?)(?:-getter-(delete|replace))?$/.exec(kase).slice(1);
+switch (form) {
+  case "require":
+    await request(() => requireWith(getters.read));
+    break;
+  case "direct":
+    await request(() => requireWith(getters[getter]));
+    break;
+  case "held":
+  case "decided-unmade-held": {
+    const after = await hold(form !== "held", () => import(dir + "/parent.mjs"));
+    await request(() => requireWith(getters[getter ?? "read"]));
+    await after();
+    break;
+  }
+  case "decided-binder":
+  case "decided-held": {
+    const after = await hold(true, () => import(e2));
+    await request(() => (getter ? requireWith(getters[getter]) : require(K)));
+    await after();
+    break;
+  }
+  case "decided-direct":
+    hook(answer);
+    await request(() => requireWith(getters[getter]));
+    break;
+  case "import":
+    await request(() => import(K));
+    break;
+  case "pending-import": {
+    const asked = Promise.withResolvers();
+    const held = Promise.withResolvers();
+    hook(() => (asked.resolve(), held.promise));
+    await request(async () => {
+      const importing = import(K);
+      await asked.promise;
+      held.resolve(answer());
+      return importing;
+    });
+    break;
+  }
+  case "throw-import": {
+    try {
+      await import(K);
+    } catch (error) {
+      first = error;
+    }
+    await request(() => requireWith(getters[getter]));
+    break;
+  }
+  case "evaluated-unset": {
+    await import(K);
+    require.cache[K] = undefined;
+    await request(() => requireWith(getters[getter]));
+    break;
+  }
+  default:
+    throw new Error("unknown case " + kase);
+}
+report(out);
+`;
+  const files = {
+    "main.mjs": driver,
+    "c.cjs": `globalThis.__runs = (globalThis.__runs ?? 0) + 1;\n(globalThis.__bodies ??= []).push(module);\nmodule.exports = { from: "disk", run: globalThis.__runs };\n`,
+    "t.cjs": `globalThis.__runs = (globalThis.__runs ?? 0) + 1;\n(globalThis.__bodies ??= []).push(module);\nthrow new Error("t body threw on run " + globalThis.__runs);\n`,
+    "e2.mjs": `import c from "./c.cjs";\nexport default c;\n`,
+    "parent.mjs": `import * as ns from "./c.cjs";\nexport default ns;\n`,
+  };
+  const capFiles = { "parent.mjs": `import * as ns from "./c.cjs?${Q}";\nexport default ns;\n` };
+
+  async function cell(kase: string) {
+    const result = await pair(files, ["main.mjs", "twin", kase], ["main.mjs", "cap", kase], {}, capFiles);
+    const twin = result.twin();
+    const cap = result.cap();
+    expect({ twin: twin.exitCode, cap: cap.exitCode }).toEqual({ twin: 0, cap: 0 });
+    const { loads, ...outcome } = cap.record;
+    return { twin: twin.record, cap: outcome, loads };
+  }
+
+  const fileExports = { value: { keys: ["from", "run"], exports: "outer" } };
+  const emptyNamespace = { value: { namespace: [], default: null } };
+
+  // [name, case, the twin's outcome, the cap's `load` calls of K during the request]
+  test.each([
+    [
+      "a require: its own module",
+      "require",
+      { request: fileExports, runs: 1, bodies: ["outer"], cacheAfter: "outer", hooks: 0 },
+      [{ user: null, record: "outer" }],
+    ],
+    [
+      "a require whose getter deletes its module: that module, which the file runs in",
+      "direct-getter-delete",
+      { request: fileExports, runs: 1, bodies: ["outer"], cacheAfter: "absent", hooks: 0 },
+      [{ user: null, record: "outer" }],
+    ],
+    [
+      "a require whose getter replaces its module: that module, which the file runs in",
+      "direct-getter-replace",
+      { request: fileExports, runs: 1, bodies: ["outer"], cacheAfter: "replaced", hooks: 0 },
+      [{ user: null, record: "outer" }],
+    ],
+    [
+      "a require of a held import's entry: its own module, which binds the entry",
+      "held",
+      { request: fileExports, runs: 1, bodies: ["outer"], cacheAfter: "outer", hooks: 0 },
+      [{ user: null, record: "outer" }],
+    ],
+    [
+      "a require of a held import's entry whose getter deletes its module: that module, which the file runs in",
+      "held-getter-delete",
+      { request: fileExports, runs: 1, bodies: ["outer"], cacheAfter: "absent", hooks: 0 },
+      [{ user: null, record: "outer" }],
+    ],
+    [
+      "a require of a held import's entry whose getter replaces its module: that module, which the file runs in",
+      "held-getter-replace",
+      { request: fileExports, runs: 1, bodies: ["outer"], cacheAfter: "replaced", hooks: 0 },
+      [{ user: null, record: "outer" }],
+    ],
+    [
+      "an import: null",
+      "import",
+      {
+        request: { value: { namespace: ["default", "from", "run"], default: "disk" } },
+        runs: 1,
+        bodies: ["other"],
+        cacheAfter: "other",
+        hooks: 0,
+      },
+      [{ user: null, record: null }],
+    ],
+    [
+      "an import whose hook answer was pending: null",
+      "pending-import",
+      { request: emptyNamespace, runs: 0, bodies: [], cacheAfter: "other", hooks: 1 },
+      [{ user: "js", record: null }],
+    ],
+    [
+      "the fetch by which a require that a hook decided binds a held import's entry of a made key: null",
+      "decided-binder",
+      { request: emptyNamespace, runs: 0, bodies: [], cacheAfter: "other", hooks: 2 },
+      [{ user: "js", record: null }],
+    ],
+    [
+      "a require that a hook decided, whose getter deletes its module: that module",
+      "decided-direct-getter-delete",
+      { request: emptyNamespace, runs: 0, bodies: [], cacheAfter: "other", hooks: 1 },
+      [{ user: "js", record: "outer" }],
+    ],
+    [
+      "a require that a hook decided, whose getter replaces its module: that module",
+      "decided-direct-getter-replace",
+      { request: emptyNamespace, runs: 0, bodies: [], cacheAfter: "replaced", hooks: 1 },
+      [{ user: "js", record: "outer" }],
+    ],
+  ] as const)("%s", async (_name, kase, outcome, loads) => {
+    const result = await cell(kase);
+    expect(result.twin).toEqual(outcome);
+    expect(result.cap).toEqual(result.twin);
+    expect(result.loads).toEqual(loads);
+  });
+
+  // A require of a key whose import entry is past Fetching binds that entry, as Bun's own does, whatever its getter left
+  // in the cache: it asks no `load` and does not run the body again.
+  test("a require whose getter replaces its module after an import whose body threw: the import's error, no load", async () => {
+    const result = await cell("throw-import-getter-replace");
+    expect(result.twin).toEqual({
+      request: { error: { name: "Error", message: "t body threw on run 1" }, isFirst: true },
+      runs: 1,
+      bodies: ["other"],
+      cacheAfter: "absent",
+      hooks: 0,
+    });
+    expect(result.cap).toEqual(result.twin);
+    expect(result.loads).toEqual([]);
+  });
+
+  test("a require whose getter replaces its module after an import of the key finished and its cache entry was unset: the import's module, no load", async () => {
+    const result = await cell("evaluated-unset-getter-replace");
+    expect(result.twin).toEqual({
+      request: { value: { namespace: ["default", "from", "run"], default: "disk" } },
+      runs: 1,
+      bodies: ["other"],
+      cacheAfter: "replaced",
+      hooks: 0,
+    });
+    expect(result.cap).toEqual(result.twin);
+    expect(result.loads).toEqual([]);
+  });
+
+  // A hook decides the require of a held import's entry. Where the getter removed or replaced the require's module, the
+  // require gets the decision for its own module, as Bun's own does, and not the module that the cache holds.
+  test.each([
+    ["a made key, whose getter replaces its module", "decided-held-getter-replace", "replaced"],
+    ["a made key, whose getter deletes its module", "decided-held-getter-delete", "other"],
+    ["a key that no load made, whose getter replaces its module", "decided-unmade-held-getter-replace", "replaced"],
+    ["a key that no load made, whose getter deletes its module", "decided-unmade-held-getter-delete", "other"],
+  ] as const)(
+    "a require that a hook decided, of a held import's entry of %s: the decision",
+    async (_name, kase, cacheAfter) => {
+      const result = await cell(kase);
+      expect(result.twin).toEqual({ request: emptyNamespace, runs: 0, bodies: [], cacheAfter, hooks: 2 });
+      expect(result.cap).toEqual(result.twin);
+    },
+  );
 });
 
 require("./hook-answer-matrix").hookAnswerCells("keyed-load");

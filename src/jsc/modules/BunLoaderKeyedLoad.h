@@ -363,6 +363,15 @@ JSC::JSValue fetchRequiredRecord(Zig::GlobalObject*, JSC::JSString* specifier, c
 // A nonempty result completes the require or binds its JavaScript entry; an acquired decision is never replayed.
 JSC::JSValue requireImportedRecord(Zig::GlobalObject*, JSC::JSModuleLoader*, JSCommonJSModule* target, const WTF::String& key, BunString* referrer, JSC::JSValue originalSpecifier);
 
+// requireImportedRecord and requireLoadRecord, before a `require` binds `entry`, the key's import entry, by a fetch of
+// its own: whether `entry` is still Fetching and the require map no longer holds `target`, the record that the
+// `require` placed, as where a getter that the `require` read after it placed `target` (`type` of its options) removed
+// or replaced it. That fetch would bind nothing, since functionEsmLoadSync binds only the record that the map holds, so
+// the `require` reads the file into `target` instead, as Bun's own `require` reads a file whose entry is not past
+// Fetching (fetchCommonJSModule). Past Fetching, Bun's own `require` binds the entry whatever the map holds, and so
+// does this one.
+bool requireRecordUnplaced(Zig::GlobalObject*, JSC::ModuleRegistryEntry* entry, JSCommonJSModule* target, const WTF::String& key);
+
 // Delayed validation and compilation keep `id`; the immediate refusal names the written operand's native path/query.
 void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF::String& id, BunString* referrer, JSC::JSValue originalSpecifier = {});
 

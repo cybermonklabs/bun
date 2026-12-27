@@ -794,13 +794,16 @@ static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject,
 }
 
 // The keyed module of an untyped request once the user's hooks answered `decision` (null: none did): `table.load` is
-// asked with that answer and the text's number, and Bun serves its answer as it serves a hook's answer for the request's
-// target, or for null the decision, or with none either its own read of the key's plain path (loadPlainPath), unless a
-// record supersedes an import's fetch once `load` answered (supersedingRecord). A load's text with no decision gets the
-// module type that Bun's own load of the plain path gives (keyedModuleTypeOf); with a decision, a text is a hook's text,
-// whose contents decide. `table.compiled` is told of no text that `load` answered, and of a decision that `load`
-// forwards, unchanged or by a null answer, with `by` naming Bun's path that compiles it: `require`'s, which a request
-// with a CommonJS target takes, or else import's.
+// asked with that answer, the text's number and the record of the `require` whose fetch reads the file: the request's
+// target, or the binder that reads (fileReadBinder). It is null for an import, and for the fetch by which a `require`
+// that a hook decided binds the import entry, which does not read, also where that fetch settles a pending answer
+// (loadSettled). Bun serves its answer as it serves a hook's answer for the request's target, or for null the decision,
+// or with none either its own read of the key's plain path (loadPlainPath), unless a record supersedes an import's
+// fetch once `load` answered (supersedingRecord). A load's text with no decision gets the module type that Bun's own
+// load of the plain path gives (keyedModuleTypeOf); with a decision, a text is a hook's text, whose contents decide.
+// `table.compiled` is told of no text that `load` answered, and of a decision that `load` forwards, unchanged or by a
+// null answer, with `by` naming Bun's path that compiles it: `require`'s, which a request with a CommonJS target takes,
+// or else import's.
 template<bool allowPromise>
 static JSValue loadUnderTable(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, LoadTables::Table* table, const CheckedAnswer* decision, JSCommonJSModule* target)
 {
@@ -814,6 +817,8 @@ static JSValue loadUnderTable(Zig::GlobalObject* globalObject, const KeyedFetch&
     arguments.append(jsString(vm, fetch.key));
     arguments.append(decision ? decision->answer : jsNull());
     arguments.append(jsNumber(text));
+    JSCommonJSModule* record = target ? target : Bun::fileReadBinder(globalObject, fetch.binder);
+    arguments.append(record ? JSValue(record) : jsNull());
     ASSERT(!arguments.hasOverflowed());
     JSValue answer = callLoadTable(globalObject, tableObject, "load"_s, arguments);
     RETURN_IF_EXCEPTION(scope, {});
@@ -1226,6 +1231,17 @@ void refusePendingRequire(Zig::GlobalObject* globalObject, JSPromise* answer, co
     throwAsyncModuleRequire(globalObject, scope, messagePath);
 }
 
+bool requireRecordUnplaced(Zig::GlobalObject* globalObject, ModuleRegistryEntry* entry, JSCommonJSModule* target, const String& key)
+{
+    if (entry->status() != ModuleRegistryEntry::Status::Fetching)
+        return false;
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue placed = globalObject->requireMap()->get(globalObject, jsString(vm, key));
+    RETURN_IF_EXCEPTION(scope, false);
+    return placed != JSValue(target);
+}
+
 JSValue requireImportedRecord(Zig::GlobalObject* globalObject, JSModuleLoader* loader, JSCommonJSModule* target, const String& key, BunString* referrer, JSValue originalSpecifier)
 {
     auto& vm = globalObject->vm();
@@ -1233,6 +1249,11 @@ JSValue requireImportedRecord(Zig::GlobalObject* globalObject, JSModuleLoader* l
     Identifier identifier = Identifier::fromString(vm, key);
     auto* entry = loader->getRegisteredMayBeNull(identifier, ScriptFetchParameters::Type::JavaScript);
     if (!entry || entry->status() == ModuleRegistryEntry::Status::New || globalObject->m_loadTables.recordInMaking(key))
+        return {};
+    // requireLoadRecord then serves the `require`, decided or not, as it serves one of a key with no import entry.
+    bool unplaced = requireRecordUnplaced(globalObject, entry, target, key);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (unplaced)
         return {};
     Strong<ModuleRegistryEntry> captured(vm, entry);
     std::optional<ResolvedFile> file;

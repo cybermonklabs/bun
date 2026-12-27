@@ -761,7 +761,11 @@ describe("@types/bun integration test", () => {
            // @ts-expect-error - a site's line is a number
            loadTable.resolve("./dep.mjs", "/project/entry.mjs", null, null, "import", { text: 1, line: "2", column: 3 });
            const answering: LoadTable = { ...loadTable, load: key => ({ loader: "commonjs", exports: key.length, namespace: { default: key.length } }) };
+           answering.load("/project/entry.mjs?owner=one", null, 1, null);
+           // @ts-expect-error - load is given the record of the require it serves, or null
            answering.load("/project/entry.mjs?owner=one", null, 1);
+           const filling: LoadTable = { ...loadTable, load: (_key, _user, _text, record) => (record ? { loader: "commonjs", exports: record.exports } : null) };
+           filling.load("/project/entry.mjs?owner=one", null, 1, {} as NodeJS.Module);
            const unnamed: LoadTable = { ...loadTable, load: () => ({ loader: "commonjs", exports: 1 }) };
            const derived: TableAnswer = { loader: "commonjs", exports: null };
            const named: TableAnswer = { loader: "commonjs", exports: () => 1, namespace: { default: 1 } };

@@ -353,6 +353,10 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     // whose entry is not past Fetching; the hooks it asks again match nothing, as here.
     if (entry->status() == ModuleRegistryEntry::Status::New)
         RELEASE_AND_RETURN(scope, loadOwn());
+    bool unplaced = requireRecordUnplaced(globalObject, entry, target, key);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (unplaced)
+        RELEASE_AND_RETURN(scope, loadOwn());
     target->bindsUnread = true;
     target->hooksUnmatched = true;
     return jsNumber(-1);
