@@ -352,30 +352,33 @@ type State = {
   esFailed?: boolean;
   /** The relation label of the CommonJS module's exports where it is no step's value: an import's default. */
   exports?: string;
-  /** A user hook's answer filled the CommonJS record, so it is not the load's current own module (loader.d.ts). */
+  /**
+   * A user hook's answer filled the CommonJS record while no load had made the key, so it is not the load's current
+   * own module (loader.d.ts registerLoad).
+   */
   hookFilled?: boolean;
 };
 
-function nativeLeaves(form: "import" | "require", kind: string, mode: Mode, step: string, hooked = false): State {
+function nativeLeaves(form: "import" | "require", kind: string, mode: Mode, step: string): State {
   if (!accepted(kind)) return { record: "none" };
   // Bun parses a hook's JSON text as JavaScript on both builds, so the record keeps its SyntaxError.
   const json: State = { record: "es-error", label: step, mapped: false };
   if (form === "require") {
     if (mode === "pending" || kind === "code-bad" || GETTER_KINDS.has(kind)) return { record: "none" };
     if (kind === "code-json") return json;
-    if (kind === "obj-esm-default") return { record: "cjs", label: step, mapped: true, hookFilled: hooked };
+    if (kind === "obj-esm-default") return { record: "cjs", label: step, mapped: true };
     return { record: "es", label: step, mapped: true };
   }
   if (kind === "code-bad" || GETTER_KINDS.has(kind)) return { record: "observed" };
   if (kind === "code-json") return json;
   return { record: "es", label: step, mapped: false };
 }
-function stepLeaves(kind: string, step: string, hooked = false): State {
+function stepLeaves(kind: string, step: string): State {
   if (kind === "code-bad" || GETTER_KINDS.has(kind)) return { record: "none" };
   // Bun gives a JSON text's loader-json source to a plain provider (ML:437-438) and parses it as JavaScript, so the
   // record keeps its SyntaxError and no module is left in Bun's require map.
   if (kind === "code-json") return { record: "es-error", label: step, mapped: false };
-  if (kind === "obj-esm-default") return { record: "cjs", label: step, mapped: true, byStep: true, hookFilled: hooked };
+  if (kind === "obj-esm-default") return { record: "cjs", label: step, mapped: true, byStep: true };
   return { record: "es", label: step, mapped: true, byStep: true };
 }
 function inFlightBinds(mode: Mode, kind: string, result: Result) {
@@ -383,7 +386,7 @@ function inFlightBinds(mode: Mode, kind: string, result: Result) {
     mode === "settled" && accepted(kind) && !HANDLING_FAILS.has(kind) && (result === "set-aside" || BINDS.has(kind))
   );
 }
-function stateAfterCell(slot: Slot, mode: Mode, kind: string, result: Result, hooked: boolean): State {
+function stateAfterCell(slot: Slot, mode: Mode, kind: string, result: Result): State {
   const settledAccepted = mode === "settled" && accepted(kind);
   const hostRequire = slot.form === "require";
   const stepForm = slot.form === "requireStep+requireUnderKey" || slot.form === "requireWithOwner";
@@ -411,7 +414,12 @@ function stateAfterCell(slot: Slot, mode: Mode, kind: string, result: Result, ho
     !HANDLING_FAILS.has(kind) &&
     !/record keeps its error/.test(slot.state);
   if (/^cjs-record/.test(slot.state)) {
-    const cjs: State = { record: "cjs", label: "step[0]", mapped: true, hookFilled: /hook's/.test(slot.state) };
+    const cjs: State = {
+      record: "cjs",
+      label: "step[0]",
+      mapped: true,
+      hookFilled: /while no load had made the key/.test(slot.state),
+    };
     if (slot.form !== "import" || slot.typed || result !== "set-aside" || !accepted(kind)) return cjs;
     // A getter's error fails the bridge where the twin's import fails, at the object module's evaluation, and K's ES
     // entry keeps it as P's does.
@@ -433,16 +441,16 @@ function stateAfterCell(slot: Slot, mode: Mode, kind: string, result: Result, ho
       return { ...setup, record: "es+map", mapLabel: "step[request]", mapped: true, byStep: true };
     return setup;
   }
-  if (stepForm) return settledAccepted ? stepLeaves(kind, "step[request]", hooked) : { record: "none", mapped: false };
-  return nativeLeaves(hostRequire ? "require" : "import", kind, mode, "step[request]", hooked);
+  if (stepForm) return settledAccepted ? stepLeaves(kind, "step[request]") : { record: "none", mapped: false };
+  return nativeLeaves(hostRequire ? "require" : "import", kind, mode, "step[request]");
 }
 const rel = (label: string, field: Rel["field"]): Rel => ({ label, field });
 /** A hook gives the reach's answer: a table forwards it, or answers null and leaves the hook's decision standing. */
 const hookAnswers = (producer: Producer) => producer === "hook" || producer === "hook-then-table-null";
 /** `hooked`: the reach's answer is the cell's hook's, whose handling can fail (a table's own answer has no hook). */
 function reuseOf(form: "import" | "require", state: State, kind: string, mode: Mode, hooked: boolean) {
-  // A record that a user hook's answer filled is not the load's own: an import asks the hook, whose module answers it
-  // as Bun's does, and Bun's require map keeps the record for a later require.
+  // A record that a user hook's answer filled while no load had made the key is not the load's own: an import asks the
+  // hook, whose module answers it as Bun's does, and Bun's require map keeps the record for a later require.
   if (form === "import" && state.record === "cjs" && state.hookFilled) {
     const entry: Reach = { form, expected: "native-twin" };
     const next: State = { ...state, record: "cjs+es", esLabel: "reach[import]" };
@@ -510,7 +518,7 @@ function nextReaches(
   const stepRan = slot.form === "requireStep+requireUnderKey" && mode === "settled" && accepted(kind);
   const made = slot.key === "made" || !!slot.madeBy || stepRan;
   if (!made) return order.map(form => ({ form, expected: "native-twin" }));
-  let state = leaves ?? stateAfterCell(slot, mode, kind, result, hooked);
+  let state = leaves ?? stateAfterCell(slot, mode, kind, result);
   return order.map((form): Reach => {
     if (state.record === "observed") return { form, expected: "observed" };
     if (state.record === "es+map" && state.mapTyped && form === "require") return { form, expected: "native-twin" };
@@ -520,7 +528,7 @@ function nextReaches(
       state = next;
       return entry;
     }
-    state = nativeLeaves(form, kind, mode, `reach[${form}]`, hooked);
+    state = nativeLeaves(form, kind, mode, `reach[${form}]`);
     return { form, expected: "native-twin" };
   });
 }
@@ -1587,16 +1595,26 @@ for (const [id, key, madeBy, capability, first] of [
       };
       add(slot, "hook", mode, kind, expected);
       // pinned WebKit's JSMicrotask.cpp:1249-1251 and :1278-1280: a fetch error registers nothing where K has no ES
-      // entry, so the next import asks the hook, whose module answers it as Bun's does: the hook filled the require's
-      // CommonJS record, which so is not the load's own (loader.d.ts registerLoad). A getter's error comes from the
-      // object module's evaluation, which K's ES entry keeps for the next import.
+      // entry, so the next import asks the hook and gets the require's CommonJS record, the load's own (route 3,
+      // loader.d.ts registerLoad); a getter's error comes from the object module's evaluation, which K's ES entry keeps
+      // for the next import.
       addLate(slot, kind, expected, late =>
-        GETTER_KINDS.has(late) || LATE_FAILS.has(late)
+        GETTER_KINDS.has(late)
           ? [
               { form: "import", expected: "native-twin" },
               { form: "require", expected: "record-reuse", gets: [rel("step[require].value", "value.is")], hooks: 0 },
             ]
-          : undefined,
+          : LATE_FAILS.has(late)
+            ? [
+                {
+                  form: "import",
+                  expected: "record-reuse",
+                  gets: [rel("step[require].value", "value.defaultIs")],
+                  hooks: 1,
+                },
+                { form: "require", expected: "record-reuse", gets: [rel("step[require].value", "value.is")], hooks: 0 },
+              ]
+            : undefined,
       );
       continue;
     }
@@ -1683,10 +1701,11 @@ for (const [id, direct] of [
   );
 }
 
-// The hook's decision fills the record before the import starts, and the key is made before that import settles. A
-// record that a hook filled is not the load's own (registerLoad), so the import's own hook decides it, as Bun's does,
-// and Bun's require map keeps the record for a later require. Where runText makes the key after the import began, the
-// table is asked with that decision; where requireUnderKey made it first, the import asks no table (fetchRequiredRecord).
+// The hook's decision fills the record before the import starts, and the key is made before that import settles. Where
+// runText makes the key after the require, the record was filled while no load had made the key, so it is not the
+// load's own (registerLoad): the import's own hook decides it, as Bun's does, the table is asked with that decision, and
+// Bun's require map keeps the record for a later require. Where requireUnderKey made the key as it started, the record
+// is the load's own and the import binds it, with no table asked (fetchRequiredRecord).
 const requireThenImportOps = (request: Op): Op[] => [
   HOOK,
   { ...request, s: "step[0]", phase: "setup" },
@@ -1703,6 +1722,17 @@ const requireThenImport = (setup: Calls[], settlement: Spec[]): Expected => ({
 });
 const requireThenImportReaches: Reach[] = [
   { form: "import", expected: "native-twin" },
+  { form: "require", expected: "record-reuse", gets: [rel("step[0].value", "value.is")], hooks: 0 },
+];
+const requireThenImportOwn = (setup: Calls[]): Expected => ({
+  result: "set-aside",
+  family: "set-aside",
+  tables: [...setup, exact("phase:request", NONE, [], "K:v.mjs"), exact("phase:settlement", NONE, [], "K:v.mjs")],
+  hooks: { as: "phased", setup: 1, request: 1, settlement: 0, twin: true },
+  setAside: { refused: false, pendingRequire: false, gets: [rel("step[0].value", "value.defaultIs")] },
+});
+const requireThenImportOwnReaches: Reach[] = [
+  { form: "import", expected: "record-reuse", gets: [rel("step[0].value", "value.defaultIs")], hooks: 0 },
   { form: "require", expected: "record-reuse", gets: [rel("step[0].value", "value.is")], hooks: 0 },
 ];
 {
@@ -2194,18 +2224,10 @@ for (const [form, route, first] of [
       request(form, `K:${file}`),
     ]),
   });
-  // The hook filled the require's record, which so is not the load's own: the import's own hook decides it, as Bun's
-  // does, with no table asked (fetchRequiredRecord).
-  if (form === "import")
-    add(hooked, "hook", "settled", "obj-esm-default", {
-      result: "native-twin",
-      family: "native",
-      tables: [exact("request", ["load", "compiled", "record"], [], `K:${file}`)],
-      hooks: { as: "twin" },
-    });
-  else
-    for (const kind of ["code-es", "obj", "obj-esm-default"])
-      add(hooked, "hook", "settled", kind, setAside(hooked, form)(kind, "settled"));
+  // The record's own `require` made the key (PL:219) before the hook's answer filled it, so the record is the load's
+  // own (registerLoad) and the import gets it.
+  for (const kind of form === "import" ? ["obj-esm-default"] : ["code-es", "obj", "obj-esm-default"])
+    add(hooked, "hook", "settled", kind, setAside(hooked, form)(kind, "settled"));
 }
 {
   const slot = defineSlot({
@@ -2775,7 +2797,7 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
     madeBy: null,
     table: "live",
     state:
-      "cjs-record that the hook's decision filled while no load had made the key, then an import of the key in flight, its hook answer pending",
+      "cjs-record that the hook's decision filled as requireUnderKey made the key, then an import of the key in flight, its hook answer pending",
     hookAtFirstReach: true,
     form: "requireWithOwner",
     file: "v.mjs",
@@ -2798,11 +2820,10 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
     "hook",
     "settled",
     "obj-esm-default",
-    requireThenImport(
-      [exact("phase:setup", ["load", "compiled", "resolve"], [resolveCall(spec, "P:entry.mjs", "require")], "K:v.mjs")],
-      [],
-    ),
-    { reaches: requireThenImportReaches },
+    requireThenImportOwn([
+      exact("phase:setup", ["load", "compiled", "resolve"], [resolveCall(spec, "P:entry.mjs", "require")], "K:v.mjs"),
+    ]),
+    { reaches: requireThenImportOwnReaches },
   );
 }
 {
@@ -8188,11 +8209,12 @@ function reentryLabel(cell: ReentryCell): ReentryCell["label"] {
   // does the key that keyOf gives the request that asked it, as keyOf returns.
   const fillMakes = cell.route === "U13" || cell.route.startsWith("O19") || cell.state === "table";
   if (cell.does === "fill" && !fillMakes && cell.point !== "keyOf") return null;
-  // A record that a hook decided is not the load's own (loader.d.ts registerLoad): an import that its own hook decides,
-  // settled or pending, takes that hook's answer, one that no hook decides reads the file for itself
-  // (fetchRequiredRecord), and one inside `load` gets what the table serves, Bun's own read of the file for a null
-  // answer, as natively (68d1bf7d row 2).
-  if (cell.state === "decided") return null;
+  // On R13 a hook decides the route's `require` while no load has made the key, unless runText made it first, so that
+  // record is not the load's own (loader.d.ts registerLoad): an import that its own hook decides takes that hook's
+  // answer, one that no hook decides reads the file for itself (fetchRequiredRecord), and one inside `load` gets what
+  // the table serves, as natively (68d1bf7d row 2). requireUnderKey and an owner's resolve make the key before the
+  // hook's answer fills the record, which is then the load's own.
+  if (cell.state === "decided" && cell.route === "R13" && cell.does !== "make-fill") return null;
   // With no hook answer, the import reads the file for itself where an import of a made key would
   // (fetchRequiredRecord): for Bun's own read of the file, which the saved builtin of a JSON file is, and for a record
   // that Bun's own `require` placed with no body, text or exports.
@@ -9409,12 +9431,12 @@ interface OverlapCell {
 }
 // The cells whose expected values follow the rulings, not the twin (89ea53b8): a load made the key before the reach's
 // `require`, whose hook decides an object, while the key has an import entry. A finished entry gets record reuse
-// (e00cc024): the `require` keeps the import's evaluated ES record. A dynamic import in flight takes its own hook's
-// answer, as the twin does, since the record that the decision filled is not the load's own (loader.d.ts registerLoad).
+// (e00cc024): the `require` keeps the import's evaluated ES record. A dynamic import in flight waits for its own hook
+// and then gets the record that the decision filled, the load's own (68d1bf7d row 2 with R1, loader.d.ts registerLoad).
 // A static import's entry, registered and Fetching, gets M13's set-aside (U5), which the `require` binds. The key is
 // made by runText (`made`) or, on the O19 routes, by the owner's resolve. The saved builtin's `require` asks no hook.
 function overlapLabel(cell: Omit<OverlapCell, "id" | "label">): OverlapCell["label"] {
-  if (cell.decision !== "object" || cell.route === "SB" || cell.entry === "pending") return null;
+  if (cell.decision !== "object" || cell.route === "SB") return null;
   if (cell.key !== "made" && !cell.route.startsWith("O19")) return null;
   return cell.entry === "static" ? "set-aside" : "record-reuse";
 }

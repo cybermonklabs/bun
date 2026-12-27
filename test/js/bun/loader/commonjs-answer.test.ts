@@ -3032,10 +3032,10 @@ describe.concurrent("a made key's hook-decided import of a failed module put bac
   });
 });
 
-// With no hook, an import of a made key whose cache holds a record that is not the load's own reads the file for
-// itself, as Bun's own import does: an ES module file gets its own module, and the record that a hook's answer to a
-// `require` placed stays in the cache.
-test.concurrent("a made key's import with no hook of an .mjs file whose key holds the CommonJS record that a hook's object answer to a require placed: Bun's own read gives the file's ES module, as in Bun", async () => {
+// A hook's answer that filled a `require`'s record of a key that a load made filled the load's own record
+// (loader.d.ts registerLoad), so an import with no hook gets that one record, where official Bun reads the ES module
+// file for itself and gives a module of its own (b1ac578a).
+test.concurrent("a made key's import with no hook of an .mjs file whose key holds the CommonJS record that a hook's object answer to a require filled: the load's one record, where Bun's own read gives the file's ES module", async () => {
   const child = (cap: boolean) => `
     import { createRequire } from "node:module";
     import { report } from "./observe.mjs";
@@ -3068,7 +3068,7 @@ test.concurrent("a made key's import with no hook of an .mjs file whose key hold
     "twin.mjs": child(false),
     "cap.mjs": child(true),
   });
-  const expected = {
+  const twinExpected = {
     required: { decided: true },
     placedLoaded: true,
     names: ["default"],
@@ -3079,10 +3079,15 @@ test.concurrent("a made key's import with no hook of an .mjs file whose key hold
     hookCalls: 1,
   };
   const twin = result.twin();
-  expect(twin.record).toEqual(expected);
+  expect(twin.record).toEqual(twinExpected);
   const cap = result.cap();
   const { calls, ...got } = cap.record;
-  expect(got).toEqual(expected);
+  expect(got).toEqual({
+    ...twinExpected,
+    names: ["decided", "default"],
+    value: { decided: true },
+    valueIsRequired: true,
+  });
   expect(calls).toEqual([{ fn: "load", key: `<dir>/t.mjs?${Q}`, text: 1, user: "object" }]);
   expect({ stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ stderr: "", exitCode: 0 });
   expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
