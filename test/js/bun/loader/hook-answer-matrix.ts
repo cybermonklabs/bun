@@ -8958,6 +8958,25 @@ function supersedeJudge(scenario: keyof typeof SUPERSEDE_EDGES, twin: ChildRun, 
       );
       return;
     }
+    if (scenario === "compile-error") {
+      // Spec line 46: the position of a BuildMessage from Bun's own parse of the key's text names the key. That field
+      // alone is mapped; every other field is the twin's.
+      const want = structuredClone(twin.record) as unknown as {
+        imported?: { error?: { class?: { name?: string }; position?: { file?: string } } };
+      };
+      const error = want.imported?.error;
+      same("twin self-check", "imported.error.class.name", error?.class?.name, "BuildMessage", "Bun's own parse error");
+      same(
+        "twin self-check",
+        "imported.error.position.file",
+        error?.position?.file,
+        "<dir>/subject.cjs",
+        "the plain path",
+      );
+      error!.position!.file = `<dir>/subject.cjs?${Q}`;
+      same("cap", "record", cap.record, want, "spec line 46: the key");
+      return;
+    }
     if (scenario !== "drops-table") {
       same("cap", "record", cap.record, twin.record);
       return;
