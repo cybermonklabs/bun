@@ -18,8 +18,6 @@ JSC::JSValue requireUnderKeyImpl(Zig::GlobalObject*, JSC::JSValue key, JSC::JSVa
 namespace UserLoadHooks {
 // Hands `source` to the module loader as the key's ES module source, draining its reactions synchronously.
 void provideKeyedSource(Zig::GlobalObject*, const WTF::String& key, JSC::JSSourceCode*);
-// Sets `holder.exports` to the key's ES record as Bun's require gives it, and returns it.
-JSC::JSValue requireKeyedRecord(Zig::GlobalObject*, const WTF::String& key, JSC::JSObject* holder = nullptr);
 }
 
 // `requireStep(path)` of `bun:loader`: what Bun's own `require` of the plain path `path` does next, from Bun's state:

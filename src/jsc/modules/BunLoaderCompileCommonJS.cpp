@@ -214,8 +214,15 @@ BoundBuiltinLoad builtinLoaderUnderLoad(Zig::GlobalObject* globalObject, JSCommo
             UserLoadHooks::provideKeyedSource(globalObject, key, JSSourceCode::create(vm, SourceCode(WTF::move(provider))));
             RETURN_IF_EXCEPTION(scope, BoundBuiltinLoad::Served);
         }
+        // As Bun's own handler does (builtinLoader): its builtin's frame stands under an error that the require throws,
+        // and a pending refusal names the filename that the handler was given, the text that its caller wrote.
+        JSFunction* requireESM = globalObject->requireESMFromHijackedExtension();
+        MarkedArgumentBuffer arguments;
+        arguments.append(jsString(vm, key));
+        arguments.append(filename);
+        ASSERT(!arguments.hasOverflowed());
         scope.release();
-        UserLoadHooks::requireKeyedRecord(globalObject, key, record);
+        JSC::call(globalObject, requireESM, JSC::getCallData(requireESM), record, arguments);
         return BoundBuiltinLoad::Served;
     }
 

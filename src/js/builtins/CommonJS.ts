@@ -228,12 +228,14 @@ export function requireESM(
   return exports;
 }
 
-export function requireESMFromHijackedExtension(this: JSCommonJSModule, id: string) {
+// `originalId`: the filename that a saved builtin handler under a load was given for the key `id`, which a pending
+// refusal names (BunLoaderCompileCommonJS.cpp builtinLoaderUnderLoad).
+export function requireESMFromHijackedExtension(this: JSCommonJSModule, id: string, originalId?: string) {
   $assert(this);
   // Runs inside `$require`, which removes the require map entry if the user's handler lets this throw. `this` is
   // normally the module that the require placed for `id`; functionEsmLoadSync takes it as such only when the require
   // map holds it under `id`.
-  const namespace = $requireESM(id, this, this);
+  const namespace = $requireESM(id, this, this, originalId);
   // `this` itself comes back where the loader's fetch for this require gave `this` its CommonJS text, whose body ran
   // there (functionEsmLoadSync), so the body's exports stand, as after Bun's own require of the file.
   if (namespace === this) return;

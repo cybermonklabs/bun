@@ -190,23 +190,6 @@ static JSValue assignNamespace(Zig::GlobalObject* globalObject, JSObject* holder
     RELEASE_AND_RETURN(scope, JSC::call(globalObject, function, JSC::getCallData(function), jsUndefined(), arguments));
 }
 
-JSValue requireKeyedRecord(Zig::GlobalObject* globalObject, const String& key, JSObject* holder)
-{
-    auto& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    if (!holder)
-        holder = constructEmptyObject(globalObject);
-    Strong<JSObject> keptHolder(vm, holder);
-    auto completion = fillKeyedRecord(globalObject, key, holder);
-    RETURN_IF_EXCEPTION(scope, {});
-    Strong<Unknown> keptValue(vm, completion.value ? completion.value : jsUndefined());
-    if (completion.kind == KeyedCompletionKind::NamespacePending) {
-        assignNamespace(globalObject, holder, completion.value);
-        RETURN_IF_EXCEPTION(scope, {});
-    }
-    RELEASE_AND_RETURN(scope, holder->get(globalObject, WebCore::clientData(vm)->builtinNames().exportsPublicName()));
-}
-
 static KeyedCompletion serveTranspiled(Zig::GlobalObject* globalObject, const String& key, ErrorableResolvedSource& res, uint64_t tableId, unsigned text, JSCommonJSModule* module, bool owned, JSValue originalSpecifier)
 {
     auto& vm = globalObject->vm();
