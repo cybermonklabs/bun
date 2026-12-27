@@ -7731,14 +7731,16 @@ export function recordMatrixCells() {
 // Cells named `re-entry matrix [<point>/<does>/<route>/<state>/<decision>/<load>/<error>/<file>]`. An import of a key
 // that no load made is in flight under a live table, and user code runs at one point of its answer (`point`): the
 // import's own onLoad callback, a getter of its pending answer (`contents`, `loader`, an object answer's `exports`, or
-// its exports' `default`), `table.keyOf` (a build.module() module named as the key makes the fetch ask it),
-// `table.load` or `table.compiled`. There that code makes the key with runText (`make`, the record already filled by
-// Bun's own `require` before the import began), fills a record with an own route's `require` (`fill`), or both, in
-// either order. The record's `state` is how that `require` filled it: Bun's own read of the file, a table's own text,
-// a replaced Module._extensions handler that does not delegate, a user hook's decision, or the saved builtin on a
-// record that such a handler finished. The import's own answer (`decision`) is a hook's code or object answer, given
-// at once or pending, or none; `load` is what `table.load` gives the import: null, the decision it was given, or its
-// own text.
+// its exports' `default`), `table.keyOf`, `table.load` or `table.compiled`. Bun asks `keyOf` only for a request that
+// user code makes (loader.d.ts keyOf), here while the import's pending answer is held, or just before an import that
+// no hook answers: an owned `require` whose `options.paths` resolve the subject where `resolve` answered another key's
+// file, or, for `make`, the saved builtin handler called with another key's record and the subject's path. There that
+// code makes the key with runText (`make`, the record already filled by Bun's own `require` before the import began),
+// fills a record with an own route's `require` (`fill`), or both, in either order. The record's `state` is how that
+// `require` filled it: Bun's own read of the file, a table's own text, a replaced Module._extensions handler that does
+// not delegate, a user hook's decision, or the saved builtin on a record that such a handler finished. The import's
+// own answer (`decision`) is a hook's code or object answer, given at once or pending, or none; `load` is what
+// `table.load` gives the import: null, the decision it was given, or its own text.
 //
 // The import's fetch decides whether a record supersedes it after all hook user code, before `table.load`, and again
 // after `table.load` returns, before its text is compiled and `compiled` is told (eb0e56d9). A record supersedes it
@@ -7748,7 +7750,8 @@ export function recordMatrixCells() {
 // record, no table is asked after the decision, `compiled` is not told of the import's text, and the hook's code never
 // runs. `default` and `compiled` run after the key's entry took its text, so their cells keep the twin's outcome. The
 // twin runs the same user code at the latest native point before its import is answered: the hook's callback, the
-// pending answer's `contents` getter, or, with no hook, before the import.
+// pending answer's `contents` getter, or, with no hook, before the import; for `keyOf`, at the cap's moment, followed
+// by the request natively: a plain `require` of the subject, or the saved builtin's call.
 
 type ReentryPoint = "callback" | "contents" | "loader" | "exports" | "default" | "keyOf" | "load" | "compiled";
 type ReentryDoes = "make" | "fill" | "fill-make" | "make-fill";
@@ -7776,7 +7779,9 @@ const REENTRY_POINTS: [ReentryPoint, ReentryDecision[]][] = [
   ["loader", ["pending"]],
   ["exports", ["pending"]],
   ["default", ["pending"]],
-  ["keyOf", ["hook", "pending", "none"]],
+  // The pending answer holds the import while user code makes the request that asks keyOf; nothing holds a keyed
+  // import with no hook, since `load` answers synchronously.
+  ["keyOf", ["pending"]],
   ["load", ["hook", "pending", "none"]],
   // Only a JavaScript-family text that the import's entry takes is reported, which a hook's code is.
   ["compiled", ["hook"]],
@@ -7807,23 +7812,18 @@ for (const [point, decisions] of REENTRY_POINTS)
   for (const decision of decisions)
     for (const load of point === "load" ? (["null", "echo", "own"] as const) : (["null"] as const)) {
       if (load === "echo" && decision === "none") continue;
-      // A build.module() module named as the key takes the key's record out of Bun's require map when it is made
-      // (BunPlugin.cpp), and a `require` while it exists asks keyOf, which makes the key: no record that a `require`
-      // filled before the import meets keyOf, neither one to make the key for nor one for the saved builtin to fill.
-      if (point !== "keyOf")
-        for (const state of ["file", "handler", "decided"] as const)
-          for (const file of ["subject.json", "subject.cjs"])
-            addReentryCell({ point, does: "make", route: "R13", state, decision, load, error: "none", file });
+      for (const state of ["file", "handler", "decided"] as const)
+        for (const file of ["subject.json", "subject.cjs"])
+          addReentryCell({ point, does: "make", route: "R13", state, decision, load, error: "none", file });
       for (const [route, state, files] of REENTRY_FILLS)
-        if (route !== "SB" || point !== "keyOf")
-          for (const does of ["fill", "fill-make", "make-fill"] as const)
-            for (const file of files)
-              addReentryCell({ point, does, route, state, decision, load, error: "none", file });
+        for (const does of ["fill", "fill-make", "make-fill"] as const)
+          for (const file of files) addReentryCell({ point, does, route, state, decision, load, error: "none", file });
     }
-// User code that throws once it filled the record and made the key: the import fails with that error, as natively.
+// User code that throws once it filled the record and made the key: the import fails with that error, as natively. A
+// throw of keyOf fails the request that asked it, not the import (BunLoaderResolveOrigin.cpp ownedIdOfTarget).
 for (const [point, decisions] of REENTRY_POINTS)
   for (const decision of decisions)
-    if (decision !== "none")
+    if (decision !== "none" && point !== "keyOf")
       addReentryCell({
         point,
         does: "fill-make",
@@ -7834,6 +7834,26 @@ for (const [point, decisions] of REENTRY_POINTS)
         error: "throws",
         file: "subject.json",
       });
+// With no hook nothing holds the import, so the request that asks keyOf runs just before it: an import of the key that
+// keyOf made then meets, with no hook, a record that a hook decided, which is not the load's own, so Bun's own read of
+// the file answers it, as natively (fetchRequiredRecord).
+for (const [does, route] of [
+  ["make-fill", "R13"],
+  ["make-fill", "U13"],
+  ["fill", "O19-step"],
+  ["fill-make", "O19-step"],
+  ["make-fill", "O19-step"],
+] as const)
+  addReentryCell({
+    point: "keyOf",
+    does,
+    route,
+    state: "decided",
+    decision: "none",
+    load: "null",
+    error: "none",
+    file: "subject.json",
+  });
 // A reach of the key between answer time and the moment its entry holds its finished record gets Bun's own outcome,
 // whatever its hook answers (a5f20f12 point 1, e3d82ab0 condition 4): on each reach route, with the key unmade and made,
 // for each kind of answer, for no answer with an ES file, which Bun's own `require` reads and then binds the entry for,
@@ -7888,7 +7908,7 @@ function windowReachCalls(cell: ReentryCell): { fn: string; user?: string | null
 function reentryLabel(cell: ReentryCell): ReentryCell["label"] {
   if (cell.error !== "none" || cell.point === "default" || cell.point === "compiled") return null;
   // requireUnderKey makes the key as it starts, an owner's resolve answers it, a table's own answer makes it, and so
-  // does keyOf's answer once keyOf returns.
+  // does the key that keyOf gives the request that asked it, as keyOf returns.
   const fillMakes = cell.route === "U13" || cell.route.startsWith("O19") || cell.state === "table";
   if (cell.does === "fill" && !fillMakes && cell.point !== "keyOf") return null;
   // A record that a hook decided is not the load's own (loader.d.ts registerLoad): an import that its own hook decides,
@@ -7940,6 +7960,7 @@ const calls = [];
 const hookCalls = [];
 let filling = false;
 let required = null;
+let asked = null;
 const DECIDED = { decided: true };
 const CODE = 'globalThis.evaluations.push("hook");\nexport default "hook";\n';
 const OWN_TEXT = 'globalThis.evaluations.push("table");\nexport default "table";\n';
@@ -8009,10 +8030,10 @@ function act(point) {
   at = "import";
   if (c.error === "throws") throw new Error("re-entry threw");
 }
-// The twin has no table: what the cap runs in keyOf, load or compiled runs there at the latest native point before the
-// import is answered.
+// The twin has no table: what the cap runs in load or compiled runs there at the latest native point before the import
+// is answered.
 const actsAt =
-  c.cap || !["keyOf", "load", "compiled"].includes(c.point)
+  c.cap || !["load", "compiled"].includes(c.point)
     ? c.point
     : c.decision === "hook"
       ? "callback"
@@ -8067,6 +8088,7 @@ function installImportHook() {
     setup(build) {
       build.onLoad({ filter: /subject\.[a-z]+$/ }, args => {
         hookCalls.push({ path: rel(args.path), for: "import" });
+        hookEntered = true;
         entered.resolve();
         if (actsAt === "callback") act("callback");
         if (c.decision === "hook") return answer();
@@ -8077,18 +8099,28 @@ function installImportHook() {
     },
   });
 }
-let importHookLater = false;
+let hookEntered = false;
+let importSettled = false;
+// Another key of the load: the one that resolve answers the request that asks keyOf, and, for make, the key of the
+// record that the saved builtin is called with.
+const other = dir + "/other" + extension + (c.cap ? "?" + Q : "");
+let answerOther = false;
+let asking = false;
 if (c.cap)
   L.registerLoad({
     queries: [Q],
     boundModule: {},
     resolve(specifier) {
       if (specifier !== "./" + c.file) return null;
+      if (answerOther) {
+        answerOther = false;
+        return { key: other };
+      }
       noteMade("resolve");
       return { key: id };
     },
     load(key, user, text) {
-      calls.push({ fn: "load", key: rel(key), user: user ? "decision" : null, text, filling, at });
+      calls.push({ fn: "load", key: rel(key), user: user ? "decision" : null, text, filling, asking, at });
       if (filling) {
         if (c.state !== "table") return null;
         noteMade("load");
@@ -8102,18 +8134,14 @@ if (c.cap)
     },
     require: key => createRequire(key.split("?")[0]),
     compiled(key, text, source, by) {
-      calls.push({ fn: "compiled", key: rel(key), text, by, filling, at });
+      calls.push({ fn: "compiled", key: rel(key), text, by, filling, asking, at });
       if (!filling && c.point === "compiled" && by === "import") act("compiled");
     },
     builtin: () => false,
     keyOf(path) {
-      calls.push({ fn: "keyOf", path: rel(path), filling, at });
+      calls.push({ fn: "keyOf", path: rel(path), filling, at, entered: hookEntered, settled: importSettled });
+      if (path !== plain) return null;
       if (c.point === "keyOf") act("keyOf");
-      if (importHookLater) {
-        importHookLater = false;
-        installImportHook();
-      }
-      // keyOf's answer makes the key as keyOf returns, before the import's hooks are asked.
       made.push({ by: "keyOf", at: "keyOf" });
       return id;
     },
@@ -8122,23 +8150,46 @@ if (c.route === "SB") {
   Module._extensions[extension] = handler;
   require(id);
 }
+if (c.point === "keyOf" && c.does === "make") {
+  Module._extensions[extension] = handler;
+  require(other);
+  Module._extensions[extension] = own;
+}
 if (c.does === "make") fill();
-if (c.cap && c.point === "keyOf") {
-  importHookLater = true;
-  Bun.plugin({
-    name: "names the key",
-    setup(build) {
-      build.module(id, () => ({ exports: { virtual: true }, loader: "object" }));
-    },
+// The request that asks keyOf about the subject. The cap's owned require gets the other key from resolve, and its
+// paths resolve the subject, whose record keyOf's user code filled; the saved builtin, called with the other key's
+// record and the subject's path, asks too. The twin runs that user code, then makes the request natively.
+function keyOfRequest() {
+  if (!c.cap) act("keyOf");
+  if (c.does === "make") {
+    // Bun has no saved builtin of .cjs; the .js one is the builtin that runs a CommonJS file.
+    (own ?? Module._extensions[".js"])(require.cache[other], plain);
+    return require.cache[other].exports;
+  }
+  if (!c.cap) return requirer.require("./" + c.file);
+  answerOther = true;
+  return L.requireWithOwner(dir + "/requirer.cjs?" + Q, requirer.require, "./" + c.file, () => undefined, {
+    paths: [dir],
   });
 }
+function askKeyOf() {
+  asking = true;
+  try {
+    asked = { value: rel(see("asked", keyOfRequest())) };
+  } catch (error) {
+    asked = failure(error);
+  }
+  asking = false;
+}
 if (actsAt === "before") act("before");
-if (!importHookLater) installImportHook();
+if (c.point === "keyOf" && c.decision === "none") askKeyOf();
+installImportHook();
 at = "import";
 const importing = reached(import(id));
-// A keyOf that throws fails the import before its hooks are asked.
+importing.then(() => (importSettled = true));
 if (c.decision === "pending") {
   await Promise.race([entered.promise, importing]);
+  if (c.point === "keyOf") askKeyOf();
   release();
 }
 const imported = await importing;
@@ -8150,6 +8201,7 @@ console.log(
       acted,
       imported,
       required,
+      asked,
       identity: identity(),
       cached: entry ? { loaded: entry.loaded, exports: rel(entry.exports) } : null,
       // The child edges of the module whose require the O19 routes make, which Bun's own require adds for a CommonJS
@@ -8178,6 +8230,7 @@ function reentryFiles(cell: ReentryCell, role: "cap" | "twin"): Record<string, s
     // A table's own text stands for the file: the twin's file holds it.
     [cell.file]: text(!cap && cell.state === "table" ? "table" : "file"),
     "table-text": text("table"),
+    ...(cell.point === "keyOf" ? { [`other${extensionOf(cell.file)}`]: text("other") } : {}),
     "requirer.cjs": "module.exports = { load: id => require(id), require };\n",
     "cell.json": JSON.stringify({ ...cell, cap, tableLoader: json ? "json" : "js" }),
     [`${role}.mjs`]: REENTRY_CHILD,
@@ -8249,15 +8302,25 @@ function reentryJudge(cell: ReentryCell, twin: ChildRun, cap: ChildRun, messageT
     );
     replaceMessage(required!.error!, nativeKeyMessage(messageTwin, cell.id, `<dir>/${cell.file}?${Q}`));
   }
+  if (cell.point === "keyOf") {
+    const before = cell.decision === "none";
+    same(
+      "setup",
+      "calls.keyOf",
+      (capRecord.calls as { fn: string; path?: string; at?: string; entered?: boolean; settled?: boolean }[])
+        .filter(call => call.fn === "keyOf")
+        .map(({ path, at, entered, settled }) => ({ path, at, entered, settled })),
+      [{ path: `<dir>/${cell.file}`, at: before ? "setup" : "import", entered: !before, settled: false }],
+      before
+        ? "one keyOf of the subject, asked just before the import"
+        : "one keyOf of the subject, asked while the import's hook has entered and the import has not settled",
+    );
+  }
   const want = reentryWant(cell, twinRecord, capRecord);
   const fields: Record<string, { cap: unknown; want: unknown }> = {};
-  // The twin runs keyOf's, load's and compiled's code in the hook, so only the set of hook calls compares; a keyOf that
-  // throws fails the fetch before its hooks are asked.
+  // The twin runs load's and compiled's code in the hook, so only the set of hook calls compares.
   const capHooks = capRecord.hookCalls.map((call: unknown) => JSON.stringify(call)).sort();
-  const twinHooks =
-    cell.point === "keyOf" && cell.error === "throws"
-      ? []
-      : twinRecord.hookCalls.map((call: unknown) => JSON.stringify(call)).sort();
+  const twinHooks = twinRecord.hookCalls.map((call: unknown) => JSON.stringify(call)).sort();
   if (!Bun.deepEquals(capHooks, twinHooks)) fields.hookCalls = { cap: capRecord.hookCalls, want: twinHooks };
   for (const field of Object.keys(want))
     if (!Bun.deepEquals(comparisonValue(capRecord[field], want[field], field), want[field]))
@@ -8273,9 +8336,12 @@ function reentryJudge(cell: ReentryCell, twin: ChildRun, cap: ChildRun, messageT
     if (!(capRecord.made as { at: string }[]).some(call => call.at === cell.point))
       fields.label = { cap: capRecord.made, want: `the key made at ${cell.point}, before the import is answered` };
     // Once a record supersedes the import, the import asks no table after it decided so, and `compiled` is not told
-    // of its text: no call before `table.load`, the `load` alone after it. The setup's own requests are not the import's.
-    const own = (capRecord.calls as { fn: string; filling: boolean; at: string; user?: string | null }[])
-      .filter(call => !call.filling && call.at !== "setup" && call.fn !== "keyOf")
+    // of its text: no call before `table.load`, the `load` alone after it. The setup's own requests, and the request
+    // that asks keyOf, are not the import's.
+    const own = (
+      capRecord.calls as { fn: string; filling: boolean; asking?: boolean; at: string; user?: string | null }[]
+    )
+      .filter(call => !call.filling && !call.asking && call.at !== "setup" && call.fn !== "keyOf")
       .map(call => (call.fn === "load" ? { fn: call.fn, user: call.user } : { fn: call.fn }));
     const ruled = cell.point === "load" ? [{ fn: "load", user: cell.decision === "none" ? null : "decision" }] : [];
     if (!Bun.deepEquals(own, ruled)) fields.calls = { cap: own, want: ruled };
@@ -9877,13 +9943,15 @@ if (c.cap && !plainRoute)
     queries: [Q],
     boundModule: { default: {} },
     resolve: specifier =>
-      specifier === "./r.js"
-        ? { key: id }
-        : specifier === "./r2.js"
-          ? { key: id2 }
-          : /^\.\/t\d+\.js$/.test(specifier)
-            ? { key: dir + specifier.slice(1) + "?" + Q }
-            : null,
+      S.answerOther && specifier === "./r.js"
+        ? ((S.answerOther = false), { key: id2 })
+        : specifier === "./r.js"
+          ? { key: id }
+          : specifier === "./r2.js"
+            ? { key: id2 }
+            : /^\.\/t\d+\.js$/.test(specifier)
+              ? { key: dir + specifier.slice(1) + "?" + Q }
+              : null,
     load(key, user, n) {
       S.tableCalls.push({ fn: "load", key, text: n, user: user ? (user.loader ?? "decision") : null, ord: ++ord });
       if (c.nullLoad) return null;
@@ -10814,31 +10882,33 @@ const NAMED = {
   },
   "carrier/pending-hook-commonjs": () => pendingImport(),
   "carrier/pending-hook-null": () => pendingImport({ load: () => null }),
-  // servesVirtualModule asks table.keyOf only for a key that is itself a registered module name (the whole key, query
-  // included) and that no load owns yet; keyOf gives the key back, so the load serves it and the module never does,
-  // and the twin, with no table, registers nothing.
+  // An owned require whose options.paths resolve r.js, where resolve answers r2.js's key for that one request, asks
+  // table.keyOf about r.js while the import's hook answer is pending; keyOf takes there and gives the key, whose record
+  // the owned require then gets. The twin takes at the same moment and then requires the key.
   async "carrier/take-in-keyOf"() {
-    if (c.cap) {
-      Bun.plugin({
-        name: "registered name",
-        setup(build) {
-          build.module(id, () => ({ exports: { fromModule: true }, loader: "object" }));
-        },
-      });
+    if (c.cap)
       S.keyOf = p => {
-        if (p === path && !S.tookInKeyOf) {
-          S.tookInKeyOf = true;
+        if (p !== path) return null;
+        S.tookInKeyOf = S.pendingCount === 1 && S.request === null;
+        innerRequire();
+        return id;
+      };
+    await pendingImport({
+      meanwhile: () => {
+        let asked;
+        if (c.cap) {
+          S.answerOther = true;
+          asked = outcome(() =>
+            L.requireWithOwner(entryId, createRequire(dir + "/e.mjs"), "./r.js", () => undefined, { paths: [dir] }),
+          );
+        } else {
           innerRequire();
+          asked = outcome(() => require(id));
         }
-        return p === path ? id : null;
-      };
-      S.load = (key, user, n) => {
-        if (key !== id) return null;
-        captureA();
-        return S.innerRequiring ? answerOf(runFile(path, { exports: {} })) : answerOf({ outer: true });
-      };
-    } else binderTwin();
-    await requestImport(c.cap ? null : innerRequire);
+        S.extra.asked = asked.out;
+        S.extra["asked~inner"] = asked.raw !== undefined && asked.raw === S.innerValue;
+      },
+    });
     S.extra.tookInKeyOf = c.cap ? !!S.tookInKeyOf : true;
   },
   async "carrier/take-for-K2-nested"() {
@@ -12175,7 +12245,7 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
   const anchors = ["carrier/pending-hook-commonjs", "carrier/two-dynamic-roots",
     "carrier/stale-earlier-import-binder", "carrier/removed-and-collected",
     "carrier/static-beside-dynamic-root", "carrier/static-and-sync-refetch", "carrier/drop-while-pending",
-    "carrier/never-settles-continuation-collected", "carrier/abandoned-rejected"];
+    "carrier/never-settles-continuation-collected", "carrier/abandoned-rejected", "carrier/take-in-keyOf"];
   const tableTake = name === "carrier/take-inside-table-load";
   const noTake = name === "carrier/take-inside-table-load/no-take";
   const sync = name === "carrier/sync-no-hook-read-for-itself";
@@ -12225,6 +12295,8 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
   if (stale) extra = { first: result(through(ns)) };
   if (beside) extra = { static: result(through(ns)), "static~root": true };
   if (refetch) extra = { refetch: result(ns) };
+  // pending-hook-commonjs's take, made inside the keyOf of an owned require, which gets the require's record.
+  if (name === "carrier/take-in-keyOf") extra = { asked: result(value), "asked~inner": true, tookInKeyOf: true };
   if (tableTake || noTake) extra = {
     stages: [
       { at: "outer-load", cacheAbsent: true, user: "js" },
@@ -12318,6 +12390,7 @@ function rsCarrierExpectedCalls(cell: RsCell): Record<string, unknown>[] | undef
       load(1, null),
       ...(name.endsWith("/lazy-cjs-throw") ? [load(2), compiled("r.js", 2)] : []),
     ];
+  if (name === "carrier/take-in-keyOf") return [{ fn: "keyOf", path: "<dir>/r.js" }, load(1)];
   if (name === "carrier/pending-hook-commonjs" || name === "carrier/two-dynamic-roots") want = [load(1)];
   else if (name === "carrier/stale-earlier-import-binder" || name === "carrier/removed-and-collected")
     want = [...entry("e.mjs"), ...entry("e2.mjs"), load(1), load(2)];
@@ -12818,8 +12891,22 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
       [true, false],
       "two objects equal in value that the identity pair tells apart",
     );
-  if (cell.named === "carrier/take-in-keyOf")
-    same("setup", "a take inside table.keyOf", (k.extra as Record<string, unknown>).tookInKeyOf, true, "expected");
+  if (cell.named === "carrier/take-in-keyOf") {
+    same(
+      "setup",
+      "tableCalls.keyOf",
+      (k.tableCalls as { fn: string; path?: string }[]).filter(call => call.fn === "keyOf").map(call => call.path),
+      ["<dir>/r.js"],
+      "one keyOf of r.js, from the owned require whose options.paths resolve it",
+    );
+    same(
+      "setup",
+      "a take inside table.keyOf",
+      (k.extra as Record<string, unknown>).tookInKeyOf,
+      true,
+      "the take inside keyOf, before the import settles",
+    );
+  }
   const label = rsLabelOf(cell);
   if (label && !label.guard(k))
     same("cap", "label", { label: label.ruling, cap: k }, label.ruling, "the label's guard");
@@ -13257,6 +13344,7 @@ const RS_CATALOG_CHANGED: Record<string, true> = {
   "carrier/late-reject-after-replacement": true,
   "carrier/replaced-by-module-from-setup": true, "carrier/replaced-by-module-through-kept-build": true,
   "carrier/reentry-while-new": true,
+  "carrier/take-in-keyOf": true,
 };
 const RS_CATALOG_NATIVE_FIELDS = ["request", "inner", "nested", "cache", "later", "importedAgain",
   "cacheAtEnd", "modules", "identity", "evaluations", "hookCalls", "extra"];
@@ -13596,6 +13684,8 @@ export function oracleCatalog() {
           ? "Oracle change (22d329db): the expectation is the native P twin; the retained commit10 cap record predates keepsOwnDecision and carries the table CommonJS answer's values, so only a run of a build with keepsOwnDecision qualifies."
         : name === "carrier/reentry-while-new" || name === "carrier/reentry-record-first"
           ? "Changed twin (9838d6bf, f7a47b40): the onLoad-hook twin's values go; Bun's own read of the CommonJS file supplies every compared field."
+        : name === "carrier/take-in-keyOf"
+          ? "Changed fixture in both roles (a8d050ed item 1): pending-hook-commonjs's operation, whose take is made inside table.keyOf of an owned require whose options.paths resolve r.js, and which gets the require's record; the twin takes at the same moment and requires the key. Retained records measure a registered build.module() name, which Bun never offers to keyOf."
         : RS_REFETCH_NO_MATCH.some(mode => name === `carrier/consumed/${mode}`)
           ? "Changed fixture in both roles: clear hooks inside decided call 2 and reinstall after require; the refetch meets no callback. Historical refused-answer records do not establish either corrected post-ask route. Only hook-dependent fields change; every non-hook native comparison remains."
         : rsHookEsTwin(cell)
@@ -13872,6 +13962,19 @@ export function oracleCatalog() {
       setupProof: "Both roles require hookEntered:true, parentSettled:false and zero probe hooks/table calls; cap additionally requires one keyOf(v.mjs). No virtual name is registered.",
       source: "loader.d.ts:349-356; BunLoaderResolveOrigin.cpp:348-356,256-283; BunLoaderKeyedLoad.cpp:1379-1395",
       ruling: "d5180fab; runtime observation required",
+    },
+    reentryKeyOfSetup: {
+      cells:
+        "re-entry matrix [keyOf/<does>/<route>/<state>/pending/null/none/<file>], the five keyOf/<does>/<route>/decided/none/null/none/subject.json cells, and rs matrix [named/carrier/take-in-keyOf]",
+      capOperation:
+        "Hold import(K) at its pending hook answer; with no hook, make the request just before import(K). fill, fill-make and make-fill: requireWithOwner(requirer.cjs?Q, requirer.require, './<file>', () => undefined, { paths: [dir] }), whose resolve answers <dir>/other.<ext>?Q for that one request, so native paths resolution gives the subject and Bun asks table.keyOf(<dir>/<file>), which runs the cell's code and gives K; the owned require then gets the record under K. make: the saved builtin (.js for a .cjs file) called with the record of <dir>/other.<ext>?Q, which a replaced handler finished, and the subject's path, so Bun asks table.keyOf(<dir>/<file>) too. take-in-keyOf: pending-hook-commonjs's take, made inside that keyOf.",
+      twinOperation:
+        "Hold the same import(P); run the cell's code at the same moment, then requirer.require('./<file>') (the rs cell: require(P)), or the saved builtin with the record of <dir>/other.<ext> and P.",
+      setupProof:
+        "The cap records exactly one keyOf(<dir>/<file>), asked while the import's hook has entered and the import has not settled (with no hook: in the setup, before the import), and the cell's code ran there (rs: tableCalls keyOf [r.js] and tookInKeyOf). No virtual name is registered.",
+      source:
+        "loader.d.ts:120-124,275-279,391-398; BunLoaderResolveOrigin.cpp:239-271 (ownedIdOfTarget); BunLoaderCompileCommonJS.cpp:141-160; JSCommonJSExtensions.cpp:131-137 (no .cjs builtin)",
+      ruling: "a8d050ed item 1; f7a47b40 (the five no-hook .json cells)",
     },
     r1StandingRecordReuse: {
       esRequire:
