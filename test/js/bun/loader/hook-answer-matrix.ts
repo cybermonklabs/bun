@@ -9870,8 +9870,9 @@ if (c.cap && !plainRoute)
       return S.load ? S.load(key, user, n) : null;
     },
     require: key => createRequire(key.split("?")[0]),
-    compiled(key, n) {
-      S.tableCalls.push({ fn: "compiled", key, text: n, ord: ++ord });
+    compiled(key, n, source, by, loader) {
+      S.tableCalls.push(loader === undefined ? { fn: "compiled", key, text: n, by, ord: ++ord }
+        : { fn: "compiled", key, text: n, by, loader, ord: ++ord });
     },
     keyOf(p) {
       S.tableCalls.push({ fn: "keyOf", path: p, ord: ++ord });
@@ -11950,7 +11951,7 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
       hookCalls: Array.from({ length: 3 }, () => ({ path: "<dir>/r.js" })),
       tableCalls: [
         { fn: "load", key: `<dir>/e.mjs?${Q}`, text: 1, user: null },
-        { fn: "compiled", key: `<dir>/e.mjs?${Q}`, text: 1 },
+        { fn: "compiled", key: `<dir>/e.mjs?${Q}`, text: 1, by: "import", loader: "js" },
       ],
       evaluations: 0, originalRequest: { pending: "pending" },
     };
@@ -12208,10 +12209,16 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
 function rsCarrierExpectedCalls(cell: RsCell): Record<string, unknown>[] | undefined {
   const name = cell.named;
   const key = `<dir>/r.js?${Q}`;
-  const entry = (file: string) => [
-    { fn: "load", key: `<dir>/${file}?${Q}`, text: 1, user: null },
-    { fn: "compiled", key: `<dir>/${file}?${Q}`, text: 1 },
-  ];
+  // loader.d.ts compiled: an import reports the text that Bun reads after a null load answer, or the text of a user
+  // hook's decision that a null answer leaves standing, under load's number, with by "import" and its loader.
+  const compiled = (file: string, text = 1) => ({
+    fn: "compiled",
+    key: `<dir>/${file}?${Q}`,
+    text,
+    by: "import",
+    loader: "js",
+  });
+  const entry = (file: string) => [{ fn: "load", key: `<dir>/${file}?${Q}`, text: 1, user: null }, compiled(file)];
   const load = (text: number, user: string | null = "js") => ({ fn: "load", key, text, user });
   // The removed captured entry keeps its own hook answer (keepsOwnDecision), the require serves that text and E2 gets
   // it as provided text, so no fetch asks `load` for r.js; this call expectation outlives the cell's record literal.
@@ -12229,7 +12236,7 @@ function rsCarrierExpectedCalls(cell: RsCell): Record<string, unknown>[] | undef
     return [
       ...(owned ? [...entry("e.mjs"), load(1, null)] : []),
       { fn: "load", key: `<dir>/e2.mjs?${Q}`, text: 1, user: "js" },
-      { fn: "compiled", key: `<dir>/e2.mjs?${Q}`, text: 1 },
+      compiled("e2.mjs"),
       ...(owned ? [load(2, null)] : []),
     ];
   }
@@ -12237,8 +12244,11 @@ function rsCarrierExpectedCalls(cell: RsCell): Record<string, unknown>[] | undef
     return [...entry("e.mjs"), ...entry("e2.mjs"),
       ...(name.startsWith("carrier/persistent-provider-") ? [load(1)] : [])];
   if (name?.startsWith("carrier/consumed/fetching-pending/"))
-    return [...entry("e.mjs"), load(1, null),
-      ...(name.endsWith("/lazy-cjs-throw") ? [load(2), { fn: "compiled", key, text: 2 }] : [])];
+    return [
+      ...entry("e.mjs"),
+      load(1, null),
+      ...(name.endsWith("/lazy-cjs-throw") ? [load(2), compiled("r.js", 2)] : []),
+    ];
   if (name === "carrier/pending-hook-commonjs" || name === "carrier/two-dynamic-roots") want = [load(1)];
   else if (name === "carrier/stale-earlier-import-binder" || name === "carrier/removed-and-collected")
     want = [...entry("e.mjs"), ...entry("e2.mjs"), load(1), load(2)];
@@ -12863,7 +12873,7 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
     const wantCalls = [
       { fn: "load", key: `<dir>/r.js?${Q}`, text: 1, user: null },
       { fn: "load", key: `<dir>/r.js?${Q}`, text: 2, user: null },
-      { fn: "compiled", key: `<dir>/r.js?${Q}`, text: 1 },
+      { fn: "compiled", key: `<dir>/r.js?${Q}`, text: 1, by: "import", loader: "js" },
     ];
     if (!Bun.deepEquals(gotCalls, wantCalls))
       unequal["tableCalls.r"] = { cap: gotCalls, want: wantCalls };
@@ -13337,8 +13347,12 @@ export function oracleCatalog() {
       const byKey = rsCallsByKey(rsCarrierExpectedCalls(cell)!);
       rule("tableCalls", "excluded-unmatched-stage",
         "Raw ord is observed-only metadata, not a numeric contract. Every other raw property is compared in derived.tableCallsByKey, preserving same-key order; cross-key order has no oracle.");
-      rule("derived.tableCallsByKey", "contract-literal",
-        `${sourceReason} RS_CHILD registerLoad records fn/key/path/text/user; callback phase/step are not recorded by this fixture. rsCarrierCalls drops only ord and compares each same-key callback sequence.`, byKey);
+      rule(
+        "derived.tableCallsByKey",
+        "contract-literal",
+        `${sourceReason} RS_CHILD registerLoad records fn/key/path/text/user, and compiled's by and loader; callback phase/step are not recorded by this fixture. rsCarrierCalls drops only ord and compares each same-key callback sequence.`,
+        byKey,
+      );
       rsCatalogSet(expectedRecord, "derived.tableCallsByKey", byKey);
       const order = rsCarrierOrder(cell);
       if (order) {
@@ -13439,7 +13453,7 @@ export function oracleCatalog() {
       const wantCalls = [
         { fn: "load", key: `<dir>/r.js?${Q}`, text: 1, user: null },
         { fn: "load", key: `<dir>/r.js?${Q}`, text: 2, user: null },
-        { fn: "compiled", key: `<dir>/r.js?${Q}`, text: 1 },
+        { fn: "compiled", key: `<dir>/r.js?${Q}`, text: 1, by: "import", loader: "js" },
       ];
       rule("tableCalls", "contract-literal",
         "Own keyed file read after a qualifying take empties require.cache reports compiled under load's text number without asking load again.",
