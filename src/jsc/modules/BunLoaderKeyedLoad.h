@@ -422,7 +422,8 @@ void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF:
 // back to Bun's own keyed read under load's text number when a qualifying take leaves an undecided import's cache
 // empty. For an untyped import of an unmade key with a non-require-placed JSCommonJSModule already in `require.cache`,
 // user `onLoad` hooks run first and win directly without asking `table.load`; when no hook answers, that cached module
-// binds without asking `table.load`.
+// binds without asking `table.load` where Bun's own read of the file gives CommonJS, and any other file goes on to
+// `table.load` and Bun's own read.
 template<bool allowPromise>
 JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, JSCommonJSModule* target, JSCommonJSModule* binder, std::optional<ResolvedFile>* = nullptr, HookCallFailure* = nullptr, bool* retiredToVirtual = nullptr, JSC::ScriptFetchParameters::Type rawType = JSC::ScriptFetchParameters::Type::JavaScript, JSC::JSValue originalSpecifier = {});
 

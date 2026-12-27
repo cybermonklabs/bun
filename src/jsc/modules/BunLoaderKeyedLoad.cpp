@@ -831,6 +831,27 @@ static bool keepsOwnDecision(Zig::GlobalObject* globalObject, const KeyedFetch& 
     return !captured || captured != globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(globalObject->vm(), fetch.key), ScriptFetchParameters::Type::JavaScript);
 }
 
+// Whether Bun's own read of the key's plain path gives CommonJS, the only result for which Bun's own import binds a
+// module that its require cache holds for the file (createCommonJSModule): a data file or an ES module is its own
+// module. Nothing of this read is kept or told to the table.
+static bool readGivesCommonJS(Zig::GlobalObject* globalObject, const KeyedFetch& fetch)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    BunLoaderType loader = BunLoaderTypeNone;
+    BunString read = Zig::BunStringEmpty;
+    ErrorableResolvedSource readResult;
+    int32_t outcome = BunLoader__readKeyedFile(globalObject, &fetch.file, nullptr, false, &loader, &read, &readResult);
+    RETURN_IF_EXCEPTION(scope, false);
+    if (outcome != readJavaScript)
+        return false;
+    String source = read.transferToWTFString();
+    ErrorableResolvedSource res;
+    String written;
+    transpileKeyedText(globalObject, fetch.key, &fetch.file, fetch.tableId, fetch.referrer, Zig::toEncodedSlice(source.impl()), loader, res, keyedModuleTypeOf(globalObject, fetch), fetch.type, &written);
+    RETURN_IF_EXCEPTION(scope, false);
+    return res.success && res.result.value.isCommonJSModule;
+}
+
 // Contract (loader.d.ts TableAnswer): pre-table reuse of a made key's record needs the load's current own module. A
 // take is a table's CommonJS answer to a `require`, which makes a CommonJS module, so it selects the cache module, or
 // Bun's own keyed read under load's text number when the cache is empty, only for a fetch that no user hook decided; an
@@ -869,8 +890,12 @@ static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject,
     } else if (!commonJSAnswer && !fetch.refetchOwned && fetch.type.isNull() && !decision && fetch.placedBeforeFetch && !globalObject->m_loadTables.isOwnedKey(fetch.key)) {
         auto* required = requiredCommonJSModule(globalObject, jsString(vm, fetch.key));
         RETURN_IF_EXCEPTION(scope, std::nullopt);
-        if (required && !required->placedByRequire)
-            superseding = JSValue(JSSourceCode::create(vm, requiredCommonJSModuleSource(fetch.key)));
+        if (required && !required->placedByRequire) {
+            bool commonJS = readGivesCommonJS(globalObject, fetch);
+            RETURN_IF_EXCEPTION(scope, std::nullopt);
+            if (commonJS)
+                superseding = JSValue(JSSourceCode::create(vm, requiredCommonJSModuleSource(fetch.key)));
+        }
     }
     if (!superseding || !decision)
         return superseding;

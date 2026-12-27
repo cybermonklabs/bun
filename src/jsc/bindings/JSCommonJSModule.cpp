@@ -1898,9 +1898,21 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                                 // On error, remove the module from the require map
                                 // so that it can be re-evaluated on the next require.
                                 if (!keep) {
-                                    requireMap->remove(globalObject, moduleObject->filename());
+                                    // Bun's own import evicts the failed module by its filename. Under a load's key,
+                                    // the key's plain path stands for the filename (loader.d.ts registerLoad), so a
+                                    // module whose filename is that path leaves the key's entry.
+                                    JSValue evicted = moduleObject->filename();
+                                    String key = moduleKey.string();
+                                    auto& tables = globalObject->m_loadTables;
+                                    if (evicted.isString() && (tables.tableOfKey(key) || tables.isOwnedKey(key))) {
+                                        String filename = asString(evicted)->value(globalObject);
+                                        RETURN_IF_EXCEPTION(scope, void());
+                                        if (filename != key && tables.plainPathOfKey(key) == filename)
+                                            evicted = keyValue;
+                                    }
+                                    requireMap->remove(globalObject, evicted);
                                     RETURN_IF_EXCEPTION(scope, void());
-                                    clearFailedOwnModule(globalObject, moduleObject, moduleObject->filename());
+                                    clearFailedOwnModule(globalObject, moduleObject, evicted);
                                     RETURN_IF_EXCEPTION(scope, void());
                                 }
 

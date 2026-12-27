@@ -6628,7 +6628,7 @@ type RecordTable = "live" | "dropped" | "hook-drops" | "load-drops";
 // handler is the one Bun's own `require` of the file calls. `user-filled`: user code made a record, marked it loaded,
 // ran the file's body in it itself and put it in require.cache, as a loader that runs a walk's CommonJS body does;
 // `user-filled-required` then requires the key; `user-loaded`: user code made a record with exports of its own and
-// marked it loaded.
+// marked it loaded; `user-unloaded`: the same record, not marked loaded.
 type RecordState =
   | "none"
   | "waiting"
@@ -6644,7 +6644,8 @@ type RecordState =
   | "loaded-false"
   | "user-filled"
   | "user-filled-required"
-  | "user-loaded";
+  | "user-loaded"
+  | "user-unloaded";
 type RecordDecision = "table-null" | "table-own" | "no-hook" | "hook-settled" | "hook-pending" | "hook-rejects";
 type RecordError = "none" | "load-throws" | "compiled-throws";
 // When the cell makes the key: `made`, before the request (on O19, the owner's resolve in it); `unmade`, never, so
@@ -6943,6 +6944,23 @@ for (const key of ["made", "unmade"] as const)
       error: "none",
       file,
     });
+// Before an import of an unmade key, a record that user code placed binds only where Bun's own read of the file gives
+// CommonJS, `.cjs` or a typeless package's `.js` whose text has no module syntax, and one that is not marked loaded fails
+// it and leaves the cache; an ES file is the import's own module, and the record stays.
+for (const state of ["user-loaded", "user-unloaded"] as const)
+  for (const file of state === "user-loaded"
+    ? ["subject.mjs", "typeless-cjs.js"]
+    : ["subject.cjs", "subject.mjs", "typeless-cjs.js"])
+    addRecordCell({
+      family: "meet",
+      route: "import",
+      key: "unmade",
+      table: "live",
+      state,
+      decision: "table-null",
+      error: "none",
+      file,
+    });
 
 // A record that Bun's own `require` filled from the file under a made key, then its table dropped: a later import
 // that a hook decides still binds that record, as every later request of a key that a load made does.
@@ -7022,10 +7040,12 @@ function recordLabel(cell: RecordCell): RecordCell["label"] {
 const RECORD_FAILED = { error: newError("Error", "Failed to evaluate module") };
 // A text of a file of the cell's route: an unknown extension's is ES where requireUnderKey compiles it, since that
 // refuses a CommonJS body, as `subject.js`'s own text is ES on the routes that use it. `kind-open.js` writes no syntax
-// that decides its kind; `reexport.js` gives `other.cjs`'s exports as its own.
+// that decides its kind; `reexport.js` gives `other.cjs`'s exports as its own; `typeless-cjs.js`, in a package with no
+// `type`, sets `module.exports` and writes no module syntax, so Bun reads it as CommonJS.
 function recordBody(file: string, from: string, route: string) {
   if (file === "kind-open.js") return "globalThis.bodies++;\n";
   if (file === "reexport.js") return 'globalThis.bodies++;\nmodule.exports = require("./other.cjs");\n';
+  if (file === "typeless-cjs.js") return `globalThis.bodies++;\nmodule.exports = { from: "${from}" };\n`;
   switch (extensionOf(file)) {
     case ".json":
       return `{ "from": "${from}" }\n`;
@@ -7190,13 +7210,13 @@ const finishedByHandler = [
 const waiting = c.state === "waiting" || c.state === "waiting-mocked";
 const mocking = c.state.endsWith("-mocked") ? (await import("bun:test")).mock : null;
 const mockRecord = () => mocking.module(id, () => ({ mocked: true }));
-// A record that user code makes, marks loaded and puts in require.cache, running the file's body in it itself or
-// writing its exports.
+// A record that user code makes, marks loaded unless the cell's state says not, and puts in require.cache, running
+// the file's body in it itself or writing its exports.
 function makeUserRecord() {
   const record = new Module(id);
   record.filename = plain;
-  record.loaded = true;
-  if (c.state === "user-loaded") record.exports = { fromUser: true };
+  record.loaded = c.state !== "user-unloaded";
+  if (c.state === "user-loaded" || c.state === "user-unloaded") record.exports = { fromUser: true };
   else
     new Function("exports", "require", "module", "__filename", "__dirname", readFileSync(plain, "utf8")).call(
       record.exports,
@@ -7413,6 +7433,7 @@ function recordFiles(cell: RecordCell, role: "cap" | "twin"): Record<string, str
     ...(scenario.file === "reexport.js"
       ? { "other.cjs": 'globalThis.bodies++;\nmodule.exports = { from: "other" };\n' }
       : {}),
+    ...(scenario.file === "typeless-cjs.js" ? { "package.json": "{}\n" } : {}),
     "cell.json": JSON.stringify(config),
     [`${role}.mjs`]: RECORD_CHILD,
   };
@@ -7457,11 +7478,18 @@ export function recordMatrixCalls(cell: RecordCell) {
     if (cell.route === "require") return [];
     if (madeBeforeRequest(cell.key, cell.state, cell.decision) && cell.state !== "none") return [];
     if (cell.decision === "hook-rejects") return [];
+    // A record that user code placed binds an unmade key's import, or fails it, with no table call where Bun's own read
+    // of the file gives CommonJS; any other file goes on to `load` and Bun's own read, whose JavaScript-family text is
+    // reported.
+    const placed = cell.state === "user-loaded" || cell.state === "user-unloaded";
+    if (placed && (cell.file.endsWith(".cjs") || cell.file === "typeless-cjs.js")) return [];
     // A record that user code made asked no table in the setup.
     const text = cell.state === "none" || cell.state.startsWith("user-") ? 1 : 2;
     const forwarded = hookDecides(cell.decision);
     const reported =
-      cell.error !== "load-throws" && (forwarded || (cell.decision === "table-null" && cell.state === "none"));
+      cell.error !== "load-throws" &&
+      (forwarded ||
+        (cell.decision === "table-null" && (cell.state === "none" || (placed && cell.file.endsWith(".mjs")))));
     return [loadCall("request", forwarded ? decided : null, text), ...(reported ? [report("request", text)] : [])];
   }
   if (cell.table === "dropped" || cell.table === "hook-drops") return [];

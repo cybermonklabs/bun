@@ -170,7 +170,10 @@ declare module "bun:loader" {
    * For an import of an unmade key, the order is the user's `onLoad` hooks, then a real `Module` already in Bun's
    * require cache (plain objects are ignored and run the file), then `table.load`. A matching user `onLoad` hook wins
    * directly without asking `table.load` and leaves the placed module unchanged; with no matching hook, the placed
-   * module binds or fails before `table.load` is asked.
+   * module binds before `table.load` is asked where Bun's own read of the file gives CommonJS, as Bun's own import
+   * takes it, and one that is not marked loaded and holds no text fails the import and leaves the cache. Any other file
+   * goes on to `table.load` as if nothing were placed, so with no table answer a data file gives its value and an ES
+   * file its own module, and the placed module stays in the cache unchanged, loaded or not.
    * Placement during `load`, including nested loads, does not itself select a record. A qualifying `require` take while
    * the import is pending does: the import then gets the module that Bun's require cache holds when its record is made,
    * whoever put it there, or Bun's own keyed file read when the cache is empty. An unmarked adopted record with no
@@ -459,7 +462,9 @@ declare module "bun:loader" {
    * A record that user code made and put in
    * `require.cache` before an import of an unmade key follows the same native order: a matching user `onLoad` hook
    * wins without asking the table and leaves the placed module unchanged, and with no matching hook the placed module
-   * binds or fails without asking the table; a plain object in `require.cache` is ignored by `import`. A load's answer
+   * binds or fails without asking the table where Bun's own read of the file gives CommonJS, while any other file goes
+   * on to the table as if nothing were placed and leaves the placed module unchanged; a plain object in
+   * `require.cache` is ignored by `import`. A load's answer
    * that made the record, and a later writer of it, such as `mock.module()` or `module._compile()`, leave the import
    * that record; a record that a hook's answer made follows Bun's own read of the file, as above.
    */
