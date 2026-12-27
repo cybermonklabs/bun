@@ -7478,6 +7478,197 @@ report(out);
   );
 });
 
+// `bodyThrew(value)`, the answer of a `load` whose CommonJS body threw, against official Bun running t.cjs, whose body
+// throws. Each cell compares which requests settle and which throw the first request's error; the cap's table answers
+// a decision with the decision, and every other call of the key with `bodyThrew` (KF4's form throws from `load`, and
+// KF7's form answers null).
+describe("table.load bodyThrew", () => {
+  const driver = String.raw`
+import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
+import { makeTable, report } from "./observe.mjs";
+const [role, kase] = process.argv.slice(2);
+const cap = role === "cap";
+const require = createRequire(import.meta.url);
+const dir = import.meta.dir;
+const file = kase.startsWith("compile-") ? "b.cjs" : "t.cjs";
+const P = dir + "/" + file;
+const K = cap ? P + "?omp-context=1" : P;
+let loads = 0;
+let L = null;
+if (cap) {
+  // The twin runs on official Bun, which has no bun:loader.
+  L = await import("bun:loader");
+  L.registerLoad(makeTable({
+    load(key, user) {
+      if (key !== K) return null;
+      loads++;
+      if (user) return user;
+      if (kase === "compile-import-import") throw new Error("load threw " + loads);
+      if (kase === "compile-held-require") return null;
+      return L.bodyThrew(new Error("load run " + loads));
+    },
+  }));
+}
+const outcomes = [];
+const caught = [];
+async function request(fn) {
+  try {
+    await fn();
+    outcomes.push("settled");
+    caught.push(undefined);
+  } catch (error) {
+    outcomes.push("threw");
+    caught.push(error);
+  }
+}
+const failure = error => ({ name: error?.name ?? null, message: String(error?.message ?? error) });
+let requireLoads = null;
+switch (kase) {
+  case "import-import-require":
+    await request(() => import(K));
+    await request(() => import(K));
+    await request(() => require(K));
+    break;
+  case "import-delete-require-import":
+    await request(() => import(K));
+    delete require.cache[K];
+    await request(() => require(K));
+    await request(() => import(K));
+    break;
+  case "require-import":
+    await request(() => require(K));
+    await request(() => import(K));
+    break;
+  case "compile-import-import":
+    await request(() => import(K));
+    await request(() => import(K));
+    break;
+  // A parent's static import of K waits for the hook's first answer; with every hook removed, require(K) binds that
+  // entry by a fetch of its own, and only then does the hook answer the import.
+  case "held-require":
+  case "compile-held-require": {
+    const asked = Promise.withResolvers();
+    const held = Promise.withResolvers();
+    Bun.plugin({ name: "hold", setup: build => build.onLoad({ filter: /\/[tb]\.cjs$/ }, () => (asked.resolve(), held.promise)) });
+    const parentImport = import(dir + "/parent-" + file.replace(".cjs", ".mjs"));
+    await asked.promise;
+    Bun.plugin.clearAll();
+    const loadsBefore = loads;
+    await request(() => require(K));
+    requireLoads = loads - loadsBefore;
+    const compiles = { contents: 'module.exports = { from: "hook" };\n', loader: "js" };
+    held.resolve(file === "b.cjs" ? compiles : { contents: readFileSync(P, "utf8"), loader: "js" });
+    await request(() => parentImport);
+    await request(() => import(K));
+    break;
+  }
+  case "refused": {
+    Bun.plugin({ name: "answers", setup: build => build.onLoad({ filter: /\/t\.cjs$/ }, () => L.bodyThrew(new Error("hook"))) });
+    await request(() => import(K));
+    Bun.plugin.clearAll();
+    L.setPlainTable({ paths: new Set([dir + "/p.cjs"]), load: () => L.bodyThrew(new Error("plain")), resolve: () => null });
+    await request(() => import(dir + "/p.cjs"));
+    report({ hook: failure(caught[0]), plain: failure(caught[1]) });
+    process.exit(0);
+  }
+  default:
+    throw new Error("unknown case " + kase);
+}
+report({
+  outcomes,
+  sameAsFirst: caught.map(error => error !== undefined && error === caught[0]),
+  // The run a thrown error names: the twin's body run, or the cap's load call (0: neither, as for a compile error).
+  thrown: caught.map(error => (error === undefined ? null : Number(/run (\d+)/.exec(String(error?.message))?.[1] ?? 0))),
+  runs: globalThis.__runs ?? 0,
+  ...(cap ? { loads, requireLoads } : {}),
+});
+`;
+  const files = {
+    "main.mjs": driver,
+    "t.cjs": `globalThis.__runs = (globalThis.__runs ?? 0) + 1;\nmodule.exports = {};\nthrow new Error("t body threw on run " + globalThis.__runs);\n`,
+    "b.cjs": "module.exports = {;\n",
+    "p.cjs": "module.exports = { from: 'plain' };\n",
+    "parent-t.mjs": `import * as ns from "./t.cjs";\nexport default ns;\n`,
+    "parent-b.mjs": `import * as ns from "./b.cjs";\nexport default ns;\n`,
+  };
+  const capFiles = {
+    "parent-t.mjs": `import * as ns from "./t.cjs?${Q}";\nexport default ns;\n`,
+    "parent-b.mjs": `import * as ns from "./b.cjs?${Q}";\nexport default ns;\n`,
+  };
+
+  async function cell(kase: string) {
+    const result = await pair(files, ["main.mjs", "twin", kase], ["main.mjs", "cap", kase], {}, capFiles);
+    const twin = result.twin();
+    const cap = result.cap();
+    expect({ twin: twin.exitCode, cap: cap.exitCode }).toEqual({ twin: 0, cap: 0 });
+    return { twin: twin.record, cap: cap.record };
+  }
+
+  // [name, case, the twin's requests and body runs, the cap's `load` calls of K (and of them, the require's)]
+  test.each([
+    [
+      "KF1 import, import, require: one load, the same error each time, as the body's kept throw",
+      "import-import-require",
+      { outcomes: ["threw", "threw", "threw"], sameAsFirst: [true, true, true], thrown: [1, 1, 1], runs: 1 },
+      { loads: 1, requireLoads: null },
+    ],
+    [
+      "KF2 import, delete, require, import: each request asks load again and throws its own error",
+      "import-delete-require-import",
+      { outcomes: ["threw", "threw", "threw"], sameAsFirst: [true, false, false], thrown: [1, 2, 3], runs: 3 },
+      { loads: 3, requireLoads: null },
+    ],
+    [
+      "require, then import: a require keeps nothing, so the import asks load again",
+      "require-import",
+      { outcomes: ["threw", "threw"], sameAsFirst: [true, false], thrown: [1, 2], runs: 2 },
+      { loads: 2, requireLoads: null },
+    ],
+    [
+      "KF6 a require that binds a held import's entry: the require throws, and the import settles with its hook's answer",
+      "held-require",
+      {
+        outcomes: ["threw", "settled", "settled"],
+        sameAsFirst: [true, false, false],
+        thrown: [1, null, null],
+        runs: 1,
+      },
+      { loads: 2, requireLoads: 1 },
+    ],
+    [
+      "KF4 a load that throws is not kept: the second import asks load again and gets a new error",
+      "compile-import-import",
+      { outcomes: ["threw", "threw"], sameAsFirst: [true, false], thrown: [0, 0], runs: 0 },
+      { loads: 2, requireLoads: null },
+    ],
+    [
+      "KF7 a require of a held import's entry whose text does not compile: only the require throws",
+      "compile-held-require",
+      {
+        outcomes: ["threw", "settled", "settled"],
+        sameAsFirst: [true, false, false],
+        thrown: [0, null, null],
+        runs: 0,
+      },
+      { loads: 2, requireLoads: 1 },
+    ],
+  ] as const)("%s", async (_name, kase, outcome, loads) => {
+    const result = await cell(kase);
+    expect(result.twin).toEqual(outcome);
+    const { loads: loadCalls, requireLoads, runs: _runs, ...requests } = result.cap;
+    expect(requests).toEqual({ outcomes: outcome.outcomes, sameAsFirst: outcome.sameAsFirst, thrown: outcome.thrown });
+    expect({ loads: loadCalls, requireLoads }).toEqual(loads);
+  });
+
+  test("bodyThrew from a user hook or a plain table's load is refused with a TypeError", async () => {
+    using dir = tempDir("keyed-load", { "observe.mjs": observe, ...files, ...capFiles });
+    const { record, exitCode } = await run(String(dir), ["main.mjs", "cap", "refused"]);
+    const refused = { name: "TypeError", message: "bodyThrew() is an answer of LoadTable.load only" };
+    expect({ record, exitCode }).toEqual({ record: { hook: refused, plain: refused }, exitCode: 0 });
+  });
+});
+
 require("./hook-answer-matrix").hookAnswerCells("keyed-load");
 require("./hook-answer-matrix").recordMatrixCells();
 require("./hook-answer-matrix").reentryMatrixCells();

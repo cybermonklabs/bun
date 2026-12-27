@@ -184,7 +184,12 @@ declare module "bun:loader" {
    * take after removal.
    * Only load tables may answer this shape; invalid namespaces refuse before loading.
    */
-  type TableAnswer = Contents | { loader: "commonjs"; exports: unknown; namespace?: Record<string, unknown> };
+  type TableAnswer = Contents | { loader: "commonjs"; exports: unknown; namespace?: Record<string, unknown> } | BodyThrew;
+
+  /** The answer that {@link bodyThrew} makes; nothing else makes one. */
+  interface BodyThrew {
+    readonly "~bodyThrew": never;
+  }
 
   /**
    * Where an import from a module of a load goes: a key of that load, the load's own `node:module` record, or the key
@@ -317,7 +322,9 @@ declare module "bun:loader" {
      * request with no `type` attribute: a typed request of a key gets what Bun's own import of its resolved file with
      * that `type` gives, the hooks' decision first. A `require` given a `type` is a typed request of its key too: it
      * gets what Bun's own `require` gives for that asset, one asset per key and type. For a key whose CommonJS body the
-     * loader has run itself, `load` may answer the commonjs shape of {@link TableAnswer}.
+     * loader has run itself, `load` may answer the commonjs shape of {@link TableAnswer}. Where that body threw, `load`
+     * answers {@link bodyThrew} of the thrown value. Any other exception from `load` fails the request's fetch, and Bun
+     * does not keep it: the key's next request asks `load` again.
      *
      * `record` is the module of the `require` that this call serves, whatever `require.cache` holds under `key` then:
      * the module that Bun's own `require` made and placed for the request, also where that `require` binds the key's
@@ -440,6 +447,16 @@ declare module "bun:loader" {
    * leave the import that record.
    */
   export function registerLoad(table: LoadTable): () => void;
+
+  /**
+   * The answer of `LoadTable.load` for a key whose CommonJS body the loader ran in that call and which threw `value`.
+   * For an import's fetch, the key's record fails with `value` as Bun's own CommonJS body's throw fails it: Bun keeps
+   * the failure for the key, and the key's later imports and `require`s throw `value` without asking `load`, until
+   * `delete require.cache[key]` removes the key's entry. For a `require`'s fetch, the `require` throws `value` and Bun
+   * keeps nothing; where that `require` binds the entry of an import still fetching, the import goes on with its own
+   * fetch. Only `load` may give it; elsewhere it is refused with a TypeError.
+   */
+  export function bodyThrew(value: unknown): BodyThrew;
 
   /**
    * call-site, read-only step: for text number

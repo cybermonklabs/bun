@@ -196,6 +196,8 @@ public:
     // structure, for requireUnderKey (BunLoaderUserLoadHooks.cpp).
     const JSC::PrivateName& stepReadName() const { return m_stepReadName; }
     JSC::WriteBarrier<JSC::Structure>& stepReadStructure() { return m_stepReadStructure; }
+    // bodyThrew's answer of `LoadTable.load` is a cell of this structure (JSBodyThrew, BunLoaderKeyedLoad.cpp).
+    JSC::WriteBarrier<JSC::Structure>& bodyThrewStructure() { return m_bodyThrewStructure; }
     JSC::WriteBarrier<JSC::Structure>& ownedLoadStructure() { return m_ownedLoadStructure; }
     JSC::WriteBarrier<JSC::JSObject>& ownedLoadPrototype() { return m_ownedLoadPrototype; }
     // An entry of Bun's require map that requireWithOwner wrote for a `loadKey` result carries this private name, so
@@ -228,6 +230,7 @@ private:
     WTF::HashSet<WTF::String> m_ownedKeys;
     JSC::PrivateName m_stepReadName { JSC::PrivateName::PrivateSymbol, "stepRead"_s };
     JSC::WriteBarrier<JSC::Structure> m_stepReadStructure;
+    JSC::WriteBarrier<JSC::Structure> m_bodyThrewStructure;
     JSC::WriteBarrier<JSC::Structure> m_ownedLoadStructure;
     JSC::WriteBarrier<JSC::JSObject> m_ownedLoadPrototype;
     JSC::PrivateName m_ownedEntryName { JSC::PrivateName::PrivateSymbol, "ownedEntry"_s };
@@ -439,6 +442,7 @@ JSC::JSValue compileSelectedTypedText(Zig::GlobalObject*, const WTF::String& key
 
 JSC_DECLARE_HOST_FUNCTION(jsBunLoader_registerLoad);
 JSC_DECLARE_HOST_FUNCTION(jsBunLoader_dropLoad);
+JSC_DECLARE_HOST_FUNCTION(jsBunLoader_bodyThrew);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionModuleQueryStart);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionKeyedFetchIndexSize);
 

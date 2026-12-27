@@ -630,7 +630,7 @@ describe("@types/bun integration test", () => {
       await mkdir(checkDir, { recursive: true });
       await makeTree(checkDir, {
         "tsconfig.json": JSON.stringify(tsconfig, null, 2),
-        "bun-loader.ts": `import { capabilities, nativeOnlyResolveHook, ownHook, requireWithOwner, requireStep, runText, type OwnedLoad, type OwnedStep, type BunLoaderName, type ImportSite, type LoadTable, type PlainTable, type TableAnswer } from "bun:loader";
+        "bun-loader.ts": `import { bodyThrew, capabilities, nativeOnlyResolveHook, ownHook, requireWithOwner, requireStep, runText, type OwnedLoad, type OwnedStep, type BunLoaderName, type ImportSite, type LoadTable, type PlainTable, type TableAnswer } from "bun:loader";
            import type { OnResolveArgs } from "bun";
            import { createRequire } from "node:module";
 
@@ -766,6 +766,9 @@ describe("@types/bun integration test", () => {
            answering.load("/project/entry.mjs?owner=one", null, 1);
            const filling: LoadTable = { ...loadTable, load: (_key, _user, _text, record) => (record ? { loader: "commonjs", exports: record.exports } : null) };
            filling.load("/project/entry.mjs?owner=one", null, 1, {} as NodeJS.Module);
+           const throwing: LoadTable = { ...loadTable, load: () => bodyThrew(new Error("body")) };
+           // @ts-expect-error - only bodyThrew makes its answer
+           const forged: TableAnswer = { "~bodyThrew": undefined };
            const unnamed: LoadTable = { ...loadTable, load: () => ({ loader: "commonjs", exports: 1 }) };
            const derived: TableAnswer = { loader: "commonjs", exports: null };
            const named: TableAnswer = { loader: "commonjs", exports: () => 1, namespace: { default: 1 } };

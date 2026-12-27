@@ -292,7 +292,90 @@ static std::optional<String> registeredNameOfAnswer(Zig::GlobalObject* globalObj
     return std::nullopt;
 }
 
+// `bodyThrew(value)`'s answer: `LoadTable.load` ran a CommonJS body for the request and the body threw `value`. Only
+// this cell carries it, so no getter or property that user code writes makes an answer read as one.
+class JSBodyThrew final : public JSDestructibleObject {
+public:
+    using Base = JSDestructibleObject;
+    static constexpr unsigned StructureFlags = Base::StructureFlags;
+    static constexpr DestructionMode needsDestruction = NeedsDestruction;
+
+    template<typename CellType, SubspaceAccess>
+    static CompleteSubspace* subspaceFor(VM& vm)
+    {
+        return &vm.destructibleObjectSpace();
+    }
+
+    DECLARE_INFO;
+    DECLARE_VISIT_CHILDREN;
+
+    static JSBodyThrew* create(Zig::GlobalObject* globalObject, JSValue value)
+    {
+        auto& vm = globalObject->vm();
+        auto& structure = globalObject->m_loadTables.bodyThrewStructure();
+        if (!structure)
+            structure.set(vm, globalObject, Structure::create(vm, globalObject, jsNull(), TypeInfo(ObjectType, StructureFlags), info()));
+        auto* cell = new (NotNull, allocateCell<JSBodyThrew>(vm)) JSBodyThrew(vm, structure.get());
+        cell->finishCreation(vm, value);
+        return cell;
+    }
+
+    static void destroy(JSCell* cell) { static_cast<JSBodyThrew*>(cell)->~JSBodyThrew(); }
+
+    JSValue value() const { return m_value.get(); }
+
+private:
+    JSBodyThrew(VM& vm, Structure* structure)
+        : Base(vm, structure)
+    {
+    }
+
+    void finishCreation(VM& vm, JSValue value)
+    {
+        Base::finishCreation(vm);
+        m_value.set(vm, this, value);
+    }
+
+    WriteBarrier<Unknown> m_value;
+};
+
+const ClassInfo JSBodyThrew::s_info = { "BodyThrew"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSBodyThrew) };
+
+template<typename Visitor>
+void JSBodyThrew::visitChildrenImpl(JSCell* cell, Visitor& visitor)
+{
+    auto* thisObject = uncheckedDowncast<JSBodyThrew>(cell);
+    ASSERT_GC_OBJECT_INHERITS(thisObject, info());
+    Base::visitChildren(thisObject, visitor);
+    visitor.append(thisObject->m_value);
+}
+
+DEFINE_VISIT_CHILDREN(JSBodyThrew);
+
 namespace KeyedLoad {
+
+// The source of an import's record whose CommonJS body `load` ran and which threw `value`: making the record throws
+// `value`, as Bun's own CommonJS body throws when an import makes its record, so the module loader keeps that failure
+// for the key.
+static JSSourceCode* bodyThrewSource(Zig::GlobalObject* globalObject, const String& key, JSValue value)
+{
+    auto& vm = globalObject->vm();
+    MarkedArgumentBuffer roots;
+    roots.append(value);
+    ASSERT(!roots.hasOverflowed());
+    auto* source = JSSourceCode::create(vm, SourceCode(SyntheticSourceProvider::create([value](JSGlobalObject* lexicalGlobalObject, const Identifier&, Vector<Identifier, 4>&, MarkedArgumentBuffer&) {
+        auto scope = DECLARE_THROW_SCOPE(lexicalGlobalObject->vm());
+        throwException(lexicalGlobalObject, scope, value);
+    },
+                                                Zig::toSourceOrigin(key, false), key)));
+    roots.append(source);
+    // The generator does not mark what it holds; the source's entry in this map does until the record is made, as for
+    // createCommonJSAnswerModule's values.
+    auto* retained = constructEmptyObject(globalObject);
+    retained->putDirect(vm, vm.propertyNames->defaultKeyword, value);
+    globalObject->moduleSourceValueMap()->set(vm, source, retained);
+    return source;
+}
 
 // BunLoader__runOnResolve's answers.
 static constexpr int32_t fileAnswer = 1;
@@ -803,7 +886,8 @@ static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject,
 // load of the plain path gives (keyedModuleTypeOf); with a decision, a text is a hook's text, whose contents decide.
 // `table.compiled` is told of no text that `load` answered, and of a decision that `load` forwards, unchanged or by a
 // null answer, with `by` naming Bun's path that compiles it: `require`'s, which a request with a CommonJS target takes,
-// or else import's.
+// or else import's. A `bodyThrew` answer is read before any other: it fails an import's record with the body's throw,
+// which the module loader keeps for the key, and is thrown for a `require`'s fetch.
 template<bool allowPromise>
 static JSValue loadUnderTable(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, LoadTables::Table* table, const CheckedAnswer* decision, JSCommonJSModule* target)
 {
@@ -822,6 +906,17 @@ static JSValue loadUnderTable(Zig::GlobalObject* globalObject, const KeyedFetch&
     ASSERT(!arguments.hasOverflowed());
     JSValue answer = callLoadTable(globalObject, tableObject, "load"_s, arguments);
     RETURN_IF_EXCEPTION(scope, {});
+    if (auto* threw = dynamicDowncast<JSBodyThrew>(answer)) {
+        // A `require`'s fetch, its own or one that binds an import's entry, throws to that `require` alone, as Bun's own
+        // body throws in the `require`'s module; an import's entry that the `require` would bind goes on with its own
+        // fetch.
+        if (target || fetch.binder) {
+            throwException(globalObject, scope, threw->value());
+            return {};
+        }
+        globalObject->m_loadTables.recordMadeKey(fetch.key);
+        return bodyThrewSource(globalObject, fetch.key, threw->value());
+    }
     std::optional<CheckedAnswer> owned;
     const CheckedAnswer* served = decision;
     if (!answer.isUndefinedOrNull()) {
@@ -1079,6 +1174,7 @@ void LoadTables::visit(Visitor& visitor)
 {
     m_plainTable.visit(visitor);
     visitor.append(m_stepReadStructure);
+    visitor.append(m_bodyThrewStructure);
     visitor.append(m_ownedLoadStructure);
     visitor.append(m_ownedLoadPrototype);
     Locker locker { m_lock };
@@ -1595,6 +1691,15 @@ CheckedAnswer::CheckedAnswer(JSValue answer, OnLoadResult&& checked)
 static CheckedAnswer validate(Zig::GlobalObject* globalObject, const String& path, JSValue value, bool loadTable = false, BunLoaderType defaultLoader = BunLoaderTypeNone)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    // Only `LoadTable.load` answers with a body's throw, and loadUnderTable reads that before it checks an answer, so
+    // Bun's validator is never given the cell.
+    if (dynamicDowncast<JSBodyThrew>(value)) {
+        OnLoadResult refused = {};
+        refused.type = OnLoadResultTypeError;
+        refused.value.error = createTypeError(globalObject, "bodyThrew() is an answer of LoadTable.load only"_s);
+        throwException(globalObject, scope, refused.value.error);
+        return { value, WTF::move(refused) };
+    }
     BunString pathZ = Bun::toString(path);
     CheckedAnswer read { value, handleOnLoadResultNotPromise(globalObject, value, &pathZ, false, loadTable, defaultLoader) };
     if (!scope.exception() && read.checked.type == OnLoadResultTypeError)
@@ -2028,6 +2133,11 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_dropLoad, (JSGlobalObject * lexicalGlobalOb
     if (id.isNumber())
         defaultGlobalObject(lexicalGlobalObject)->m_loadTables.drop(static_cast<uint64_t>(id.asNumber()));
     return JSValue::encode(jsUndefined());
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsBunLoader_bodyThrew, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+{
+    return JSValue::encode(JSBodyThrew::create(defaultGlobalObject(lexicalGlobalObject), callFrame->argument(0)));
 }
 
 } // namespace Bun

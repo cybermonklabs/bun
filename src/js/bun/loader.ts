@@ -55,6 +55,7 @@ const runText: (
   text: number,
 ) => { text: string; position(line: number, column: number): { line: number; column: number } } | null =
   $newCppFunction("BunLoaderCallSite.cpp", "jsBunLoader_runText", 2);
+const bodyThrew: (value: unknown) => object = $newCppFunction("BunLoaderKeyedLoad.cpp", "jsBunLoader_bodyThrew", 1);
 
 // The function that drops the table installed as `id` once, and does nothing when called again.
 function dropOnce(drop: (id: number) => void, id: number): () => void {
@@ -100,4 +101,5 @@ export default {
   ownHook,
   requireWithOwner,
   runText,
+  bodyThrew,
 };
