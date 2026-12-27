@@ -976,7 +976,7 @@ interface Program {
   /** Specifiers that the keyed table's resolve answers with the key of the named file. */
   resolves?: Readonly<Record<string, string>>;
   /** The keyed table's require(key): an owned require with this loadKey. */
-  ownedRequire?: "step" | "require" | "own" | "own-throw";
+  ownedRequire?: "step" | "evaluate" | "own" | "own-throw";
   plainPaths?: readonly string[];
   plainRecord?: boolean;
   keyed?: boolean;
@@ -1029,12 +1029,6 @@ const B_CJS =
   'globalThis.log.push("file:b.cjs");\nconst a = require("./a.cjs");\nmodule.exports = { a, sawA: a.state };\n';
 const B_TWICE =
   'globalThis.log.push("file:b.cjs");\nconst a = require("./a.cjs");\nmodule.exports = { a, sawA: a.state, sameA: require("./a.cjs") === a };\n';
-// The O19-owned-cycle bodies run under their keys in the cap, where Bun's own require of a key gives a CommonJS body
-// Bun's plain require: each body takes the owned require of its key from the child (ownedRequire), so that its inner
-// requires are owned ones, and the twin's bodies, with none given, use their own.
-const OWNED = "const own = globalThis.ownedRequire ? globalThis.ownedRequire(module) : require;\n";
-const A_OWNED = `globalThis.log.push("file:a.cjs");\n${OWNED}exports.state = "a-start";\nconst b = own("./b.cjs");\nmodule.exports = { state: "a-final", b };\n`;
-const B_OWNED = `globalThis.log.push("file:b.cjs");\n${OWNED}const a = own("./a.cjs");\nmodule.exports = { a, sawA: a.state };\n`;
 const A_THROW = [
   'globalThis.log.push("file:a.cjs");',
   "globalThis.runs ??= {};",
@@ -2270,7 +2264,7 @@ for (const [form, route, first] of [
         before("owned", "step[0]", "K:throw.cjs", "throw.cjs", {
           spec: "./throw.cjs",
           owner: "entry",
-          loadKey: "require",
+          loadKey: "evaluate",
         }),
         HOOK,
         request("import", "K:throw.cjs"),
@@ -2722,7 +2716,7 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
   const spec = "./v.mjs?omp-context=1";
   const slot = defineSlot({
     id: "O19-owned-require-then-import-made-after",
-    route: "19 → 9, then 13",
+    route: "19 → 10+12, then 13",
     capability: "owned-load",
     key: "unmade",
     madeBy: null,
@@ -2741,7 +2735,7 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
           spec,
           twinSpec: "./v.mjs",
           owner: "entry",
-          loadKey: "require",
+          loadKey: "step",
         }),
         { policy: "held-after", request: "step[probe]", parent: "K:v.mjs" },
       )(),
@@ -2752,12 +2746,7 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
     "settled",
     "obj-esm-default",
     requireThenImport([
-      exact(
-        "phase:setup",
-        ["load", "compiled", "resolve"],
-        [resolveCall(spec, "P:entry.mjs", "require"), load("K:v.mjs", { call: 1 }, 1)],
-        "K:v.mjs",
-      ),
+      exact("phase:setup", ["load", "compiled", "resolve"], [resolveCall(spec, "P:entry.mjs", "require")], "K:v.mjs"),
     ]),
     { reaches: requireThenImportReaches },
   );
@@ -2892,7 +2881,7 @@ const cycleSlot = (id: string, route: string, ownedRequire: Program["ownedRequir
   });
 const resolveFrom = (specifier: string, from: string) => resolveCall(specifier, `P:${from}`, "require");
 {
-  const slot = cycleSlot("O19-owned-cycle", "19 → 9 (cycle)", "require", { "a.cjs": A_OWNED, "b.cjs": B_OWNED });
+  const slot = cycleSlot("O19-owned-cycle", "19 → 10+12 (cycle)", "evaluate", { "a.cjs": A_CJS, "b.cjs": B_CJS });
   add(slot, "no-hook", "settled", "no-hook", {
     result: "keyed-rule",
     family: "witness",
@@ -2900,13 +2889,7 @@ const resolveFrom = (specifier: string, from: string) => resolveCall(specifier, 
       exact("step[host]", ALL_FNS, []),
       exact("step[first]", ALL_FNS, [
         resolveFrom("./a.cjs", "host.cjs"),
-        load("K:a.cjs", null, 1),
-        compiled("K:a.cjs", 1, "require"),
-        { fn: "require", key: "K:a.cjs" },
         resolveFrom("./b.cjs", "a.cjs"),
-        load("K:b.cjs", null, 1),
-        compiled("K:b.cjs", 1, "require"),
-        { fn: "require", key: "K:b.cjs" },
         resolveFrom("./a.cjs", "b.cjs"),
       ]),
       exact("step[again]", ALL_FNS, [resolveFrom("./a.cjs", "host.cjs")]),
@@ -3637,6 +3620,8 @@ const entered = Promise.withResolvers();
 const hookCalls = [];
 const tableCalls = [];
 const loadKeyCalls = [];
+// The texts that an owned loadKey numbered with compileCommonJS, which Bun reports to no table.
+const ownTexts = [];
 const answerPromises = [];
 const unhandled = [];
 const setup = {};
@@ -3798,10 +3783,29 @@ function loadKeyOf(kind) {
       loadKeyCalls.push(key);
       return load.requireUnderKey(key, (type, referrer) => L.requireStep(plainOf(key), type, referrer));
     };
-  else if (kind === "require")
+  else if (kind === "evaluate")
+    // Oh My Pi's loadKey for a graph CommonJS file (legacy-pi-compat.ts): requireUnderKey refuses a CommonJS body that
+    // Bun would compile, so the supplier compiles and runs an untyped JavaScript body itself.
     loadKey = (key, load) => {
       loadKeyCalls.push(key);
-      return load.require();
+      return load.requireUnderKey(key, (type, referrer) => {
+        const step = L.requireStep(plainOf(key), type, referrer);
+        if (type !== undefined || "decision" in step || "handler" in step) return step;
+        return {
+          loader: step.loader,
+          evaluate: module => {
+            const file = plainOf(key);
+            const source = readFileSync(file, "utf8");
+            const compiled = L.compileCommonJS({ key, source, loader: step.loader, reach: "require", wrapper: L.moduleWrapper() });
+            ownTexts.push({ key, text: compiled.text, seq: tableCalls.length });
+            const require = spec => L.requireWithOwner(key, createRequire(file), spec, loadKey);
+            const args = [module.exports, module.exports, require, module, file, dirname(file)];
+            if (compiled.argumentCount === 6)
+              args.push({ url: pathToFileURL(file).href, path: file, dir: dirname(file), file: basename(file), filename: file, dirname: dirname(file) });
+            return compiled.fn.bind(...args);
+          },
+        };
+      });
     };
   else {
     // As owned-load.test.ts's commonJSGraph: compiles each body itself and keeps its own module.
@@ -4268,6 +4272,7 @@ function emitRecord(terminalCache) {
     hookCalls,
     tableCalls,
     loadKeyCalls,
+    ownTexts,
   };
   const url = pathToFileURL(dir).href;
   console.log(
@@ -4286,8 +4291,6 @@ export async function main(asRole, loader, uninstrumented) {
   if (role === "cap") {
     if (cell.keyed) dropKeyed = L.registerLoad(keyedTable("keyed"));
     if (cell.plainPaths) dropPlain = L.setPlainTable(plainTable("plain", cell.plainPaths));
-    if (cell.ownedRequire === "require")
-      globalThis.ownedRequire = module => spec => L.requireWithOwner(module.id, createRequire(plainOf(module.id)), spec, loadKeyOf("require"));
   }
   if (role === "twin" && cell.stateTwinMode === "require-first-no-hook") {
     const reqOp = cell.ops.find(op => op.op === "require");
@@ -4474,6 +4477,7 @@ type ChildRecord = {
   hookCalls: HookCall[];
   tableCalls: TableCall[];
   loadKeyCalls: string[];
+  ownTexts: { key: string; text: number | null; seq: number }[];
 };
 type BuildFileIdentity = { path: string; bytes: number; sha256: string };
 
@@ -4650,7 +4654,7 @@ function expectedRv11Twin(cell: Cell, program: Program, twin: ChildRecord, messa
     const ref = program.resolves?.[String(op.spec)];
     if (ref) keyedChildren.add(`<dir>/${ref.startsWith("K:") ? ref.slice(2) : ref}`);
   }
-  if (program.ownedRequire === "require")
+  if (program.ownedRequire === "evaluate")
     for (const ref of Object.values(program.resolves ?? {}))
       keyedChildren.add(`<dir>/${ref.startsWith("K:") ? ref.slice(2) : ref}`);
   for (const step of want.steps) {
@@ -5715,6 +5719,9 @@ function checkTables(cell: Cell, program: Program, cap: ChildRecord) {
             typeof call.text === "number",
         )
         .map(call => call.text as number),
+      ...cap.ownTexts
+        .filter(own => own.seq <= before && own.key === key && typeof own.text === "number")
+        .map(own => own.text as number),
     );
   const producers = (step: string | null, prefix: string) =>
     cap.hookCalls.filter(call => call.role === "producer" && call.step === step).map(call => `${prefix}[${call.i}]`);
@@ -6497,7 +6504,7 @@ export const hookAnswerRules = {
 // `record matrix [<family>/<route>/<key>/<table>/<state>/<decision>/<error>/<file>]`:
 // - `own`: a `require` whose own fetch reaches the record that it placed, while an import of the key waits on a user
 //   hook's first call (a static import of a parent, so the key's entry is Fetching). The require is Bun's own (R13),
-//   requireUnderKey's step (U13), requireWithOwner's loadKey (O19-step, O19-require), or a saved builtin extension
+//   requireUnderKey's step (U13), requireWithOwner's loadKey (O19-step), or a saved builtin extension
 //   handler called with a record that a replaced handler finished (SB).
 // - `meet`: another request, an import or a `require`, meets a record that a `require` placed, in each of its states.
 // - `native`: Bun's own paths, no load and no table, with and without user hooks: the twin program of each other
@@ -6611,13 +6618,6 @@ const OWN_ROUTES: Record<
   },
   // The owner's table.resolve makes the key.
   "O19-step": { tables: ["live"], keys: ["made"], files: ["subject.js"], fill: false, other: OTHER_FILES },
-  "O19-require": {
-    tables: ["live"],
-    keys: ["made"],
-    files: ["subject.cjs", "subject.mjs"],
-    fill: true,
-    other: OTHER_FILES,
-  },
   // With no live table the saved builtin is Bun's own handler on the plain path, whose entry is not the key's. Of the
   // other files only JSON has a saved builtin handler.
   SB: { tables: ["live"], keys: ["made", "unmade"], files: ["subject.js"], fill: false, other: ["subject.json"] },
@@ -6797,7 +6797,6 @@ for (const [route, files] of [
 for (const [route, key] of [
   ["R13", "made"],
   ["R13", "unmade"],
-  ["O19-require", "made"],
 ] as const)
   addRecordCell({
     family: "own",
@@ -7209,14 +7208,10 @@ function ownRequest() {
     return require.cache[id].exports;
   }
   if (!c.cap) return requirer.require("./" + c.file);
-  const loadKey =
-    c.route === "O19-step"
-      ? (key, load) => {
-          noteMade(key, "requireUnderKey");
-          return load.requireUnderKey(key, (type, referrer) => L.requireStep(key.split("?")[0], type, referrer));
-        }
-      : (_key, load) => load.require();
-  return L.requireWithOwner(dir + "/requirer.cjs?" + Q, requirer.require, "./" + c.file, loadKey);
+  return L.requireWithOwner(dir + "/requirer.cjs?" + Q, requirer.require, "./" + c.file, (key, load) => {
+    noteMade(key, "requireUnderKey");
+    return load.requireUnderKey(key, (type, referrer) => L.requireStep(key.split("?")[0], type, referrer));
+  });
 }
 let inflight = null;
 let required = null;
@@ -7691,8 +7686,6 @@ const REENTRY_FILLS: [string, ReentryState, string[]][] = [
   ["R13", "decided", ["subject.json", "subject.cjs"]],
   ["U13", "file", ["subject.json"]],
   ["U13", "decided", ["subject.json"]],
-  ["O19-require", "file", ["subject.json", "subject.cjs"]],
-  ["O19-require", "decided", ["subject.json"]],
   ["O19-step", "file", ["subject.json"]],
   ["O19-step", "decided", ["subject.json"]],
   ["SB", "finished", ["subject.json"]],
@@ -7745,7 +7738,7 @@ for (const [point, decision] of [
   ["default", "pending"],
   ["compiled", "hook"],
 ] as const) {
-  for (const route of ["R13", "U13", "O19-require", "O19-step"])
+  for (const route of ["R13", "U13", "O19-step"])
     for (const does of ["fill", "make-fill"] as const) {
       for (const state of WINDOW_DECISIONS)
         addReentryCell({ point, does, route, state, decision, load: "null", error: "none", file: "subject.json" });
@@ -7783,7 +7776,7 @@ function windowReachCalls(cell: ReentryCell): { fn: string; user?: string | null
   if (cell.point !== "default") return null;
   if (WINDOW_DECISIONS.includes(cell.state) || (cell.route === "SB" && cell.file.endsWith(".js"))) return [];
   if (cell.state !== "file" || !cell.file.endsWith(".js")) return null;
-  return cell.route === "R13" || cell.route === "O19-require" ? [{ fn: "load", user: null }] : [];
+  return cell.route === "R13" ? [{ fn: "load", user: null }] : [];
 }
 
 /** Whether the import's fetch decides that the key's record supersedes it, as eb0e56d9 places that decision. */
@@ -7806,9 +7799,7 @@ function reentryLabel(cell: ReentryCell): ReentryCell["label"] {
   // that Bun's own `require` placed with no body, text or exports.
   if (
     cell.decision === "none" &&
-    (cell.state === "handler" ||
-      cell.route === "SB" ||
-      (cell.state === "file" && (cell.route === "R13" || cell.route === "O19-require")))
+    (cell.state === "handler" || cell.route === "SB" || (cell.state === "file" && cell.route === "R13"))
   )
     return null;
   return "record-reuse";
@@ -7864,14 +7855,10 @@ function routeRequire() {
       return require.cache[id].exports;
   }
   if (!c.cap) return requirer.require("./" + c.file);
-  const loadKey =
-    c.route === "O19-step"
-      ? (key, load) => {
-          noteMade("requireUnderKey");
-          return load.requireUnderKey(key, (type, referrer) => L.requireStep(key.split("?")[0], type, referrer));
-        }
-      : (_key, load) => load.require();
-  return L.requireWithOwner(dir + "/requirer.cjs?" + Q, requirer.require, "./" + c.file, loadKey);
+  return L.requireWithOwner(dir + "/requirer.cjs?" + Q, requirer.require, "./" + c.file, (key, load) => {
+    noteMade("requireUnderKey");
+    return load.requireUnderKey(key, (type, referrer) => L.requireStep(key.split("?")[0], type, referrer));
+  });
 }
 // The route's own require of the key, which no user hook decides unless the record's state is a hook's decision.
 function fill() {
@@ -8944,7 +8931,7 @@ type OverlapMaking = "json" | "text" | "graph";
 interface OverlapCell {
   id: string;
   making: OverlapMaking;
-  route: "R13" | "U13" | "O19-require" | "O19-step" | "SB";
+  route: "R13" | "U13" | "O19-step" | "SB";
   key: "made" | "unmade";
   entry: "pending" | "static" | "done";
   decision: "none" | "object" | "code";
@@ -8963,7 +8950,7 @@ function overlapLabel(cell: Omit<OverlapCell, "id" | "label">): OverlapCell["lab
 }
 const overlapCells: OverlapCell[] = [];
 for (const making of ["json", "text", "graph"] as const)
-  for (const route of ["R13", "U13", "O19-require", "O19-step", "SB"] as const)
+  for (const route of ["R13", "U13", "O19-step", "SB"] as const)
     for (const key of ["made", "unmade"] as const)
       for (const entry of ["pending", "static", "done"] as const)
         for (const decision of ["none", "object", "code"] as const) {
@@ -9055,8 +9042,7 @@ function route() {
       return { exports: record.exports, loaded: record.loaded };
   }
   if (!c.cap) return asked(requirer.require, "./subject.js");
-  const load = c.route === "O19-step" ? underKey : (_key, cell) => cell.require();
-  return L.requireWithOwner(dir + "/requirer.cjs?" + Q, requirer.require, "./subject.js", (key, cell) => asked(load, key, cell));
+  return L.requireWithOwner(dir + "/requirer.cjs?" + Q, requirer.require, "./subject.js", (key, cell) => asked(underKey, key, cell));
 }
 function reach() {
   Bun.plugin.clearAll();

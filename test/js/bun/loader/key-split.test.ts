@@ -1311,7 +1311,7 @@ for (const route of ["none", "vanish", "in-hook", "canonical"] as const) {
           ? `L.requireWithOwner(owner + "?" + Q, parent.require, written, (key, load) => ${
               route === "canonical"
                 ? `load.requireUnderKey(key, () => L.requireStep(path))`
-                : "load.require()"
+                : `load.requireUnderKey(key, (type, referrer) => L.requireStep(link, type, referrer))`
             })`
           : route === "canonical"
             ? "parent.require(path)"

@@ -194,7 +194,6 @@ const rows: Record<string, readonly Case[]> = {
       [
         "an import of an ES module that imports it",
         "a require of an ES module that imports it",
-        "requireWithOwner, whose loadKey requires the key",
         "requireWithOwner, whose loadKey runs requireUnderKey with requireStep's step",
         "requireUnderKey with requireStep's step, whose key no resolve answered",
       ],
@@ -865,7 +864,6 @@ const rows: Record<string, readonly Case[]> = {
     ["missing-file errors", "native effective base"],
     ...[
       "a file that is missing, whose loadKey runs requireUnderKey",
-      "a file that is missing, whose loadKey runs Bun's own require of the key",
       "a CommonJS body that throws",
       "an ES body that throws",
     ].map(name => ["an owned require that fails", name, "the requiring module gets no child edge"]),
@@ -874,12 +872,12 @@ const rows: Record<string, readonly Case[]> = {
       "a file that is missing, with paths that hold no file of the specifier",
       "Bun's own require's with those paths",
     ],
-    ...["Bun's own require of the key", "requireUnderKey with the step that requireStep gave before it"].map(then => [
+    [
       "an owned require that fails",
       "whose loadKey answers the key for another request",
-      then,
+      "requireUnderKey with the step that requireStep gave before it",
       "Bun's own require's of the first request",
-    ]),
+    ],
     [
       "an owned require that fails",
       "whose key the table's load answers for another request",

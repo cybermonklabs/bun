@@ -13,6 +13,8 @@ const Q = "omp-context=1";
 // temporary directory replaced by "<dir>".
 const observe = String.raw`
 import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
+import { dirname } from "node:path";
 const dir = import.meta.dir;
 export const log = (globalThis.log ??= []);
 export const calls = [];
@@ -23,6 +25,26 @@ export function boundCreateRequire() {
 }
 export const boundModule = { default: bound, createRequire: boundCreateRequire };
 export const plainOf = key => key.split("?")[0];
+/**
+ * Oh My Pi's loadKey for an owned require of a CommonJS file (legacy-pi-compat.ts): requireUnderKey of the key, whose
+ * supplier passes on a typed, decided or handler step and compiles and runs an untyped JavaScript body itself.
+ */
+export function ownedCommonJS(L) {
+  return (key, load) =>
+    load.requireUnderKey(key, (type, referrer) => {
+      const path = plainOf(key);
+      const step = L.requireStep(path, type, referrer);
+      if (type !== undefined || "decision" in step || "handler" in step) return step;
+      return {
+        loader: step.loader,
+        evaluate: module => {
+          const source = readFileSync(path, "utf8");
+          const compiled = L.compileCommonJS({ key, source, loader: step.loader, reach: "require", wrapper: L.moduleWrapper() });
+          return compiled.fn.bind(module.exports, module.exports, createRequire(path), module, path, dirname(path));
+        },
+      };
+    });
+}
 export function rel(value) {
   return JSON.parse(JSON.stringify(value ?? null, (_, v) => (typeof v === "string" ? v.replaceAll(dir, "<dir>") : v)));
 }
@@ -1617,14 +1639,14 @@ const keyKinds = {
   resolved: {
     name: "a key that the load's resolve answers",
     table: `resolve: specifier => (specifier === "./v.cjs" || specifier === "./v.mjs" ? { key: import.meta.dir + specifier.slice(1) + "?omp-context=1" } : null)`,
-    requireFirst: `const required = requireWithOwner(import.meta.dir + "/cap.mjs?omp-context=1", createRequire(import.meta.dir + "/cap.mjs"), "./v.cjs", (made, load) => load.require());`,
+    requireFirst: `const required = requireWithOwner(import.meta.dir + "/cap.mjs?omp-context=1", createRequire(import.meta.dir + "/cap.mjs"), "./v.cjs", ownedCommonJS(loader));`,
     importFirst: `const imported = (await import(import.meta.dir + "/m.mjs?omp-context=1")).v;`,
   },
 } as const;
 /** What the tables are asked when each kind's key is first reached. */
 const firstAsks = {
   "numbered v.cjs": [`first load <dir>/v.cjs?${Q}`],
-  "resolved v.cjs": ["first resolve ./v.cjs", `first load <dir>/v.cjs?${Q}`],
+  "resolved v.cjs": ["first resolve ./v.cjs"],
   "numbered v.mjs": [`first load <dir>/v.mjs?${Q}`],
   "resolved v.mjs": [`first load <dir>/m.mjs?${Q}`, "first resolve ./v.mjs", `first load <dir>/v.mjs?${Q}`],
 } as const;
@@ -1643,9 +1665,10 @@ function droppedCap(
   fields: string,
 ) {
   return `
+          import * as loader from "bun:loader";
           import { registerLoad, requireWithOwner, runText } from "bun:loader";
           import { createRequire } from "node:module";
-          import { calls, makeTable, report } from "./observe.mjs";
+          import { calls, makeTable, ownedCommonJS, report } from "./observe.mjs";
           const key = import.meta.dir + "/${file}?omp-context=1";
           const hooked = [];
           const drop = registerLoad(makeTable({ name: "first", ${keyKinds[kind].table} }));
@@ -1861,7 +1884,7 @@ for (const kind of ["numbered", "resolved"] as const) {
       kind === "numbered"
         ? attempted(first, "key")
         : first === "require"
-          ? `await attempt(async () => requireWithOwner(import.meta.dir + "/cap.mjs?omp-context=1", createRequire(import.meta.dir + "/cap.mjs"), "./${file}", (made, load) => load.require()));`
+          ? `await attempt(async () => requireWithOwner(import.meta.dir + "/cap.mjs?omp-context=1", createRequire(import.meta.dir + "/cap.mjs"), "./${file}", ownedCommonJS(loader)));`
           : attempted("import", `import.meta.dir + "/m.mjs?omp-context=1"`);
     const twinFirst =
       kind === "resolved" && first === "import"
@@ -1869,7 +1892,7 @@ for (const kind of ["numbered", "resolved"] as const) {
         : attempted(first, "KEY");
     const asked =
       kind === "resolved" && first === "import" && file === "v.cjs"
-        ? [`first load <dir>/m.mjs?${Q}`, ...firstAsks["resolved v.cjs"]]
+        ? [`first load <dir>/m.mjs?${Q}`, "first resolve ./v.cjs", `first load <dir>/v.cjs?${Q}`]
         : firstAsks[`${kind} ${file}`];
     const fileKind = file === "v.cjs" ? "CommonJS" : "ES";
     const outcome = again ? "runs the body again and throws a new error" : "throws the first error again";
@@ -3193,12 +3216,6 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
       "a require of an ES module that imports it": {
         ...routes["a require of an ES module that imports it"],
         failure: importFailure,
-      },
-      "requireWithOwner, whose loadKey requires the key": {
-        twin: fromOwner(at),
-        cap: owned(at, "(k, load) => load.require()"),
-        failure: requireFailure,
-        request,
       },
       "requireWithOwner, whose loadKey runs requireUnderKey with requireStep's step": {
         twin: fromOwner(at),
@@ -6884,6 +6901,7 @@ module.exports = { id: module.id, filename: module.filename, bodyFilename: __fil
   const driver = String.raw`
 import Module, { createRequire } from "node:module";
 import { readFileSync, symlinkSync } from "node:fs";
+import { ownedCommonJS } from "./observe.mjs";
 const dir = import.meta.dir;
 const c = JSON.parse(readFileSync(dir + "/cell.json", "utf8"));
 const Q = "?omp-context=1";
@@ -6934,7 +6952,7 @@ function get(specifier, options) {
   if (!cap) return owner.require(specifier + suffix, options);
   return L.requireWithOwner(dir + "/o.cjs" + Q, owner.require, specifier, (key, load) => {
     loadKeys.push(key);
-    return load.require();
+    return ownedCommonJS(L)(key, load);
   }, options);
 }
 function metadata(value) {
@@ -7024,6 +7042,7 @@ try {
     for (const role of names) {
       using dir = tempDir("f12-canonical", {
         "main.mjs": driver,
+        "observe.mjs": observe,
         "cell.json": JSON.stringify({ scenario, role, ...extra }),
         "o.cjs": "module.exports = { require, module };\n",
         "sub/.keep": "",
@@ -7059,8 +7078,9 @@ try {
         frames: P.observed.error.frames.map((frame: RecordValue) => ({ ...frame, file: frame.file + query })) },
     });
     expect(cap.loadKeys).toEqual([key]);
-    expect(cap.calls!.filter(call => call.fn === "load" || call.fn === "compiled" || call.fn === "require"))
-      .toEqual([{ fn: "load", key }, { fn: "compiled", key }, { fn: "require", key }]);
+    expect(cap.calls!.filter(call => call.fn === "load" || call.fn === "compiled" || call.fn === "require")).toEqual(
+      [],
+    );
   });
 
   test("two links answered by link keys share one record and one body", async () => {
@@ -7070,7 +7090,7 @@ try {
       same12: true, same1Real: true, sameRecord: true, cacheExportsAreValue: [true] });
     expect(cap.observed).toEqual(K.observed);
     expect(cap.loadKeys).toEqual([key]);
-    expect(cap.calls!.filter(call => call.fn === "load")).toEqual([{ fn: "load", key }]);
+    expect(cap.calls!.filter(call => call.fn === "load")).toEqual([]);
   });
 
   test.each(["real", "link"])("linked.js forwarding saved builtin still loads with keyOf returning %s key", async keyOf => {

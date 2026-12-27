@@ -554,7 +554,6 @@ describe.concurrent("an owned require that fails", () => {
   const body = { name: "Error", code: null, message: "body", requireStack: null };
   const cases: Record<string, { specifier: string; key: string; loadKey: string; error: Record<string, unknown> }> = {
     "a file that is missing, whose loadKey runs requireUnderKey": { specifier: "./gone.cjs", key: "gone.cjs", loadKey: "h.esGraph(loader)", error: notFound("./gone.cjs") },
-    "a file that is missing, whose loadKey runs Bun's own require of the key": { specifier: "./gone.cjs", key: "gone.cjs", loadKey: "(key, load) => load.require()", error: notFound("./gone.cjs") },
     "a CommonJS body that throws": { specifier: "./throws.cjs", key: "throws.cjs", loadKey: "h.commonJSGraph(loader)", error: body },
     "an ES body that throws": { specifier: "./throws.mjs", key: "throws.mjs", loadKey: "h.esGraph(loader)", error: body },
   };
@@ -592,9 +591,8 @@ describe.concurrent("an owned require that fails", () => {
 
   // loadKey, or the table's load during the import's fetch of the key, first makes an owned require of ./second, which
   // the table answers with the same key, and catches its failure.
-  const second = String.raw`attempt(() => h.own(loader, h.key("entry.mjs"), o.require, "./second.cjs", (inner, load) => load.require()))`;
+  const second = String.raw`attempt(() => h.own(loader, h.key("entry.mjs"), o.require, "./second.cjs", h.esGraph(loader)))`;
   const reentries: Record<string, { loadKey: string }> = {
-    "Bun's own require of the key": { loadKey: `(key, load) => { ${second}; return load.require(); }` },
     "requireUnderKey with the step that requireStep gave before it": {
       loadKey: `(key, load) => { const step = loader.requireStep(h.at("gone.cjs")); ${second}; return load.requireUnderKey(key, step); }`,
     },
@@ -642,7 +640,7 @@ describe.concurrent("an owned require that fails", () => {
        h.emit({ failure: attempt(() => o.require("./gone.cjs")) });`,
       String.raw`${SETUP}
        ${dropping("./gone.cjs", "gone.cjs")}
-       const failure = attempt(() => h.own(loader, h.key("entry.mjs"), o.require, "./gone.cjs", (key, load) => load.require()));
+       const failure = attempt(() => h.own(loader, h.key("entry.mjs"), o.require, "./gone.cjs", h.esGraph(loader)));
        h.emit({ failure, routes: h.routes }, loader);`,
     );
     const failure = { error: notFound("./gone.cjs") };
@@ -656,7 +654,7 @@ describe.concurrent("an owned require that fails", () => {
        h.emit({ kind: o.require("./same.cjs").kind });`,
       String.raw`${SETUP}
        ${dropping("./same.cjs", "same.cjs")}
-       const kind = h.own(loader, h.key("entry.mjs"), o.require, "./same.cjs", (key, load) => load.require()).kind;
+       const kind = h.own(loader, h.key("entry.mjs"), o.require, "./same.cjs", h.esGraph(loader)).kind;
        h.emit({ kind, routes: h.routes }, loader);`,
     );
     finish(twin, cap, { kind: "base" }, { kind: "base", routes: [route("./same.cjs", "<dir>/owner.cjs")] });
@@ -1419,7 +1417,9 @@ describe.concurrent("owned-load explicit selection, supplier, flags, namespace a
         const ext1 = loader.requireWithOwner(key("owner.cjs"), o.require, "./h.ext", (k, load) =>
           load.requireUnderKey(k, (type, referrer) => loader.requireStep(at("h.ext"), type, referrer)),
         );
-        const ext2 = loader.requireWithOwner(key("owner.cjs"), o.require, "./h.ext", (k, load) => load.require());
+        const ext2 = loader.requireWithOwner(key("owner.cjs"), o.require, "./h.ext", (k, load) =>
+          load.requireUnderKey(k, (type, referrer) => loader.requireStep(at("h.ext"), type, referrer)),
+        );
         out.extSame = ext1 === ext2 && ext1.from === "ext";
         out.extChildrenCount = o.module.children.filter(c => c.id === key("h.ext")).length;
         out.extChildIsCache = o.module.children.find(c => c.id === key("h.ext")) === require.cache[key("h.ext")];
