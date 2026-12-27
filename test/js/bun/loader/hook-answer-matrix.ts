@@ -9479,10 +9479,11 @@ interface OverlapCell {
 // (e00cc024): the `require` keeps the import's evaluated ES record. A dynamic import in flight waits for its own hook
 // and then gets the record that the decision filled, the load's own (68d1bf7d row 2 with R1, loader.d.ts registerLoad).
 // A static import's entry, registered and Fetching, gets M13's set-aside (U5), which the `require` binds. The key is
-// made by runText (`made`) or, on the O19 routes, by the owner's resolve. The saved builtin's `require` asks no hook.
+// made by runText (`made`), on the O19 routes by the owner's resolve, and on U13 by the reach's own requireUnderKey as
+// it starts, before the hook's answer fills its record (d83acc2e option A). The saved builtin's `require` asks no hook.
 function overlapLabel(cell: Omit<OverlapCell, "id" | "label">): OverlapCell["label"] {
   if (cell.decision !== "object" || cell.route === "SB") return null;
-  if (cell.key !== "made" && !cell.route.startsWith("O19")) return null;
+  if (cell.key !== "made" && cell.route === "R13") return null;
   return cell.entry === "static" ? "set-aside" : "record-reuse";
 }
 const overlapCells: OverlapCell[] = [];
@@ -9706,8 +9707,8 @@ async function runOverlapCell(cell: OverlapCell) {
   await judgeRecorded("overlap", cell.id, { twin, twinAlone, cap, capAlone }, () => overlapJudge(cell, twin, twinAlone, cap, capAlone));
 }
 function overlapJudge(cell: OverlapCell, twin: ChildRun, twinAlone: ChildRun, cap: ChildRun, capAlone: ChildRun) {
-  const makings = (cap.record as { calls?: { phase: string; fn: string; key?: string }[] } | null)?.calls ?? [];
-  const guard = cell.label ? madeBeforeAnswer("<dir>/subject.js?omp-context=1", "request", makings) : null;
+  const makings = (cap.record as { calls?: KeyMaking[] } | null)?.calls ?? [];
+  const guard = cell.label ? overlapKeyMade(makings) : null;
   same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
   same("twin self-check", "alone exit code", twinAlone.exitCode, 0, "a clean exit");
   same("cap", "exit code", cap.exitCode, 0, "a clean exit");
@@ -9728,7 +9729,7 @@ function overlapJudge(cell: OverlapCell, twin: ChildRun, twinAlone: ChildRun, ca
     "the reach alone",
   );
   if (cell.label)
-    same("cap", "label", guard ? cell.label : makings, cell.label, "a key that a load made before the reach's require");
+    same("cap", "label", guard ? cell.label : makings, cell.label, "a key that a load made before the reach's fill");
   same(
     "cap",
     "record",
@@ -9740,9 +9741,22 @@ function overlapJudge(cell: OverlapCell, twin: ChildRun, twinAlone: ChildRun, ca
   same("cap", "values", got, overlapWant(cell, expectedRecordFields(twin.record as unknown as Record<string, unknown>, "<dir>/subject.js", true)), "the twin and the rulings");
 }
 
-// A label on a reach of a key that no load made before it must fail at the label, with the makings the cap saw: R13
-// makes the key nowhere, and U13's requireUnderKey makes it only inside the request.
-const overlapLabelControls = (["R13", "U13"] as const).map((route): [OverlapCell, unknown[]] => [
+type KeyMaking = { phase: string; fn: string; key?: string; by?: string };
+// Whether a load made the key before the reach's `require` filled its record: before the request, or by that
+// `require`'s own requireUnderKey, which makes the key as it starts (d83acc2e option A, d0fff895 point 1).
+function overlapKeyMade(makings: KeyMaking[]) {
+  const key = "<dir>/subject.js?omp-context=1";
+  return (
+    madeBeforeAnswer(key, "request", makings) ||
+    makings.some(
+      call => call.fn === "made" && call.key === key && call.phase === "request" && call.by === "requireUnderKey",
+    )
+  );
+}
+
+// R13 makes the key nowhere, so a label on its reach must fail at the label, with the makings the cap saw. U13's
+// requireUnderKey makes the key as it starts, so the label on its reach holds, with that making as the reason.
+const overlapLabelControls = (["R13", "U13"] as const).map((route): [OverlapCell, KeyMaking[]] => [
   {
     id: `label-control/json/${route}/unmade/pending/object`,
     making: "json",
@@ -9756,14 +9770,20 @@ const overlapLabelControls = (["R13", "U13"] as const).map((route): [OverlapCell
     ? []
     : [{ phase: "request", fn: "made", key: "<dir>/subject.js?omp-context=1", by: "requireUnderKey" }],
 ]);
-async function runOverlapLabelControl(cell: OverlapCell, makings: unknown[]) {
-  const refused = await runOverlapCell(cell).then(
+async function runOverlapLabelControl(cell: OverlapCell, makings: KeyMaking[]) {
+  const outcome = await runOverlapCell(cell).then(
     () => null,
     (error: unknown) => error,
   );
-  if (!(refused instanceof Unequal) || refused.category !== "cap" || refused.field !== "label")
-    throw refused ?? new Error("the label on a key that no load made was accepted");
-  same("cap", "refused makings", refused.got, makings, "the makings of an unmade key");
+  const refused = outcome instanceof Unequal && outcome.category === "cap" && outcome.field === "label";
+  if (cell.route === "U13") {
+    // Only the label is this control's: the overlap cell of the same id judges every value.
+    if (refused) throw outcome;
+    same("cap", "label guard", overlapKeyMade(makings), true, "requireUnderKey's own making before its fill");
+    return;
+  }
+  if (!refused) throw outcome ?? new Error("the label on a key that no load made was accepted");
+  same("cap", "refused makings", (outcome as Unequal).got, makings, "the makings of an unmade key");
 }
 
 // ---------- Family RS: the record of an import's CommonJS answer ----------
