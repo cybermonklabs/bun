@@ -11793,9 +11793,22 @@ export function resolveRsObservations(role: string, run: ChildRun, probes: Recor
       const stop = stopRecord.rsStop;
       same(category, `${name}.site`, stop?.site, observation.site, "the same source site");
       same(category, `${name}.present`, stop?.present, observation.present, "main-run membership");
-      same(category, `${name}.prefix`, stop?.prefix, observation.prefix, "every main-prefix field");
-      same(category, `${name}.observations`, stop?.observations, state.observations.slice(0, observation.index + 1),
-        "the complete main observation prefix");
+      const withoutCloseCodes = (list: RsObservation[] | undefined) =>
+        list?.map(entry => ({ ...entry, prefix: rsWithoutCloseCode(entry.prefix) }));
+      same(
+        category,
+        `${name}.prefix`,
+        rsWithoutCloseCode(stop?.prefix),
+        rsWithoutCloseCode(observation.prefix),
+        "every main-prefix field but a Worker realm's close code",
+      );
+      same(
+        category,
+        `${name}.observations`,
+        withoutCloseCodes(stop?.observations),
+        withoutCloseCodes(state.observations.slice(0, observation.index + 1)),
+        "the complete main observation prefix, but a Worker realm's close code",
+      );
       let value = structuredClone(stop!.value);
       const stopIdentities = { ...stop!.identity };
       for (const earlier of state.observations.filter(earlier => earlier.index < observation.index &&
@@ -11877,7 +11890,7 @@ const RS_N2_RULE =
 const RS_N2_TWIN =
   "The twin runs the cap's operation (e3110b04 condition 1): Bun.plugin.clearAll() before innerRequire, r.js holding the table's text, whose first line names A as the cap's table load does, and the hooks reinstalled after the require. Official Bun 1.4.5+a7733435c records of that twin: m19-n2-removal-runs/rs-records.";
 const RS_WORKER_CLOSE_RULE =
-  "749ed87f: the cell judges the Worker close code of the main cap run against the twin's main run, and a difference fails the cell. Each observer run's close code is recorded and not judged, because its stops change what the Worker is running when terminate() arrives, on condition that the observer run's events are in the twin's order: message:claimed-pending-refused, terminate-requested, close.";
+  "749ed87f, for every Worker cell (f7a47b40): the cell judges the Worker close code of the main cap run against the twin's main run, and a difference fails the cell. Each observer run's close code is recorded and not judged, because its stops change what the Worker is running when terminate() arrives. Every other realm field of a stop observer's prefix is still compared, and in the claimed-pending cell each identity-read observer's events must be in the twin's order: message:claimed-pending-refused, terminate-requested, close.";
 const RS_CROSS_STAGE: Record<string, string> = {
   "carrier/replaced-by-module-from-setup": "RS_CHILD replacedByModule(false): carrier-v8 section 1 supplies acquired hook text to E2 once. N ModuleLoader.cpp:408-415,1263-1298 supplies removed E1 its own hook text as Module source: its namespace is empty and distinct from E2. W JSMicrotask.cpp:1024-1031 calls makeModule for E1, unlike the root-only record bypass (:1183-1193); wrapping E2's record via JSModuleLoader.cpp:1467-1474 is a product mismatch, not an approved default-export oracle. CommonJS.ts:132-176 leaves A unloaded with E2's empty namespace.",
   "carrier/replaced-by-module-through-kept-build": "RS_CHILD replacedByModule(true): the retained builder uses BunPlugin.cpp module()'s same cache/registry removal. Carrier-v8 section 1 supplies acquired text to E2 once; N ModuleLoader.cpp:408-415,1263-1298 and W JSMicrotask.cpp:1024-1031 independently make removed E1 from its hook source, with no exports or body run. CommonJS.ts:132-176 assigns E2's distinct empty namespace to unloaded A. Returning E2's module-loader record for removed E1 is not native-equivalent.",
@@ -12427,8 +12440,13 @@ function rsWorkerGuard(cell: RsCell, run: ChildRun, category: Unequal["category"
   check(category, "extra.realm.closedBeforeTermination", realm.closedBeforeTermination, false, "termination completed after the request");
   check(category, "extra.realm.terminated.value.json.closed", realm.terminated.value?.json?.closed, true, "completed termination");
   const code = realm.terminated.value?.json?.code;
-  check(category, "extra.realm.terminated.value.json.code.domain", code === 0 || code === 1, true,
-    "source-derived intentional-termination domain {0,1}, not native equality");
+  check(
+    category,
+    "extra.realm.terminated.value.json.code.domain",
+    code === 0 || code === 1,
+    true,
+    "source-derived intentional-termination domain {0,1}",
+  );
   check(category, "exitCode", run.exitCode, 0, "clean child exit");
   check(category, "signalCode", run.signalCode, null, "observed absence of a signal");
   check(category, "stderr.fatalDiagnostic", fatalDiagnostic(run.stderr), false, "no fatal diagnostic");
@@ -12534,6 +12552,17 @@ function rsWorkerRealm(record: unknown): Record<string, unknown> | undefined {
   if (!extra || typeof extra !== "object" || !("realm" in extra)) return undefined;
   const realm = extra.realm;
   return realm && typeof realm === "object" ? (realm as Record<string, unknown>) : undefined;
+}
+// A stop observer's Worker close code is recorded and not judged: its stop changes what the Worker is running when
+// terminate() arrives. The main runs' close codes are judged in rsJudge.
+function rsWithoutCloseCode(prefix: unknown): unknown {
+  if (!rsWorkerRealm(prefix)) return prefix;
+  const copy = structuredClone(prefix);
+  const realm = rsWorkerRealm(copy)!;
+  delete realm.closeCode;
+  const terminated = realm.terminated as { value?: { json?: { code?: number } } } | undefined;
+  delete terminated?.value?.json?.code;
+  return copy;
 }
 // An identity-read observer runs the cell to its end, so its Worker closes, while a stop observer exits at its stop.
 // The identity reads' close codes stay unjudged only while their events keep the twin's order (749ed87f).
@@ -12843,12 +12872,7 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
   if (worker) {
     rsWorkerGuard(cell, twin, "twin self-check");
     rsWorkerGuard(cell, cap, "cap");
-    const nativeRealm = (t.extra as Record<string, unknown>).realm as Record<string, unknown>;
-    const capRealm = (k.extra as Record<string, unknown>).realm as Record<string, unknown>;
-    const capClose = capRealm.terminated as { value: { json: { code: number } } };
-    const realm = structuredClone(nativeRealm);
-    realm.terminated = { value: { json: { closed: true, code: capClose.value.json.code } } };
-    rsCatalogSet(expected, "extra.realm", realm);
+    rsCatalogSet(expected, "extra.realm", structuredClone((t.extra as Record<string, unknown>).realm));
   }
   if (rsConsumedLifecycle(cell) === "worker")
     rsCatalogSet(expected, "extra.realm.closeCode", rsWorkerRealm(t)?.closeCode);
@@ -12986,15 +13010,6 @@ function rsSizeVerdict(cell: RsCell, cap: Record<string, unknown>): RsSize {
   return { status: wrong.length ? "failed" : "passed", baseline, reads: size.reads, want, wrong };
 }
 
-function rsNeedsArchitect(id: string, runs: Record<string, ChildRun>) {
-  if (!id.includes("worker-terminated-mid-import") && !id.includes("never-settles-realm-teardown")) return undefined;
-  const codes = Object.fromEntries(Object.entries(runs).map(([role, run]) => {
-    const record = run.record as unknown as { extra?: { realm?: { terminated?: { value?: { json?: { code?: number } } } } } } | null;
-    return [role, record?.extra?.realm?.terminated?.value?.json?.code];
-  }));
-  if (!Object.values(codes).includes(1)) return undefined;
-  return { codes, reason: "Worker close-code 1 requires architect disposition; first-run H' release is the historical first observation" };
-}
 function diagnosticsMatch(family: string, id: string, runs: Record<string, ChildRun>) {
   if (family === "rv11") {
     const cell = cells.find(cell => cell.id === id);
@@ -13024,19 +13039,24 @@ function diagnosticsMatch(family: string, id: string, runs: Record<string, Child
   return true;
 }
 function matrixNeedsArchitect(family: string, id: string, runs: Record<string, ChildRun>, diagnostics: string[]) {
-  const worker = family === "rs" ? rsNeedsArchitect(id, runs) : undefined;
   const cell = family === "rs" ? rsCells.find(cell => cell.id === (rsReplayAliases[id] ?? id)) : undefined;
   const pending = cell && runs.cap?.record && runs.twin?.record
     ? rsOraclePending(cell, runs.cap.record as unknown as Record<string, unknown>, runs.twin.record as unknown as Record<string, unknown>)
     : undefined;
-  return worker || pending || diagnostics.length ? {
-    ...worker,
-    ...(pending ? { oracle: pending } : {}),
-    ...(diagnostics.length ? { diagnostics: {
-      fields: diagnostics,
-      reason: "New diagnostic fields have no matching native stage or stated contract; raw values remain recorded.",
-    } } : {}),
-  } : undefined;
+  return pending || diagnostics.length
+    ? {
+        ...(pending ? { oracle: pending } : {}),
+        ...(diagnostics.length
+          ? {
+              diagnostics: {
+                fields: diagnostics,
+                reason:
+                  "New diagnostic fields have no matching native stage or stated contract; raw values remain recorded.",
+              },
+            }
+          : {}),
+      }
+    : undefined;
 }
 /** Rejudges saved runs without writing records or starting a child runtime. Unknown cells are rejected. */
 export function replayMatrixCell(family: string, id: string, input: Record<string, unknown>, options: ComparisonOptions = {}) {
@@ -13427,6 +13447,11 @@ export function oracleCatalog() {
             "excluded-unmatched-stage",
             RS_WORKER_CLOSE_RULE,
           );
+          rule(
+            "observer.{twin,cap}.stop.*.prefix.extra.realm.closeCode",
+            "excluded-unmatched-stage",
+            RS_WORKER_CLOSE_RULE,
+          );
         }
       }
     } else if (takes) {
@@ -13508,9 +13533,15 @@ export function oracleCatalog() {
     if (!pending && !carrier) {
       rule("sizeAssertion", "excluded-unmatched-stage", "Cap-only keyedFetchIndexSize; unavailable carries no count and proves no cleanup.");
     }
+    if (worker && lifecycle !== "worker")
+      rule("extra.realm.terminated.value.json.code", "native-twin", RS_WORKER_CLOSE_RULE);
+    if (worker)
+      rule(
+        "observer.{twin,cap}.stop.*.prefix.extra.realm.terminated.value.json.code",
+        "excluded-unmatched-stage",
+        RS_WORKER_CLOSE_RULE,
+      );
     if (worker && lifecycle !== "worker") {
-      rule("extra.realm.terminated.value.json.code", "excluded-unmatched-stage",
-        "Source-derived intentional-termination close-code domain {0,1}, not native equality.");
       if (!cell.nullLoad && name === "carrier/never-settles-realm-teardown") {
         rule("extra.realm.messages[1].required.value", "contract-literal",
           "Fork CommonJS exports serialize as {\"answer\":true}.", '{"answer":true}');
@@ -13549,7 +13580,7 @@ export function oracleCatalog() {
     rule("signalCode", "contract-literal", "Observed absence of a signal; not-recorded is never assumed absent.", null);
     const provenance = RS_CROSS_STAGE[name] && (carrier || pending) ? RS_CROSS_STAGE[name] :
       carrier ? contractReason : takes ? "Nonqualifying take: no CommonJS-answer notification; outer answer distinct from cached A." :
-      worker ? "Worker close-code domain {0,1} from VirtualMachine.rs:5866-5878 and web_worker.rs:870-879." : nativeReason;
+      worker ? RS_WORKER_CLOSE_RULE : nativeReason;
     const changedObservation = changed ? {
       reason: registeredProvider
         ? "2d1e0cff corrects provider suppression from complete official P and same-K records; both cache filenames come from the same-K observation. Historical suppressed-provider records remain unchanged and must fail the corrected fields."
