@@ -24,7 +24,7 @@ const boundaryCalls: BoundaryRule[] = [
   ]),
   callRule("handleVirtualModuleResult<", [
     "ModuleLoader.cpp: fetchCommonJSModule",
-    "ModuleLoader.cpp: fetchESMSourceCode",
+    "ModuleLoader.cpp: fetchESMSourceCodeBody",
     "ModuleLoader.cpp: jsFunctionOnLoadObjectResultResolve",
   ]),
   callRule("serveOnLoadResult<", [
@@ -71,7 +71,7 @@ const boundaryCalls: BoundaryRule[] = [
       "ModuleLoader.cpp: serveOnLoadResult",
       "ModuleLoader.cpp: Bun__onFulfillAsyncModule",
       "ModuleLoader.cpp: requireTranspiledSource",
-      "ModuleLoader.cpp: fetchESMSourceCode",
+      "ModuleLoader.cpp: fetchESMSourceCodeBody",
     ],
   },
   callRule("handlePendingVirtualModuleResult(", [
@@ -86,21 +86,28 @@ const boundaryCalls: BoundaryRule[] = [
   callRule("serveForLiveRecord(", [
     "BunLoaderKeyedLoad.cpp: fetchRequiredRecord",
     "BunLoaderKeyedLoad.cpp: requireImportedRecord",
-    "BunLoaderUserLoadHooks.cpp: jsBunLoader_requireUnderKey",
+    "BunLoaderUserLoadHooks.cpp: requireUnderKeyImpl",
   ]),
   callRule("refuseDecision(", []),
   callRule("isOwnedKey(", [
     "ModuleLoader.cpp: fetchCommonJSModule",
+    "ModuleLoader.cpp: fetchESMSourceCodeBody",
     "ModuleLoader.cpp: fetchESMSourceCode",
     "BunLoaderKeyedLoad.cpp: servesVirtualModule",
     "BunLoaderKeyedLoad.cpp: supersedingRecord",
     "BunLoaderKeyedLoad.cpp: markDecidedUnmade",
-    "BunLoaderUserLoadHooks.cpp: jsBunLoader_requireUnderKey",
+    "BunLoaderUserLoadHooks.cpp: requireUnderKeyImpl",
   ]),
-  callRule("requireKeyedRecord(", [
-    "BunLoaderUserLoadHooks.cpp: jsBunLoader_requireUnderKey",
+  callRule("requireKeyedRecord(", ["BunLoaderCompileCommonJS.cpp: builtinLoaderUnderLoad"]),
+  callRule("fillKeyedRecord(", [
+    "BunLoaderUserLoadHooks.cpp: requireUnderKeyImpl",
     "BunLoaderUserLoadHooks.cpp: serveTranspiled",
-    "BunLoaderCompileCommonJS.cpp: builtinLoaderUnderLoad",
+    "BunLoaderUserLoadHooks.cpp: requireKeyedRecord",
+  ]),
+  callRule("compileSelectedTypedText(", ["BunLoaderUserLoadHooks.cpp: serveLoader"]),
+  callRule("serveTypedDecision<", [
+    "BunLoaderKeyedLoad.cpp: serveTypedRequest",
+    "BunLoaderUserLoadHooks.cpp: requireUnderKeyImpl",
   ]),
 ];
 
@@ -112,6 +119,10 @@ const boundaryDefinitions: Record<string, number> = {
   checkTableAnswer: 1,
   serveAnswer: 1,
   serveForLiveRecord: 1,
+  deliverRequireDecision: 1,
+  fillKeyedRecord: 1,
+  serveTypedDecision: 1,
+  compileSelectedTypedText: 1,
   requireResultOf: 1,
   keyedTranspile: 1,
   serveOnLoadResult: 1,
@@ -332,6 +343,8 @@ const plantedCases: [string, string, string[]][] = [
     ["serveForLiveRecord("],
   ],
   ["a keyed transpile call", planted(`    keyedTranspile(globalObject, keyed, code, res);`), ["keyedTranspile("]],
+  ["an owned fill call", planted(`    fillKeyedRecord(globalObject, key, target);`), ["fillKeyedRecord("]],
+  ["a typed decision call", planted(`    serveTypedDecision<false>(globalObject, key, nullptr, referrer, tableId, answer, target, nullptr);`), ["serveTypedDecision<"]],
 ];
 
 for (const [name, copy, rules] of plantedCases) {
@@ -353,5 +366,13 @@ test("the answer boundary lint finds a planted copy: a second definition of serv
   );
   expect(lintAnswerBoundary(files)).toEqual([
     "definition ownership @ BunLoaderKeyedLoad.cpp, BunLoaderPlainLoad.cpp: serveAnswer",
+  ]);
+});
+
+test("the answer boundary lint finds a planted copy: a second definition of deliverRequireDecision", () => {
+  const files = boundarySources();
+  files.set(plantedIn, files.get(plantedIn) + "\nJSValue deliverRequireDecision() { return {}; }\n");
+  expect(lintAnswerBoundary(files)).toEqual([
+    "definition ownership @ BunLoaderKeyedLoad.cpp, BunLoaderPlainLoad.cpp: deliverRequireDecision",
   ]);
 });

@@ -14,6 +14,11 @@ export const highlightJavaScriptRedacted = (code: string) => fmtBinding(code, "h
 export const escapePowershell = (code: string) => fmtBinding(code, "escape-powershell");
 
 export const canonicalizeIP = $newCppFunction("NodeTLS.cpp", "Bun__canonicalizeIP", 1);
+export const keyedFetchIndexSize: () => number = $newCppFunction(
+  "BunLoaderKeyedLoad.cpp",
+  "jsFunctionKeyedFetchIndexSize",
+  0,
+);
 
 // Process-wide additions to the public keys no certificate chain may hold (blocked_spkis.cpp). `hash` is the SHA-256 of
 // a DER SubjectPublicKeyInfo.

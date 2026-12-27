@@ -39,12 +39,15 @@ using namespace JSC;
     macro(_events) \
     macro(abort) \
     macro(addAbortAlgorithmToSignal) \
+    macro(applyOwnedCommonJSChild) \
+    macro(assignCommonJSNamespace) \
     macro(arrayBuffer) \
     macro(asUint8Array) \
     macro(atimeMs) \
     macro(attributes) \
     macro(autoAllocateChunkSize) \
     macro(basename) \
+    macro(beginCommonJSChild) \
     macro(birthtimeMs) \
     macro(blob) \
     macro(body) \
@@ -126,6 +129,7 @@ using namespace JSC;
     macro(mockedFunction) \
     macro(mode) \
     macro(moduleGraph) \
+    macro(moduleQueryStart) \
     macro(mtimeMs) \
     macro(napiDlopenHandle) \
     macro(napiWrappedContents) \

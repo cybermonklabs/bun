@@ -5,9 +5,14 @@
 // a twin (Bun's own requests of the plain path, no table, on official Bun 1.4.5: officialTwinExe) and a cap (the build
 // under test, its tables live), each in its own copy of the files, and compares their records as `observations.md` says.
 import { test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
-import { mkdirSync, statSync, writeFileSync } from "node:fs";
+import type * as HarnessModule from "harness";
+let harnessModule: typeof HarnessModule | undefined;
+function harness() {
+  return (harnessModule ??= require("harness"));
+}
+import { createReadStream, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { createHash } from "node:crypto";
 
 type Mode = "settled" | "pending";
 type Form = "import" | "require" | "requireStep+requireUnderKey" | "requireWithOwner";
@@ -2387,7 +2392,7 @@ for (const form of ["import", "require"] as const) {
   }));
 }
 
-// requireStep + requireUnderKey (user-load-hooks), and requireWithOwner with the fork caller's loadKey (resolve-origin).
+// requireStep + requireUnderKey (user-load-hooks), and requireWithOwner with the fork caller's loadKey (owned-load).
 {
   const slot = defineSlot({
     id: "S12-step-underkey",
@@ -2545,7 +2550,7 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
   const slot = defineSlot({
     id,
     route,
-    capability: owner ? "resolve-origin" : "user-load-hooks",
+    capability: owner ? "owned-load" : "user-load-hooks",
     key,
     madeBy,
     table: "live",
@@ -2684,7 +2689,7 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
   const slot = defineSlot({
     id: "O19-owned-unmade-during-import",
     route: "19 → 10+13 (unmade)",
-    capability: "resolve-origin",
+    capability: "owned-load",
     key: "unmade",
     madeBy: null,
     table: "live",
@@ -2716,7 +2721,7 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
   const slot = defineSlot({
     id: "O19-owned-require-then-import-made-after",
     route: "19 → 9, then 13",
-    capability: "resolve-origin",
+    capability: "owned-load",
     key: "unmade",
     madeBy: null,
     table: "live",
@@ -2769,7 +2774,7 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
   const slot = defineSlot({
     id: "O19-owned-first",
     route: "19 → 10+12",
-    capability: "resolve-origin",
+    capability: "owned-load",
     key: "made",
     madeBy: "resolve (RO:127-131 → KL:215)",
     table: "live",
@@ -2865,7 +2870,7 @@ const cycleSlot = (id: string, route: string, ownedRequire: Program["ownedRequir
   defineSlot({
     id,
     route,
-    capability: "resolve-origin",
+    capability: "owned-load",
     key: "made",
     madeBy: "resolve (RO:127-131 → KL:215)",
     table: "live",
@@ -2955,7 +2960,7 @@ for (const throws of [false, true]) {
   const slot = defineSlot({
     id: "O19-owned-after-import",
     route: "19 → 10+11 (made)",
-    capability: "resolve-origin",
+    capability: "owned-load",
     key: "made",
     madeBy: "resolve (RO:127-131 → KL:215)",
     table: "live",
@@ -3214,6 +3219,53 @@ for (const cell of cells) {
 
 /** Every cell, in the design's order; exported for the checks that read the table itself. */
 export const hookAnswerCellList: readonly Cell[] = cells;
+
+// ---------- The error observer that every family's child embeds ----------
+
+// `describeError(error)`: the class, name and message of a thrown value, its `code` and `requireStack`, and the request
+// it names (`specifier`, `referrer`), as a ResolveMessage carries them. Accessors on the error's prototype chain are
+// read through a guard; a field the error lacks is null and one it holds as undefined is "[undefined]". Paths stay
+// raw: each child replaces its directory when it prints.
+const OBSERVER = String.raw`
+function describeError(error) {
+  const shown = value =>
+    value === undefined ? "[undefined]" : typeof value === "bigint" || typeof value === "symbol" ? String(value) : value;
+  if (error === null || (typeof error !== "object" && typeof error !== "function"))
+    return { class: { constructor: null, name: null }, message: shown(error), code: null, requireStack: null, specifier: null, referrer: null, stack: null, sourceURL: null, position: null };
+  const descriptor = key => {
+    for (let at = error; at; at = Object.getPrototypeOf(at)) {
+      const d = Object.getOwnPropertyDescriptor(at, key);
+      if (d) return d;
+    }
+    return undefined;
+  };
+  const read = key => {
+    const d = descriptor(key);
+    if (!d) return null;
+    if ("value" in d) return shown(d.value);
+    try {
+      return shown(error[key]);
+    } catch {
+      return "[throws]";
+    }
+  };
+  const ctor = descriptor("constructor");
+  return {
+    class: {
+      constructor: ctor && "value" in ctor && typeof ctor.value === "function" ? (Object.getOwnPropertyDescriptor(ctor.value, "name")?.value ?? null) : null,
+      name: read("name"),
+    },
+    message: read("message"),
+    code: read("code"),
+    requireStack: read("requireStack"),
+    specifier: read("specifier"),
+    referrer: read("referrer"),
+    stack: read("stack"),
+    sourceURL: read("sourceURL"),
+    position: read("position"),
+  };
+}
+`;
 
 // ---------- The child harness (observations.md §1-§4), shared by the cap and the twin ----------
 
@@ -3564,7 +3616,7 @@ function keyedTable(name) {
       note(name, { fn: "require", key });
       if (!cell.ownedRequire) return createRequire(plainOf(key));
       const loadKey = loadKeyOf(cell.ownedRequire);
-      return spec => L.requireWithOwner(key, createRequire(plainOf(key)), spec, loadKey);
+      return (spec, ...rest) => L.requireWithOwner(key, createRequire(plainOf(key)), spec, loadKey, ...rest);
     },
     compiled(key, text, source, by, loader) {
       const digest = sha(source);
@@ -3612,17 +3664,17 @@ function loadKeyOf(kind) {
   if (loadKeys[kind]) return loadKeys[kind];
   let loadKey;
   if (kind === "step")
-    loadKey = key => {
+    loadKey = (key, load) => {
       loadKeyCalls.push(key);
-      return L.requireUnderKey(key, L.requireStep(plainOf(key)));
+      return load.requireUnderKey(key, (type, referrer) => L.requireStep(plainOf(key), type, referrer));
     };
   else if (kind === "require")
-    loadKey = key => {
+    loadKey = (key, load) => {
       loadKeyCalls.push(key);
-      return req(key);
+      return load.require();
     };
   else {
-    // As resolve-origin.test.ts's commonJSGraph: compiles each body itself and keeps its own module.
+    // As owned-load.test.ts's commonJSGraph: compiles each body itself and keeps its own module.
     const records = new Map();
     loadKey = key => {
       loadKeyCalls.push(key);
@@ -3705,35 +3757,11 @@ function describe(value) {
     observing = false;
   }
 }
-function findDescriptor(value, key) {
-  for (let at = value; at; at = Object.getPrototypeOf(at)) {
-    const d = Object.getOwnPropertyDescriptor(at, key);
-    if (d) return d;
-  }
-  return undefined;
-}
-function guarded(value, key) {
-  try {
-    return value[key];
-  } catch {
-    return "[throws]";
-  }
-}
-function describeError(error) {
+${OBSERVER}
+function errorRecord(error) {
   observing = true;
   try {
-    if (!isObject(error)) return { class: { constructor: null, name: null }, message: prim(error), is: [] };
-    const ctor = findDescriptor(error, "constructor");
-    const name = findDescriptor(error, "name");
-    const message = findDescriptor(error, "message");
-    return {
-      class: {
-        constructor: ctor && "value" in ctor && typeof ctor.value === "function" ? (Object.getOwnPropertyDescriptor(ctor.value, "name")?.value ?? null) : null,
-        name: name ? ("value" in name ? name.value : guarded(error, "name")) : null,
-      },
-      message: message ? ("value" in message ? message.value : guarded(error, "message")) : null,
-      is: isOf(error),
-    };
+    return { ...describeError(error), is: isOf(error) };
   } finally {
     observing = false;
   }
@@ -3773,7 +3801,7 @@ function settleStep(name, outcome, value, error) {
     const dep = isObject(value) ? own(value, "dep") : undefined;
     if (dep && "value" in dep) label(dep.value, name + ".dep");
   } else if (outcome !== "timeout") {
-    record.error = describeError(error);
+    record.error = errorRecord(error);
     label(error, name + ".error");
   }
   if (cell.cacheKey) record.inCache = { key: T(cell.cacheKey) in cache, path: join(dir, cell.cacheKey.slice(2)) in cache };
@@ -4024,7 +4052,7 @@ export async function main(asRole, loader, uninstrumented) {
   instrumented = !uninstrumented;
   hook = role === "cap" ? cell.capHook : cell.twinHook;
   if (instrumented)
-    process.on("unhandledRejection", reason => unhandled.push({ ...describeError(reason), step: causeOf(reason), at: state.step, phase: state.phase }));
+    process.on("unhandledRejection", reason => unhandled.push({ ...errorRecord(reason), step: causeOf(reason), at: state.step, phase: state.phase }));
   if (role === "cap") {
     if (cell.keyed) dropKeyed = L.registerLoad(keyedTable("keyed"));
     if (cell.keyOfStep)
@@ -4094,7 +4122,22 @@ type TableCall = {
   [field: string]: unknown;
 };
 type ValueRec = { kind: string; is: string[]; defaultIs: string[]; ownKeys: unknown; payload: unknown };
-type ErrorRec = { class: unknown; message: unknown; is: string[] };
+/** OBSERVER's `describeError` with the child's labels of the error (`is`). */
+type ErrorRec = {
+  class: unknown;
+  message: unknown;
+  code: unknown;
+  requireStack: unknown;
+  specifier: unknown;
+  referrer: unknown;
+  stack?: unknown;
+  sourceURL?: unknown;
+  position?: unknown;
+  is: string[];
+};
+/** Every field of an error record, in the order a comparison reports the first unequal one. */
+const ERROR_FIELDS = ["class", "message", "code", "requireStack", "specifier", "referrer", "is"] as const;
+const DIAGNOSTIC_FIELDS = ["stack", "sourceURL", "position"] as const;
 type StepRec = {
   name: string;
   phase: string;
@@ -4126,25 +4169,114 @@ type ChildRecord = {
   tableCalls: TableCall[];
   loadKeyCalls: string[];
 };
+type BuildFileIdentity = { path: string; bytes: number; sha256: string };
+
 type ChildRun = {
   record: ChildRecord | null;
   exitCode: number | null;
+  signalCode?: string | number | null;
   stderr: string;
   stepLines: number;
   errorLines: string[];
+  launch?: {
+    mode: "test-isolate" | "compiled-commonjs";
+    argv: string[];
+    stdout: string;
+    build?: {
+      argv: string[]; stdout: string; stderr: string; exitCode: number | null; signalCode: string | number | null;
+      producer: {
+        compiler: BuildFileIdentity; generator: BuildFileIdentity;
+        inputs: BuildFileIdentity[]; inputSetSha256: string;
+      };
+      output?: BuildFileIdentity;
+    };
+  };
 };
 type Runs = Record<"twin" | "cap", ChildRun> & Partial<Record<"twin-uninstrumented" | "cap-uninstrumented", ChildRun>>;
 
 const Q = "omp-context=1";
-const unkeyed = <T>(value: T): T => JSON.parse(JSON.stringify(value).replaceAll("?" + Q, ""));
-/** Keys become plain paths in every field but a message, which names a file as Bun's own message does. */
-function unkeyedRecord(record: ChildRecord): ChildRecord {
-  const plain = unkeyed(record);
-  plain.steps.forEach((step, n) => {
-    if (step.error) step.error.message = record.steps[n].error!.message;
-  });
-  plain.unhandled.forEach((entry, n) => (entry.message = record.unhandled[n].message));
-  return plain;
+type PathRole = { native: string; keyed: string };
+function expectedError<T extends Record<string, unknown>>(error: T, roles: readonly PathRole[]): T {
+  let out: Record<string, unknown> = { ...error };
+  for (const role of roles) {
+    out = withForkReferrer(out, role.native, role.keyed);
+    if (out.sourceURL === role.native) out.sourceURL = role.keyed;
+    if (typeof out.stack === "string")
+      out.stack = out.stack.split("\n").map((line, n) =>
+        n === 0 ? line : line.replaceAll(`${role.native}:`, `${role.keyed}:`),
+      ).join("\n");
+    const position = out.position;
+    const errorClass = out.class;
+    if (errorClass && typeof errorClass === "object" && "name" in errorClass && errorClass.name === "BuildMessage" &&
+        position && typeof position === "object" && "file" in position && position.file === role.native)
+      out.position = { ...position, file: role.keyed };
+  }
+  return out as T;
+}
+function expectedDiagnostics<T>(value: T, roles: readonly PathRole[]): T {
+  if (Array.isArray(value)) return value.map(item => expectedDiagnostics(item, roles)) as T;
+  if (value === null || typeof value !== "object") return value;
+  if ("class" in value && "requireStack" in value)
+    return expectedError(value as Record<string, unknown>, roles) as T;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) =>
+    [key, ["value", "payload", "exports"].includes(key) ? item : expectedDiagnostics(item, roles)],
+  )) as T;
+}
+function expectedRecordFields(
+  record: Record<string, unknown>,
+  subject: string,
+  keyed: boolean,
+) {
+  if (!keyed) return structuredClone(record);
+  const role = { native: subject, keyed: `${subject}?${Q}` };
+  const want = expectedDiagnostics(structuredClone(record), [role]);
+  if (Array.isArray(want.children))
+    want.children = want.children.map(child => (child === role.native ? role.keyed : child));
+  return want;
+}
+function rv11HookPath(program: Program) {
+  const liveByStep = new Map<string, boolean>();
+  let live = true;
+  for (const op of program.ops) {
+    if (op.op === "drop") live = false;
+    else if (op.op === "replace") live = true;
+    if (op.s && !liveByStep.has(op.s)) liveByStep.set(op.s, live);
+    if (op.op === "held") liveByStep.set("step[probe]", live);
+  }
+  return (call: HookCall) =>
+    `<dir>/${program.hookFile}${program.keyed && !(call.step ? (liveByStep.get(call.step) ?? live) : live) ? `?${Q}` : ""}`;
+}
+function expectedRv11Twin(cell: Cell, program: Program, twin: ChildRecord): ChildRecord {
+  if (!program.keyed) return structuredClone(twin);
+  const keyedFiles = new Set([program.hookFile, "entry.mjs", "host.cjs", ...Object.keys(program.files ?? {})]);
+  const roles: PathRole[] = [...keyedFiles].map(file => ({ native: `<dir>/${file}`, keyed: `<dir>/${file}?${Q}` }));
+  const want = program.twinKeyString ? structuredClone(twin) : expectedDiagnostics(structuredClone(twin), roles);
+  const plainHook = `<dir>/${program.hookFile}`;
+  const keyedHook = `${plainHook}?${Q}`;
+  const hookPath = rv11HookPath(program);
+  const mapHookPath = (call: HookCall) =>
+    call.path === plainHook || call.path === keyedHook ? { ...call, path: hookPath(call) } : call;
+  want.hookCalls = want.hookCalls.map(mapHookPath);
+  for (const phase of ["setup", "request", "settlement"] as const)
+    want.phases[phase].hookCalls = want.phases[phase].hookCalls.map(mapHookPath);
+  // Owned callbacks can keep plain-id modules; child edges use the key's require-map record instead.
+  const keyedChildren = new Set<string>();
+  for (const op of program.ops) {
+    if (op.op !== "owned") continue;
+    const ref = program.resolves?.[String(op.spec)];
+    if (ref) keyedChildren.add(`<dir>/${ref.startsWith("K:") ? ref.slice(2) : ref}`);
+  }
+  if (program.ownedRequire === "require")
+    for (const ref of Object.values(program.resolves ?? {}))
+      keyedChildren.add(`<dir>/${ref.startsWith("K:") ? ref.slice(2) : ref}`);
+  for (const step of want.steps) {
+    step.hookCalls = step.hookCalls.map(mapHookPath);
+    if (Array.isArray(step.children))
+      step.children = step.children.map(child =>
+        keyedChildren.has(child.id) ? { ...child, id: `${child.id}?${Q}` } : child,
+      );
+  }
+  return want;
 }
 const refPath = (ref: Ref) => `<dir>/${ref.slice(2)}${ref[0] === "K" ? "?" + Q : ""}`;
 const inFlight = (slot: Slot) => /^(es-entry-no-record|no entry)/.test(slot.state);
@@ -4211,18 +4343,64 @@ function childFiles(program: Program, role: "cap" | "twin", config: object): Rec
   return files;
 }
 
+type ChildLaunch = "script" | "test-isolate" | "compiled-commonjs";
+
+async function compiledFileIdentity(path: string, recordedPath = path): Promise<BuildFileIdentity> {
+  const hash = createHash("sha256");
+  let bytes = 0;
+  for await (const chunk of createReadStream(path)) {
+    hash.update(chunk);
+    bytes += chunk.length;
+  }
+  return { path: recordedPath, bytes, sha256: hash.digest("hex") };
+}
+
 async function runChild(
   exe: string,
   files: Record<string, string>,
   role: "cap" | "twin",
   uninstrumented: boolean,
+  flags: readonly string[] = [],
+  launch: ChildLaunch = "script",
 ): Promise<ChildRun> {
-  using dir = tempDir("hook-answer", files);
+  using dir = harness().tempDir("hook-answer", files);
   const cwd = String(dir);
+  const clean = (text: string) => text.replaceAll(cwd, "<dir>");
+  const env = { ...harness().bunEnv };
+  if (launch === "test-isolate") delete env.BUN_FEATURE_FLAG_DISABLE_ISOLATION_SOURCE_CACHE;
+  let build: NonNullable<ChildRun["launch"]>["build"];
+  if (launch === "compiled-commonjs") {
+    const inputs = await Promise.all(Object.keys(files).sort().map(path =>
+      compiledFileIdentity(join(cwd, path), path)));
+    const producer = {
+      compiler: await compiledFileIdentity(exe),
+      generator: await compiledFileIdentity(import.meta.path, "test/js/bun/loader/hook-answer-matrix.ts"),
+      inputs,
+      inputSetSha256: createHash("sha256").update(JSON.stringify(inputs)).digest("hex"),
+    };
+    const argv = [exe, "build", "--compile", "--format=cjs", `--entry-naming=[name].[ext]?${Q}`,
+      "--outfile", join(cwd, "embedded-runner"), "./embedded-runner.cjs",
+      "./r.js", "./builtin-probe.js", "./unread-probe.js"];
+    await using compiler = Bun.spawn({ cmd: argv, cwd, env, stdout: "pipe", stderr: "pipe", timeout: 50_000 });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      compiler.stdout.text(), compiler.stderr.text(), compiler.exited,
+    ]);
+    build = { argv: argv.map(clean), stdout: clean(stdout), stderr: clean(stderr),
+      exitCode, signalCode: compiler.signalCode, producer };
+    if (exitCode !== 0 || compiler.signalCode)
+      return { record: null, exitCode, signalCode: compiler.signalCode, stderr: clean(stderr), stepLines: 0,
+        errorLines: [], launch: { mode: launch, argv: [], stdout: "", build } };
+    build.output = await compiledFileIdentity(join(cwd, "embedded-runner"), "<dir>/embedded-runner");
+  }
+  const argv = launch === "test-isolate"
+    ? [exe, ...flags, "test", "--isolate", "./00-warm.test.mjs", "./01-observe.test.mjs"]
+    : launch === "compiled-commonjs"
+      ? [join(cwd, "embedded-runner"), join(cwd, `${role}.mjs`)]
+      : [exe, ...flags, `${role}.mjs`, uninstrumented ? "uninstrumented" : "instrumented"];
   await using proc = Bun.spawn({
-    cmd: [exe, `${role}.mjs`, uninstrumented ? "uninstrumented" : "instrumented"],
+    cmd: argv,
     cwd,
-    env: bunEnv,
+    env,
     stdout: "pipe",
     stderr: "pipe",
     timeout: 50_000,
@@ -4239,13 +4417,15 @@ async function runChild(
   }
   // Bun prints an uncaught error as `error: <message>`, or `<name>: <message>` for an error of another name.
   const errorLines = stderr.split("\n").filter(line => /^(error|[A-Z][A-Za-z]*(Error|Message)): /.test(line));
-  return { record, exitCode, stderr, stepLines, errorLines };
+  return { record, exitCode, signalCode: proc.signalCode, stderr, stepLines, errorLines,
+    ...(launch === "script" ? {} : { launch: { mode: launch, argv: argv.map(clean), stdout: clean(stdout),
+      ...(build ? { build } : {}) } }) };
 }
 
 /** A cell's verdict fails on its first unequal field, named with both values. */
 class Unequal extends Error {
   constructor(
-    readonly category: "twin self-check" | "setup" | "cap",
+    readonly category: "twin self-check" | "setup" | "cap" | "crash" | "disposition",
     readonly field: string,
     readonly got: unknown,
     readonly want: unknown,
@@ -4260,8 +4440,168 @@ const show = (value: unknown) => {
   const text = JSON.stringify(value) ?? String(value);
   return text.length > 3000 ? text.slice(0, 3000) + "…" : text;
 };
+let diagnosticGaps: Set<string> | undefined;
+let diagnosticStagesMatch = true;
+function comparisonValue(got: unknown, want: unknown, path: string): unknown {
+  if (!got || !want || typeof got !== "object" || typeof want !== "object" || Array.isArray(got) !== Array.isArray(want))
+    return got;
+  if (Array.isArray(got))
+    return got.map((value, n) => comparisonValue(value, (want as unknown[])[n], `${path}[${n}]`));
+  const observed = got as Record<string, unknown>;
+  const expected = want as Record<string, unknown>;
+  const error = "class" in observed && "requireStack" in observed && "class" in expected;
+  const out: Record<string, unknown> = {};
+  const keys = new Set(Object.keys(observed));
+  if (error)
+    for (const key of ["stack", "sourceURL", "position"])
+      if (Object.hasOwn(expected, key)) keys.add(key);
+  for (const key of keys) {
+    const value = observed[key];
+    if (error && ["stack", "sourceURL", "position"].includes(key) &&
+        (!diagnosticStagesMatch || !Object.hasOwn(expected, key) || !Object.hasOwn(observed, key))) {
+      if (value !== undefined || expected[key] !== undefined) diagnosticGaps?.add(`${path}.${key}`);
+      if (Object.hasOwn(expected, key)) out[key] = expected[key];
+      continue;
+    }
+    out[key] = ["value", "payload", "exports"].includes(key) ? value
+      : comparisonValue(value, expected[key], path ? `${path}.${key}` : key);
+  }
+  return out;
+}
 function same(category: Unequal["category"], field: string, got: unknown, want: unknown, against = "twin") {
-  if (!Bun.deepEquals(got, want)) throw new Unequal(category, field, got, want, against);
+  const compared = comparisonValue(got, want, field);
+  if (!Bun.deepEquals(compared, want)) throw new Unequal(category, field, got, want, against);
+}
+const fatalDiagnostic = (stderr: string) =>
+  /ASSERTION FAILED|RELEASE_ASSERT|SIG(?:ABRT|SEGV|BUS|ILL|FPE)|Segmentation fault|^Aborted\b|^panic:|fatal error:/m.test(stderr);
+function noRecord(runs: Record<string, { record: unknown; exitCode: number | null; signalCode?: string | number | null; stderr: string }>) {
+  for (const [name, run] of Object.entries(runs))
+    if (run.record === null || run.record === undefined)
+      return new Unequal(
+        "setup",
+        `${name} record`,
+        { exitCode: run.exitCode, signalCode: run.signalCode, stderr: run.stderr },
+        "a record",
+        "expected",
+      );
+  return null;
+}
+const verdictOf = (id: string, failure: Unequal | null) => ({
+  id,
+  pass: !failure,
+  ...(failure
+    ? {
+        category: failure.category,
+        ...(failure.category === "crash" ? { outcome: "crash" } : {}),
+        field: failure.field,
+        cap: failure.got,
+        want: failure.want,
+        message: failure.message,
+      }
+    : {}),
+});
+/** Writes a cell's runs and verdict as `<HOOK_MATRIX_RECORDS>/record-matrix/<runtime>/<family>/<id>.<name>.json`. */
+function writeCellRecords(family: string, id: string, content: Record<string, unknown>) {
+  const records = process.env.HOOK_MATRIX_RECORDS;
+  if (!records) return;
+  const runtime = recordRuntimeDir(records);
+  for (const [name, value] of Object.entries(content)) {
+    const file = join(runtime, family, `${id}.${name}.json`);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify(value, null, 1) + "\n");
+  }
+}
+function recordedFailure(
+  runs: Record<string, { record: unknown; exitCode: number | null; signalCode?: string | number | null; stderr: string }>,
+  judgement: () => void,
+  twinSelfCheck?: () => void,
+  matchingDiagnostics = true,
+) {
+  const previousGaps = diagnosticGaps;
+  const previousStagesMatch = diagnosticStagesMatch;
+  diagnosticStagesMatch = matchingDiagnostics;
+  diagnosticGaps = new Set<string>();
+  try {
+    let failure = noRecord(runs);
+    if (failure && runs.cap?.record == null && runs.twin?.record != null &&
+        (fatalDiagnostic(runs.cap.stderr) || (runs.cap.signalCode != null && runs.cap.signalCode !== 0))) {
+      try {
+        if (twinSelfCheck) {
+          twinSelfCheck();
+          failure = new Unequal("crash", "cap record", {
+            ...runs.cap,
+            signalCode: runs.cap.signalCode ?? (runs.cap.signalCode === null ? null : "not-recorded"),
+          }, "the successful twin's record", "expected");
+        }
+      } catch (error) {
+        if (!(error instanceof Unequal)) throw error;
+        failure = error;
+      }
+    }
+    if (!failure)
+      try {
+        judgement();
+      } catch (error) {
+        if (!(error instanceof Unequal)) throw error;
+        failure = error;
+      }
+    return { failure, diagnostics: [...diagnosticGaps].sort() };
+  } finally {
+    diagnosticGaps = previousGaps;
+    diagnosticStagesMatch = previousStagesMatch;
+  }
+}
+function judgeRecorded(
+  family: string,
+  id: string,
+  runs: Record<string, ChildRun>,
+  judgement: () => void,
+  twinSelfCheck?: () => void,
+) {
+  const { failure, diagnostics } = recordedFailure(runs, judgement, twinSelfCheck, diagnosticsMatch(family, id));
+  const needsArchitect = matrixNeedsArchitect(family, id, runs, diagnostics);
+  writeCellRecords(family, id, { ...runs, verdict: { ...verdictOf(id, failure), ...(needsArchitect ? { needsArchitect } : {}) } });
+  if (failure) throw failure;
+  if (!failure && needsArchitect)
+    throw new Unequal("disposition", "needsArchitect", needsArchitect, "a complete native or contract oracle", "required");
+}
+
+/**
+ * The one change to a twin's text before comparing: the referrer that the twin's error names, a plain path, becomes
+ * the fork's referrer, the importing key with its query or the owned route's
+ * effective parent file name, in the error's `referrer`, its require stack and its message.
+ */
+export function withForkReferrer<T extends { message?: unknown; referrer?: unknown; requireStack?: unknown }>(
+  error: T,
+  twinReferrer: string,
+  forkReferrer: string,
+): T {
+  const named = (path: unknown) => (path === twinReferrer ? forkReferrer : path);
+  const line = (text: string) =>
+    text === `- ${twinReferrer}`
+      ? `- ${forkReferrer}`
+      : text.endsWith(` imported from ${twinReferrer}`)
+        ? text.slice(0, text.length - twinReferrer.length) + forkReferrer
+        : text;
+  return {
+    ...error,
+    referrer: named(error.referrer),
+    requireStack: Array.isArray(error.requireStack) ? error.requireStack.map(named) : error.requireStack,
+    message: typeof error.message === "string" ? error.message.split("\n").map(line).join("\n") : error.message,
+  };
+}
+
+/** Every leaf path at which `got` and `want` differ, so that a verdict names each unequal field, not only the first. */
+export function differences(got: unknown, want: unknown, path = ""): string[] {
+  if (Bun.deepEquals(got, want)) return [];
+  got = comparisonValue(got, want, path);
+  const composite = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object";
+  if (!composite(got) || !composite(want) || Array.isArray(got) !== Array.isArray(want)) return [path || "."];
+  if (Array.isArray(got) && got.length !== (want as unknown[]).length) return [path || "."];
+  const keys = [...new Set([...Object.keys(got), ...Object.keys(want)])];
+  return keys.flatMap(key =>
+    differences(got[key], want[key], Array.isArray(got) ? `${path}[${key}]` : path ? `${path}.${key}` : key),
+  );
 }
 
 function stepNames(program: Program, cell: Cell) {
@@ -4300,7 +4640,7 @@ function compareHooks(where: string, c: StepRec, t: StepRec, hooks: Hooks, progr
           "cap",
           `${where}.hookCalls (one producer call per load the table overrides)`,
           producers.map(call => call.path),
-          loads.map(call => String(call.key)),
+          loads.map(call => String(call.key) === `<dir>/${program.hookFile}?${Q}` ? `<dir>/${program.hookFile}` : String(call.key)),
           "its loads",
         );
         same(
@@ -4311,7 +4651,9 @@ function compareHooks(where: string, c: StepRec, t: StepRec, hooks: Hooks, progr
           "expected",
         );
       }
-      const standIns = t.hookCalls.filter(call => call.role === "stand-in").map(call => call.path);
+      const standIns = t.hookCalls.filter(call => call.role === "stand-in").map(call =>
+        program.keyed && call.path === `<dir>/${program.hookFile}` ? `${call.path}?${Q}` : call.path,
+      );
       return same(
         "cap",
         `${where}.load calls (against the twin's stand-in hook calls)`,
@@ -4344,8 +4686,8 @@ function compareStep(where: string, c: StepRec, t: StepRec, hooks: Hooks, progra
     for (const field of ["kind", "is", "defaultIs", "ownKeys", "payload"] as const)
       same("cap", `${where}.value.${field}`, c.value?.[field], t.value?.[field]);
   if (c.error || t.error)
-    for (const field of ["class", "message", "is"] as const)
-      same("cap", `${where}.error.${field}`, c.error?.[field], t.error?.[field]);
+    for (const field of ERROR_FIELDS) same("cap", `${where}.error.${field}`, c.error?.[field], t.error?.[field]);
+  compareErrorDiagnostics(`${where}.error`, c.error, t.error);
   same("cap", `${where}.evaluations`, c.evaluations, t.evaluations);
   compareHooks(where, c, t, hooks, program);
   same("cap", `${where}.reads.bun`, c.reads.bun, t.reads.bun);
@@ -4353,8 +4695,14 @@ function compareStep(where: string, c: StepRec, t: StepRec, hooks: Hooks, progra
 }
 function compareRefusal(where: string, c: StepRec, t: StepRec) {
   same("cap", `${where}.outcome`, c.outcome, t.outcome);
-  for (const field of ["class", "message", "is"] as const)
-    same("cap", `${where}.error.${field}`, c.error?.[field], t.error?.[field]);
+  for (const field of ERROR_FIELDS) same("cap", `${where}.error.${field}`, c.error?.[field], t.error?.[field]);
+  compareErrorDiagnostics(`${where}.error`, c.error, t.error);
+}
+function compareErrorDiagnostics(path: string, got: ErrorRec | undefined, want: ErrorRec | undefined) {
+  if (!got || !want) return;
+  const compared = comparisonValue(got, want, path) as Record<string, unknown>;
+  for (const field of DIAGNOSTIC_FIELDS)
+    same("cap", `${path}.${field}`, compared[field], want[field]);
 }
 /**
  * log, unhandled and the uninstrumented run, equal to the twin's (observations.md §3-§4), but for the entries of the
@@ -4370,7 +4718,7 @@ function compareAftermath(runs: Runs, cap: ChildRecord, twin: ChildRecord, ruled
   const unhandled = (record: ChildRecord) =>
     record.unhandled
       .filter(entry => kept(entry.step))
-      .map(({ class: kind, message, is }) => ({ class: kind, message, is }));
+      .map(entry => Object.fromEntries([...ERROR_FIELDS, ...DIAGNOSTIC_FIELDS].map(field => [field, entry[field]])));
   same("cap", "unhandled", unhandled(cap), unhandled(twin));
   for (const [name, rejections] of ruled)
     same(
@@ -4417,26 +4765,34 @@ function compareSettlement(cell: Cell, cap: ChildRecord, twin: ChildRecord) {
   if (cell.expected.superseded === "twin")
     same("cap", "phases.settlement.evaluations", cap.phases.settlement.evaluations, twin.phases.settlement.evaluations);
 }
-const U2_ERROR = {
-  class: { constructor: "TypeError", name: "TypeError" },
-  message: "table.load must return contents or null, not a promise",
+/**
+ * OBSERVER's record of a new error of one class and message, as a decided refusal or a ruled failure is: it carries no
+ * code, require stack or request.
+ */
+const newError = (constructor: string, message: string) => ({
+  class: { constructor, name: constructor },
+  message,
+  code: null,
+  requireStack: null,
+  specifier: null,
+  referrer: null,
+});
+const U2_ERROR: ErrorRec = {
+  ...newError("TypeError", "table.load must return contents or null, not a promise"),
   is: [],
 };
-const U3_ERROR = {
-  class: { constructor: "Error", name: "Error" },
-  message: "Expected module mock to return an object",
-  is: [],
-};
+const U3_ERROR: ErrorRec = { ...newError("Error", "Expected module mock to return an object"), is: [] };
 /** A request or reach that fails with a decided refusal: a new error, of the decided class and message. */
-function decidedRefusal(where: string, c: StepRec, want: typeof U2_ERROR) {
+function decidedRefusal(where: string, c: StepRec, want: ErrorRec) {
   same("cap", `${where}.outcome`, c.outcome === "value" ? "value" : "failed", "failed", "expected");
   same(
     "cap",
     `${where}.error`,
-    { class: c.error?.class, message: c.error?.message, is: c.error?.is },
+    Object.fromEntries(ERROR_FIELDS.map(field => [field, c.error?.[field]])),
     want,
     "expected",
   );
+  comparisonValue(c.error, want, `${where}.error`);
 }
 /** A payload entry of an object property: its labels and, one level down, its own payload (observations.md §2). */
 type Entry = { is?: string[]; payload?: unknown };
@@ -4811,6 +5167,7 @@ const isOwned = (cell: Cell) => cell.slot.form === "requireWithOwner";
 function checkPhases(cell: Cell, program: Program, cap: ChildRecord, twin: ChildRecord) {
   const hooks = cell.expected.hooks;
   if (hooks.as !== "phased") return;
+  const hookPath = rv11HookPath(program);
   for (const phase of ["setup", "request", "settlement"] as const) {
     const calls = cap.phases[phase].hookCalls;
     same("cap", `phases.${phase}.hookCalls (count)`, calls.length, hooks[phase], "expected");
@@ -4818,7 +5175,7 @@ function checkPhases(cell: Cell, program: Program, cap: ChildRecord, twin: Child
       "cap",
       `phases.${phase}.hookCalls (paths)`,
       calls.map(call => call.path),
-      calls.map(() => `<dir>/${program.hookFile}`),
+      calls.map(hookPath),
       "expected",
     );
     if (hooks.twin) same("cap", `phases.${phase}.hookCalls`, hooksOf(calls), hooksOf(twin.phases[phase].hookCalls));
@@ -4826,16 +5183,8 @@ function checkPhases(cell: Cell, program: Program, cap: ChildRecord, twin: Child
 }
 
 function twinSelfChecks(cell: Cell, program: Program, run: ChildRun) {
-  const raw = run.record;
-  if (!raw?.done)
-    throw new Unequal(
-      "twin self-check",
-      "record",
-      `none (exit ${run.exitCode}): ${run.stderr.slice(0, 2000)}`,
-      "a record",
-      "expected",
-    );
-  const twin = program.twinKeyString ? unkeyedRecord(raw) : raw;
+  const raw = run.record!;
+  const twin = raw;
   same(
     "twin self-check",
     "steps",
@@ -5016,19 +5365,13 @@ function checkWitness(cell: Cell, cap: ChildRecord, twin: ChildRecord, capRaw: C
 }
 
 function judge(cell: Cell, program: Program, runs: Runs) {
+  const missing = noRecord({ twin: runs.twin, cap: runs.cap });
+  if (missing) throw missing;
   twinSelfChecks(cell, program, runs.twin);
-  const twin = program.twinKeyString ? unkeyedRecord(runs.twin.record!) : runs.twin.record!;
+  const twin = expectedRv11Twin(cell, program, runs.twin.record!);
   setupProof(cell, program, twin, "setup");
-  const capRaw = runs.cap.record;
-  if (!capRaw?.done)
-    throw new Unequal(
-      "cap",
-      "record",
-      `none (exit ${runs.cap.exitCode}): ${runs.cap.stderr.slice(0, 2000)}`,
-      "a record",
-      "expected",
-    );
-  const cap = unkeyedRecord(capRaw);
+  const capRaw = runs.cap.record!;
+  const cap = structuredClone(capRaw);
   // Each step's table calls are the ones it owns, so a reach's rules count a pending answer's calls where it was asked.
   const owner = ownerOf(cell, cap);
   for (const step of cap.steps) step.tableCalls = cap.tableCalls.filter(call => owner(call) === step.name);
@@ -5151,12 +5494,12 @@ async function runCell(cell: Cell) {
   const twinExe = await officialTwinExe();
   const jobs: [keyof Runs, () => Promise<ChildRun>][] = [
     ["twin", () => runChild(twinExe, childFiles(program, "twin", config), "twin", false)],
-    ["cap", () => runChild(bunExe(), childFiles(program, "cap", config), "cap", false)],
+    ["cap", () => runChild(harness().bunExe(), childFiles(program, "cap", config), "cap", false)],
   ];
   if (uninstrumentedPair(cell))
     jobs.push(
       ["twin-uninstrumented", () => runChild(twinExe, childFiles(program, "twin", config), "twin", true)],
-      ["cap-uninstrumented", () => runChild(bunExe(), childFiles(program, "cap", config), "cap", true)],
+      ["cap-uninstrumented", () => runChild(harness().bunExe(), childFiles(program, "cap", config), "cap", true)],
     );
   const runs = {} as Runs;
   if (process.env.HOOK_MATRIX_SERIAL) for (const [name, job] of jobs) runs[name] = await job();
@@ -5633,7 +5976,7 @@ function recordLabel(cell: RecordCell): RecordCell["label"] {
     : null;
 }
 
-const RECORD_FAILED = { error: { name: "Error", message: "Failed to evaluate module" } };
+const RECORD_FAILED = { error: newError("Error", "Failed to evaluate module") };
 // A text of a file of the cell's route: an unknown extension's is ES where requireUnderKey compiles it, since that
 // refuses a CommonJS body, as `subject.js`'s own text is ES on the routes that use it. `kind-open.js` writes no syntax
 // that decides its kind; `reexport.js` gives `other.cjs`'s exports as its own.
@@ -5770,7 +6113,8 @@ const plain = dir + "/" + c.file;
 const id = c.cap ? plain + "?" + Q : plain;
 const rel = value =>
   JSON.parse(JSON.stringify(value ?? null, (_, v) => (typeof v === "string" ? v.replaceAll(dir, "<dir>") : v)));
-const failure = error => ({ error: { name: error?.name ?? null, message: rel(String(error?.message ?? error)) } });
+${OBSERVER}
+const failure = error => ({ error: rel(describeError(error)) });
 ${SEE_IDENTITY}
 const unhandled = [];
 process.on("unhandledRejection", error => unhandled.push(failure(error).error));
@@ -5820,6 +6164,7 @@ function makeUserRecord() {
 }
 let phase = "setup";
 let hookCalls = 0;
+const hooks = [];
 const settlers = [];
 const { promise: firstCall, resolve: noteCall } = Promise.withResolvers();
 const HOOK = { contents: 'export default "hook";', loader: "js" };
@@ -5830,8 +6175,9 @@ function installHook() {
   Bun.plugin({
     name: "record matrix hook",
     setup(build) {
-      build.onLoad({ filter: /subject\.[a-z]+(\?omp-context=1)?$/ }, () => {
+      build.onLoad({ filter: /subject\.[a-z]+(\?omp-context=1)?$/ }, args => {
         const step = c.plan[Math.min(++hookCalls, c.plan.length) - 1];
+        hooks.push({ phase, path: rel(args.path) });
         noteCall();
         if (step.fill) {
           const record = require.cache[id];
@@ -5920,11 +6266,11 @@ function ownRequest() {
   if (!c.cap) return requirer.require("./" + c.file);
   const loadKey =
     c.route === "O19-step"
-      ? key => {
+      ? (key, load) => {
           noteMade(key, "requireUnderKey");
-          return L.requireUnderKey(key, L.requireStep(key.split("?")[0]));
+          return load.requireUnderKey(key, (type, referrer) => L.requireStep(key.split("?")[0], type, referrer));
         }
-      : key => require(key);
+      : (_key, load) => load.require();
   return L.requireWithOwner(dir + "/requirer.cjs?" + Q, requirer.require, "./" + c.file, loadKey);
 }
 let inflight = null;
@@ -6002,6 +6348,7 @@ console.log(JSON.stringify({ record: {
   cache: entry ? { loaded: entry.loaded, exports: rel(entry.exports) } : null,
   children: rel(requirer.children()),
   unhandled,
+  hooks,
   calls,
   identity: identity(),
 } }));
@@ -6128,7 +6475,7 @@ export function officialTwinExe(): Promise<string> {
   return (officialTwin ??= (async () => {
     const exe = process.env.BUN_LOADER_TWIN_EXE;
     if (!exe) throw new Error("a native twin needs BUN_LOADER_TWIN_EXE, official Bun 1.4.5");
-    await using proc = Bun.spawn({ cmd: [exe, "--revision"], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    await using proc = Bun.spawn({ cmd: [exe, "--revision"], env: harness().bunEnv, stdout: "pipe", stderr: "pipe" });
     const revision = (await proc.stdout.text()).trim();
     if (revision !== OFFICIAL_REVISION)
       throw new Error(`BUN_LOADER_TWIN_EXE is ${revision}, not official Bun ${OFFICIAL_REVISION}`);
@@ -6156,7 +6503,7 @@ export function withoutDebugFrames<T extends { readonly [key: string]: unknown }
 
 /** Records go under `<HOOK_MATRIX_RECORDS>/record-matrix/<runtime>/`, one directory per build that ran the cap. */
 function recordRuntimeDir(root: string) {
-  const exe = bunExe();
+  const exe = harness().bunExe();
   const { size, mtimeMs } = statSync(exe);
   const runtime = join(root, "record-matrix", `${size}-${Math.round(mtimeMs)}`);
   mkdirSync(runtime, { recursive: true });
@@ -6186,6 +6533,9 @@ function reuseIdentity(reach: { value?: unknown; error?: unknown }, twin: Identi
 
 function recordWant(cell: RecordCell, twin: Record<string, unknown>, cap: Record<string, unknown>) {
   const { calls: _, ...want } = twin;
+  // A throw of `load` or `compiled` has as its twin a throw of the next user hook call, so its hook calls have no
+  // native equal; record reuse answers the reach from the record, not on the native path.
+  if (cell.label === "record-reuse" || (cell.family !== "native" && cell.error !== "none")) delete want.hooks;
   if (cell.label !== "record-reuse") return want;
   const cache = want.cache as { exports: unknown } | null;
   // The mock wrote its exports before the import bound the record; a handler still running then writes its own.
@@ -6216,14 +6566,56 @@ async function runRecordCell(cell: RecordCell) {
   const twinExe = await officialTwinExe();
   const [twin, cap] = await Promise.all([
     runChild(twinExe, recordFiles(cell, "twin"), "twin", false),
-    runChild(bunExe(), recordFiles(cell, "cap"), "cap", false),
+    runChild(harness().bunExe(), recordFiles(cell, "cap"), "cap", false),
   ]);
-  same("twin self-check", "record", twin.record !== null, true, "a record");
-  same("cap", "record", cap.record !== null, true, "a record");
-  const twinRecord = JSON.parse(JSON.stringify(twin.record));
-  const capRecord = JSON.parse(JSON.stringify(cap.record));
-  const got = JSON.parse(JSON.stringify(cap.record).replaceAll("?omp-context=1", ""));
-  const want = recordWant(cell, twinRecord, capRecord);
+  judgeRecorded("", cell.id, { twin, cap }, () => recordJudge(cell, twin, cap));
+}
+function recordDroppedR13(cell: RecordCell) {
+  const scenario = cell.of ?? cell;
+  return scenario.family === "own" && scenario.route === "R13" && recordConfig(cell, "cap").dropBefore &&
+    ["subject.cjs", "subject.mjs"].includes(scenario.file) &&
+    ["filled", "waiting"].includes(scenario.state) && ["made", "unmade"].includes(scenario.key) &&
+    ["hook-pending", "hook-rejects"].includes(scenario.decision);
+}
+function recordPendingMessage(cell: RecordCell, message: unknown) {
+  const scenario = cell.of ?? cell;
+  const plain = `<dir>/${scenario.file}`;
+  const native = `require() async module "${plain}" is unsupported. use "await import()" instead.`;
+  same("twin self-check", "request.error.message", message, native, "the native plain-input diagnostic stage");
+  return recordDroppedR13(cell)
+    ? `require() async module "${plain}?${Q}" is unsupported. use "await import()" instead.`
+    : native;
+}
+function recordJudge(cell: RecordCell, twin: ChildRun, cap: ChildRun) {
+  const twinRecord = structuredClone(twin.record) as unknown as Record<string, unknown>;
+  const capRecord = structuredClone(cap.record) as unknown as Record<string, unknown>;
+  const got = capRecord;
+  const mappedTwin = expectedRecordFields(twinRecord, `<dir>/${cell.file}`, cell.family !== "native");
+  if (cell.family !== "native" && Array.isArray(mappedTwin.hooks)) {
+    const config = recordConfig(cell, "cap");
+    let live = true;
+    let requestStarted = false;
+    mappedTwin.hooks = mappedTwin.hooks.map((call: { phase: string; path: string }, n: number) => {
+      if (!requestStarted && call.phase !== "setup") {
+        requestStarted = true;
+        if (config.dropBefore) live = false;
+      }
+      const expected = !live && call.path === `<dir>/${cell.file}` ? { ...call, path: `${call.path}?${Q}` } : call;
+      if (config.plan[Math.min(n, config.plan.length - 1)]?.drop) live = false;
+      if (config.loadDrops && call.phase === "request") live = false;
+      return expected;
+    });
+  }
+  if (recordDroppedR13(cell)) {
+    const request = mappedTwin.request as { error?: { class?: { name?: string }; message?: string } };
+    same("twin self-check", "request.error.class.name", request.error?.class?.name, "TypeError", "native pending-answer refusal");
+    request.error!.message = recordPendingMessage(cell, request.error?.message);
+  }
+  const want = recordWant(
+    cell,
+    mappedTwin,
+    capRecord,
+  );
   const fields: Record<string, { cap: unknown; want: unknown }> = {};
   // The labelled reach is the import in flight, answered at settlement, for `own`, and the request for `meet`.
   const answered = cell.family === "own" ? "settlement" : "request";
@@ -6233,24 +6625,13 @@ async function runRecordCell(cell: RecordCell) {
       want: "a key that a load made before its reach is answered",
     };
   for (const field of Object.keys(want))
-    if (!Bun.deepEquals(got[field], want[field])) fields[field] = { cap: got[field], want: want[field] };
+    if (!Bun.deepEquals(comparisonValue(got[field], want[field], field), want[field]))
+      fields[field] = { cap: got[field], want: want[field] };
   const ruled = capRecord.calls.filter(
     (call: { phase: string; fn: string }) => call.phase !== "setup" && (call.fn === "load" || call.fn === "compiled"),
   );
   if (!Bun.deepEquals(ruled, recordMatrixCalls(cell))) fields.calls = { cap: ruled, want: recordMatrixCalls(cell) };
   if (cap.exitCode !== 0) fields.exitCode = { cap: cap.exitCode, want: 0 };
-  const records = process.env.HOOK_MATRIX_RECORDS;
-  if (records) {
-    const runtime = recordRuntimeDir(records);
-    const write = (name: string, content: unknown) => {
-      const file = join(runtime, `${cell.id}.${name}.json`);
-      mkdirSync(dirname(file), { recursive: true });
-      writeFileSync(file, JSON.stringify(content, null, 1) + "\n");
-    };
-    write("twin", twin);
-    write("cap", cap);
-    write("verdict", { id: cell.id, label: cell.label, pass: Object.keys(fields).length === 0, fields });
-  }
   same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
   same("twin self-check", "calls", twinRecord.calls, [], "no table");
   for (const [field, { cap: value, want: expected }] of Object.entries(fields)) {
@@ -6464,7 +6845,8 @@ const plain = dir + "/" + c.file;
 const id = c.cap ? plain + "?" + Q : plain;
 const rel = value =>
   JSON.parse(JSON.stringify(value ?? null, (_, v) => (typeof v === "string" ? v.replaceAll(dir, "<dir>") : v)));
-const failure = error => ({ error: { name: error?.name ?? null, message: rel(String(error?.message ?? error)) } });
+${OBSERVER}
+const failure = error => ({ error: rel(describeError(error)) });
 ${SEE_IDENTITY}
 globalThis.bodies = 0;
 globalThis.evaluations = [];
@@ -6503,11 +6885,11 @@ function routeRequire() {
   if (!c.cap) return requirer.require("./" + c.file);
   const loadKey =
     c.route === "O19-step"
-      ? key => {
+      ? (key, load) => {
           noteMade("requireUnderKey");
-          return L.requireUnderKey(key, L.requireStep(key.split("?")[0]));
+          return load.requireUnderKey(key, (type, referrer) => L.requireStep(key.split("?")[0], type, referrer));
         }
-      : key => require(key);
+      : (_key, load) => load.require();
   return L.requireWithOwner(dir + "/requirer.cjs?" + Q, requirer.require, "./" + c.file, loadKey);
 }
 // The route's own require of the key, which no user hook decides unless the record's state is a hook's decision.
@@ -6766,14 +7148,15 @@ async function runReentryCell(cell: ReentryCell) {
   const twinExe = await officialTwinExe();
   const [twin, cap] = await Promise.all([
     runChild(twinExe, reentryFiles(cell, "twin"), "twin", false),
-    runChild(bunExe(), reentryFiles(cell, "cap"), "cap", false),
+    runChild(harness().bunExe(), reentryFiles(cell, "cap"), "cap", false),
   ]);
-  same("twin self-check", "record", twin.record !== null, true, "a record");
+  judgeRecorded("re-entry", cell.id, { twin, cap }, () => reentryJudge(cell, twin, cap));
+}
+function reentryJudge(cell: ReentryCell, twin: ChildRun, cap: ChildRun) {
   same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
-  same("cap", "record", cap.record !== null, true, "a record");
   same("cap", "exit code", cap.exitCode, 0, "a clean exit");
-  const twinRecord = JSON.parse(JSON.stringify(twin.record));
-  const capRecord = JSON.parse(JSON.stringify(cap.record).replaceAll("?omp-context=1", ""));
+  const twinRecord = expectedRecordFields(structuredClone(twin.record) as unknown as Record<string, unknown>, `<dir>/${cell.file}`, true);
+  const capRecord = structuredClone(cap.record) as unknown as Record<string, unknown>;
   same("twin self-check", "acted", twinRecord.acted, true, "user code at the twin's point");
   same("setup", "acted", capRecord.acted, true, "user code at the cell's point");
   const want = reentryWant(cell, twinRecord, capRecord);
@@ -6787,7 +7170,8 @@ async function runReentryCell(cell: ReentryCell) {
       : twinRecord.hookCalls.map((call: unknown) => JSON.stringify(call)).sort();
   if (!Bun.deepEquals(capHooks, twinHooks)) fields.hookCalls = { cap: capRecord.hookCalls, want: twinHooks };
   for (const field of Object.keys(want))
-    if (!Bun.deepEquals(capRecord[field], want[field])) fields[field] = { cap: capRecord[field], want: want[field] };
+    if (!Bun.deepEquals(comparisonValue(capRecord[field], want[field], field), want[field]))
+      fields[field] = { cap: capRecord[field], want: want[field] };
   const reachRuled = windowReachCalls(cell);
   if (reachRuled) {
     const reach = (capRecord.calls as { fn: string; filling: boolean; user?: string | null }[])
@@ -6805,18 +7189,6 @@ async function runReentryCell(cell: ReentryCell) {
       .map(call => (call.fn === "load" ? { fn: call.fn, user: call.user } : { fn: call.fn }));
     const ruled = cell.point === "load" ? [{ fn: "load", user: cell.decision === "none" ? null : "decision" }] : [];
     if (!Bun.deepEquals(own, ruled)) fields.calls = { cap: own, want: ruled };
-  }
-  const records = process.env.HOOK_MATRIX_RECORDS;
-  if (records) {
-    const runtime = recordRuntimeDir(records);
-    const write = (name: string, content: unknown) => {
-      const file = join(runtime, "re-entry", `${cell.id}.${name}.json`);
-      mkdirSync(dirname(file), { recursive: true });
-      writeFileSync(file, JSON.stringify(content, null, 1) + "\n");
-    };
-    write("twin", twin);
-    write("cap", cap);
-    write("verdict", { id: cell.id, label: cell.label, pass: Object.keys(fields).length === 0, fields });
   }
   for (const [field, { cap: value, want: expected }] of Object.entries(fields))
     same("cap", field, value, expected, field === "calls" || field === "label" || cell.label ? "the rulings" : "twin");
@@ -6858,7 +7230,8 @@ export async function main() {
   const K = c.cap ? plain + "?omp-context=1" : plain;
   const rel = value =>
     JSON.parse(JSON.stringify(value ?? null, (_, v) => (typeof v === "string" ? v.replaceAll(dir, "<dir>") : v)));
-  const failure = error => ({ error: { name: error?.name ?? null, message: rel(String(error?.message ?? error)) } });
+  ${OBSERVER}
+  const failure = error => ({ error: rel(describeError(error)) });
   globalThis.evaluations = [];
   const decided = { from: "answer 2" };
   const owned = { from: "plain table" };
@@ -6942,7 +7315,7 @@ export async function main() {
 async function runProvenanceChild(exe: string, cell: ProvenanceCell, role: "cap" | "twin") {
   const bunTest = cell.branch === "bun-test";
   const name = bunTest ? `${role}.test.mjs` : `${role}.mjs`;
-  using dir = tempDir("provenance", {
+  using dir = harness().tempDir("provenance", {
     "v.mjs": 'export default { from: "the file" };\n',
     "child.mjs": PROVENANCE_CHILD,
     "cell.json": JSON.stringify({ ...cell, cap: role === "cap" }),
@@ -6953,56 +7326,64 @@ async function runProvenanceChild(exe: string, cell: ProvenanceCell, role: "cap"
   await using proc = Bun.spawn({
     cmd: bunTest ? [exe, "test", `./${name}`] : [exe, name],
     cwd: String(dir),
-    env: bunEnv,
+    env: harness().bunEnv,
     stdout: "pipe",
     stderr: "pipe",
     timeout: 50_000,
   });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const [stdout, stderrRaw, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   const line = stdout.split("\n").find(text => text.startsWith('{"record"'));
-  if (!line || exitCode !== 0)
-    throw new Error(`${role} exited with ${exitCode}, record ${line ? "" : "not "}printed:\n${stderr}`);
-  return JSON.parse(line).record;
+  return {
+    record: line ? (JSON.parse(line).record as ChildRecord) : null,
+    exitCode,
+    signalCode: proc.signalCode,
+    stderr: stderrRaw.replaceAll(String(dir), "<dir>"),
+    stepLines: 0,
+    errorLines: [],
+  };
 }
 
 async function runProvenanceCell(cell: ProvenanceCell) {
   const [twin, cap] = await Promise.all([
     runProvenanceChild(await officialTwinExe(), cell, "twin"),
-    runProvenanceChild(bunExe(), cell, "cap"),
+    runProvenanceChild(harness().bunExe(), cell, "cap"),
   ]);
-  same("twin self-check", "record", twin, {
-    required: { value: { from: "answer 2" } },
-    requiredIsDecided: true,
-    imported: { value: { from: "answer 1" } },
-    importIsRequired: false,
-    cacheIsRequired: true,
-    evaluations: ["answer:1"],
-    hookCalls: 2,
-    plainCalls: [],
-  });
-  const plainCalls = [{ path: "<dir>/v.mjs?omp-context=1", user: "decision" }];
-  if (cell.answer !== "own") {
-    same("cap", "record", cap, { ...twin, plainCalls });
-    return;
-  }
-  // record-reuse: the table's own answer filled the record, which carries no stamp, and runText made the key before
-  // the held answer settled.
-  same(
-    "cap",
-    "record",
-    cap,
-    {
-      required: { value: { from: "plain table" } },
-      requiredIsDecided: false,
-      imported: { value: { from: "plain table" } },
-      importIsRequired: true,
+  judgeRecorded("provenance", cell.id, { twin, cap }, () => provenanceJudge(cell, twin, cap));
+}
+function provenanceJudge(cell: ProvenanceCell, twin: ChildRun, cap: ChildRun) {
+    same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
+    same("cap", "exit code", cap.exitCode, 0, "a clean exit");
+    same("twin self-check", "record", twin.record, {
+      required: { value: { from: "answer 2" } },
+      requiredIsDecided: true,
+      imported: { value: { from: "answer 1" } },
+      importIsRequired: false,
       cacheIsRequired: true,
-      evaluations: [],
+      evaluations: ["answer:1"],
       hookCalls: 2,
-      plainCalls,
-    },
-    "the rulings",
-  );
+      plainCalls: [],
+    });
+    const plainCalls = [{ path: "<dir>/v.mjs?omp-context=1", user: "decision" }];
+    if (cell.answer !== "own") {
+      same("cap", "record", cap.record, { ...twin.record, plainCalls });
+      return;
+    }
+    same(
+      "cap",
+      "record",
+      cap.record,
+      {
+        required: { value: { from: "plain table" } },
+        requiredIsDecided: false,
+        imported: { value: { from: "plain table" } },
+        importIsRequired: true,
+        cacheIsRequired: true,
+        evaluations: [],
+        hookCalls: 2,
+        plainCalls,
+      },
+      "the rulings",
+    );
 }
 
 /** Registers one test per provenance cell, named `provenance matrix [<cell id>]`. */
@@ -7065,7 +7446,8 @@ const dir = import.meta.dir;
 const A = dir + "/" + c.file + (keyed ? "?omp-context=1" : "");
 const rel = value =>
   JSON.parse(JSON.stringify(value ?? null, (_, v) => (typeof v === "string" ? v.replaceAll(dir, "<dir>") : v)));
-const failure = error => ({ error: { name: error?.name ?? null, message: rel(String(error?.message ?? error)) } });
+${OBSERVER}
+const failure = error => ({ error: rel(describeError(error)) });
 globalThis.evaluations = [];
 const DECIDED = { decided: true };
 const CODE = 'globalThis.evaluations.push("code");\nexport default "code";\n';
@@ -7187,20 +7569,23 @@ async function runWindowEdge(scenario: string) {
   });
   const [twin, cap] = await Promise.all([
     runChild(await officialTwinExe(), files("twin"), "twin", false),
-    runChild(bunExe(), files("cap"), "cap", false),
+    runChild(harness().bunExe(), files("cap"), "cap", false),
   ]);
-  same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
-  same("cap", "exit code", cap.exitCode, 0, "a clean exit");
-  same("twin self-check", "aGetterRuns", twin.record?.aGetterRuns, WINDOW_GETTER_RUNS[scenario], "the getter's runs");
-  same("twin self-check", "required", twin.record?.required, WINDOW_REQUIRED[scenario], "Bun's own outcome");
-  // The second `require` of the same-key scenarios meets no entry of A (see above).
-  const second = { fn: "load", key: "<dir>/a.json", user: "decision", text: 2 };
-  const reachCalls: Record<string, unknown[]> = {
-    "same-key": [second],
-    "same-key-code": [second, { fn: "compiled", key: "<dir>/a.json", text: 2, by: "require" }],
-  };
-  const want = reachCalls[scenario] ? { ...twin.record, reachCalls: reachCalls[scenario] } : twin.record;
-  same("cap", "record", JSON.parse(JSON.stringify(cap.record).replaceAll("?omp-context=1", "")), want);
+  judgeRecorded("window", scenario, { twin, cap }, () => windowJudge(scenario, twin, cap));
+}
+function windowJudge(scenario: string, twin: ChildRun, cap: ChildRun) {
+    same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
+    same("cap", "exit code", cap.exitCode, 0, "a clean exit");
+    same("twin self-check", "aGetterRuns", twin.record?.aGetterRuns, WINDOW_GETTER_RUNS[scenario], "the getter's runs");
+    same("twin self-check", "required", twin.record?.required, WINDOW_REQUIRED[scenario], "Bun's own outcome");
+    // The second `require` of the same-key scenarios meets no entry of A (see above).
+    const second = { fn: "load", key: "<dir>/a.json?omp-context=1", user: "decision", text: 2 };
+    const reachCalls: Record<string, unknown[]> = {
+      "same-key": [second],
+      "same-key-code": [second, { fn: "compiled", key: "<dir>/a.json?omp-context=1", text: 2, by: "require" }],
+    };
+    const want = reachCalls[scenario] ? { ...twin.record, reachCalls: reachCalls[scenario] } : twin.record;
+    same("cap", "record", cap.record, expectedDiagnostics(want, [{ native: `<dir>/${WINDOW_FILES[scenario]}`, keyed: `<dir>/${WINDOW_FILES[scenario]}?${Q}` }]));
 }
 
 /** Registers one test per window edge, named `window edge [<scenario>]`. */
@@ -7261,7 +7646,8 @@ const dir = import.meta.dir;
 const A = dir + "/" + c.file + (c.cap ? "?omp-context=1" : "");
 const rel = value =>
   JSON.parse(JSON.stringify(value ?? null, (_, v) => (typeof v === "string" ? v.replaceAll(dir, "<dir>") : v)));
-const failure = error => ({ error: { name: error?.name ?? null, message: rel(String(error?.message ?? error)) } });
+${OBSERVER}
+const failure = error => ({ error: rel(describeError(error)) });
 globalThis.bodies = 0;
 globalThis.evaluations = [];
 const out = { hookCalls: 0, importCalls: [] };
@@ -7455,54 +7841,55 @@ async function runSupersedeEdge(scenario: keyof typeof SUPERSEDE_EDGES, extra: "
   });
   const [twin, cap] = await Promise.all([
     runChild(await officialTwinExe(), files("twin"), "twin", false),
-    runChild(bunExe(), files("cap"), "cap", false),
+    runChild(harness().bunExe(), files("cap"), "cap", false),
   ]);
-  same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
-  same("cap", "exit code", cap.exitCode, 0, "a clean exit");
-  same("twin self-check", "importCalls", twin.record?.importCalls, [], "no table");
-  if (scenario === "typed-saved-builtin") {
-    // The key's JavaScript entry takes the builtin's text, so `compiled` is told of it once, by the require.
+  judgeRecorded("supersede", extra ? `${scenario}/control-${extra}` : scenario, { twin, cap }, () => supersedeJudge(scenario, twin, cap));
+}
+function supersedeJudge(scenario: keyof typeof SUPERSEDE_EDGES, twin: ChildRun, cap: ChildRun) {
+    same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
+    same("cap", "exit code", cap.exitCode, 0, "a clean exit");
+    same("twin self-check", "importCalls", twin.record?.importCalls, [], "no table");
+    if (scenario === "typed-saved-builtin") {
+      same(
+        "cap",
+        "record",
+        cap.record,
+        { ...twin.record, builtinCalls: [{ fn: "compiled", text: 2, by: "require" }] },
+        "the rulings",
+      );
+      return;
+    }
+    if (scenario === "entry-sync-queue" || scenario === "entry-sync-queue-load") {
+      same("twin self-check", "tableCalls", twin.record?.tableCalls, [], "no table");
+      const { tableCalls, ...got } = (cap.record ?? {}) as Record<string, unknown>;
+      const { tableCalls: twinCalls, ...want } = (twin.record ?? {}) as Record<string, unknown>;
+      if (scenario === "entry-sync-queue") {
+        same("cap", "record", got, want);
+        same("cap", "tableCalls", tableCalls, twinCalls);
+        return;
+      }
+      same("cap", "record", got, { ...want, importCalls: [{ fn: "load", user: null, text: 1 }] }, "the rulings");
+      same(
+        "cap",
+        "tableCalls",
+        tableCalls,
+        [{ phase: "import", fn: "load", key: "<dir>/subject.js?omp-context=1", user: null, text: 1 }],
+        "the rulings",
+      );
+      return;
+    }
+    if (scenario !== "drops-table") {
+      same("cap", "record", cap.record, twin.record);
+      return;
+    }
+    same("twin self-check", "imported", twin.record?.imported, { value: "import" }, "the hook's module");
     same(
       "cap",
       "record",
       cap.record,
-      { ...twin.record, builtinCalls: [{ fn: "compiled", text: 2, by: "require" }] },
+      { ...twin.record, imported: { value: { from: "table" } }, importIsRecord: true, evaluations: [] },
       "the rulings",
     );
-    return;
-  }
-  if (scenario === "entry-sync-queue" || scenario === "entry-sync-queue-load") {
-    same("twin self-check", "tableCalls", twin.record?.tableCalls, [], "no table");
-    const { tableCalls, ...got } = (cap.record ?? {}) as Record<string, unknown>;
-    const { tableCalls: twinCalls, ...want } = (twin.record ?? {}) as Record<string, unknown>;
-    if (scenario === "entry-sync-queue") {
-      same("cap", "record", got, want);
-      same("cap", "tableCalls", tableCalls, twinCalls);
-      return;
-    }
-    // The import's own `load`, which runs the `require`, comes before the fetch decides.
-    same("cap", "record", got, { ...want, importCalls: [{ fn: "load", user: null, text: 1 }] }, "the rulings");
-    same(
-      "cap",
-      "tableCalls",
-      tableCalls,
-      [{ phase: "import", fn: "load", key: "<dir>/subject.js?omp-context=1", user: null, text: 1 }],
-      "the rulings",
-    );
-    return;
-  }
-  if (scenario !== "drops-table") {
-    same("cap", "record", cap.record, twin.record);
-    return;
-  }
-  same("twin self-check", "imported", twin.record?.imported, { value: "import" }, "the hook's module");
-  same(
-    "cap",
-    "record",
-    cap.record,
-    { ...twin.record, imported: { value: { from: "table" } }, importIsRecord: true, evaluations: [] },
-    "the rulings",
-  );
 }
 
 // A control of each entry-sync-queue edge: with the table's `require`, or its `keyOf`, called once more while the
@@ -7613,9 +8000,10 @@ const plain = dir + "/subject.js";
 const id = c.cap ? plain + "?" + Q : plain;
 const rel = value =>
   JSON.parse(
-    JSON.stringify(value ?? null, (_, v) => (typeof v === "string" ? v.replaceAll(dir, "<dir>").replaceAll("?" + Q, "") : v)),
+    JSON.stringify(value ?? null, (_, v) => (typeof v === "string" ? v.replaceAll(dir, "<dir>") : v)),
   );
-const failure = error => ({ error: { name: error?.name ?? null, message: rel(String(error?.message ?? error)) } });
+${OBSERVER}
+const failure = error => ({ error: rel(describeError(error)) });
 globalThis.evaluations = [];
 const out = { hookCalls: 0, reachCalls: [], calls: [] };
 let reaching = false;
@@ -7659,13 +8047,14 @@ if (c.cap && c.key === "made") {
   noteMade("runText");
   L.runText(id, 1);
 }
-function underKey(key) {
+function underKey(key, load) {
   noteMade("requireUnderKey");
+  if (load) return load.requireUnderKey(key, (type, referrer) => L.requireStep(key.split("?")[0], type, referrer));
   return L.requireUnderKey(key, L.requireStep(key.split("?")[0]));
 }
-function asked(load, key) {
+function asked(load, key, cell) {
   phase = "request";
-  return load(key);
+  return load(key, cell);
 }
 function route() {
   switch (c.route) {
@@ -7679,8 +8068,8 @@ function route() {
       return { exports: record.exports, loaded: record.loaded };
   }
   if (!c.cap) return asked(requirer.require, "./subject.js");
-  const load = c.route === "O19-step" ? underKey : key => require(key);
-  return L.requireWithOwner(dir + "/requirer.cjs?" + Q, requirer.require, "./subject.js", key => asked(load, key));
+  const load = c.route === "O19-step" ? underKey : (_key, cell) => cell.require();
+  return L.requireWithOwner(dir + "/requirer.cjs?" + Q, requirer.require, "./subject.js", (key, cell) => asked(load, key, cell));
 }
 function reach() {
   Bun.plugin.clearAll();
@@ -7801,31 +8190,18 @@ async function runOverlapCell(cell: OverlapCell) {
   const [twin, twinAlone, cap, capAlone] = await Promise.all([
     runChild(twinExe, files(false, cell.making), "twin", false),
     runChild(twinExe, files(false, "none"), "twin", false),
-    runChild(bunExe(), files(true, cell.making), "cap", false),
-    runChild(bunExe(), files(true, "none"), "cap", false),
+    runChild(harness().bunExe(), files(true, cell.making), "cap", false),
+    runChild(harness().bunExe(), files(true, "none"), "cap", false),
   ]);
-  // A labelled outcome holds only for a key that a load made before the reach's `require` decides (a decision while no
-  // load had made the key keeps its record apart, 21f74621): the cap's makings must show it made before the request,
-  // by runText or an owner's resolve, as the record matrix's labelled cells must (madeBeforeAnswer).
+  judgeRecorded("overlap", cell.id, { twin, twinAlone, cap, capAlone }, () => overlapJudge(cell, twin, twinAlone, cap, capAlone));
+}
+function overlapJudge(cell: OverlapCell, twin: ChildRun, twinAlone: ChildRun, cap: ChildRun, capAlone: ChildRun) {
   const makings = (cap.record as { calls?: { phase: string; fn: string; key?: string }[] } | null)?.calls ?? [];
   const guard = cell.label ? madeBeforeAnswer("<dir>/subject.js?omp-context=1", "request", makings) : null;
-  const records = process.env.HOOK_MATRIX_RECORDS;
-  if (records) {
-    const runtime = recordRuntimeDir(records);
-    const verdict = { id: cell.id, label: cell.label, guard: { made: guard, makings } };
-    for (const [name, run] of Object.entries({ twin, twinAlone, cap, capAlone, verdict })) {
-      const file = join(runtime, "overlap", `${cell.id}.${name}.json`);
-      mkdirSync(dirname(file), { recursive: true });
-      writeFileSync(file, JSON.stringify(run, null, 1) + "\n");
-    }
-  }
   same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
   same("twin self-check", "alone exit code", twinAlone.exitCode, 0, "a clean exit");
   same("cap", "exit code", cap.exitCode, 0, "a clean exit");
   same("cap", "alone exit code", capAlone.exitCode, 0, "a clean exit");
-  // A code decision shows each entry state natively: only an entry registered and Fetching is fetched again for the
-  // `require` (JSModuleLoader::fetchSynchronously), which asks the hooks once more, and a finished entry's import asked
-  // them before they were installed. The saved builtin's `require` asks none itself.
   if (cell.decision === "code")
     same(
       "twin self-check",
@@ -7850,9 +8226,8 @@ async function runOverlapCell(cell: OverlapCell) {
     withoutMaking(capAlone.record, false),
     "the reach with no other entry being made",
   );
-  // The twin has no table, so the reach's table calls compare with the cap's own reach alone only.
   const { reachCalls: _reachCalls, calls: _calls, ...got } = cap.record as Record<string, unknown>;
-  same("cap", "values", got, overlapWant(cell, twin.record as Record<string, unknown>), "the twin and the rulings");
+  same("cap", "values", got, overlapWant(cell, expectedRecordFields(twin.record as unknown as Record<string, unknown>, "<dir>/subject.js", true)), "the twin and the rulings");
 }
 
 // A label on a reach of a key that no load made before it must fail at the label, with the makings the cap saw: R13
@@ -7881,6 +8256,4285 @@ async function runOverlapLabelControl(cell: OverlapCell, makings: unknown[]) {
   same("cap", "refused makings", refused.got, makings, "the makings of an unmade key");
 }
 
+// ---------- Family RS: the record of an import's CommonJS answer ----------
+//
+// Cells named `rs matrix [<route>/<placer>/<moment>/<kind>/<loaded>]`, generated, and `rs matrix [named/<name>]`. A
+// request of r.js (CommonJS, in a package with no type) runs under a live table whose `load` answers commonjs, while a
+// placer puts a module under the key in Bun's require map at a moment. The twin, on official Bun 1.4.5, runs the same
+// user code at the native point of each cap point: the cap's `load` of the key stands for r.js's body, which Bun's own
+// load runs, so what `load` does runs in the twin's body before it sets module.exports, the answer's exports are what
+// the body sets, a nested `load` is r2.js's body, and a getter on the answer is a getter on module.exports. A user
+// onLoad hook whose text the cap's table replaces, and a module that the loader publishes before the request with
+// other exports, run in the twin's body, as the kept cells of those cases compare them; a module that the loader filled
+// with the answer before the request is the twin's require of the file before it (as the commonjs-answer cell of a
+// published answered value has it). On the import route, a `require` in progress while `load` runs is the twin's
+// require of the file between `import()` and its await, the native order of the binder case. Each child records the
+// request's outcome, the require's return, the cache entry, a later require, the import's names and values, `loaded`
+// and `children`, the identity pairs and the body count; the cap's record, its keys made plain except in an error's
+// own text, must equal the twin's whole. The table calls have no native equal: the cap's `load` calls are held to
+// loader.d.ts's numbering (each key's texts counted from 1 in call order) and to the keys the cell requests. A field
+// is left out only under a label whose guard holds.
+
+type RsRoute = "import" | "require";
+type RsPlacer = "require" | "user" | "hook" | "publish";
+type RsMoment = "before-load" | "during-load" | "nested" | "after-answer";
+type RsKind = "placed" | "other" | "namespace";
+interface RsCell {
+  id: string;
+  route: RsRoute | null;
+  placer: RsPlacer | null;
+  moment: RsMoment | null;
+  kind: RsKind | null;
+  loaded: boolean | null;
+  named: string | null;
+  nullLoad?: boolean;
+  launch?: ChildLaunch;
+}
+type RsLabel = { fields: string[]; ruling: string; guard: (cap: Record<string, unknown>) => boolean };
+
+// The combinations that no request can make, each dropped by the rule it names.
+const RS_DROPS: [rule: string, drops: (cell: Omit<RsCell, "id" | "named">) => boolean][] = [
+  [
+    "an onLoad hook runs only when its own fetch asks it, before that fetch's load: never during the key's load or after its answer",
+    cell => cell.placer === "hook" && (cell.moment === "during-load" || cell.moment === "after-answer"),
+  ],
+  [
+    "the loader publishes its module before it answers",
+    cell => cell.placer === "publish" && cell.moment === "after-answer",
+  ],
+  [
+    "a require's own module exists only once the require starts, so an answer given before it cannot hold that module's exports",
+    cell => cell.placer === "require" && cell.moment === "after-answer" && cell.kind === "placed",
+  ],
+];
+const rsCells: RsCell[] = [];
+const rsDropped: { combination: string; rule: string }[] = [];
+for (const route of ["import", "require"] as const)
+  for (const placer of ["require", "user", "hook", "publish"] as const)
+    for (const moment of ["before-load", "during-load", "nested", "after-answer"] as const)
+      for (const kind of ["placed", "other", "namespace"] as const)
+        // A module that Bun's own require places has Bun's own `loaded`; the other placers make it loaded or not.
+        for (const loaded of placer === "require" ? [null] : [true, false]) {
+          const cell = { route, placer, moment, kind, loaded };
+          const id = [route, placer, moment, kind, loaded === null ? "bun" : loaded ? "loaded" : "not-loaded"].join(
+            "/",
+          );
+          const drop = RS_DROPS.find(([, drops]) => drops(cell));
+          if (drop) rsDropped.push({ combination: id, rule: drop[0] });
+          else rsCells.push({ id, ...cell, named: null });
+        }
+
+// Named cells, each a scenario of RS_CHILD's NAMED table, written the same for both roles where Bun has the same
+// path, and with the twin's native point where the cap's point has none.
+const RS_NAMED = [
+  // The binder case: `load` of text 1 requires the key; that require's own fetch puts B under the key and answers
+  // commonjs with r.js's body; text 1 answers commonjs with what the require returned. The control replaces nothing.
+  "binder/swap",
+  "binder/B-not-loaded",
+  "binder/control",
+  // The binder mark's own cases.
+  "binder/two-binders",
+  "binder/drop-between-take-and-record",
+  "binder/loadRequire-exit",
+  "binder/deleted-entry-keeps-handed-names",
+  // The controls of the carrier that tells an import in flight that a require took a commonjs answer.
+  "carrier/stale-require-before-import",
+  "carrier/stale-earlier-import-binder",
+  "carrier/no-take",
+  "carrier/take-commonjs-text",
+  "carrier/take-data-value",
+  "carrier/take-replaced-handler",
+  "carrier/pending-hook-commonjs",
+  "carrier/pending-hook-null",
+  "carrier/take-in-keyOf",
+  "carrier/take-for-K2-nested",
+  "carrier/typed-beside-require",
+  "carrier/two-dynamic-roots",
+  "carrier/static-beside-dynamic-root",
+  "carrier/entry-removed-before-binder-selection",
+  "carrier/entry-captured-before-removal",
+  "carrier/take-inside-table-load",
+  "carrier/take-inside-answer-validation-getter",
+  "carrier/take-inside-table-load/no-take",
+  "carrier/pending-take-cache-absent-at-settle",
+  "carrier/pending-take-cache-absent-at-settle/no-take",
+  "carrier/sync-no-hook-read-for-itself",
+  "carrier/static-and-sync-refetch",
+  "carrier/reentry-while-new",
+  "carrier/drop-while-pending",
+  "carrier/abandoned-rejected",
+  "carrier/abandoned-removed",
+  "carrier/late-fulfill-after-replacement",
+  "carrier/late-reject-after-replacement",
+  "carrier/never-settles-continuation-collected",
+  "carrier/never-settles-realm-teardown",
+  "carrier/worker-terminated-mid-import",
+  "carrier/removed-and-collected",
+  "carrier/replaced-by-module-from-setup",
+  "carrier/replaced-by-module-through-kept-build",
+  "carrier/persistent-provider-from-setup",
+  "carrier/persistent-provider-through-kept-build",
+  "carrier/abandonment-without-take",
+  "equal-but-distinct",
+  // commonjs-answer.test.ts cells of the cjs patch that no generated cell is.
+  "moved/require-hook-puts-nothing",
+  "moved/require-load-puts-B-filename-not-key-loaded",
+  "moved/require-load-puts-B-filename-not-key-not-loaded",
+  "moved/published-then-load-puts-B",
+  "moved/load-puts-B-handed-names-loaded",
+  "moved/load-puts-B-handed-names-not-loaded",
+  "moved/non-module-value-before-import",
+] as const;
+for (const name of RS_NAMED)
+  rsCells.push({ id: `named/${name}`, route: null, placer: null, moment: null, kind: null, loaded: null, named: name });
+// Each of these runs again with every `load` answering null, so that the cap runs the twin's own user code and the
+// hooks decide every fetch, as natively: such a cell shows the entries' lifecycle apart from the commonjs answer, which
+// no native hook can give.
+const RS_LOAD_NULL = [
+  "carrier/stale-earlier-import-binder",
+  "carrier/two-dynamic-roots",
+  "carrier/static-beside-dynamic-root",
+  "carrier/entry-removed-before-binder-selection",
+  "carrier/static-and-sync-refetch",
+  "carrier/drop-while-pending",
+  "carrier/abandoned-rejected",
+  "carrier/abandoned-removed",
+  "carrier/late-fulfill-after-replacement",
+  "carrier/late-reject-after-replacement",
+  "carrier/never-settles-continuation-collected",
+  "carrier/never-settles-realm-teardown",
+  "carrier/worker-terminated-mid-import",
+  "carrier/removed-and-collected",
+  "carrier/replaced-by-module-from-setup",
+  "carrier/replaced-by-module-through-kept-build",
+] as const;
+for (const name of RS_LOAD_NULL)
+  rsCells.push({
+    id: `named/${name}/load-null`,
+    route: null,
+    placer: null,
+    moment: null,
+    kind: null,
+    loaded: null,
+    named: name,
+    nullLoad: true,
+  });
+for (const name of ["carrier/persistent-provider-from-setup", "carrier/persistent-provider-through-kept-build"])
+  rsCells.push({ id: `named/${name}/load-null`, route: null, placer: null, moment: null, kind: null, loaded: null, named: name, nullLoad: true });
+
+const RS_CONSUMED = [
+  "fetching-settled", "fetching-pending/table-data", "fetching-pending/lazy-cjs-text",
+  "fetching-pending/lazy-cjs-throw", "fetching-pending/no-decision",
+  "fetching-pending/file-read", "fetching-pending/drop-before-refetch",
+  "fetching-pending/plain-table", "fetching-pending/no-loader", "fetching-pending/hijacked-extension",
+  "fetched", "record-making",
+  "remove-in-hook/code", "replace-in-hook/code", "remove-in-validator/code", "replace-in-validator/code",
+  "remove-in-default/object", "replace-in-default/object",
+  "post-provide/absent", "post-provide/restored", "post-provide/replaced", "post-provide/new",
+  "fetch-failed", "load-own/post-provide/restored",
+  "claimed-pending/fulfill", "claimed-pending/reject", "claimed-pending/intervening-record",
+  "claimed-pending/entry-past-fetching", "claimed-pending/drop-table", "claimed-pending/realm-teardown",
+  "already-settled-hook-promise", "nested-same-key", "hook-error", "validator-error", "default-error",
+  "provider/keyof-claimed", "provider/keyof-not-claimed", "provider/owned-excluded",
+  "claimed-pending/gc-while-pending", "claimed-pending/cache-deleted",
+  "claimed-pending/worker-terminated", "claimed-pending/unreferenced-continuation",
+] as const;
+for (const name of RS_CONSUMED)
+  rsCells.push({ id: `named/carrier/consumed/${name}`, route: null, placer: null, moment: null,
+    kind: null, loaded: null, named: `carrier/consumed/${name}` });
+rsDropped.push({
+  combination: "named/carrier/consumed/fetching-pending/drop-in-refetch",
+  rule: "An unmatched ask runs no callback to drop the table; a callback that drops it must answer an object and therefore decides (R13 hook-drops -> hook-settled). This impossible combination follows the named K2/R13 exclusion convention. dispatch://INFRA-8096/comment/815b8207-fd77-49c2-ae67-5b229926c5b3",
+});
+const RS_REFETCH_NO_MATCH: readonly string[] = [
+  "fetching-pending/drop-before-refetch", "fetching-pending/plain-table", "fetching-pending/no-loader",
+  "fetching-pending/isolation-cache", "fetching-pending/hijacked-extension",
+];
+for (const [name, launch] of [
+  ["fetching-pending/compiled-builtin", "compiled-commonjs"],
+  ["fetching-pending/isolation-cache", "test-isolate"],
+] as const)
+  rsCells.push({ id: `named/carrier/consumed/${name}`, route: null, placer: null, moment: null,
+    kind: null, loaded: null, named: `carrier/consumed/${name}`, launch });
+
+export const rsReplayAliases: Readonly<Record<string, string>> = {
+  "named/carrier/entry-replaced-during-binder": "named/carrier/entry-removed-before-binder-selection",
+  "named/carrier/entry-replaced-during-binder/load-null": "named/carrier/entry-removed-before-binder-selection/load-null",
+};
+
+// RS cells that also assert the native facts of a named commonjs-answer case, keyed by cell id: the case's name, and
+// the twin's record paths with their values, checked as twin self-checks.
+export const rsMovedCells: Record<string, { from: string; check: Record<string, unknown> }> = {
+  "import/publish/before-load/namespace/loaded": {
+    from: "a module that the loader published under the key before the import, whose exports is another value: …",
+    check: { "identity.B~entry": true, "identity.later~answered": false, evaluations: 1 },
+  },
+  "import/publish/before-load/namespace/not-loaded": {
+    from: "a module that the loader published under the key before the import, not loaded, whose exports is another value: …",
+    check: { "identity.B~entry": true, "identity.later~answered": false, "cache.loaded": false },
+  },
+  "import/hook/before-load/other/loaded": {
+    from: "a user onLoad hook of the file puts a module of its own under the key before load is asked, marked loaded, …",
+    check: {
+      "cache.is": "B",
+      "cache.loaded": true,
+      "identity.B:exports~answered": false,
+      "identity.later~B:exports": true,
+    },
+  },
+  "require/hook/before-load/other/loaded": {
+    from: "the hook puts a module of its own under the key, marked loaded, whose filename is the key: …",
+    check: { "identity.req~A:exports": true, "identity.later~B:exports": true, "cache.is": "B", "cache.loaded": true },
+  },
+  "require/require/before-load/other/bun": {
+    from: "load puts nothing under the key: the require and a later require get the answer, …",
+    check: { "identity.req~A:exports": true, "identity.later~req": true, "cache.is": "A" },
+  },
+  "require/user/during-load/other/loaded": {
+    from: "load puts a module of its own under the key, marked loaded, whose filename is the key: …",
+    check: { "identity.req~A:exports": true, "identity.later~B:exports": true, "cache.is": "B", "cache.loaded": true },
+  },
+  "require/user/during-load/other/not-loaded": {
+    from: "load puts a module of its own under the key, not marked loaded, whose filename is the key: …",
+    check: { "identity.req~A:exports": true, "identity.later~B:exports": true, "cache.is": "B", "cache.loaded": false },
+  },
+  "import/user/during-load/other/loaded": {
+    from: "load puts a module of its own under the key, marked loaded; the answer hands no namespace: …",
+    check: {
+      "cache.is": "B",
+      "cache.loaded": true,
+      "identity.B:exports~answered": false,
+      "identity.later~B:exports": true,
+    },
+  },
+  "import/user/during-load/other/not-loaded": {
+    from: "load puts a module of its own under the key, not marked loaded; the answer hands no namespace: …",
+    check: {
+      "cache.is": "B",
+      "cache.loaded": false,
+      "identity.B:exports~answered": false,
+      "identity.later~B:exports": true,
+    },
+  },
+  "import/publish/during-load/placed/not-loaded": {
+    from: "a module that the loader publishes under the key while load runs and runs the body into, …",
+    check: { "cache.is": "B", "identity.B~entry": true, "identity.later~answered": true },
+  },
+  "named/moved/require-hook-puts-nothing": {
+    from: "the hook puts nothing under the key: the require and a later require get the answer, …",
+    check: { "identity.req~A:exports": true, "identity.later~req": true, "cache.is": "A" },
+  },
+  "named/moved/require-load-puts-B-filename-not-key-loaded": {
+    from: "load puts a module of its own under the key, marked loaded, whose filename is not the key: …",
+    check: { "identity.req~A:exports": true, "identity.later~B:exports": true, "cache.is": "B", "cache.loaded": true },
+  },
+  "named/moved/require-load-puts-B-filename-not-key-not-loaded": {
+    from: "load puts a module of its own under the key, not marked loaded, whose filename is not the key: …",
+    check: { "identity.req~A:exports": true, "identity.later~B:exports": true, "cache.is": "B", "cache.loaded": false },
+  },
+  "named/moved/published-then-load-puts-B": {
+    from: "a module that the loader published under the key before the import, which load replaces with a module of its own: …",
+    check: { "cache.is": "B" },
+  },
+  "named/moved/load-puts-B-handed-names-loaded": {
+    from: "load puts a module of its own under the key, marked loaded; the answer hands names: …",
+    check: { "cache.is": "B", "cache.loaded": true, "identity.later~B:exports": true },
+  },
+  "named/moved/load-puts-B-handed-names-not-loaded": {
+    from: "load puts a module of its own under the key, not marked loaded; the answer hands names: …",
+    check: { "cache.is": "B", "cache.loaded": false, "identity.later~B:exports": true },
+  },
+  "named/carrier/no-take": {
+    from: "nothing under the key: the answer's record goes in the require cache, …",
+    check: { "identity.later~answered": true },
+  },
+  "named/moved/non-module-value-before-import": {
+    from: "a value under the key that is no module, put there before the import: …",
+    check: { "cache.is": "other", "identity.later~answered": true },
+  },
+};
+
+// The cap hands names that Bun's own import does not derive, so its import's namespace and what reads it (a second
+// import, the default) have no native equal; loader.d.ts (TableAnswer) states them: an import gets exactly the handed
+// names. The guard: the cap's import holds exactly those names.
+const handedNamesLabel: RsLabel = {
+  fields: [
+    "request",
+    "importedAgain",
+    "identity.default~req",
+    "identity.default~A:exports",
+    "identity.default~B:exports",
+    "identity.default~entry:exports",
+    "identity.default~answered",
+    "identity.namespace~namespaceAgain",
+  ],
+  ruling: "loader.d.ts TableAnswer: an import gets exactly the handed names",
+  guard: cap => Bun.deepEquals(cap.request, { value: { namespace: [["answer", true]] } }),
+};
+// A cap hook that stands where the twin has no hook (its body, or the binder case's require between import() and its
+// await): the cap's hook calls are left out. The guard: the cap called the hook for its file before the first `load` of
+// its key.
+const hookStandsInLabel = (file: string, ruling: string): RsLabel => ({
+  fields: ["hookCalls"],
+  ruling,
+  guard: cap => {
+    const hooks = (cap.hookCalls as { path: string; ord: number }[]) ?? [];
+    const loads = ((cap.tableCalls as { fn: string; key: string; ord: number }[]) ?? []).filter(
+      call => call.fn === "load" && call.key === `<dir>/${file}?${Q}`,
+    );
+    return hooks.some(call => call.path === `<dir>/${file}` && (loads.length === 0 || call.ord < loads[0].ord));
+  },
+});
+const BODY_TWIN = "5d02aad6: the twin of a hook whose text the table replaces is the body";
+function rsLabelOf(cell: RsCell): RsLabel | null {
+  if (cell.placer === "hook") return hookStandsInLabel(cell.moment === "nested" ? "r2.js" : "r.js", BODY_TWIN);
+  if (cell.named === "moved/require-hook-puts-nothing") return hookStandsInLabel("r.js", BODY_TWIN);
+  // The cap's dynamic import fetches within its import() call, so the require that comes before its load runs in the
+  // import's own hook; the twin's runs between import() and its await, as in the binder case.
+  if (cell.route === "import" && cell.placer === "require" && cell.moment === "before-load")
+    return hookStandsInLabel(
+      "r.js",
+      "fdb569b3: the twin of a require before the import's load is a require between import() and its await",
+    );
+  if (
+    cell.named === "moved/load-puts-B-handed-names-loaded" ||
+    cell.named === "moved/load-puts-B-handed-names-not-loaded"
+  )
+    return handedNamesLabel;
+  return null;
+}
+
+const RS_R =
+  "globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\nglobalThis.captureA?.();\nglobalThis.atBody?.(module);\nmodule.exports = globalThis.exportsOf ? globalThis.exportsOf(module) : { answer: true };\nglobalThis.answered = module.exports;\n";
+const RS_R2 = "globalThis.atNested?.(module);\nmodule.exports = { nested: true };\n";
+
+// The user-hook helpers that RS_CHILD embeds where this text stands, kept apart so that the no-child controls can
+// install the child's own hooks in-process (rsRecipe).
+const RS_USER_HOOKS = String.raw`const installers = [];
+// A file's hook is asked about the key itself once no live load holds its query (loader.d.ts, registerLoad), so each
+// filter, written for the plain path, also matches that path with the query.
+function hook(filter, answer) {
+  const keyed = new RegExp(filter.source.replace(/\$$/, "(\\?" + Q + ")?$"));
+  const install = () =>
+    Bun.plugin({
+      name: "rs " + filter,
+      setup(build) {
+        build.onLoad({ filter: keyed }, args => {
+          S.hookCalls.push({ path: args.path, ord: ++ord });
+          return answer(args);
+        });
+      },
+    });
+  installers.push(install);
+  install();
+}`;
+
+const RS_CHILD = String.raw`
+import Module, { createRequire } from "node:module";
+import { readFileSync, writeFileSync } from "node:fs";
+import { isMainThread, parentPort, workerData } from "node:worker_threads";
+${OBSERVER}
+const c = workerData?.consumedLifecycle
+  ? workerData.cell
+  : JSON.parse(readFileSync(import.meta.dir + "/cell.json", "utf8"));
+const L = c.cap ? await import("bun:loader") : null;
+const require = createRequire(import.meta.url);
+const dir = import.meta.dir;
+const Q = "omp-context=1";
+const path = c.launch === "compiled-commonjs" && c.cap ? globalThis.rsCompiled.root + "/r.js" : dir + "/r.js";
+const path2 = dir + "/r2.js";
+const embeddedRoot = c.launch === "compiled-commonjs" ? globalThis.rsCompiled.root : null;
+const plainRoute = c.named === "carrier/consumed/fetching-pending/plain-table" ||
+  c.named === "carrier/consumed/fetching-pending/no-loader" ||
+  c.named === "carrier/consumed/fetching-pending/isolation-cache";
+const keyed = c.cap && !plainRoute;
+const id = keyed ? path + "?" + Q : path;
+const id2 = keyed ? path2 + "?" + Q : path2;
+const entryId = dir + "/e.mjs" + (keyed ? "?" + Q : "");
+const entry2Id = dir + "/e2.mjs" + (keyed ? "?" + Q : "");
+const entry3Id = dir + "/e3.mjs" + (keyed ? "?" + Q : "");
+const rel = value =>
+  JSON.parse(JSON.stringify(value ?? null, (_, v) => typeof v !== "string" ? v :
+    embeddedRoot ? v.replaceAll(dir, "<dir>").replaceAll(embeddedRoot, "<embedded>") : v.replaceAll(dir, "<dir>")));
+function describe(value) {
+  if (value === undefined) return "[undefined]";
+  if (typeof value === "function") return "[function]";
+  if (typeof value === "bigint" || typeof value === "symbol") return String(value);
+  if (value === null || typeof value !== "object") return value;
+  if (Object.prototype.toString.call(value) === "[object Module]")
+    return { namespace: Object.keys(value).map(name => [name, describe(value[name])]) };
+  try {
+    return { json: JSON.parse(JSON.stringify(value)) };
+  } catch {
+    return "[not serializable]";
+  }
+}
+function outcome(fn) {
+  try {
+    const value = fn();
+    return { raw: value, out: { value: describe(value) } };
+  } catch (error) {
+    return { out: { error: describeError(error) } };
+  }
+}
+// A request that is still pending after the deadline is recorded as such, so that a request that never settles is a
+// result of the cell, not a child that the runner kills.
+async function settled(promise, ms = 5000) {
+  const deadline = Promise.withResolvers();
+  const timer = setTimeout(() => deadline.resolve({ timeout: true }), ms);
+  try {
+    const result = await Promise.race([promise.then(value => ({ value }), error => ({ error })), deadline.promise]);
+    if (result.timeout) return { out: { pending: "after " + ms + "ms" } };
+    if ("error" in result) return { out: { error: describeError(result.error) } };
+    return { raw: result.value, out: { value: describe(result.value) } };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+let ord = 0;
+const S = {
+  A: null, B: null, prior: null, inner: null, innerValue: undefined, nested: null, request: null, ns: undefined,
+  def: undefined, req: undefined, outerRequiring: 0, innerRequiring: 0, hookCalls: [], tableCalls: [], extra: {},
+  load: null, keyOf: null, drop: () => {}, pending: [], pendingCount: 0, hookSync: false, skipImportAgain: false,
+};
+let refetchProbe;
+globalThis.evaluations = 0;
+globalThis.captureA = () => captureA();
+if (c.cap && !plainRoute)
+  S.drop = L.registerLoad({
+    queries: [Q],
+    boundModule: { default: {} },
+    resolve: specifier =>
+      specifier === "./r.js"
+        ? { key: id }
+        : specifier === "./r2.js"
+          ? { key: id2 }
+          : /^\.\/t\d+\.js$/.test(specifier)
+            ? { key: dir + specifier.slice(1) + "?" + Q }
+            : null,
+    load(key, user, n) {
+      S.tableCalls.push({ fn: "load", key, text: n, user: user ? (user.loader ?? "decision") : null, ord: ++ord });
+      if (c.nullLoad) return null;
+      return S.load ? S.load(key, user, n) : null;
+    },
+    require: key => createRequire(key.split("?")[0]),
+    compiled(key, n) {
+      S.tableCalls.push({ fn: "compiled", key, text: n, ord: ++ord });
+    },
+    keyOf(p) {
+      S.tableCalls.push({ fn: "keyOf", path: p, ord: ++ord });
+      return S.keyOf ? S.keyOf(p) : null;
+    },
+    builtin: () => false,
+  });
+const text = file => readFileSync(embeddedRoot && file === path ? dir + "/r.js" : file, "utf8");
+function placeB(loaded = true, exports = { stale: true }, filename = id) {
+  if (S.B) return S.B;
+  captureA();
+  S.prior = require.cache[id] ?? null;
+  const m = new Module(id);
+  m.filename = filename;
+  m.loaded = loaded;
+  m.exports = exports;
+  require.cache[id] = S.B = m;
+  return m;
+}
+// The loader's own module of the key, as it publishes it: its filename and id are the plain path.
+function placeP(loaded = true, exports = { published: true }) {
+  if (S.B) return S.B;
+  captureA();
+  S.prior = require.cache[id] ?? null;
+  const m = new Module(id);
+  m.filename = path;
+  m.id = path;
+  m.loaded = loaded;
+  m.exports = exports;
+  require.cache[id] = S.B = m;
+  return m;
+}
+// The loader runs the file's CommonJS body itself, into the module it is given.
+function runFile(file, module) {
+  new Function("module", "exports", text(file))(module, module.exports);
+  return module.exports;
+}
+function captureA() {
+  if ((S.innerRequiring || S.outerRequiring) && !S.A) S.A = require.cache[id] ?? null;
+}
+function innerRequire() {
+  S.innerRequiring++;
+  try {
+    const o = outcome(() => require(id));
+    if (S.inner === null) {
+      S.inner = o.out;
+      S.innerValue = o.raw;
+    }
+    return o;
+  } finally {
+    S.innerRequiring--;
+  }
+}
+${RS_USER_HOOKS}
+// A hook whose answer to an import's fetch is pending until released, its first such answer settling as "settles"
+// says and every later one fulfilling; a require's own fetch, and every fetch once S.hookSync is set, gets the file's
+// text at once, as a require refuses a promise. "duringRequire" runs in the require's own hook call: user code inside
+// that require's fetch, at a point that both children have.
+function pendingHook(filter, file, settles = "fulfill", duringRequire = null) {
+  hook(filter, () => {
+    const answer = { contents: text(file), loader: "js" };
+    if (S.innerRequiring) {
+      captureA();
+      duringRequire?.();
+    }
+    if (S.innerRequiring || S.outerRequiring || S.hookSync) return answer;
+    const p = Promise.withResolvers();
+    const mode = ++S.pendingCount === 1 ? settles : "fulfill";
+    if (mode !== "never") S.pending.push(() => (mode === "reject" ? p.reject(new Error("hook rejected")) : p.resolve(answer)));
+    return p.promise;
+  });
+}
+const releaseAll = () => {
+  for (const release of S.pending.splice(0)) release();
+};
+function nextTask() {
+  const { promise, resolve } = Promise.withResolvers();
+  setTimeout(resolve, 0);
+  return promise;
+}
+const answerOf = (exports, namespace) =>
+  namespace === undefined ? { loader: "commonjs", exports } : { loader: "commonjs", exports, namespace };
+// The names Bun's own import derives for a module.exports, as a namespace object, its getters kept.
+function namesOf(exports) {
+  const names = { default: exports };
+  for (const name of Object.keys(exports)) {
+    const d = Object.getOwnPropertyDescriptor(exports, name);
+    Object.defineProperty(
+      names,
+      name,
+      d.get ? { enumerable: true, configurable: true, get: d.get } : { enumerable: true, configurable: true, writable: true, value: d.value },
+    );
+  }
+  return names;
+}
+// The load that answers each fetch of r.js with commonjs of its body, run into a module of its own.
+const freshLoad = (key, user, n) => {
+  if (key === id2) return answerOf(runFile(path2, { exports: {} }));
+  if (key !== id) return null;
+  captureA();
+  return answerOf(runFile(path, { exports: {} }));
+};
+async function requestImport(meanwhile, target = id) {
+  const pending = import(target);
+  await meanwhile?.();
+  const o = await settled(pending);
+  S.request = o.out;
+  S.ns = target === id ? o.raw : o.raw?.ns;
+  S.def = S.ns?.default;
+}
+function requestRequire() {
+  S.outerRequiring++;
+  try {
+    const o = outcome(() => require(id));
+    S.request = o.out;
+    S.req = o.raw;
+  } finally {
+    S.outerRequiring--;
+  }
+}
+
+async function generated() {
+  const { route, placer, moment, kind, loaded } = c;
+  function late(ex) {
+    if (S.lateDone) return;
+    S.lateDone = true;
+    if (placer === "user") placeB(loaded, kind === "placed" ? ex : undefined);
+    else innerRequire();
+  }
+  globalThis.exportsOf = module => {
+    let ex;
+    if (kind === "placed" && (placer === "user" || placer === "hook") && moment !== "after-answer")
+      ex = S.B ? S.B.exports : { answer: true };
+    else if (kind === "placed" && placer === "require" && route === "require") ex = module.exports;
+    else {
+      ex = { answer: true };
+      if (kind === "placed" && placer === "publish" && S.B) S.B.exports = ex;
+    }
+    if (moment === "after-answer" && route === "import")
+      Object.defineProperty(ex, "late", {
+        enumerable: true,
+        configurable: true,
+        get() {
+          late(ex);
+          return 1;
+        },
+      });
+    return ex;
+  };
+  function duringLoad() {
+    if (S.duringDone) return;
+    S.duringDone = true;
+    if (moment === "nested") S.nested = outcome(() => require(id2)).out;
+    else if (moment === "during-load") {
+      if (placer === "user") placeB(loaded);
+      else if (placer === "publish" && (c.cap || kind !== "placed")) placeP(loaded, kind === "placed" ? {} : undefined);
+      else if (placer === "require" && (route === "require" || c.cap)) innerRequire();
+    } else if (moment === "before-load" && !c.cap) {
+      if (placer === "hook") placeB(loaded);
+      else if (placer === "publish" && kind !== "placed") placeP(loaded);
+    }
+  }
+  // The twin of a module that the loader published and ran the body into is the module Bun's own load placed.
+  globalThis.atBody = module => {
+    captureA();
+    if (!c.cap && placer === "publish" && kind === "placed" && moment === "during-load" && !S.B) S.B = module;
+    duringLoad();
+  };
+  globalThis.atNested = () => {
+    if (placer === "user" || (placer === "hook" && !c.cap)) placeB(loaded);
+    else if (placer === "publish") placeP(loaded, kind === "placed" ? {} : undefined);
+    else if (placer === "require") innerRequire();
+  };
+  const withNames = exports => answerOf(exports, kind === "namespace" ? namesOf(exports) : undefined);
+  S.load = (key, user, n) => {
+    if (key === id2) return answerOf(runFile(path2, { exports: {} }));
+    if (key !== id) return null;
+    if (S.innerRequiring) {
+      captureA();
+      return answerOf(runFile(path, { exports: {} }));
+    }
+    captureA();
+    duringLoad();
+    if (placer === "require" && route === "import")
+      return withNames(kind === "placed" ? S.innerValue : globalThis.exportsOf(null));
+    let m = { exports: {} };
+    if (kind === "placed" && placer === "publish") m = S.B;
+    else if (kind === "placed" && placer === "require") m = S.A;
+    if (!(m === S.B && S.filled)) runFile(path, m);
+    return withNames(m.exports);
+  };
+  if (moment === "before-load") {
+    if (placer === "user") placeB(loaded);
+    else if (placer === "publish" && c.cap) {
+      const P = placeP(loaded, kind === "placed" ? {} : undefined);
+      if (kind === "placed") {
+        runFile(path, P);
+        S.filled = true;
+      }
+    } else if (placer === "publish" && kind === "placed") {
+      require(path);
+      S.B = require.cache[path];
+      if (!loaded) S.B.loaded = false;
+    } else if (placer === "hook" && c.cap)
+      hook(/\/r\.js$/, () => {
+        placeB(loaded);
+        return { contents: text(path), loader: "js" };
+      });
+    else if (placer === "require" && route === "import" && c.cap)
+      hook(/\/r\.js$/, () => {
+        if (!S.innerRequiring && !S.tookInHook) {
+          S.tookInHook = true;
+          innerRequire();
+        }
+        return { contents: text(path), loader: "js" };
+      });
+  }
+  if (moment === "nested" && placer === "hook" && c.cap)
+    hook(/\/r2\.js$/, () => {
+      placeB(loaded);
+      return { contents: text(path2), loader: "js" };
+    });
+  if (route === "import")
+    await requestImport(
+      placer === "require" && (moment === "before-load" || moment === "during-load") && !c.cap ? innerRequire : null,
+    );
+  else {
+    requestRequire();
+    if (moment === "after-answer") {
+      if (placer === "user") placeB(loaded);
+      else if (placer === "require") innerRequire();
+    }
+  }
+}
+
+// The binder case. The cap's text 1 requires the key, whose own fetch (a later text) answers; the twin's require runs
+// between import() and its await, its Module._extensions handler at the point of the cap's later text.
+function binderCap({ swap = false, loadedB = true, innerNull = false, between = null, names = false } = {}) {
+  S.load = (key, user, n) => {
+    if (key !== id) return null;
+    if (!S.innerRequiring) {
+      innerRequire();
+      between?.();
+      return answerOf(S.innerValue, names ? namesOf(S.innerValue) : undefined);
+    }
+    captureA();
+    if (innerNull) return null;
+    if (swap) placeB(loadedB);
+    return answerOf(runFile(path, { exports: {} }));
+  };
+}
+function binderTwin({ swap = false, loadedB = true } = {}) {
+  const original = Module._extensions[".js"];
+  Module._extensions[".js"] = function (module, filename) {
+    if (filename === path) {
+      captureA();
+      if (swap) placeB(loadedB);
+    }
+    return original(module, filename);
+  };
+}
+async function binder(options = {}) {
+  if (c.cap) binderCap(options);
+  else binderTwin(options);
+  await requestImport(
+    c.cap
+      ? null
+      : () => {
+          innerRequire();
+          options.between?.();
+        },
+  );
+}
+function secondBinder() {
+  delete require.cache[id];
+  const o = innerRequire();
+  S.extra.inner2 = o.out;
+  S.extra["inner2~inner"] = o.raw === S.innerValue;
+}
+// A fetch of the key stays in flight while its hook's answer is pending; a timer then runs the meanwhile code.
+async function pendingImport({ load = freshLoad, settles = "fulfill", meanwhile = () => innerRequire(), target = id } = {}) {
+  if (c.cap) S.load = load;
+  pendingHook(/\/r\.js$/, path, settles);
+  await requestImport(async () => {
+    await nextTask();
+    await meanwhile();
+    releaseAll();
+  }, target);
+}
+// A take for the static entry of the key in flight (e.mjs's import), which then settles; the settled entry is removed
+// by the registry deletion of "delete require.cache[key]", maybe collected, and a later static import (e2.mjs) of the
+// key makes a new entry, whose own fetch answers.
+async function takeThenNewEntry(collect) {
+  await pendingImport({ target: entryId });
+  S.extra.first = S.request;
+  delete require.cache[id];
+  if (collect) for (let n = 0; n < 4; n++) Bun.gc(true);
+  S.hookSync = true;
+  await requestImport(null, entry2Id);
+}
+// Bun.plugin's module() removes the registry entry of its name whatever the entry's status (BunPlugin.cpp:161), and
+// makes the name a virtual module; Bun.plugin.clearAll() then drops that module (with every hook, which go back as
+// they were), so that only the entry's removal stays.
+function removeEntry(name) {
+  Bun.plugin({
+    name: "remove " + name,
+    setup(build) {
+      build.module(name, () => ({ exports: { virtual: true }, loader: "object" }));
+    },
+  });
+  Bun.plugin.clearAll();
+  for (const install of installers) install();
+}
+async function carrierTakeAtTable(getter = false, take = true) {
+  S.extra.stages = [];
+  pendingHook(/\/r\.js$/, path);
+  if (c.cap)
+    S.load = (key, user, n) => {
+      if (key !== id) return null;
+      if (S.innerRequiring) return freshLoad(key, user, n);
+      S.extra.stages.push({ at: "outer-load", cacheAbsent: require.cache[id] === undefined, user: user?.loader ?? null });
+      const act = () => {
+        S.extra.stages.push({ at: getter ? "answer-loader-getter" : "inside-load", cacheAbsent: require.cache[id] === undefined });
+        if (take) innerRequire();
+        else placeB(true, { answer: true });
+      };
+      if (!getter) act();
+      return getter
+        ? { get loader() { act(); return "commonjs"; }, exports: { outer: true } }
+        : answerOf({ outer: true });
+    };
+  await requestImport(async () => {
+    await nextTask();
+    S.extra.pendingStatic = S.pendingCount;
+    S.extra.cacheBeforeSettle = require.cache[id] === undefined;
+    if (!c.cap) {
+      if (take) innerRequire();
+      else placeB(true, { answer: true });
+    }
+    releaseAll();
+  }, entryId);
+}
+async function carrierPendingTake(remove = false, take = true) {
+  S.extra.stages = [];
+  let outerLoads = 0;
+  pendingHook(/\/r\.js$/, path);
+  if (c.cap)
+    S.load = (key, user, n) => {
+      if (key !== id) return null;
+      if (S.innerRequiring) {
+        captureA();
+        if (remove) {
+          removeEntry(id);
+          S.extra.stages.push({ at: "binder-load-after-removal", cacheAbsent: require.cache[id] === undefined });
+        }
+        return freshLoad(key, user, n);
+      }
+      S.extra.stages.push({ at: ++outerLoads === 1 ? "old-outer-load" : "replacement-outer-load", cacheAbsent: require.cache[id] === undefined, user: user?.loader ?? null });
+      require.cache[id] = take ? S.A : S.B;
+      S.extra.stages.push({ at: "restore-cache", isA: require.cache[id] === S.A });
+      return answerOf({ outer: true });
+    };
+  await requestImport(async () => {
+    await nextTask();
+    S.extra.pendingStatic = S.pendingCount;
+    if (take) innerRequire();
+    else placeB(true, { answer: true });
+    S.extra.cacheAfterTake = require.cache[id] === S.A;
+    delete require.cache[id];
+    S.extra.cacheBeforeSettle = require.cache[id] === undefined;
+    releaseAll();
+  }, entryId);
+  if (remove) {
+    S.extra.old = S.request;
+    delete require.cache[id];
+    const replacement = import(entry2Id);
+    await nextTask();
+    S.extra.replacementPending = S.pendingCount;
+    S.extra.cacheBeforeReplacementSettle = require.cache[id] === undefined;
+    releaseAll();
+    const o = await settled(replacement);
+    S.extra.replacement = o.out;
+    S.extra["replacement-default~req"] = o.raw?.ns?.default === S.innerValue;
+    S.extra["replacement~old"] = o.raw?.ns === S.ns;
+  }
+}
+async function carrierSyncReadForItself() {
+  S.extra.stages = [];
+  let refetching = false;
+  hook(/\/r\.js$/, () => {
+    if (S.innerRequiring) {
+      captureA();
+      return;
+    }
+    if (refetching) {
+      placeB(false, { readForItself: true });
+      S.extra.stages.push({ at: "unanswered-sync-hook", loaded: S.B.loaded, cacheIsB: require.cache[id] === S.B });
+      return;
+    }
+    const p = Promise.withResolvers();
+    S.pendingCount++;
+    S.pending.push(() => p.resolve({ contents: text(path), loader: "js" }));
+    return p.promise;
+  });
+  if (c.cap)
+    S.load = (key, user, n) => {
+      if (key !== id) return null;
+      if (S.innerRequiring) return freshLoad(key, user, n);
+      S.extra.stages.push({ at: "sync-outer-load", user: user?.loader ?? null, cacheIsB: require.cache[id] === S.B, loaded: S.B?.loaded });
+      delete require.cache[id];
+      innerRequire();
+      return answerOf({ outer: true });
+    };
+  const old = import(entryId);
+  await nextTask();
+  S.extra.pendingStatic = S.pendingCount;
+  S.extra.cacheBeforeSyncFetch = require.cache[id] === undefined;
+  writeFileSync(dir + "/e2.mjs", "import * as ns from " + JSON.stringify(id) + ";\nexport { ns };\n");
+  refetching = true;
+  const o = outcome(() => require(dir + "/e2.mjs"));
+  refetching = false;
+  S.request = o.out;
+  S.ns = o.raw?.ns;
+  S.def = S.ns?.default;
+  releaseAll();
+  S.extra.old = await outcomeOf(old);
+}
+async function consumedRequire(mode, lifetime = null) {
+  S.extra.stages = [];
+  S.extra.getters = {};
+  const noMatchRefetch = ${JSON.stringify(RS_REFETCH_NO_MATCH)}.includes(mode);
+  const fileReadControl = noMatchRefetch || mode === "fetching-pending/file-read" ||
+    mode === "fetching-pending/compiled-builtin";
+  if (mode === "fetching-pending/isolation-cache")
+    S.extra.isolation = {
+      warm: JSON.parse(readFileSync(dir + "/isolation-warm.json", "utf8")),
+      warmGlobalAbsent: globalThis.rsWarmGlobal === undefined,
+      cacheBefore: globalThis.rsIsolationCacheSourceType(path),
+      requireCacheAbsent: require.cache[id] === undefined,
+    };
+  if (mode === "fetching-pending/compiled-builtin") {
+    S.extra.compiled = globalThis.rsCompiled.premise;
+    if (c.cap) {
+      const resolveFilename = Module._resolveFilename;
+      Module._resolveFilename = function(specifier, ...args) {
+        return specifier === id ? id : resolveFilename.call(this, specifier, ...args);
+      };
+    }
+  }
+  if (mode.startsWith("provider/")) {
+    const claims = mode !== "provider/keyof-not-claimed";
+    const owned = mode === "provider/owned-excluded";
+    S.extra.providerCalls = [];
+    S.extra.providerAsked = false;
+    S.extra.keyOfPaths = [];
+    S.extra.keyOfAsked = false;
+    const provider = () => {
+      S.extra.providerCalls.push(path);
+      S.extra.providerAsked = true;
+      return { loader: "object", exports: { provider: true } };
+    };
+    if (owned) {
+      if (c.cap) S.load = freshLoad;
+      S.extra.ownedSetup = (await settled(import(entryId))).out;
+      delete require.cache[id];
+    }
+    S.keyOf = p => {
+      S.extra.keyOfPaths.push(p);
+      S.extra.keyOfAsked = true;
+      return claims ? id : null;
+    };
+    hook(/\/e2\.mjs$/, () => {
+      Bun.plugin({ name: "unowned-provider", setup(build) { build.module(id, provider); } });
+      S.extra.stages.push({ at: "provider-installed-in-hook" });
+      return { contents: "import * as ns from " + JSON.stringify(id) + ";\nexport { ns };\n", loader: "js" };
+    });
+    if (c.cap && claims) S.load = freshLoad;
+    const o = await settled(import(entry2Id));
+    S.request = o.out; S.ns = o.raw?.ns; S.def = S.ns?.default;
+    return;
+  }
+  const stages = S.extra.stages;
+  const count = name => S.extra.getters[name] = (S.extra.getters[name] ?? 0) + 1;
+  const file = { contents: text(path), loader: "js" };
+  let second = Promise.withResolvers();
+  let ready = Promise.withResolvers();
+  let calls = 0;
+  let mutated = false;
+  let syncRequire = false;
+  let nestedNew = false;
+  let failedOuter;
+  const replacements = [];
+  writeFileSync(dir + "/trigger.js", "export {};\n");
+  writeFileSync(dir + "/new-entry.mjs", "import " + JSON.stringify(id) + ";\n");
+  let originalRelease = () => {};
+  const pendingClaim = mode.startsWith("claimed-pending/");
+  const observedOuter = lifetime ?? (mode === "claimed-pending/worker-terminated" ? { originalState: "pending" } : null);
+  const postProvide = mode.startsWith("post-provide/") || mode === "load-own/post-provide/restored" || pendingClaim;
+  const noOuter = mode.startsWith("load-own/");
+  const tableAnswer = mode === "fetching-pending/table-data" ? "data" :
+    mode === "fetching-pending/lazy-cjs-text" ? "text" :
+    mode === "fetching-pending/lazy-cjs-throw" ? "throw" : null;
+  const mutate = where => {
+    if (mutated) return;
+    mutated = true;
+    captureA();
+    removeEntry(id);
+    const absent = require.cache[id] === undefined;
+    const restore = mode.includes("restored") || mode.endsWith("/new") ||
+      mode.startsWith("remove-in-") || mode.startsWith("replace-in-") || pendingClaim;
+    if (restore && S.A) require.cache[id] = S.A;
+    if (mode.startsWith("replace-in-")) {
+      const replacement = import(id);
+      replacements.push(replacement);
+      replacement.catch(() => {});
+      stages.push({ at: "replacement-root-requested" });
+    }
+    if (mode.endsWith("/replaced")) placeB(true, { intervening: true });
+    stages.push({ at: where, removed: absent, restoredA: require.cache[id] === S.A,
+      cacheIsB: !!S.B && require.cache[id] === S.B });
+    if (mode.endsWith("/new") && where === "post-provide-export-getter") {
+      nestedNew = true;
+      S.extra.newEntry = outcome(() => require(dir + "/new-entry.mjs")).out;
+      nestedNew = false;
+    }
+  };
+  const answer = () => {
+    const exports = {};
+    if (mode.includes("default")) {
+      exports.__esModule = true;
+      Object.defineProperty(exports, "default", { enumerable: true, get() {
+        count("default");
+        if (mode === "default-error") throw new Error("consumed default error");
+        mutate("default-getter");
+        return { acquired: true };
+      } });
+      return { loader: "object", exports };
+    }
+    if (postProvide) {
+      Object.defineProperty(exports, "acquired", { enumerable: true, get() {
+        count("export");
+        mutate("post-provide-export-getter");
+        return true;
+      } });
+      if (!noOuter) {
+        mutate("hook-before-provide");
+        mutated = false;
+      }
+      return { loader: "object", exports };
+    }
+    if (mode.includes("validator")) return { contents: text(path), get loader() {
+      count("loader");
+      if (mode === "validator-error") throw new Error("consumed validator error");
+      mutate("validator");
+      return "js";
+    } };
+    if (mode.includes("-in-hook/")) mutate("hook");
+    return file;
+  };
+  hook(/\/r\.js$/, () => {
+    calls++;
+    stages.push({ at: "hook", call: calls, requiring: !!S.innerRequiring, cacheIsA: !!S.A && require.cache[id] === S.A });
+    if (nestedNew) {
+      stages.push({ at: "nested-New-hook-threw" });
+      throw new Error("consumed New hook");
+    }
+    if (calls > 1 && (pendingClaim || mode.startsWith("post-provide/") || mode.startsWith("load-own/")) && mutated) {
+      if (pendingClaim && syncRequire) {
+        stages.push({ at: "claimed-pending-hook", call: calls });
+        return second.promise;
+      }
+      return file;
+    }
+    if (!syncRequire && !noOuter && calls === 1) {
+      ready.resolve();
+      if (mode === "fetch-failed") return Promise.reject(new Error("consumed initial fetch rejected"));
+      if (mode === "fetching-settled" || mode === "fetched") return file;
+      if (mode === "record-making") return { loader: "object", exports: { get during() {
+        stages.push({ at: "record-making-export-getter" });
+        syncRequire = true;
+        innerRequire();
+        syncRequire = false;
+        return true;
+      } } };
+      const p = Promise.withResolvers();
+      originalRelease = () => p.resolve(file);
+      if (lifetime) lifetime.promises.originalHook = new WeakRef(p.promise);
+      return p.promise;
+    }
+    if (syncRequire) {
+      captureA();
+      if (mode === "record-making") stages.push({ at: "require-during-record-making" });
+      if (mode === "nested-same-key" && calls === 2)
+        S.extra.nested = outcome(() => require(id)).out;
+      if (mode === "hook-error") throw new Error("consumed hook error");
+      if (mode.startsWith("fetching-pending/") && calls > 2) {
+        if (fileReadControl) refetchProbe = { hookOrd: ord, hookCall: calls };
+        if (tableAnswer && !c.cap)
+          return { contents: tableAnswer === "data" ? '{ "answer": true }' : tableText, loader: tableAnswer === "data" ? "json" : "js" };
+        return undefined;
+      }
+      if (mode === "fetching-pending/no-decision") return undefined;
+      if (mode === "already-settled-hook-promise") {
+        const p = Promise.resolve(file);
+        p.then(() => stages.push({ at: "user-then" }));
+        return p;
+      }
+      const acquired = answer();
+      if (mode === "fetching-pending/drop-before-refetch") S.drop();
+      if (mode === "fetching-pending/compiled-builtin" && c.cap) {
+        S.drop();
+        refetchProbe = { hookOrd: ord, hookCall: calls };
+      }
+      // Bun refuses a matched hook's undefined return; no decision requires no matching registration.
+      if (noMatchRefetch || (mode === "fetching-pending/file-read" && c.cap)) {
+        Bun.plugin.clearAll();
+        refetchProbe = { hookOrd: ord, hookCall: calls };
+      }
+      return acquired;
+    }
+    return file;
+  });
+  const tableText = tableAnswer === "throw"
+    ? 'globalThis.evaluations++; module.exports = {}; throw new Error("consumed body error");\n'
+    : 'globalThis.evaluations++; module.exports = { answer: true };\n';
+  if (c.cap && tableAnswer)
+    S.load = (key, user, n) => {
+      if (key !== id) return null;
+      captureA();
+      return tableAnswer === "data" ? { contents: '{ "answer": true }', loader: "json" } : { contents: tableText, loader: "js" };
+    };
+  if (mode === "fetching-pending/plain-table" && c.cap)
+    L.setPlainTable({ paths: new Set([path]), resolve: () => null, load() { return null; } });
+  if (mode === "fetching-pending/hijacked-extension") {
+    const saved = Module._extensions[".js"];
+    Module._extensions[".js"] = function(module, filename) {
+      stages.push({ at: "saved-handler", filename });
+      return saved(module, filename);
+    };
+  }
+  let outer;
+  if (!noOuter) {
+    if (mode === "fetched") {
+      const release = Promise.withResolvers();
+      globalThis.consumedRelease = release.promise;
+      writeFileSync(dir + "/e.mjs", 'import * as ns from "./r.js"; await globalThis.consumedRelease; export { ns };\n');
+      outer = import(entryId);
+      await ready.promise;
+      await nextTask();
+      stages.push({ at: "dependency-fetched-before-require" });
+      syncRequire = true;
+      innerRequire();
+      syncRequire = false;
+      release.resolve();
+      const o = await settled(outer);
+      S.request = o.out; S.ns = o.raw?.ns; S.def = S.ns?.default;
+      return;
+    }
+    if (mode === "record-making") {
+      const o = await settled(import(entryId));
+      S.request = o.out; S.ns = o.raw?.ns; S.def = S.ns?.default;
+      return;
+    }
+    if (mode === "fetching-settled") {
+      writeFileSync(dir + "/e.mjs", 'import * as ns from "./r.js"; import "./trigger.js"; export { ns };\n');
+      let acquisitions = 0;
+      let tableLoads = 0;
+      hook(/\/trigger\.js$/, () => {
+        queueMicrotask(() => {
+          const before = calls;
+          const loadsBefore = S.tableCalls.filter(call => call.fn === "load" && call.key === id).length;
+          syncRequire = true;
+          innerRequire();
+          syncRequire = false;
+          acquisitions = calls - before;
+          tableLoads = S.tableCalls.filter(call => call.fn === "load" && call.key === id).length - loadsBefore;
+          stages.push({ at: "settled-entry-require-returned" });
+        });
+        return { contents: "export {};\n", loader: "js" };
+      });
+      outer = import(entryId);
+      await settled(outer).then(o => {
+        S.request = o.out; S.ns = o.raw?.ns; S.def = S.ns?.default;
+        S.extra.settledRequire = { acquisitions, tableLoads, sameNamespace: o.raw?.ns === S.innerValue };
+      });
+      return;
+    }
+    outer = import(entryId);
+    if (observedOuter) outer.then(
+      () => observedOuter.originalState = "fulfilled",
+      () => observedOuter.originalState = "rejected",
+    );
+    const entered = await Promise.race([ready.promise.then(() => true), outer.then(() => false, () => false)]);
+    if (!entered) {
+      const o = await settled(outer);
+      S.request = o.out;
+      return;
+    }
+  }
+  if (mode === "fetch-failed") {
+    failedOuter = await settled(outer);
+    stages.push({ at: "initial-fetch-failed", error: failedOuter.out });
+  }
+  // A table-owned answer needs user null, which a matched callback cannot supply.
+  if (c.cap && tableAnswer) Bun.plugin.clearAll();
+  syncRequire = true;
+  innerRequire();
+  syncRequire = false;
+  if (noMatchRefetch || (c.cap && (tableAnswer || mode === "fetching-pending/file-read")))
+    for (const install of installers) install();
+  if (fileReadControl) refetchProbe = { ...refetchProbe, returnedOrd: ord, hooksAtReturn: calls,
+    evaluations: globalThis.evaluations, cacheAbsent: require.cache[id] === undefined };
+  stages.push({ at: "require-returned", cacheAbsent: require.cache[id] === undefined });
+  S.extra.requireReturned = {
+    evaluations: globalThis.evaluations,
+    cacheAbsent: require.cache[id] === undefined,
+    cacheIsA: !!S.A && require.cache[id] === S.A,
+  };
+  if (pendingClaim) {
+    S.extra.synchronous = S.inner;
+    if (mode === "claimed-pending/worker-terminated" || lifetime) {
+      const pending = {
+        stages: structuredClone(stages),
+        getters: { ...S.extra.getters },
+        synchronous: S.extra.synchronous,
+        requireReturned: { ...S.extra.requireReturned },
+        cache: moduleOf(require.cache[id]),
+        modules: { A: moduleOf(S.A), B: moduleOf(S.B) },
+        hookCalls: [...S.hookCalls],
+        tableCalls: [...S.tableCalls],
+        evaluations: globalThis.evaluations,
+        originalRequest: { pending: observedOuter.originalState },
+      };
+      if (lifetime) {
+        lifetime.promises.claimedHook = new WeakRef(second.promise);
+        if (lifetime.read) lifetime.inBatch = lifetime.read();
+        S.extra.lifecycle = { pending };
+        removeEntry(id);
+        removeEntry(entryId);
+        stages.push({ at: "claimed-entry-removed-for-gc", cacheAbsent: require.cache[id] === undefined });
+        Bun.plugin.clearAll();
+        installers.length = 0;
+        S.pending.length = 0;
+        S.load = null;
+        S.keyOf = null;
+        S.A = S.B = S.prior = null;
+        S.innerValue = S.ns = S.def = S.req = undefined;
+        second = ready = originalRelease = outer = failedOuter = null;
+        replacements.length = 0;
+        S.request = { pending: lifetime.originalState };
+        return;
+      }
+      const post = pending.stages.findIndex(stage => stage.at === "post-provide-export-getter" && stage.removed && stage.restoredA);
+      const hook = pending.stages.findIndex(stage => stage.at === "claimed-pending-hook");
+      const refused = pending.stages.findIndex(stage => stage.at === "require-returned" && stage.cacheAbsent);
+      const reached = post >= 0 && hook > post && refused > hook &&
+        pending.synchronous?.error?.class?.name === "TypeError" && pending.cache === null;
+      parentPort.postMessage(rel({ ...(reached ? { reached: "claimed-pending-refused" } : { failed: "claimed-pending-premise" }), lifecycle: pending }));
+      const stopped = Promise.withResolvers();
+      parentPort.addEventListener("message", stopped.resolve, { once: true });
+      await stopped.promise;
+      return;
+    }
+    if (mode.endsWith("/intervening-record")) placeB(true, { intervening: true });
+    if (mode.endsWith("/entry-past-fetching")) S.extra.intervening = await outcomeOf(import(id));
+    if (mode.endsWith("/drop-table")) S.drop();
+    if (mode.endsWith("/gc-while-pending")) {
+      for (let n = 0; n < 4; n++) Bun.gc(true);
+      await nextTask();
+      stages.push({ at: "claimed-gc-ran" });
+    }
+    if (mode.endsWith("/cache-deleted")) {
+      delete require.cache[id];
+      stages.push({ at: "claimed-cache-deleted", absent: require.cache[id] === undefined });
+    }
+    if (mode.endsWith("/realm-teardown")) {
+      S.extra.unsettledAtTeardown = true;
+      S.skipImportAgain = true;
+      S.request = { pending: "realm teardown" };
+      return;
+    }
+    if (mode.endsWith("/reject")) second.reject(new Error("consumed later rejection"));
+    else second.resolve({ contents: 'export const later = "claimed";\n', loader: "js" });
+    await nextTask();
+    S.extra.afterSettlement = await outcomeOf(import(id));
+  }
+  let outerState = "pending";
+  outer?.then(() => outerState = "fulfilled", () => outerState = "rejected");
+  await nextTask();
+  stages.push({ at: "before-original-release", state: outerState });
+  originalRelease();
+  if (outer) {
+    const o = failedOuter ?? await settled(outer);
+    S.request = o.out; S.ns = o.raw?.ns; S.def = S.ns?.default;
+  } else S.request = S.inner;
+  if (replacements.length) S.extra.replacements = await Promise.all(replacements.map(outcomeOf));
+}
+async function consumedUnreferenced() {
+  const size = await indexSize();
+  await nextTask();
+  for (let n = 0; n < 4; n++) Bun.gc(true);
+  const baseline = size.read?.();
+  const lifetime = { read: size.read, promises: {}, originalState: "pending" };
+  await consumedRequire("claimed-pending/unreferenced-continuation", lifetime);
+  S.extra.lifecycle ??= {};
+  S.extra.lifecycle.scopeReturned = true;
+  await nextTask();
+  for (let n = 0; n < 4; n++) Bun.gc(true);
+  S.extra.lifecycle.hookPromisesAliveAfterGc = Object.fromEntries(
+    Object.entries(lifetime.promises).map(([name, weak]) => [name, weak.deref() !== undefined]),
+  );
+  S.extra.lifecycle.originalStateAfterGc = lifetime.originalState;
+  if (c.cap) S.sizeAssertion = size.read
+    ? { status: "measured", baseline, reads: [{ inBatch: lifetime.inBatch, after: size.read() }] }
+    : { status: "unavailable", reason: size.reason };
+  if (c.cap) S.load = freshLoad;
+  await requestImport(null, entry2Id);
+}
+const outcomeOf = async promise => (await settled(promise)).out;
+// The size of the fork's index of keyed fetches, read through keyedFetchIndexSize of bun:internal-for-testing where the
+// build exports it, which only the cap can; otherwise no reader, and the reason. The module is imported here, not
+// statically, because whether it holds the export is what this decides.
+async function indexSize() {
+  if (!c.cap) return { read: null, reason: "the twin has no index of keyed fetches" };
+  let internal;
+  try {
+    internal = await import("bun:internal-for-testing");
+  } catch (error) {
+    return { read: null, reason: "bun:internal-for-testing did not load: " + String(error?.message ?? error) };
+  }
+  if (typeof internal.keyedFetchIndexSize !== "function")
+    return { read: null, reason: "bun:internal-for-testing has no keyedFetchIndexSize export" };
+  return { read: () => internal.keyedFetchIndexSize(), reason: null };
+}
+
+const NAMED = {
+  "binder/swap": () => binder({ swap: true }),
+  "binder/B-not-loaded": () => binder({ swap: true, loadedB: false }),
+  "binder/control": () => binder(),
+  "binder/two-binders": () => binder({ between: secondBinder }),
+  "binder/drop-between-take-and-record": () => binder({ between: () => S.drop() }),
+  "binder/loadRequire-exit": () => binder({ innerNull: true }),
+  "binder/deleted-entry-keeps-handed-names": () =>
+    binder({ names: true, between: () => delete require.cache[id] }),
+  async "carrier/stale-require-before-import"() {
+    if (c.cap) S.load = freshLoad;
+    innerRequire();
+    delete require.cache[id];
+    await requestImport();
+  },
+  "carrier/stale-earlier-import-binder": () => takeThenNewEntry(false),
+  async "carrier/no-take"() {
+    if (c.cap) S.load = freshLoad;
+    await requestImport();
+  },
+  async "carrier/take-commonjs-text"() {
+    if (c.cap)
+      S.load = (key, user, n) => {
+        if (key !== id) return null;
+        if (!S.innerRequiring) {
+          innerRequire();
+          return answerOf({ outer: true });
+        }
+        captureA();
+        return { contents: text(path), loader: "js" };
+      };
+    else binderTwin();
+    await requestImport(c.cap ? null : innerRequire);
+  },
+  async "carrier/take-data-value"() {
+    if (c.cap)
+      S.load = (key, user, n) => {
+        if (key !== id) return null;
+        if (!S.innerRequiring) {
+          innerRequire();
+          return answerOf({ outer: true });
+        }
+        captureA();
+        return { contents: '{ "data": 1 }', loader: "json" };
+      };
+    else {
+      const original = Module._extensions[".js"];
+      Module._extensions[".js"] = function (module, filename) {
+        if (filename !== path) return original(module, filename);
+        captureA();
+        module.exports = { data: 1 };
+      };
+    }
+    await requestImport(c.cap ? null : innerRequire);
+  },
+  async "carrier/take-replaced-handler"() {
+    const original = Module._extensions[".js"];
+    Module._extensions[".js"] = function (module, filename) {
+      if (filename !== path) return original(module, filename);
+      captureA();
+      module.exports = { fromHandler: true };
+    };
+    if (c.cap)
+      S.load = (key, user, n) => {
+        if (key !== id) return null;
+        if (!S.innerRequiring) {
+          innerRequire();
+          return answerOf({ outer: true });
+        }
+        return null;
+      };
+    await requestImport(c.cap ? null : innerRequire);
+  },
+  "carrier/pending-hook-commonjs": () => pendingImport(),
+  "carrier/pending-hook-null": () => pendingImport({ load: () => null }),
+  // servesVirtualModule asks table.keyOf only for a key that is itself a registered module name (the whole key, query
+  // included) and that no load owns yet; keyOf gives the key back, so the load serves it and the module never does,
+  // and the twin, with no table, registers nothing.
+  async "carrier/take-in-keyOf"() {
+    if (c.cap) {
+      Bun.plugin({
+        name: "registered name",
+        setup(build) {
+          build.module(id, () => ({ exports: { fromModule: true }, loader: "object" }));
+        },
+      });
+      S.keyOf = p => {
+        if (p === path && !S.tookInKeyOf) {
+          S.tookInKeyOf = true;
+          innerRequire();
+        }
+        return p === path ? id : null;
+      };
+      S.load = (key, user, n) => {
+        if (key !== id) return null;
+        captureA();
+        return S.innerRequiring ? answerOf(runFile(path, { exports: {} })) : answerOf({ outer: true });
+      };
+    } else binderTwin();
+    await requestImport(c.cap ? null : innerRequire);
+    S.extra.tookInKeyOf = c.cap ? !!S.tookInKeyOf : true;
+  },
+  async "carrier/take-for-K2-nested"() {
+    let calls = 0;
+    hook(/\/r2\.js$/, () => {
+      const answer = { contents: text(path2), loader: "js" };
+      if (++calls > 1) return answer;
+      const p = Promise.withResolvers();
+      S.pending.push(() => p.resolve(answer));
+      return p.promise;
+    });
+    globalThis.atBody = () => {
+      if (!c.cap && !S.nested) S.nested = outcome(() => require(id2)).out;
+    };
+    // K2's hook decides each of K2's fetches, in both children; K's own fetch answers commonjs.
+    if (c.cap)
+      S.load = (key, user, n) => {
+        if (key !== id) return null;
+        if (!S.nested) S.nested = outcome(() => require(id2)).out;
+        return answerOf(runFile(path, { exports: {} }));
+      };
+    const second = import(entry3Id);
+    await nextTask();
+    await requestImport();
+    releaseAll();
+    S.extra.K2 = await outcomeOf(second);
+  },
+  async "carrier/typed-beside-require"() {
+    if (c.cap) S.load = freshLoad;
+    const typed = import(id, { with: { type: "text" } });
+    innerRequire();
+    const o = await settled(typed);
+    S.request = o.out;
+  },
+  async "carrier/two-dynamic-roots"() {
+    if (c.cap) S.load = freshLoad;
+    pendingHook(/\/r\.js$/, path);
+    const first = import(id);
+    const second = import(id);
+    await nextTask();
+    innerRequire();
+    releaseAll();
+    const a = await settled(first);
+    const b = await settled(second);
+    S.request = a.out;
+    S.ns = a.raw;
+    S.def = a.raw?.default;
+    S.extra.second = b.out;
+    S.extra["second~first"] = a.raw !== undefined && a.raw === b.raw;
+  },
+  async "carrier/static-beside-dynamic-root"() {
+    if (c.cap) S.load = freshLoad;
+    pendingHook(/\/r\.js$/, path);
+    const root = import(id);
+    const viaStatic = import(entryId);
+    await nextTask();
+    innerRequire();
+    releaseAll();
+    const a = await settled(root);
+    const b = await settled(viaStatic);
+    S.request = a.out;
+    S.ns = a.raw;
+    S.def = a.raw?.default;
+    S.extra.static = b.out;
+    S.extra["static~root"] = a.raw !== undefined && b.raw?.ns === a.raw;
+  },
+  async "carrier/entry-removed-before-binder-selection"() {
+    let replacement = null;
+    pendingHook(/\/r\.js$/, path, "fulfill", () => {
+      if (replacement) return;
+      removeEntry(id);
+      replacement = import(entry2Id);
+    });
+    if (c.cap) S.load = freshLoad;
+    await requestImport(async () => {
+      await nextTask();
+      innerRequire();
+      releaseAll();
+    }, entryId);
+    releaseAll();
+    S.extra.replacement = replacement ? await outcomeOf(replacement) : null;
+  },
+  "carrier/entry-captured-before-removal": () => carrierPendingTake(true),
+  "carrier/take-inside-table-load": () => carrierTakeAtTable(),
+  "carrier/take-inside-answer-validation-getter": () => carrierTakeAtTable(true),
+  "carrier/take-inside-table-load/no-take": () => carrierTakeAtTable(false, false),
+  "carrier/pending-take-cache-absent-at-settle": () => carrierPendingTake(),
+  "carrier/pending-take-cache-absent-at-settle/no-take": () => carrierPendingTake(false, false),
+  "carrier/sync-no-hook-read-for-itself": () => carrierSyncReadForItself(),
+  async "carrier/static-and-sync-refetch"() {
+    let refetch = null;
+    pendingHook(/\/r\.js$/, path, "fulfill", () => {
+      refetch ??= import(id);
+    });
+    if (c.cap) S.load = freshLoad;
+    await requestImport(async () => {
+      await nextTask();
+      innerRequire();
+      releaseAll();
+    }, entryId);
+    releaseAll();
+    S.extra.refetch = refetch ? await outcomeOf(refetch) : null;
+  },
+  async "carrier/reentry-while-new"() {
+    if (c.cap)
+      S.load = (key, user, n) => {
+        if (key !== id) return null;
+        captureA();
+        if (!S.innerRequiring && !S.reentered) {
+          S.reentered = true;
+          innerRequire();
+        }
+        return answerOf(runFile(path, { exports: {} }));
+      };
+    else
+      globalThis.atBody = () => {
+        captureA();
+        if (!S.reentered) {
+          S.reentered = true;
+          innerRequire();
+        }
+      };
+    await requestImport(null, entryId);
+  },
+  "carrier/drop-while-pending": () =>
+    pendingImport({
+      target: entryId,
+      meanwhile: () => {
+        innerRequire();
+        S.drop();
+      },
+    }),
+  "carrier/abandoned-rejected": () => pendingImport({ target: entryId, settles: "reject" }),
+  "carrier/abandoned-removed": () =>
+    pendingImport({
+      target: entryId,
+      meanwhile: () => {
+        innerRequire();
+        removeEntry(id);
+      },
+    }),
+  async "carrier/late-fulfill-after-replacement"() {
+    await lateAfterReplacement("fulfill");
+  },
+  async "carrier/late-reject-after-replacement"() {
+    await lateAfterReplacement("reject");
+  },
+  // The test keeps neither the hook's promise nor a resolver, so only the import's continuation holds the fetch; the
+  // collections may destroy it while the entry stays Fetching.
+  async "carrier/never-settles-continuation-collected"() {
+    if (c.cap) S.load = freshLoad;
+    pendingHook(/\/r\.js$/, path, "never");
+    let state = "pending";
+    import(entryId).then(
+      () => (state = "fulfilled"),
+      () => (state = "rejected"),
+    );
+    await nextTask();
+    innerRequire();
+    for (let n = 0; n < 4; n++) Bun.gc(true);
+    await nextTask();
+    S.request = { pending: state };
+    S.skipImportAgain = true;
+  },
+  "carrier/never-settles-realm-teardown": () => inWorker("never"),
+  "carrier/worker-terminated-mid-import": () => inWorker("later"),
+  "carrier/removed-and-collected": () => takeThenNewEntry(true),
+  "carrier/replaced-by-module-from-setup": () => replacedByModule(false),
+  "carrier/replaced-by-module-through-kept-build": () => replacedByModule(true),
+  "carrier/persistent-provider-from-setup": () => persistentProvider(false),
+  "carrier/persistent-provider-through-kept-build": () => persistentProvider(true),
+  // A warm-up batch, then batches, each of one static importer (bN.mjs) of the files t1.js to tM.js, whose hooks answer
+  // with promises that do not settle: one pending static fetch per file, and no require takes. The hooks put their
+  // resolvers in one array, which is emptied once every hook of the batch was called; then module() replaces each
+  // file's entries in flight (its virtual module dropped again, the hook put back), the batch's scope is left, the
+  // event loop advances and collections run. Neither the test nor its records keep a hook promise, a resolver or an
+  // import's promise past that point. A later import of t1.js, answered at once, is a registration in the same realm.
+  // The hook decides every fetch in both children (the cap's "load" answers null). Where the build exports
+  // keyedFetchIndexSize the cap also reads the index's size: a baseline after the warm-up's collections, one read in
+  // each batch while the array still holds its resolvers, and one after its collections.
+  async "carrier/abandonment-without-take"() {
+    const per = c.sizeFetches;
+    for (let n = 1; n <= per; n++) writeFileSync(dir + "/t" + n + ".js", "export default " + n + ";\n");
+    let importer = "";
+    for (let n = 1; n <= per; n++) importer += 'import "./t' + n + '.js";\n';
+    const resolvers = [];
+    globalThis.hookCount = 0;
+    const install = () =>
+      Bun.plugin({
+        name: "abandonment",
+        setup(build) {
+          build.onLoad({ filter: /\/t\d+\.js(\?omp-context=1)?$/ }, () => {
+            globalThis.hookCount++;
+            if (S.hookSync) return { contents: "export default 0;\n", loader: "js" };
+            const { promise, resolve } = Promise.withResolvers();
+            resolvers.push(resolve);
+            return promise;
+          });
+        },
+      });
+    install();
+    const outcomes = { fulfilled: 0, rejected: 0 };
+    const size = await indexSize();
+    async function batch(n) {
+      const before = globalThis.hookCount;
+      writeFileSync(dir + "/b" + n + ".mjs", importer);
+      import(dir + "/b" + n + ".mjs" + (c.cap ? "?" + Q : "")).then(
+        () => outcomes.fulfilled++,
+        () => outcomes.rejected++,
+      );
+      for (let turn = 0; turn < 200 && globalThis.hookCount - before < per; turn++) await nextTask();
+      const hookCalls = globalThis.hookCount - before;
+      const inBatch = size.read ? size.read() : null;
+      resolvers.length = 0;
+      Bun.plugin({
+        name: "replaces batch " + n,
+        setup(build) {
+          for (let file = 1; file <= per; file++)
+            build.module(dir + "/t" + file + ".js" + (c.cap ? "?" + Q : ""), () => ({ exports: {}, loader: "object" }));
+        },
+      });
+      Bun.plugin.clearAll();
+      install();
+      return { hookCalls, inBatch };
+    }
+    async function collect() {
+      await nextTask();
+      for (let n = 0; n < 4; n++) Bun.gc(true);
+      return size.read ? size.read() : null;
+    }
+    const batches = [];
+    const warmUp = await batch(0);
+    const baseline = await collect();
+    batches.push({ hookCalls: warmUp.hookCalls });
+    const reads = [];
+    for (let n = 1; n <= c.sizeBatches; n++) {
+      const { hookCalls, inBatch } = await batch(n);
+      const after = await collect();
+      batches.push({ hookCalls });
+      reads.push({ inBatch, after });
+    }
+    if (c.cap)
+      S.sizeAssertion = size.read ? { status: "measured", baseline, reads } : { status: "unavailable", reason: size.reason };
+    S.extra.batches = batches;
+    S.extra.outcomes = outcomes;
+    S.hookSync = true;
+    writeFileSync(dir + "/later.mjs", 'import * as ns from "./t1.js";\nexport { ns };\n');
+    await requestImport(null, dir + "/later.mjs" + (c.cap ? "?" + Q : ""));
+  },
+  async "equal-but-distinct"() {
+    globalThis.atBody = () => placeB(true, { answer: true });
+    if (c.cap)
+      S.load = (key, user, n) => {
+        if (key !== id) return null;
+        placeB(true, { answer: true });
+        return answerOf(runFile(path, { exports: {} }));
+      };
+    await requestImport();
+    S.extra.valuesEqual = JSON.stringify(S.B.exports) === JSON.stringify(S.def);
+  },
+  async "moved/require-hook-puts-nothing"() {
+    if (c.cap) {
+      hook(/\/r\.js$/, () => ({ contents: text(path), loader: "js" }));
+      S.load = freshLoad;
+    }
+    requestRequire();
+  },
+  "moved/require-load-puts-B-filename-not-key-loaded": () => requireFilenameNotKey(true),
+  "moved/require-load-puts-B-filename-not-key-not-loaded": () => requireFilenameNotKey(false),
+  async "moved/published-then-load-puts-B"() {
+    if (c.cap) {
+      const published = new Module(id);
+      published.filename = id;
+      require.cache[id] = published;
+      S.extra.published = true;
+      S.load = (key, user, n) => {
+        if (key !== id) return null;
+        placeB(true);
+        return answerOf(runFile(path, { exports: {} }));
+      };
+    } else {
+      S.extra.published = true;
+      globalThis.atBody = () => placeB(true);
+    }
+    await requestImport();
+  },
+  "moved/load-puts-B-handed-names-loaded": () => handedNames(true),
+  "moved/load-puts-B-handed-names-not-loaded": () => handedNames(false),
+  async "moved/non-module-value-before-import"() {
+    require.cache[id] = { from: "user" };
+    if (c.cap) S.load = freshLoad;
+    await requestImport();
+  },
+};
+async function persistentProvider(kept) {
+  await replacedByModule(kept, true);
+  S.extra.providerReach = {
+    settled: !S.request?.pending && !S.extra.replacement?.pending,
+    callsBefore: [...S.extra.providerCalls],
+    cacheBeforeDelete: moduleOf(require.cache[id]),
+  };
+  S.hookSync = true;
+  delete require.cache[id];
+  S.extra.providerReach.cacheDeleted = require.cache[id] === undefined;
+  const reached = await settled(import(id));
+  S.extra.providerReach.request = reached.out;
+  S.extra.providerReach.callsAfter = [...S.extra.providerCalls];
+  S.extra.providerReach.defaultIsInner = reached.raw?.default === S.innerValue;
+  S.extra.providerReach.cache = moduleOf(require.cache[id]);
+}
+async function replacedByModule(kept, persistent = false) {
+  let build = null;
+  if (kept)
+    Bun.plugin({
+      name: "kept build",
+      setup(given) {
+        build = given;
+      },
+    });
+  S.extra.providerCalls = [];
+  const provider = () => {
+    S.extra.providerCalls.push(id);
+    return { exports: { provider: true }, loader: "object" };
+  };
+  let replacement = null;
+  pendingHook(/\/r\.js$/, path, "fulfill", () => {
+    if (replacement) return;
+    if (kept) build.module(id, provider);
+    else
+      Bun.plugin({
+        name: "replaces the key",
+        setup(given) {
+          given.module(id, provider);
+        },
+      });
+    S.extra.cacheAfterModule = require.cache[id] === undefined;
+    if (!persistent) {
+      Bun.plugin.clearAll();
+      for (const install of installers) install();
+    }
+    if (S.A) require.cache[id] = S.A;
+    replacement = import(entry2Id);
+  });
+  if (c.cap) S.load = freshLoad;
+  await requestImport(async () => {
+    await nextTask();
+    innerRequire();
+    releaseAll();
+  }, entryId);
+  releaseAll();
+  S.extra.replacement = replacement ? await outcomeOf(replacement) : null;
+}
+async function inWorker(mode) {
+  const claimed = mode === "claimed-pending";
+  const worker = new Worker(claimed ? dir + (c.cap ? "/cap.mjs" : "/twin.mjs") : dir + "/realm.mjs",
+    { workerData: claimed ? { consumedLifecycle: true, cell: c } : { cap: c.cap, nullLoad: !!c.nullLoad, mode } });
+  const messages = [];
+  const errors = [];
+  const events = [];
+  let terminationRequested = false;
+  let closedBeforeTermination = false;
+  const reachedHook = Promise.withResolvers();
+  const reported = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  worker.addEventListener("message", event => {
+    messages.push(event.data);
+    if (claimed) events.push("message:" + (event.data?.reached ?? event.data?.failed ?? "unknown"));
+    (event.data?.reached || event.data?.failed ? reachedHook : reported).resolve();
+  });
+  worker.addEventListener("error", event => {
+    if (claimed) events.push("error");
+    errors.push({ message: event.message ?? null, error: event.error ? describeError(event.error) : null });
+    reachedHook.resolve();
+    reported.resolve();
+  });
+  worker.addEventListener("close", event => {
+    if (claimed) events.push("close");
+    closedBeforeTermination = !terminationRequested;
+    reachedHook.resolve();
+    reported.resolve();
+    closed.resolve({ closed: true, code: event?.code ?? null });
+  }, { once: true });
+  try {
+    await (mode === "later" || claimed ? reachedHook.promise : reported.promise);
+    terminationRequested = true;
+    if (claimed) events.push("terminate-requested");
+    worker.terminate();
+    const seen = mode === "later" ? messages.filter(message => message?.reached) : messages;
+    const terminated = (await settled(closed.promise)).out;
+    const closeCode = terminated.value?.json?.code;
+    S.extra.realm = {
+      messages: seen, errors, terminationRequested, closedBeforeTermination,
+      reachedHook: messages.some(message => message?.reached === (claimed ? "claimed-pending-refused" : "hook")),
+      terminated,
+      ...(claimed ? { events, closeCode, needsArchitect: closeCode === 1
+        ? { closeCode, reason: "Newly observed Worker close-code 1 requires architect disposition" } : null } : {}),
+    };
+  } finally {
+    worker.terminate();
+  }
+  if (c.cap) S.load = freshLoad;
+  await requestImport();
+}
+// The old static fetch's entry is removed while its hook's answer is pending; a new static import (e2.mjs) of the key
+// makes the replacement entry, which a require binds; the old answer then settles late, before the replacement's.
+async function lateAfterReplacement(settles) {
+  if (c.cap) S.load = freshLoad;
+  pendingHook(/\/r\.js$/, path, settles);
+  const old = import(entryId);
+  await nextTask();
+  removeEntry(id);
+  const oldRelease = S.pending.splice(0);
+  const replacement = import(entry2Id);
+  await nextTask();
+  innerRequire();
+  for (const release of oldRelease) release();
+  S.extra.old = await outcomeOf(old);
+  releaseAll();
+  const o = await settled(replacement);
+  S.request = o.out;
+  S.ns = o.raw?.ns;
+  S.def = S.ns?.default;
+}
+function requireFilenameNotKey(loaded) {
+  if (c.cap)
+    S.load = (key, user, n) => {
+      if (key !== id) return null;
+      captureA();
+      placeB(loaded, { stale: true }, path + ".b");
+      return answerOf(runFile(path, { exports: {} }));
+    };
+  else globalThis.atBody = () => (captureA(), placeB(loaded, { stale: true }, path + ".b"));
+  requestRequire();
+}
+async function handedNames(loaded) {
+  if (c.cap)
+    S.load = (key, user, n) => {
+      if (key !== id) return null;
+      placeB(loaded);
+      return answerOf(runFile(path, { exports: {} }), { answer: true });
+    };
+  else globalThis.atBody = () => placeB(loaded);
+  await requestImport();
+}
+
+if (c.named === "carrier/consumed/claimed-pending/worker-terminated" && isMainThread) await inWorker("claimed-pending");
+else if (c.named === "carrier/consumed/claimed-pending/unreferenced-continuation") await consumedUnreferenced();
+else if (c.named?.startsWith("carrier/consumed/")) await consumedRequire(c.named.slice("carrier/consumed/".length));
+else if (c.named) await NAMED[c.named]();
+else await generated();
+
+const entry = require.cache[id];
+function moduleOf(m) {
+  if (!m || typeof m !== "object") return m === undefined ? null : describe(m);
+  return {
+    loaded: m.loaded,
+    filename: m.filename,
+    children: Array.isArray(m.children) ? m.children.map(child => child?.id ?? null) : null,
+    exports: describe(m.exports),
+  };
+}
+const entryOf = e => (e ? { is: e === S.A ? "A" : e === S.B ? "B" : e === S.prior ? "prior" : "other", ...moduleOf(e) } : null);
+const cache = entryOf(entry);
+const laterO = outcome(() => require(id));
+let importedAgain = { skipped: true };
+let again;
+if (!S.skipImportAgain) {
+  const o = await settled(import(id));
+  importedAgain = o.out;
+  again = o.raw;
+}
+if (c.route === "require") S.def = again?.default;
+const req = c.route === "require" || c.named?.startsWith("moved/require") ? S.req : S.innerValue;
+const later = laterO.raw;
+const pair = (a, b) => (a === undefined || a === null || b === undefined || b === null ? null : a === b);
+const identity = {
+  "A~B": pair(S.A, S.B),
+  "A~entry": pair(S.A, entry),
+  "B~entry": pair(S.B, entry),
+  "req~A:exports": pair(req, S.A?.exports),
+  "req~B:exports": pair(req, S.B?.exports),
+  "default~req": pair(S.def, req),
+  "default~A:exports": pair(S.def, S.A?.exports),
+  "default~B:exports": pair(S.def, S.B?.exports),
+  "default~entry:exports": pair(S.def, entry?.exports),
+  "default~answered": pair(S.def, globalThis.answered),
+  "B:exports~answered": pair(S.B?.exports, globalThis.answered),
+  "later~req": pair(later, req),
+  "later~entry:exports": pair(later, entry?.exports),
+  "later~B:exports": pair(later, S.B?.exports),
+  "later~answered": pair(later, globalThis.answered),
+  "namespace~namespaceAgain": c.route === "require" ? null : pair(S.ns, again),
+};
+console.log(
+  JSON.stringify({
+    record: rel({
+      request: S.request,
+      inner: S.inner,
+      nested: S.nested,
+      cache,
+      later: laterO.out,
+      importedAgain,
+      cacheAtEnd: entryOf(require.cache[id]),
+      modules: { A: moduleOf(S.A), B: moduleOf(S.B) },
+      identity,
+      evaluations: globalThis.evaluations,
+      hookCalls: S.hookCalls,
+      tableCalls: S.tableCalls,
+      extra: S.extra,
+      ...(refetchProbe ? { refetchProbe } : {}),
+      ...(S.sizeAssertion ? { sizeAssertion: S.sizeAssertion } : {}),
+    }),
+  }),
+);
+if (c.launch !== "test-isolate") process.exit(0);
+`;
+
+// The worker realm of inWorker: its static import of r.js waits on a hook whose answer never settles, or settles later,
+// with a require of the key from a timer.
+const RS_REALM = String.raw`
+import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
+import { workerData, parentPort } from "node:worker_threads";
+const dir = import.meta.dir;
+const Q = "omp-context=1";
+const path = dir + "/r.js";
+const id = workerData.cap ? path + "?" + Q : path;
+const require = createRequire(import.meta.url);
+if (workerData.cap) {
+  const { registerLoad } = await import("bun:loader");
+  registerLoad({
+    queries: [Q],
+    boundModule: { default: {} },
+    resolve: specifier => (specifier === "./r.js" ? { key: id } : null),
+    load(key) {
+      if (workerData.nullLoad || key !== id) return null;
+      const module = { exports: {} };
+      new Function("module", "exports", readFileSync(path, "utf8"))(module, module.exports);
+      return { loader: "commonjs", exports: module.exports };
+    },
+    require: key => createRequire(key.split("?")[0]),
+    compiled() {},
+    keyOf: () => null,
+    builtin: () => false,
+  });
+}
+let requiring = false;
+const pending = Promise.withResolvers();
+if (workerData.mode === "later") setTimeout(() => pending.resolve({ contents: readFileSync(path, "utf8"), loader: "js" }), 500);
+Bun.plugin({
+  name: "pending",
+  setup(build) {
+    build.onLoad({ filter: /\/r\.js(\?omp-context=1)?$/ }, () => {
+      if (requiring) return { contents: readFileSync(path, "utf8"), loader: "js" };
+      parentPort.postMessage({ reached: "hook" });
+      return pending.promise;
+    });
+  },
+});
+function nextTask() {
+  const { promise, resolve } = Promise.withResolvers();
+  setTimeout(resolve, 0);
+  return promise;
+}
+let state = "pending";
+import(dir + "/e.mjs" + (workerData.cap ? "?" + Q : "")).then(
+  () => (state = "fulfilled"),
+  () => (state = "rejected"),
+);
+await nextTask();
+requiring = true;
+let required;
+try {
+  required = { value: JSON.stringify(require(id)) };
+} catch (error) {
+  required = { error: { name: error?.name ?? null, message: String(error?.message ?? error).replaceAll(dir, "<dir>") } };
+}
+requiring = false;
+await nextTask();
+parentPort.postMessage({ state, required });
+`;
+
+/** A record's value at `path`: its first segment names the field, the rest one key of that field (a pair's name). */
+function rsAt(record: Record<string, unknown>, path: string): unknown {
+  const [head, ...rest] = path.split(".");
+  const value = record[head] as Record<string, unknown> | undefined;
+  return rest.length === 0 ? value : value?.[rest.join(".")];
+}
+function rsPlain(cell: RsCell, native: Record<string, unknown>): Record<string, unknown> {
+  const roleFiles = ["file-read", "drop-before-refetch", "isolation-cache", "no-loader", "plain-table",
+    "hijacked-extension", "no-decision"]
+    .some(mode => cell.id === `named/carrier/consumed/fetching-pending/${mode}`) ||
+    ["default-error", "hook-error", "validator-error"].some(mode => cell.id === `named/carrier/consumed/${mode}`) ||
+    cell.id === "named/carrier/consumed/claimed-pending/worker-terminated" ||
+    cell.id === "named/carrier/consumed/claimed-pending/unreferenced-continuation"
+    ? [{ native: "<dir>/twin.mjs", keyed: "<dir>/cap.mjs" }] : [];
+  if (cell.named === "carrier/consumed/fetching-pending/plain-table" ||
+      cell.named === "carrier/consumed/fetching-pending/no-loader" ||
+      cell.named === "carrier/consumed/fetching-pending/isolation-cache")
+    return expectedDiagnostics(structuredClone(native), roleFiles);
+  const roles = ["r.js", "r2.js", "e.mjs", "e2.mjs", "e3.mjs"].map(file => ({
+    native: `<dir>/${file}`, keyed: `${cell.launch === "compiled-commonjs" && file === "r.js" ? "<embedded>" : "<dir>"}/${file}?${Q}`,
+  }));
+  const want = expectedDiagnostics(structuredClone(native), [...roles, ...roleFiles]);
+  if (cell.launch === "compiled-commonjs") {
+    const hooks = want.hookCalls as { path: string }[];
+    want.hookCalls = hooks.flatMap((call, n) => n === 2 ? [] : [{
+      ...call, path: call.path === "<dir>/r.js"
+        ? `<embedded>/r.js${n < 2 ? "" : `?${Q}`}` : call.path,
+    }]);
+    const extra = want.extra as { stages: { at: string; call?: number }[] };
+    extra.stages = extra.stages.flatMap(stage => stage.at !== "hook" ? [stage] :
+      stage.call === 3 ? [] : [{ ...stage, call: stage.call! > 3 ? stage.call! - 1 : stage.call }]);
+  }
+  if (cell.named === "carrier/consumed/fetching-pending/file-read") {
+    want.hookCalls = (want.hookCalls as unknown[]).filter((_, n) => n !== 2);
+    const extra = want.extra as { stages: { at: string; call?: number }[] };
+    extra.stages = extra.stages.flatMap(stage => stage.at !== "hook" ? [stage] :
+      stage.call === 3 ? [] : [{ ...stage, call: stage.call! > 3 ? stage.call! - 1 : stage.call }]);
+  }
+  const moduleRoles = ["cache", "cacheAtEnd", "modules.A", "modules.B"];
+  for (const path of moduleRoles) {
+    const [head, tail] = path.split(".");
+    const parent = tail ? want[head] as Record<string, unknown> : want;
+    const module = parent?.[tail ?? head] as Record<string, unknown> | null;
+    if (!module) continue;
+    const published = cell.placer === "publish" && (tail === "B" || module.is === "B");
+    if (!published && module.filename === "<dir>/r.js")
+      module.filename = `${cell.launch === "compiled-commonjs" ? "<embedded>" : "<dir>"}/r.js?${Q}`;
+    if (Array.isArray(module.children))
+      module.children = module.children.map(child => roles.find(role => role.native === child)?.keyed ?? child);
+  }
+  return want;
+}
+// loader.d.ts's numbering of `load` calls: each key's texts counted from 1 in call order, for the keys the cell names.
+function rsTableContract(calls: { fn: string; key?: string; text?: number }[]) {
+  const keys = new RegExp(`^(<dir>|<embedded>)/(r|r2|t\\d+)\\.js\\?${Q}$|^<dir>/(e|e2|e3|later|b\\d+)\\.mjs\\?${Q}$`);
+  const counts = new Map<string, number>();
+  const wrong: unknown[] = [];
+  for (const call of calls) {
+    if (call.fn !== "load") continue;
+    const next = (counts.get(call.key!) ?? 0) + 1;
+    counts.set(call.key!, next);
+    if (!keys.test(call.key!) || call.text !== next) wrong.push(call);
+  }
+  return wrong;
+}
+
+const RS_COMPILED_ENTRY = String.raw`
+const Module = require("node:module");
+const { dirname } = require("node:path");
+const { pathToFileURL } = require("node:url");
+(async () => {
+  const root = dirname(Bun.main).replaceAll("\\", "/");
+  const suffix = "?omp-context=1";
+  const probeId = root + "/builtin-probe.js" + suffix;
+  const unreadId = root + "/unread-probe.js" + suffix;
+  const priorResolve = Module._resolveFilename;
+  Module._resolveFilename = function(specifier, ...args) {
+    return specifier === probeId ? probeId : priorResolve.call(this, specifier, ...args);
+  };
+  const probe = await import(probeId);
+  const required = require(probeId);
+  Module._resolveFilename = priorResolve;
+  const unread = new Module(unreadId);
+  unread.filename = unreadId;
+  unread.loaded = false;
+  require.cache[unreadId] = unread;
+  let unreadError = null;
+  try { await import(unreadId); }
+  catch (error) { unreadError = { name: error.name, message: error.message }; }
+  const premise = {
+    embeddedRoot: root.startsWith("/$bunfs/") || root.startsWith("B:/~BUN/"),
+    probe: probe.default,
+    defaultIsRequire: probe.default === required,
+    unreadError,
+    unreadBodyRuns: globalThis.rsUnreadBodyRuns ?? 0,
+    unreadCacheAbsent: require.cache[unreadId] === undefined,
+  };
+  globalThis.rsCompiled = { root, premise };
+  await import(pathToFileURL(process.argv.at(-1)).href);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+`;
+
+const RS_ISOLATION_WARM = String.raw`
+import { test } from "bun:test";
+import { isolatedModuleCacheSourceType } from "bun:internal-for-testing";
+import { writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+test("warm CommonJS source provider", () => {
+  globalThis.rsWarmGlobal = true;
+  globalThis.evaluations = 0;
+  const exports = require("./r.js");
+  writeFileSync(import.meta.dir + "/isolation-warm.json", JSON.stringify({
+    exports, evaluations: globalThis.evaluations,
+    sourceType: isolatedModuleCacheSourceType(require.resolve("./r.js")),
+  }));
+});
+`;
+
+const RS_ENTRY = 'import * as ns from "./r.js";\nexport { ns };\n';
+function rsFiles(cell: RsCell, cap: boolean): Record<string, string> {
+  const files: Record<string, string> = {
+    "package.json": "{}",
+    "r.js": RS_R,
+    "r2.js": RS_R2,
+    "e.mjs": RS_ENTRY,
+    "e2.mjs": RS_ENTRY,
+    "e3.mjs": 'import * as ns from "./r2.js";\nexport { ns };\n',
+    "realm.mjs": RS_REALM,
+    "cell.json": JSON.stringify({ ...cell, cap, sizeBatches: RS_SIZE_BATCHES, sizeFetches: RS_SIZE_FETCHES }),
+    [`${cap ? "cap" : "twin"}.mjs`]: RS_CHILD,
+  };
+  if (cell.launch === "compiled-commonjs") {
+    files["embedded-runner.cjs"] = RS_COMPILED_ENTRY;
+    files["builtin-probe.js"] = 'module.exports = { embedded: true };\n';
+    files["unread-probe.js"] = 'globalThis.rsUnreadBodyRuns = (globalThis.rsUnreadBodyRuns ?? 0) + 1; module.exports = { unread: true };\n';
+  }
+  if (cell.launch === "test-isolate") {
+    files["00-warm.test.mjs"] = RS_ISOLATION_WARM;
+    files["01-observe.test.mjs"] = `import { test } from "bun:test";
+import { isolatedModuleCacheSourceType } from "bun:internal-for-testing";
+globalThis.rsIsolationCacheSourceType = isolatedModuleCacheSourceType;
+test("observe CommonJS cached-provider refetch", async () => {
+  await import(${JSON.stringify(`./${cap ? "cap" : "twin"}.mjs`)});
+}, 45_000);
+`;
+  }
+  return files;
+}
+
+/** One RS cell's exact child files for each role, and the user-hook helpers its child embeds; it builds text only. */
+export function rsRecipe(id: string) {
+  const cell = rsCells.find(cell => cell.id === (rsReplayAliases[id] ?? id));
+  if (!cell) throw new Error(`Unknown rs cell: ${id}`);
+  return { cap: rsFiles(cell, true), twin: rsFiles(cell, false), userHooks: RS_USER_HOOKS };
+}
+
+const RS_CARRIER_CONTRACT =
+  "repair v6 section 2.5; d6c2d5d8 and cfc3fb2b: ordinary pre-table reuse; exact captured-entry CommonJS take selects post-table reuse even with an empty cache; 956f7990: consume each acquired require decision once, preserving native refetch";
+const RS_CROSS_STAGE: Record<string, string> = {
+  "carrier/replaced-by-module-from-setup": "RS_CHILD replacedByModule(false): carrier-v8 section 1 supplies acquired hook text to E2 once. N ModuleLoader.cpp:408-415,1263-1298 supplies removed E1 its own hook text as Module source: its namespace is empty and distinct from E2. W JSMicrotask.cpp:1024-1031 calls makeModule for E1, unlike the root-only record bypass (:1183-1193); wrapping E2's record via JSModuleLoader.cpp:1467-1474 is a product mismatch, not an approved default-export oracle. CommonJS.ts:132-176 leaves A unloaded with E2's empty namespace.",
+  "carrier/replaced-by-module-through-kept-build": "RS_CHILD replacedByModule(true): the retained builder uses BunPlugin.cpp module()'s same cache/registry removal. Carrier-v8 section 1 supplies acquired text to E2 once; N ModuleLoader.cpp:408-415,1263-1298 and W JSMicrotask.cpp:1024-1031 independently make removed E1 from its hook source, with no exports or body run. CommonJS.ts:132-176 assigns E2's distinct empty namespace to unloaded A. Returning E2's module-loader record for removed E1 is not native-equivalent.",
+  "carrier/consumed/fetching-pending/table-data": "RS_CHILD consumedRequire/table-data: carrier-v8 sections 2.1 and 5; W JSModuleLoader.cpp:400-425,370-383 completes E1 from the loader refetch. BunLoaderKeyedLoad.cpp:1521-1531 fills A with parsed data and returns its bridge; JSCommonJSModule.cpp:1816-1852 and populateESMExports:1077-1257 give answer/default and exact A identities without a body.",
+  "carrier/consumed/fetching-pending/lazy-cjs-text": "RS_CHILD consumedRequire/lazy-cjs-text: carrier-v8 sections 2.2 and 5 preserve the table-owned take; BunLoaderKeyedLoad.cpp:1534-1560 and JSCommonJSModule.cpp:1692-1730 install its text into A. The bridge at :1816-1852 runs that text once and W fetchSynchronously completes E1 before originalRelease.",
+  "carrier/consumed/fetching-pending/lazy-cjs-throw": "RS_CHILD consumedRequire/lazy-cjs-throw: carrier-v8 sections 2.2 and 5; JSCommonJSModule.cpp:201-230 marks A loaded before its one body throws, :1830-1843 removes A and preserves that error. W JSMicrotask.cpp:1065-1068 and ModuleRegistryEntry.cpp:154-175,214-221 retain EvaluationFailed, so later require/import reject without rerunning. Exact rendered stack frames require the keyed compiler's generated source-map and stack formatter output; no native hook-text stack is substituted.",
+  "carrier/consumed/provider/keyof-claimed": "RS_CHILD provider/keyof-claimed: BunLoaderKeyedLoad.cpp:982-1014 asks keyOf once, records ownership and excludes the provider; freshLoad runs RS_R once. JSCommonJSModule.cpp:1733-1775, populateESMExports:1077-1257 and CommonJS.ts:289-299 give the cached CommonJS module, answer/default and later identities.",
+  "carrier/consumed/provider/keyof-not-claimed": "RS_CHILD provider/keyof-not-claimed: BunLoaderKeyedLoad.cpp:982-1014 records a virtual key after keyOf returns null; BunPlugin.cpp:1121-1179 invokes the provider once. ObjectModule.cpp:24-40 exports only provider; CommonJS.ts:289-299 materializes the loaded namespace-backed cache wrapper on the observer's cache read.",
+  "carrier/consumed/provider/owned-excluded": "RS_CHILD provider/owned-excluded: the initial table resolution records ownership (BunLoaderKeyedLoad.cpp:210-221,790-799), which survives cache deletion. servesVirtualModule:982-1014 skips keyOf and BunPlugin.cpp:1132-1134 skips the provider. Two freshLoad bodies produce distinct original/final exports; the final namespace and cache share only the second.",
+  "carrier/persistent-provider-from-setup": "RS_CHILD persistentProvider(false): carrier-v8 sections 1 and 5 and repair-v6 section 2.5 retain removed E1 and acquired-source E2 separately, await both, then delete the settled record. BunPlugin.cpp:1132-1134 excludes the registered provider for an owned key; CommonJS.ts:289-317 deletes map/registry and materializes a loaded namespace wrapper only when no CommonJS map record exists. Non-null freshLoad runs RS_R once at the final reach; null-load hook text makes an empty ES namespace without running its wrapper.",
+  "carrier/persistent-provider-through-kept-build": "RS_CHILD persistentProvider(true): the retained builder uses BunPlugin.cpp module()'s same cache/registry deletion; carrier-v8 sections 1 and 5 keep acquired-source E2 and removed E1 independent. After both settle, CommonJS.ts:289-317 removes the settled entry; the owned-key provider exclusion at BunPlugin.cpp:1132-1134 forces the final table/hook route, not N's object provider.",
+  "carrier/consumed/claimed-pending/worker-terminated": "RS_CHILD inWorker('claimed-pending'): carrier-v8 sections 1,3,4 supplies the object once, removes/restores A in hook and export getter, refuses the new pending fetch and removes A. ObjectModule.cpp:24-40 reads acquired once; CommonJS.ts:132-140 preserves the TypeError. The serialized snapshot has three hooks, no K table call, zero bodies and pending original import. The parent realm independently loads K once with freshLoad after termination. Worker close code is the separately guarded domain {0,1}, not equality.",
+  "carrier/consumed/claimed-pending/unreferenced-continuation": "RS_CHILD consumedUnreferenced: carrier-v8 sections 1,3,4 supplies one object/export getter, then refuses the new pending source and removes A without running a body. The snapshot is captured before removeEntry and every owning handle is cleared. After its frame returns and GC, both hook WeakRefs must be dead, original import still pending, and the independent index must return to baseline where exported. A fresh e2.mjs import executes RS_R once; its namespace/default/cache share only that new exports object.",
+};
+function rsPendingAssertions(cell: RsCell): { native: Record<string, true>; literal: Record<string, unknown> } {
+  const expected = rsCarrierWant(cell);
+  if (!expected) return { native: {}, literal: {} };
+  const literal: Record<string, unknown> = {};
+  const pending = { fields: RS_UNRESOLVED_LEAVES[cell.named ?? ""] ?? [] };
+  const append = (value: unknown, path: string) => {
+    if (rsUnresolved(pending, path) || rsObservedMetadata(cell, path)) return;
+    if (value !== null && typeof value === "object" && Object.keys(value).length) {
+      for (const [key, child] of Object.entries(value))
+        append(child, Array.isArray(value) ? `${path}[${key}]` : path ? `${path}.${key}` : key);
+    } else literal[path] = value;
+  };
+  for (const [field, value] of Object.entries(expected))
+    if (field !== "tableCalls" && field !== "hookCalls") append(value, field);
+  return { native: {}, literal };
+}
+const RS_UNRESOLVED_LEAVES: Record<string, string[]> = {
+  "carrier/consumed/fetching-pending/lazy-cjs-throw":
+    ["request", "inner", "later", "importedAgain"].map(field => `${field}.error.stack`),
+};
+function rsOraclePending(cell: RsCell, _cap: Record<string, unknown>, _native: Record<string, unknown>) {
+  const fields = RS_UNRESOLVED_LEAVES[cell.named ?? ""];
+  if (!fields || cell.nullLoad) return undefined;
+  return {
+    rule: RS_CARRIER_CONTRACT,
+    reason: RS_CROSS_STAGE[cell.named!],
+    fields,
+    retainedAssertions: [...Object.keys(rsPendingAssertions(cell).literal),
+      "every other recorded leaf of this cell, against its matching native operation or its stated contract literal",
+      "exact callback fields and source-ordered same-key callbacks; raw ord is observation metadata",
+      "cap-only index-size contract", "exitCode", "signalCode", "stderr"],
+  };
+}
+const rsUnresolved = (pending: { fields: string[] } | undefined, path: string) =>
+  !!pending?.fields.some(field => path === field || path.startsWith(`${field}.`) || path.startsWith(`${field}[`));
+function rsObservedMetadata(cell: RsCell, path: string) {
+  const lifecycle = cell.named === "carrier/consumed/claimed-pending/worker-terminated" ||
+    cell.named === "carrier/consumed/claimed-pending/unreferenced-continuation";
+  if (!lifecycle) return false;
+  return /(?:hookCalls|tableCalls)\[\d+\]\.ord$/.test(path) ||
+    ["extra.realm.closeCode", "extra.realm.needsArchitect", "extra.realm.terminated.value.json.code"]
+      .some(field => path === field || path.startsWith(`${field}.`));
+}
+function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<string, unknown> | undefined {
+  const name = cell.named;
+  if (!name) return undefined;
+  const key = `<dir>/r.js?${Q}`;
+  const value = { json: { answer: true } };
+  const ns = { namespace: [["answer", true], ["default", value]] };
+  const empty = { namespace: [] };
+  const through = (namespace: unknown) => ({ namespace: [["ns", namespace]] });
+  const result = (value: unknown) => ({ value });
+  const module = (exports: unknown, loaded = true) => ({ loaded, filename: key, children: [], exports });
+  const pairs = (changes: Record<string, boolean | null>) => ({
+    "A~B": null, "A~entry": null, "B~entry": null,
+    "req~A:exports": null, "req~B:exports": null,
+    "default~req": null, "default~A:exports": null, "default~B:exports": null,
+    "default~entry:exports": null, "default~answered": null, "B:exports~answered": null,
+    "later~req": null, "later~entry:exports": null, "later~B:exports": null,
+    "later~answered": null, "namespace~namespaceAgain": null, ...changes,
+  });
+  const lifecycleWorker = name === "carrier/consumed/claimed-pending/worker-terminated";
+  const lifecycleUnreferenced = name === "carrier/consumed/claimed-pending/unreferenced-continuation";
+  if (lifecycleWorker || lifecycleUnreferenced) {
+    const synchronous = (prefix: string) => ({ error: {
+      class: { constructor: "TypeError", name: "TypeError" },
+      message: 'require() async module "<dir>/r.js" is unsupported. use "await import()" instead.',
+      code: null, requireStack: null, specifier: null, referrer: null, position: null,
+      sourceURL: "<dir>/cap.mjs",
+      stack: (prefix.match(/[^.[\]]+/g) ?? []).reduce<unknown>((at, part) =>
+        (at as Record<string, unknown> | undefined)?.[part], native),
+    } });
+    const stages = [
+      { at: "hook", call: 1, requiring: false, cacheIsA: false },
+      { at: "hook", call: 2, requiring: true, cacheIsA: false },
+      { at: "hook-before-provide", removed: true, restoredA: true, cacheIsB: false },
+      { at: "post-provide-export-getter", removed: true, restoredA: true, cacheIsB: false },
+      { at: "hook", call: 3, requiring: true, cacheIsA: true },
+      { at: "claimed-pending-hook", call: 3 },
+      { at: "require-returned", cacheAbsent: true },
+    ];
+    const requireReturned = { evaluations: 0, cacheAbsent: true, cacheIsA: false };
+    const pending = {
+      stages, getters: { export: 1 },
+      synchronous: synchronous(lifecycleWorker
+        ? "extra.realm.messages[0].lifecycle.synchronous.error.stack"
+        : "extra.lifecycle.pending.synchronous.error.stack"),
+      requireReturned, cache: null,
+      modules: { A: module({ json: {} }, false), B: null },
+      hookCalls: Array.from({ length: 3 }, () => ({ path: "<dir>/r.js" })),
+      tableCalls: [
+        { fn: "load", key: `<dir>/e.mjs?${Q}`, text: 1, user: null },
+        { fn: "compiled", key: `<dir>/e.mjs?${Q}`, text: 1 },
+      ],
+      evaluations: 0, originalRequest: { pending: "pending" },
+    };
+    return {
+      request: result(lifecycleWorker ? ns : through(ns)),
+      inner: lifecycleWorker ? null : synchronous("inner.error.stack"), nested: null,
+      cache: { is: "other", ...module(value) }, later: result(value), importedAgain: result(ns),
+      cacheAtEnd: { is: "other", ...module(value) }, modules: { A: null, B: null },
+      identity: pairs({ "default~entry:exports": true, "default~answered": true,
+        "later~entry:exports": true, "later~answered": true, "namespace~namespaceAgain": true }),
+      evaluations: 1, hookCalls: lifecycleWorker ? [] : pending.hookCalls, tableCalls: [],
+      extra: lifecycleWorker ? { realm: {
+        messages: [{ reached: "claimed-pending-refused", lifecycle: pending }],
+        errors: [], terminationRequested: true, closedBeforeTermination: false, reachedHook: true,
+        terminated: { value: { json: { closed: true } } },
+        events: ["message:claimed-pending-refused", "terminate-requested", "close"],
+      } } : {
+        stages: [...stages, { at: "claimed-entry-removed-for-gc", cacheAbsent: true }],
+        getters: { export: 1 }, requireReturned, synchronous: synchronous("extra.synchronous.error.stack"),
+        lifecycle: { pending, scopeReturned: true,
+          hookPromisesAliveAfterGc: { originalHook: false, claimedHook: false }, originalStateAfterGc: "pending" },
+      },
+    };
+  }
+  const provider = name?.startsWith("carrier/consumed/provider/");
+  if (provider) {
+    const owned = name!.endsWith("/owned-excluded");
+    const claimed = !name!.endsWith("/keyof-not-claimed");
+    const imported = claimed ? ns : { namespace: [["provider", true]] };
+    const exports = claimed ? value : imported;
+    return {
+      request: result(through(imported)), inner: null, nested: null,
+      cache: { is: "other", ...module(exports) }, later: result(exports), importedAgain: result(imported),
+      cacheAtEnd: { is: "other", ...module(exports) }, modules: { A: null, B: null },
+      identity: pairs({ "default~entry:exports": claimed ? true : null,
+        "default~answered": claimed ? true : null, "later~entry:exports": true,
+        "later~answered": claimed ? true : null, "namespace~namespaceAgain": true }),
+      evaluations: owned ? 2 : claimed ? 1 : 0,
+      hookCalls: [{ path: "<dir>/e2.mjs" }], tableCalls: [],
+      extra: { stages: [{ at: "provider-installed-in-hook" }], getters: {},
+        providerCalls: claimed ? [] : ["<dir>/r.js"], providerAsked: !claimed,
+        keyOfPaths: owned ? [] : ["<dir>/r.js"], keyOfAsked: !owned,
+        ...(owned ? { ownedSetup: result(through(ns)) } : {}) },
+    };
+  }
+  const removedByModule = name?.startsWith("carrier/replaced-by-module-");
+  const persistent = name?.startsWith("carrier/persistent-provider-");
+  if ((removedByModule && !cell.nullLoad) || persistent) {
+    const finalCommonJS = persistent && !cell.nullLoad;
+    const oldNamespace = empty;
+    const finalNamespace = finalCommonJS ? ns : empty;
+    const finalExports = finalCommonJS ? value : empty;
+    const original = module(empty, false);
+    return {
+      request: result(through(oldNamespace)), inner: result(empty), nested: null,
+      cache: persistent ? { is: "other", ...module(finalExports) } : { is: "A", ...original },
+      later: result(persistent ? finalExports : empty), importedAgain: result(finalNamespace),
+      cacheAtEnd: persistent ? { is: "other", ...module(finalExports) } : { is: "A", ...original },
+      modules: { A: original, B: null },
+      identity: pairs({
+        "A~entry": !persistent, "req~A:exports": true,
+        "default~req": null,
+        "default~A:exports": null,
+        "default~entry:exports": null,
+        "default~answered": null,
+        "later~req": !persistent, "later~entry:exports": true,
+        "later~answered": finalCommonJS ? true : null, "namespace~namespaceAgain": false,
+      }),
+      evaluations: finalCommonJS ? 1 : 0,
+      hookCalls: Array.from({ length: persistent ? 3 : 2 }, () => ({ path: "<dir>/r.js" })),
+      tableCalls: [], extra: { providerCalls: [], cacheAfterModule: true,
+        replacement: result(through(empty)),
+        ...(persistent ? { providerReach: {
+          settled: true, callsBefore: [], cacheBeforeDelete: original, cacheDeleted: true,
+          request: result(finalNamespace), callsAfter: [], defaultIsInner: false, cache: module(finalExports),
+        } } : {}) },
+    };
+  }
+  if (["carrier/consumed/fetching-pending/table-data", "carrier/consumed/fetching-pending/lazy-cjs-text",
+    "carrier/consumed/fetching-pending/lazy-cjs-throw"].includes(name ?? "")) {
+    const data = name!.endsWith("/table-data");
+    const bodyThrow = name!.endsWith("/lazy-cjs-throw");
+    const error = { error: {
+      class: { constructor: "Error", name: "Error" }, message: "consumed body error",
+      code: null, requireStack: null, specifier: null, referrer: null, position: null,
+      sourceURL: key,
+    } };
+    const stages = [
+      { at: "hook", call: 1, requiring: false, cacheIsA: false },
+      { at: "require-returned", cacheAbsent: bodyThrow },
+      { at: "before-original-release", state: bodyThrow ? "rejected" : "fulfilled" },
+      ...(bodyThrow ? [{ at: "hook", call: 2, requiring: false, cacheIsA: false }] : []),
+    ];
+    return {
+      request: bodyThrow ? error : result(through(ns)), inner: bodyThrow ? error : result(value), nested: null,
+      cache: bodyThrow ? null : { is: "A", ...module(value) }, later: bodyThrow ? error : result(value),
+      importedAgain: bodyThrow ? error : result(ns),
+      cacheAtEnd: bodyThrow ? null : { is: "A", ...module(value) },
+      modules: { A: module(bodyThrow ? { json: {} } : value), B: null },
+      identity: pairs(bodyThrow ? {} : {
+        "A~entry": true, "req~A:exports": true, "default~req": true, "default~A:exports": true,
+        "default~entry:exports": true, "later~req": true, "later~entry:exports": true,
+        "namespace~namespaceAgain": true,
+      }),
+      evaluations: data ? 0 : 1,
+      hookCalls: Array.from({ length: bodyThrow ? 2 : 1 }, () => ({ path: "<dir>/r.js" })), tableCalls: [],
+      extra: { stages, getters: {}, requireReturned: {
+        evaluations: data ? 0 : 1, cacheAbsent: bodyThrow, cacheIsA: !bodyThrow,
+      } },
+    };
+  }
+  const anchors = ["carrier/pending-hook-commonjs", "carrier/two-dynamic-roots",
+    "carrier/entry-removed-before-binder-selection", "carrier/late-fulfill-after-replacement",
+    "carrier/stale-earlier-import-binder", "carrier/removed-and-collected",
+    "carrier/static-beside-dynamic-root", "carrier/static-and-sync-refetch", "carrier/drop-while-pending",
+    "carrier/never-settles-continuation-collected", "carrier/abandoned-rejected", "carrier/late-reject-after-replacement",
+    "carrier/abandoned-removed"];
+  const tableTake = name === "carrier/take-inside-table-load" || name === "carrier/take-inside-answer-validation-getter";
+  const tableNoTake = name === "carrier/take-inside-table-load/no-take";
+  const pendingTake = name === "carrier/pending-take-cache-absent-at-settle";
+  const pendingNoTake = name === "carrier/pending-take-cache-absent-at-settle/no-take";
+  const removed = name === "carrier/entry-captured-before-removal";
+  const sync = name === "carrier/sync-no-hook-read-for-itself";
+  if (!anchors.includes(name ?? "") && !tableTake && !tableNoTake && !pendingTake && !pendingNoTake && !removed && !sync)
+    return undefined;
+  const carrierModule = module(value);
+  const outer = { namespace: [["default", { json: { outer: true } }], ["outer", true]] };
+  const beforeSelection = name === "carrier/entry-removed-before-binder-selection";
+  const late = name === "carrier/late-fulfill-after-replacement";
+  const two = name === "carrier/two-dynamic-roots";
+  const stale = name === "carrier/stale-earlier-import-binder" || name === "carrier/removed-and-collected";
+  const beside = name === "carrier/static-beside-dynamic-root";
+  const refetch = name === "carrier/static-and-sync-refetch";
+  const dropped = name === "carrier/drop-while-pending";
+  const never = name === "carrier/never-settles-continuation-collected";
+  const rejected = name === "carrier/abandoned-rejected";
+  const lateRejected = name === "carrier/late-reject-after-replacement";
+  const abandoned = name === "carrier/abandoned-removed";
+  const noTake = tableNoTake || pendingNoTake;
+  const staticRequest = beforeSelection || late || lateRejected || tableTake || noTake || pendingTake || removed || sync || stale || refetch || dropped;
+  const cacheName = beforeSelection || stale ? "other" : noTake ? "B" : "A";
+  const identity: Record<string, boolean | null> = {
+    "A~B": null, "A~entry": true, "B~entry": null,
+    "req~A:exports": true, "req~B:exports": null,
+    "default~req": true, "default~A:exports": true, "default~B:exports": null,
+    "default~entry:exports": true, "default~answered": true, "B:exports~answered": null,
+    "later~req": true, "later~entry:exports": true, "later~B:exports": null,
+    "later~answered": true, "namespace~namespaceAgain": true,
+  };
+  if (beforeSelection) Object.assign(identity, {
+    "A~entry": false, "default~req": false, "default~A:exports": false,
+    "later~req": false, "namespace~namespaceAgain": false,
+  });
+  if (stale) Object.assign(identity, {
+    "A~entry": false, "default~req": false, "default~A:exports": false, "later~req": false,
+  });
+  if (abandoned) {
+    for (const pair of Object.keys(identity)) identity[pair] = null;
+    identity["req~A:exports"] = true;
+  }
+  if (never || rejected) Object.assign(identity, {
+    "default~req": null, "default~A:exports": null, "default~entry:exports": null,
+    "default~answered": null, "namespace~namespaceAgain": null,
+  });
+  if (noTake) Object.assign(identity, {
+    "A~entry": null, "B~entry": true, "req~A:exports": null,
+    "default~req": null, "default~A:exports": null, "default~B:exports": false,
+    "default~entry:exports": false, "default~answered": null, "B:exports~answered": null,
+    "later~req": null, "later~B:exports": true, "later~answered": null,
+  });
+  if (removed) identity["namespace~namespaceAgain"] = false;
+  if (sync) Object.assign(identity, {
+    "A~B": false, "B~entry": false, "req~B:exports": false,
+    "default~B:exports": false, "B:exports~answered": false, "later~B:exports": false,
+  });
+  let extra: Record<string, unknown> = {};
+  if (two) extra = { second: result(ns), "second~first": true };
+  if (beforeSelection) extra = { replacement: result(through(ns)) };
+  if (late) extra = { old: result(through(ns)) };
+  if (stale) extra = { first: result(through(ns)) };
+  if (beside) extra = { static: result(through(ns)), "static~root": true };
+  if (refetch) extra = { refetch: result(ns) };
+  if (lateRejected) extra = { old: (native?.extra as Record<string, unknown> | undefined)?.old };
+  if (tableTake || tableNoTake) extra = {
+    stages: [
+      { at: "outer-load", cacheAbsent: true, user: "js" },
+      { at: name === "carrier/take-inside-answer-validation-getter" ? "answer-loader-getter" : "inside-load", cacheAbsent: true },
+    ],
+    pendingStatic: 1, cacheBeforeSettle: true,
+  };
+  if (pendingTake || pendingNoTake || removed) extra = {
+    stages: [
+      ...(removed ? [{ at: "binder-load-after-removal", cacheAbsent: true }] : []),
+      { at: "old-outer-load", cacheAbsent: true, user: "js" },
+      { at: "restore-cache", isA: !noTake },
+      ...(removed ? [
+        { at: "replacement-outer-load", cacheAbsent: true, user: "js" },
+        { at: "restore-cache", isA: true },
+      ] : []),
+    ],
+    pendingStatic: 1, cacheAfterTake: !removed && !noTake, cacheBeforeSettle: true,
+    ...(removed ? {
+      old: result(through(ns)), replacementPending: 2, cacheBeforeReplacementSettle: true,
+      replacement: result(through(outer)), "replacement-default~req": false, "replacement~old": false,
+    } : {}),
+  };
+  if (sync) extra = {
+    stages: [
+      { at: "unanswered-sync-hook", loaded: false, cacheIsB: true },
+      { at: "sync-outer-load", user: null, cacheIsB: true, loaded: false },
+    ],
+    pendingStatic: 1, cacheBeforeSyncFetch: true, old: result(through(ns)),
+  };
+  const hookCount = abandoned ? 5 : beforeSelection || sync || refetch || dropped || never ? 3 :
+    late || lateRejected || removed || stale || beside || rejected ? 4 : two ? 3 :
+      tableTake || pendingTake ? 3 : noTake ? 1 : 2;
+  return {
+    request: abandoned ? result(through({ namespace: [] })) : never ? { pending: "pending" } :
+      rejected ? native?.request : result(staticRequest ? through(noTake ? outer : ns) : ns),
+    inner: noTake ? null : result(beforeSelection ? ns : value),
+    nested: null,
+    cache: abandoned ? null : { is: cacheName, ...carrierModule },
+    later: abandoned ? native?.later : result(value),
+    importedAgain: never ? { skipped: true } : rejected || abandoned ? { pending: "after 5000ms" } :
+      result(removed || noTake ? outer : ns),
+    cacheAtEnd: abandoned ? null : { is: cacheName, ...carrierModule },
+    modules: {
+      A: noTake ? null : beforeSelection ? { ...carrierModule, loaded: false, exports: ns } : carrierModule,
+      B: noTake ? carrierModule : sync ? { ...carrierModule, loaded: false, exports: { json: { readForItself: true } } } : null,
+    },
+    identity, evaluations: noTake ? 0 : stale || abandoned ? 2 : 1,
+    hookCalls: Array.from({ length: hookCount }, () => ({ path: "<dir>/r.js" })),
+    tableCalls: [], extra,
+  };
+}
+function rsCarrierExpectedCalls(cell: RsCell): Record<string, unknown>[] | undefined {
+  if ((cell.nullLoad && !cell.named?.startsWith("carrier/persistent-provider-")) || !rsCarrierWant(cell)) return undefined;
+  const name = cell.named;
+  const key = `<dir>/r.js?${Q}`;
+  const entry = (file: string) => [
+    { fn: "load", key: `<dir>/${file}?${Q}`, text: 1, user: null },
+    { fn: "compiled", key: `<dir>/${file}?${Q}`, text: 1 },
+  ];
+  const load = (text: number, user: string | null = "js") => ({ fn: "load", key, text, user });
+  let want: unknown[];
+  if (name === "carrier/consumed/claimed-pending/worker-terminated") return [load(1, null)];
+  if (name === "carrier/consumed/claimed-pending/unreferenced-continuation")
+    return [...entry("e.mjs"), ...entry("e2.mjs"), load(1, null)];
+  if (name?.startsWith("carrier/consumed/provider/")) {
+    const owned = name.endsWith("/owned-excluded");
+    const claimed = !name.endsWith("/keyof-not-claimed");
+    return [
+      ...(owned ? [...entry("e.mjs"), load(1, null)] : []),
+      { fn: "load", key: `<dir>/e2.mjs?${Q}`, text: 1, user: "js" },
+      { fn: "compiled", key: `<dir>/e2.mjs?${Q}`, text: 1 },
+      ...(!owned ? [{ fn: "keyOf", path: "<dir>/r.js" }] : []),
+      ...(claimed ? [load(owned ? 2 : 1, null)] : []),
+    ];
+  }
+  if (name?.startsWith("carrier/replaced-by-module-") || name?.startsWith("carrier/persistent-provider-"))
+    return [...entry("e.mjs"), ...entry("e2.mjs"),
+      ...(name.startsWith("carrier/persistent-provider-")
+        ? cell.nullLoad ? [load(1), { fn: "compiled", key, text: 1 }] : [load(1)] : [])];
+  if (name?.startsWith("carrier/consumed/fetching-pending/"))
+    return [...entry("e.mjs"), load(1, null)];
+  if (name === "carrier/pending-hook-commonjs" || name === "carrier/two-dynamic-roots") want = [load(1)];
+  else if (name === "carrier/entry-removed-before-binder-selection" ||
+    name === "carrier/late-fulfill-after-replacement" || name === "carrier/late-reject-after-replacement")
+    want = [...entry("e.mjs"), ...entry("e2.mjs"), load(1)];
+  else if (name === "carrier/entry-captured-before-removal")
+    want = [...entry("e.mjs"), load(1), load(2), ...entry("e2.mjs"), load(3)];
+  else if (name === "carrier/stale-earlier-import-binder" || name === "carrier/removed-and-collected")
+    want = [...entry("e.mjs"), ...entry("e2.mjs"), load(1), load(2)];
+  else if (name === "carrier/sync-no-hook-read-for-itself")
+    want = [...entry("e.mjs"), load(1, null), load(2, null)];
+  else if (name?.endsWith("/no-take") || name === "carrier/static-beside-dynamic-root" ||
+    name === "carrier/static-and-sync-refetch" || name === "carrier/drop-while-pending" ||
+    name === "carrier/never-settles-continuation-collected" || name === "carrier/abandoned-rejected")
+    want = [...entry("e.mjs"), load(1)];
+  else want = [...entry("e.mjs"), load(1), load(2)];
+  return want as Record<string, unknown>[];
+}
+function rsCallbackView(calls: Record<string, unknown>[]) {
+  return calls.map(({ ord: _ord, ...call }) => call);
+}
+function rsCallsByKey(calls: Record<string, unknown>[]) {
+  const grouped: Record<string, unknown[]> = {};
+  for (const call of rsCallbackView(calls))
+    (grouped[String(call.key ?? call.path)] ??= []).push(call);
+  return grouped;
+}
+function rsCarrierOrder(cell: RsCell): string[] | undefined {
+  const name = cell.named ?? "";
+  if (name === "carrier/consumed/claimed-pending/worker-terminated") return ["load:1"];
+  if (name === "carrier/consumed/claimed-pending/unreferenced-continuation")
+    return ["hook:r.js", "hook:r.js", "hook:r.js", "load:1"];
+  if (name.startsWith("carrier/consumed/provider/")) {
+    if (name.endsWith("/owned-excluded")) return ["load:1", "hook:e2.mjs", "load:2"];
+    return ["hook:e2.mjs", "keyOf", ...(name.endsWith("/keyof-claimed") ? ["load:1"] : [])];
+  }
+  if (name.startsWith("carrier/replaced-by-module-") && !cell.nullLoad) return ["hook:r.js", "hook:r.js"];
+  if (name.startsWith("carrier/persistent-provider-"))
+    return ["hook:r.js", "hook:r.js", "hook:r.js", "load:1", ...(cell.nullLoad ? ["compiled:1"] : [])];
+  if (["carrier/consumed/fetching-pending/table-data", "carrier/consumed/fetching-pending/lazy-cjs-text",
+    "carrier/consumed/fetching-pending/lazy-cjs-throw"].includes(name))
+    return ["hook:r.js", "load:1", ...(name.endsWith("/lazy-cjs-throw") ? ["hook:r.js"] : [])];
+}
+function rsCarrierCalls(cell: RsCell, record: Record<string, unknown>) {
+  const expected = rsCarrierExpectedCalls(cell);
+  if (!expected) return {};
+  const got = rsCallsByKey(record.tableCalls as Record<string, unknown>[]);
+  const want = rsCallsByKey(expected);
+  const unequal: Record<string, { cap: unknown; want: unknown }> = {};
+  for (const key of new Set([...Object.keys(got), ...Object.keys(want)]))
+    for (const path of differences(got[key], want[key])) {
+      const parts = path === "." ? [] : path.match(/[^.[\]]+/g) ?? [];
+      const at = (record: unknown) => parts.reduce<unknown>((value, part) =>
+        (value as Record<string, unknown> | undefined)?.[part], record);
+      unequal[`derived.tableCallsByKey[${JSON.stringify(key)}].${path}`] = {
+        cap: at(got[key]), want: at(want[key]),
+      };
+    }
+  const order = rsCarrierOrder(cell);
+  if (order) {
+    const r = `<dir>/r.js?${Q}`;
+    const events = [
+      ...(record.hookCalls as { path: string; ord: number }[]).map(call => ({
+        ord: call.ord, event: `hook:${call.path.slice(call.path.lastIndexOf("/") + 1)}`,
+      })),
+      ...(record.tableCalls as { key?: string; path?: string; fn: string; text?: number; ord: number }[])
+        .filter(call => call.key === r || (call.fn === "keyOf" && call.path === "<dir>/r.js"))
+        .map(call => ({ ord: call.ord, event: call.fn === "keyOf" ? "keyOf" : `${call.fn}:${call.text}` })),
+    ].sort((a, b) => a.ord - b.ord).map(call => call.event);
+    if (!Bun.deepEquals(events, order))
+      unequal["derived.carrierCallbackOrder"] = { cap: events, want: order };
+  }
+  return unequal;
+}
+function rsTakeOverrides(cell: RsCell): Record<string, unknown> | undefined {
+  const name = cell.named;
+  if (!["carrier/take-commonjs-text", "carrier/take-data-value", "carrier/take-replaced-handler"].includes(name ?? ""))
+    return undefined;
+  const want: Record<string, unknown> = {};
+  const exports = name === "carrier/take-commonjs-text" ? { answer: true } :
+    name === "carrier/take-data-value" ? { data: 1 } : { fromHandler: true };
+  const module = { loaded: name !== "carrier/take-replaced-handler", filename: `<dir>/r.js?${Q}`, children: [], exports: { json: exports } };
+  const outer = { value: { namespace: [["default", { json: { outer: true } }], ["outer", true]] } };
+  want.request = outer;
+  want.importedAgain = structuredClone(outer);
+  want.cache = { is: "A", ...module };
+  want.cacheAtEnd = { is: "A", ...module };
+  want.modules = { A: module, B: null };
+  want.later = { value: { json: exports } };
+  const identity: Record<string, unknown> = {};
+  Object.assign(identity, {
+    "A~entry": true, "default~req": false, "default~A:exports": false,
+    "default~entry:exports": false, "later~req": true, "later~entry:exports": true,
+    "namespace~namespaceAgain": true,
+  });
+  if (name === "carrier/take-commonjs-text") identity["default~answered"] = false;
+  want.identity = identity;
+  return want;
+}
+function rsTakeWant(cell: RsCell, native: Record<string, unknown>) {
+  const want = rsPlain(cell, native);
+  const overrides = rsTakeOverrides(cell);
+  if (!overrides) return want;
+  return { ...want, ...overrides, identity: {
+    ...want.identity as Record<string, unknown>, ...overrides.identity as Record<string, unknown>,
+  } };
+}
+function rsWorkerGuard(cell: RsCell, run: ChildRun, category: Unequal["category"], check: typeof same = same) {
+  const record = run.record as unknown as { extra: { realm: {
+    errors?: unknown[]; reachedHook?: boolean; terminationRequested?: boolean; closedBeforeTermination?: boolean;
+    terminated: { value?: { json?: { closed?: boolean; code?: number } } };
+  } }; request?: { value?: unknown } };
+  const realm = record.extra.realm;
+  if (realm.errors === undefined || run.signalCode === undefined)
+    throw new Unequal("setup", "Worker observation", { errors: realm.errors, signalCode: run.signalCode ?? "not-recorded" },
+      "recorded Worker error events and child signal; retained records cannot prove absence", "expected");
+  check(category, "extra.realm.errors", realm.errors, [], "no Worker error events");
+  check(category, "extra.realm.reachedHook", realm.reachedHook, true, "the hook reached before termination");
+  check(category, "extra.realm.terminationRequested", realm.terminationRequested, true, "parent-requested termination");
+  check(category, "extra.realm.closedBeforeTermination", realm.closedBeforeTermination, false, "termination completed after the request");
+  check(category, "extra.realm.terminated.value.json.closed", realm.terminated.value?.json?.closed, true, "completed termination");
+  const code = realm.terminated.value?.json?.code;
+  check(category, "extra.realm.terminated.value.json.code.domain", code === 0 || code === 1, true,
+    "source-derived intentional-termination domain {0,1}, not native equality");
+  check(category, "exitCode", run.exitCode, 0, "clean child exit");
+  check(category, "signalCode", run.signalCode, null, "observed absence of a signal");
+  check(category, "stderr.fatalDiagnostic", fatalDiagnostic(run.stderr), false, "no fatal diagnostic");
+  check(category, "request.value", record.request?.value !== undefined, true, "a successful later parent request");
+}
+function rsConsumedLifecycle(cell: RsCell) {
+  return cell.named === "carrier/consumed/claimed-pending/worker-terminated" ? "worker" :
+    cell.named === "carrier/consumed/claimed-pending/unreferenced-continuation" ? "unreferenced" : null;
+}
+function rsClaimedLifecyclePremise(pending: unknown, category: Unequal["category"], prefix: string, check: typeof same = same) {
+  const observed = pending as {
+    stages?: { at: string; removed?: boolean; restoredA?: boolean; cacheAbsent?: boolean }[];
+    synchronous?: { error?: { class?: { name?: string } } };
+    requireReturned?: { cacheAbsent?: boolean; cacheIsA?: boolean };
+    cache?: unknown; hookCalls?: unknown[]; tableCalls?: unknown[];
+  } | undefined;
+  check(category, `${prefix}.stages.recorded`, Array.isArray(observed?.stages), true, "the actual claimed-fetch stages");
+  const stages = Array.isArray(observed?.stages) ? observed.stages : [];
+  const removed = stages.findIndex(stage => stage.at === "post-provide-export-getter" && stage.removed && stage.restoredA);
+  const pendingHook = stages.findIndex(stage => stage.at === "claimed-pending-hook");
+  const refused = stages.findIndex(stage => stage.at === "require-returned" && stage.cacheAbsent);
+  check(category, `${prefix}.claimed-stage-order`, removed >= 0 && pendingHook > removed && refused > pendingHook, true,
+    "post-provide entry removal and A restoration, then a new pending hook, then synchronous cleanup");
+  check(category, `${prefix}.synchronous.error.class.name`, observed?.synchronous?.error?.class?.name, "TypeError",
+    "synchronous refusal of newly pending source");
+  check(category, `${prefix}.requireReturned.cacheAbsent`, observed?.requireReturned?.cacheAbsent, true, "A was removed at the throw");
+  check(category, `${prefix}.requireReturned.cacheIsA`, observed?.requireReturned?.cacheIsA, false, "no stale A in the cache");
+  check(category, `${prefix}.cache`, observed?.cache, null, "cache snapshot before termination or handle release");
+  check(category, `${prefix}.hookCalls.recorded`, Array.isArray(observed?.hookCalls), true, "raw hook evidence");
+  check(category, `${prefix}.tableCalls.recorded`, Array.isArray(observed?.tableCalls), true, "raw table evidence");
+  if (category === "twin self-check")
+    check(category, `${prefix}.tableCalls`, observed?.tableCalls, [], "no native table");
+  else if (Array.isArray(observed?.tableCalls))
+    check(category, `${prefix}.tableCalls.contract`,
+      rsTableContract(observed.tableCalls as { fn: string; key?: string; text?: number }[]), [],
+      "per-key consecutive load text numbers");
+}
+function rsConsumedLifecycleGuard(
+  cell: RsCell, run: ChildRun, category: Unequal["category"],
+  unequal?: Record<string, { cap: unknown; want: unknown }>,
+) {
+  const kind = rsConsumedLifecycle(cell);
+  if (!kind) return;
+  const check: typeof same = unequal ? (...args) => {
+    try { same(...args); }
+    catch (error) {
+      if (!(error instanceof Unequal) || error.category !== "cap") throw error;
+      unequal[error.field] = { cap: error.got, want: error.want };
+    }
+  } : same;
+  const record = run.record as unknown as Record<string, unknown>;
+  const extra = record.extra as {
+    lifecycle?: { pending?: unknown; scopeReturned?: boolean; hookPromisesAliveAfterGc?: Record<string, unknown> };
+    stages?: { at: string; cacheAbsent?: boolean }[];
+    realm?: { messages?: { reached?: string; lifecycle?: unknown }[]; events?: string[];
+      closeCode?: number; needsArchitect?: { closeCode?: number } | null;
+      terminated?: { value?: { json?: { code?: number } } } };
+  };
+  if (kind === "worker") {
+    rsWorkerGuard(cell, run, category, check);
+    check(category, "extra.realm.messages.length", extra.realm?.messages?.length, 1, "one refusal handshake before termination");
+    const message = extra.realm?.messages?.[0];
+    check(category, "extra.realm.messages[0].reached", message?.reached, "claimed-pending-refused", "no early hook-only handshake");
+    rsClaimedLifecyclePremise(message?.lifecycle, category, "extra.realm.messages[0].lifecycle", check);
+    check(category, "extra.realm.events", extra.realm?.events,
+      ["message:claimed-pending-refused", "terminate-requested", "close"], "refusal precedes termination and clean close");
+    const code = extra.realm?.terminated?.value?.json?.code;
+    check(category, "extra.realm.closeCode", extra.realm?.closeCode, code, "actual close code");
+    check(category, "extra.realm.needsArchitect.closeCode", extra.realm?.needsArchitect?.closeCode ?? null,
+      code === 1 ? 1 : null, "every newly observed 1 has a visible disposition marker");
+  } else {
+    rsClaimedLifecyclePremise(extra.lifecycle?.pending, category, "extra.lifecycle.pending", check);
+    check(category, "extra.lifecycle.scopeReturned", extra.lifecycle?.scopeReturned, true, "the promise-owning frame returned before GC");
+    check(category, "extra.stages.claimed-entry-removed-for-gc",
+      extra.stages?.some(stage => stage.at === "claimed-entry-removed-for-gc" && stage.cacheAbsent), true,
+      "pending entries were removed before collection");
+    check(category, "extra.lifecycle.hookPromisesAliveAfterGc",
+      extra.lifecycle?.hookPromisesAliveAfterGc, { originalHook: false, claimedHook: false },
+      "WeakRefs observe collection of the hook promises; neither promise was passed to the observer");
+    const request = record.request;
+    check(category, "request.value", request !== null && typeof request === "object" &&
+      "value" in request && request.value !== undefined, true, "a successful later request in the same realm");
+    check(category, "exitCode", run.exitCode, 0, "clean child exit");
+    check(category, "signalCode", run.signalCode, null, "observed absence of a signal");
+    check(category, "stderr.fatalDiagnostic", fatalDiagnostic(run.stderr), false, "no fatal diagnostic");
+  }
+  if (category === "twin self-check")
+    for (const prefix of kind === "worker"
+      ? ["extra.realm.messages[0].lifecycle.synchronous.error"]
+      : ["inner.error", "extra.synchronous.error", "extra.lifecycle.pending.synchronous.error"]) {
+      const stack = (prefix.match(/[^.[\]]+/g) ?? []).reduce<unknown>((at, part) =>
+        (at as Record<string, unknown> | undefined)?.[part], record) as { stack?: unknown } | undefined;
+      same(category, `${prefix}.stack.recorded`, typeof stack?.stack === "string" && stack.stack.length > 0, true,
+        "a complete stack from this matching native refusal prefix");
+    }
+}
+function rsConsumedPremise(cell: RsCell, record: Record<string, unknown>, category: Unequal["category"]) {
+  if (!cell.named?.startsWith("carrier/consumed/")) return;
+  if (rsConsumedLifecycle(cell)) return;
+  const mode = cell.named.slice("carrier/consumed/".length);
+  if (mode.startsWith("provider/")) {
+    const extra = record.extra as {
+      providerCalls?: unknown[]; providerAsked?: boolean; keyOfPaths?: unknown[]; keyOfAsked?: boolean;
+      stages?: { at: string }[]; ownedSetup?: { value?: unknown };
+    };
+    same(category, "extra.providerCalls.recorded", Array.isArray(extra.providerCalls), true, "provider invocation evidence");
+    same(category, "extra.keyOfPaths.recorded", Array.isArray(extra.keyOfPaths), true, "table keyOf invocation evidence");
+    same(category, "extra.keyOfAsked.recorded", typeof extra.keyOfAsked, "boolean", "table keyOf reach evidence");
+    same(category, "extra.providerAsked.recorded", typeof extra.providerAsked, "boolean", "provider reach evidence");
+    same(category, "extra.stages.provider-installed-in-hook",
+      extra.stages?.some(stage => stage.at === "provider-installed-in-hook"), true, "provider registration in the first importer hook");
+    if (mode.endsWith("owned-excluded"))
+      same(category, "extra.ownedSetup.value", extra.ownedSetup?.value !== undefined, true, "the initial owned-key request succeeded");
+    if (category === "twin self-check")
+      same(category, "extra.providerCalls.reached", extra.providerCalls!.length > 0, true, "the registered provider was invoked");
+    return;
+  }
+  const extra = record.extra as {
+    stages?: { at: string; removed?: boolean; restoredA?: boolean }[];
+    newEntry?: { error?: { message?: string } };
+    synchronous?: { error?: { class?: { name?: string } } };
+    settledRequire?: { acquisitions: number; tableLoads: number; sameNamespace: boolean };
+  };
+  const stages = extra.stages;
+  same(category, "extra.stages.recorded", Array.isArray(stages) && stages.length > 0, true, "observed acquisition stages");
+  const needed = mode === "fetched" ? "dependency-fetched-before-require" :
+    mode === "record-making" ? "record-making-export-getter" :
+    mode === "fetching-settled" ? "settled-entry-require-returned" :
+    mode.startsWith("post-provide/") || mode.startsWith("claimed-pending/") || mode.startsWith("load-own/")
+      ? "post-provide-export-getter" : mode.includes("-in-hook/") ? "hook" :
+    mode.includes("-in-validator/") ? "validator" : mode.includes("-in-default/") ? "default-getter" :
+    mode === "fetch-failed" ? "initial-fetch-failed" : "require-returned";
+  same(category, `extra.stages.${needed}`, stages!.some(stage => stage.at === needed), true, "the named source window was reached");
+  if (needed === "post-provide-export-getter") {
+    const mutation = stages!.find(stage => stage.at === needed)!;
+    same(category, "extra.stages.entryRemoved", mutation.removed, true, "build.module removed the entry before the claimed fetch");
+    if (mode.includes("restored") || mode.endsWith("/new") || mode.startsWith("claimed-pending/"))
+      same(category, "extra.stages.restoredA", mutation.restoredA, true, "the same require record A was restored");
+  }
+  if (mode.endsWith("/new")) {
+    same(category, "extra.stages.New.throw", stages!.some(stage => stage.at === "nested-New-hook-threw"), true,
+      "M statically requested the removed K and its hook threw before Fetching");
+    same(category, "extra.newEntry.error.message", extra.newEntry?.error?.message, "consumed New hook");
+  }
+  if (mode.startsWith("claimed-pending/") && category === "twin self-check") {
+    same(category, "extra.stages.claimed-pending-hook",
+      stages!.some(stage => stage.at === "claimed-pending-hook"), true, "the new fetch returned a pending hook answer");
+    same(category, "extra.synchronous.error.class.name",
+      extra.synchronous?.error?.class?.name,
+      "TypeError", "native synchronous refusal of the newly pending source");
+  }
+  if (mode === "fetching-settled" && category === "twin self-check") {
+    same(category, "extra.settledRequire", extra.settledRequire,
+      { acquisitions: 1, tableLoads: 0, sameNamespace: true },
+      "one require-stage acquisition, no refetch, and the exact outer entry namespace");
+  }
+  const observedExtra = record.extra as Record<string, unknown>;
+  if (cell.launch === "test-isolate") {
+    same(category, "extra.isolation", observedExtra.isolation, {
+      warm: { exports: { answer: true }, evaluations: 1, sourceType: "Program" },
+      warmGlobalAbsent: true, cacheBefore: "Program", requireCacheAbsent: true,
+    }, "a fresh isolated global reusing the preceding global's CommonJS Program provider");
+  }
+  if (cell.launch === "compiled-commonjs") {
+    same(category, "extra.compiled", observedExtra.compiled, {
+      embeddedRoot: true, probe: { embedded: true }, defaultIsRequire: true,
+      unreadError: { name: "Error", message: "Failed to evaluate module" },
+      unreadBodyRuns: 0, unreadCacheAbsent: true,
+    }, "an actual embedded CommonJS import and native unread-record binding/removal");
+  }
+}
+function rsFileReadControl(cell: RsCell, record: Record<string, unknown>, category: Unequal["category"]) {
+  const mode = cell.named?.replace("carrier/consumed/", "");
+  const noMatchRefetch = RS_REFETCH_NO_MATCH.includes(mode ?? "");
+  if (!noMatchRefetch && mode !== "fetching-pending/file-read" && mode !== "fetching-pending/compiled-builtin") return;
+  const probe = record.refetchProbe as {
+    hookOrd?: number; hookCall?: number; hooksAtReturn?: number; returnedOrd?: number; evaluations?: number;
+    cacheAbsent?: boolean;
+  } | undefined;
+  if (category !== "cap") {
+    same(category, "refetchProbe.recorded", probe !== null && typeof probe === "object" && !Array.isArray(probe),
+      true, "a recorded synchronous fallback probe");
+    const recordedHook = Object.hasOwn(probe!, "hookCall") || Object.hasOwn(probe!, "hookOrd");
+    same(category, "refetchProbe.fields", Object.keys(probe!).sort(),
+      ["hooksAtReturn", "returnedOrd", "evaluations", "cacheAbsent",
+        ...(recordedHook ? ["hookOrd", "hookCall"] : [])].sort(),
+      "the return snapshot and both hook-reference fields only when a callback was recorded");
+    const hooks = record.hookCalls as { path: string; ord: number }[];
+    const extra = record.extra as {
+      stages: { at: string; call?: number; requiring?: boolean; cacheIsA?: boolean; cacheAbsent?: boolean }[];
+      requireReturned: { evaluations: number; cacheAbsent: boolean };
+    };
+    same(category, "refetchProbe.traceRecorded", Array.isArray(hooks) && Array.isArray(extra?.stages) &&
+      extra.stages.every(stage => stage !== null && typeof stage === "object" && !Array.isArray(stage)) &&
+      extra.requireReturned !== null && typeof extra.requireReturned === "object" &&
+      !Array.isArray(extra.requireReturned) && Array.isArray(record.tableCalls),
+      true, "recorded hook events, stages, table events and require-return snapshot");
+    same(category, "refetchProbe.snapshotRecorded", Number.isSafeInteger(probe?.evaluations) &&
+      probe!.evaluations! >= 0 && typeof probe?.cacheAbsent === "boolean", true, "recorded body and cache-return evidence");
+    if (recordedHook) {
+      same(category, "refetchProbe.hookReference", Number.isSafeInteger(probe?.hookCall) &&
+        probe!.hookCall! > 0 && probe!.hookCall! <= hooks.length, true, "an actual numbered hook invocation");
+      same(category, "refetchProbe.actualHook", hooks[probe!.hookCall! - 1]?.ord, probe!.hookOrd,
+        "the probe references its recorded hook event");
+    }
+    same(category, "refetchProbe.hookOrder", hooks.every((hook, n) =>
+      Number.isSafeInteger(hook?.ord) && hook.ord > 0 && (n === 0 || hook.ord > hooks[n - 1].ord)), true,
+      "hook ordinals preserve invocation order");
+    const table = record.tableCalls as { fn: string; key?: unknown; path?: unknown; ord: number }[];
+    same(category, "refetchProbe.tableOrder", table.every((call, n) =>
+      call !== null && typeof call === "object" && !Array.isArray(call) &&
+      Number.isSafeInteger(call.ord) && call.ord > 0 && (n === 0 || call.ord > table[n - 1].ord) &&
+      (call.fn === "keyOf" ? typeof call.path === "string" :
+        (call.fn === "load" || call.fn === "compiled") && typeof call.key === "string")), true,
+      "load/compiled key events and keyOf path events with safe positive ordinals in callback order");
+    const ordinals = [...hooks, ...table].map(event => event.ord).sort((a, b) => a - b);
+    same(category, "refetchProbe.eventOrder", ordinals.every((value, n) => value === n + 1), true,
+      "all hook and table events share one complete incrementing counter without collisions");
+    same(category, "refetchProbe.interval", Number.isSafeInteger(probe?.returnedOrd) &&
+      probe!.returnedOrd! >= 0 && probe!.returnedOrd! <= ordinals.length &&
+      (!recordedHook || (Number.isSafeInteger(probe?.hookOrd) &&
+        probe!.hookOrd! > 0 && probe!.returnedOrd! >= probe!.hookOrd!)), true,
+      "the return boundary is a recorded counter value and follows any recorded fallback hook");
+    const hooksAtReturn = hooks.filter(hook => hook.ord <= probe!.returnedOrd!).length;
+    same(category, "refetchProbe.returnBoundary", probe?.hooksAtReturn, hooksAtReturn,
+      "the recorded hook count agrees with the actual synchronous return boundary");
+    const stages = extra.stages.filter(stage => stage.at === "hook");
+    same(category, "refetchProbe.hookStages", stages.map(stage => stage.call),
+      hooks.map((_, n) => n + 1), "every hook invocation has its actual numbered stage");
+    const requireReturn = extra.stages.findIndex(stage => stage.at === "require-returned");
+    same(category, "refetchProbe.stageBoundary", requireReturn >= 0 &&
+      extra.stages.filter(stage => stage.at === "require-returned").length === 1 &&
+      extra.stages.slice(0, requireReturn).filter(stage => stage.at === "hook").length === hooksAtReturn, true,
+      "hook stages and event ordinals agree on the unique synchronous return boundary");
+    same(category, "refetchProbe.requiringStage", stages.every(stage => typeof stage.requiring === "boolean") &&
+      (!recordedHook || stages[probe!.hookCall! - 1]?.requiring === true), true,
+      "each hook records whether require invoked it, including any referenced fallback");
+    const fallbackHooks = stages.slice(0, hooksAtReturn).flatMap((stage, n) =>
+      stage.requiring && (n + 1 > 2 || noMatchRefetch || (category === "setup" &&
+        (mode === "fetching-pending/compiled-builtin" || mode === "fetching-pending/file-read")))
+        ? [n + 1] : []);
+    same(category, "refetchProbe.hookReached", recordedHook, fallbackHooks.length > 0,
+      "hook-reference presence agrees with the callbacks that assign it in the actual trace");
+    if (recordedHook)
+      same(category, "refetchProbe.finalHook", probe?.hookCall, fallbackHooks.at(-1),
+        "the probe references the last synchronous callback that records a fallback");
+    same(category, "refetchProbe.snapshot", { evaluations: probe?.evaluations, cacheAbsent: probe?.cacheAbsent },
+      { evaluations: extra.requireReturned.evaluations, cacheAbsent: extra.requireReturned.cacheAbsent },
+      "the probe preserves the actual require-return snapshot");
+    same(category, "refetchProbe.returnStage", extra.stages[requireReturn]?.cacheAbsent,
+      probe?.cacheAbsent, "the recorded return stage and probe agree");
+    if (category === "twin self-check") {
+      same(category, "refetchProbe.hookCall", probe?.hookCall, noMatchRefetch ? 2 : 3, "native's final synchronous acquisition");
+      same(category, "refetchProbe.hooksAtReturn", probe?.hooksAtReturn, noMatchRefetch ? 2 : 3, "native's acquisitions before require returned");
+      same(category, "refetchProbe.evaluations", probe?.evaluations, 0, "native's unread record body does not execute");
+      same(category, "refetchProbe.cacheAbsent", probe?.cacheAbsent, true, "native's failed CommonJS generation removes A");
+    }
+    return;
+  }
+  const expectedHooks = 2;
+  const recordedCalls = record.tableCalls as { fn: string; key: string; ord: number }[];
+  const calls = probe!.hookOrd === undefined ? [] :
+    recordedCalls.filter(call => call.ord > probe!.hookOrd! && call.ord <= probe!.returnedOrd!);
+  const checks: [string, unknown, unknown, string][] = [
+    ["refetchProbe.hookCall", probe?.hookCall, expectedHooks, "the contract's final synchronous fallback hook"],
+    ["refetchProbe.hooksAtReturn", probe?.hooksAtReturn, expectedHooks, "the contract's acquisitions before require returned"],
+  ];
+  if (mode === "fetching-pending/file-read")
+    checks.push(["tableCalls.refetch.load", calls.filter(call => call.fn === "load").map(call => call.key),
+      [`<dir>/r.js?${Q}`], "the contract's in-window null-table read through compileReadText and sourceCodeOf"]);
+  checks.push(["tableCalls.refetch.compiled", calls.filter(call => call.fn === "compiled"), [],
+    "carrier-v8 section 2.2: an import-style read leaves existing A unchanged and emits no compiled notification"]);
+  const unequal: Record<string, { cap: unknown; want: unknown }> = {};
+  for (const [field, got, want, against] of checks)
+    try { same("cap", field, got, want, against); }
+    catch (error) {
+      if (!(error instanceof Unequal)) throw error;
+      unequal[error.field] = { cap: error.got, want: error.want };
+    }
+  return unequal;
+}
+
+function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun) {
+  same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
+  const t = twin.record as unknown as Record<string, unknown>;
+  const k = cap.record as unknown as Record<string, unknown>;
+  same("twin self-check", "table calls", t.tableCalls, [], "no table");
+  rsFileReadControl(cell, t, "twin self-check");
+  rsFileReadControl(cell, k, "setup");
+  rsConsumedPremise(cell, t, "twin self-check");
+  rsConsumedPremise(cell, k, "setup");
+  rsConsumedLifecycleGuard(cell, twin, "twin self-check");
+  const lifecycleUnequal: Record<string, { cap: unknown; want: unknown }> = {};
+  rsConsumedLifecycleGuard(cell, cap, "cap", lifecycleUnequal);
+  for (const [path, want] of Object.entries(rsMovedCells[cell.id]?.check ?? {}))
+    same("twin self-check", path, rsAt(t, path), want, "the native facts of the cell it replaces");
+  if (cell.named === "equal-but-distinct")
+    same(
+      "twin self-check",
+      "equal values, distinct objects",
+      [(t.extra as Record<string, unknown>).valuesEqual, rsAt(t, "identity.default~B:exports")],
+      [true, false],
+      "two objects equal in value that the identity pair tells apart",
+    );
+  if (cell.named === "carrier/take-in-keyOf")
+    same("setup", "a take inside table.keyOf", (k.extra as Record<string, unknown>).tookInKeyOf, true, "expected");
+  const label = rsLabelOf(cell);
+  if (label && !label.guard(k))
+    same("cap", "label", { label: label.ruling, cap: k }, label.ruling, "the label's guard");
+  const strip = (record: Record<string, unknown>) => {
+    const { tableCalls: _tableCalls, sizeAssertion: _sizeAssertion, refetchProbe: _refetchProbe, hookCalls, ...rest } = record;
+    return { ...rest, hookCalls: rsCallbackView(hookCalls as Record<string, unknown>[]) };
+  };
+  const got = strip(k);
+  let expected = rsPlain(cell, t);
+  if (!cell.nullLoad || cell.named?.startsWith("carrier/persistent-provider-"))
+    expected = rsCarrierWant(cell, rsPlain(cell, t)) ?? rsTakeWant(cell, t);
+  const dropAfter = cell.named === "carrier/consumed/fetching-pending/drop-before-refetch" ? 2 :
+    cell.named === "carrier/consumed/claimed-pending/drop-table" ? 3 : null;
+  if (dropAfter !== null)
+    expected.hookCalls = (expected.hookCalls as { path: string }[]).map((call, n) =>
+      n < dropAfter ? call : { ...call, path: `<dir>/r.js?${Q}` });
+  if (cell.named?.startsWith("carrier/persistent-provider-")) {
+    const extra = k.extra as { providerCalls: string[]; providerReach?: {
+      settled?: boolean; cacheDeleted?: boolean; callsBefore: string[]; callsAfter: string[];
+    } };
+    const nativeExtra = t.extra as typeof extra;
+    same("twin self-check", "extra.providerReach.settled", nativeExtra.providerReach?.settled, true,
+      "both original requests settled before deletion");
+    same("twin self-check", "extra.providerReach.cacheDeleted", nativeExtra.providerReach?.cacheDeleted, true,
+      "the settled record was deleted before reaching its provider");
+    same("twin self-check", "extra.providerReach.providerInvoked",
+      (nativeExtra.providerReach?.callsAfter.length ?? 0) > (nativeExtra.providerReach?.callsBefore.length ?? 0),
+      true, "the final native reach actually invokes the persistent provider");
+    rsCatalogSet(expected, "extra.providerCalls", []);
+  }
+  const worker = cell.named === "carrier/worker-terminated-mid-import" || cell.named === "carrier/never-settles-realm-teardown";
+  if (worker) {
+    rsWorkerGuard(cell, twin, "twin self-check");
+    rsWorkerGuard(cell, cap, "cap");
+    const nativeRealm = (t.extra as Record<string, unknown>).realm as Record<string, unknown>;
+    const capRealm = (k.extra as Record<string, unknown>).realm as Record<string, unknown>;
+    const capClose = capRealm.terminated as { value: { json: { code: number } } };
+    const realm = structuredClone(nativeRealm);
+    realm.terminated = { value: { json: { closed: true, code: capClose.value.json.code } } };
+    if (!cell.nullLoad && cell.named === "carrier/never-settles-realm-teardown") {
+      const messages = realm.messages as { required?: { value: string } }[];
+      const report = messages.find(message => message.required);
+      if (report) report.required = { value: '{"answer":true}' };
+    }
+    rsCatalogSet(expected, "extra.realm", realm);
+  }
+  const want = strip(expected);
+  const left = new Set(label?.fields ?? []);
+  const unequal: Record<string, { cap: unknown; want: unknown }> = { ...rsCarrierCalls(cell, k), ...lifecycleUnequal };
+  const lifecycle = rsConsumedLifecycle(cell);
+  if (lifecycle)
+    for (const prefix of lifecycle === "worker"
+      ? ["extra.realm.messages[0].lifecycle.synchronous.error"]
+      : ["inner.error", "extra.synchronous.error", "extra.lifecycle.pending.synchronous.error"]) {
+      const parts = prefix.match(/[^.[\]]+/g) ?? [];
+      const observed = parts.reduce<unknown>((at, part) =>
+        (at as Record<string, unknown> | undefined)?.[part], k) as Record<string, unknown> | undefined;
+      const required = parts.reduce<unknown>((at, part) =>
+        (at as Record<string, unknown> | undefined)?.[part], want) as Record<string, unknown>;
+      for (const field of ["stack", "sourceURL", "position"])
+        if (!observed || !Object.hasOwn(observed, field) || !Bun.deepEquals(observed[field], required[field]))
+          unequal[`${prefix}.${field}`] = { cap: observed?.[field], want: required[field] };
+    }
+  const pending = rsOraclePending(cell, k, t);
+  if (pending)
+    for (const [path, value] of Object.entries(rsPendingAssertions(cell).literal)) {
+      if (!path.endsWith(".error.position") && !path.endsWith(".error.sourceURL")) continue;
+      const observed = (path.match(/[^.[\]]+/g) ?? []).reduce<unknown>((at, key) =>
+        (at as Record<string, unknown> | undefined)?.[key], k);
+      if (!Bun.deepEquals(observed, value)) unequal[path] = { cap: observed, want: value };
+    }
+  for (const path of differences(got, want)) {
+    if (rsUnresolved(pending, path) || rsObservedMetadata(cell, path)) continue;
+    const parts = path.match(/[^.[\]]+/g) ?? [];
+    if (left.has(parts[0]) || left.has(`${parts[0]}.${parts[1]}`)) continue;
+    const read = (record: unknown) =>
+      parts.reduce<unknown>((at, part) => (at as Record<string, unknown> | undefined)?.[part], record);
+    unequal[path] = { cap: read(got), want: read(want) };
+  }
+  if (cap.exitCode !== twin.exitCode) unequal.exitCode = { cap: cap.exitCode, want: twin.exitCode };
+  const stderr = (run: ChildRun) => cell.launch === "test-isolate"
+    ? run.stderr.replace(/ \[[\d.]+\s?m?s\]/gm, "").replace(/^bun test v[^\n]*$/gm, "bun test <version>")
+    : run.stderr;
+  if (stderr(cap) !== stderr(twin)) unequal.stderr = { cap: cap.stderr, want: twin.stderr };
+  if (cap.signalCode !== undefined && cap.signalCode !== null && cap.signalCode !== 0)
+    unequal.signalCode = { cap: cap.signalCode, want: null };
+  if (!cell.nullLoad && ["carrier/take-commonjs-text", "carrier/take-data-value", "carrier/take-replaced-handler"].includes(cell.named ?? "")) {
+    const calls = k.tableCalls as { fn: string; key: string; text: number; user: unknown }[];
+    const loads = calls.filter(call => call.fn === "load" && call.key === `<dir>/r.js?${Q}`);
+    const gotLoads = loads.map(({ key, text, user }) => ({ key, text, user }));
+    const wantLoads = [
+      { key: `<dir>/r.js?${Q}`, text: 1, user: null },
+      { key: `<dir>/r.js?${Q}`, text: 2, user: null },
+    ];
+    if (!Bun.deepEquals(gotLoads, wantLoads))
+      unequal["tableCalls.r.loads"] = { cap: gotLoads, want: wantLoads };
+  }
+  Object.assign(unequal, rsFileReadControl(cell, k, "cap"));
+  const wrongCalls = rsTableContract(k.tableCalls as { fn: string; key?: string; text?: number }[]);
+  if (wrongCalls.length)
+    unequal.tableCalls = { cap: wrongCalls, want: "loads of the cell's keys, numbered from 1 per key" };
+  const size = rsSizeVerdict(cell, k);
+  if (size.status === "failed" || size.status === "malformed") unequal.sizeAssertion = { cap: size, want: size.want };
+  const fields = Object.keys(unequal);
+  if (fields.length)
+    throw new Unequal(
+      "cap",
+      fields.join(", "),
+      Object.fromEntries(fields.map(field => [field, unequal[field].cap])),
+      Object.fromEntries(fields.map(field => [field, unequal[field].want])),
+      label ? `twin (${label.ruling}: ${label.fields.join(", ")} left out)` : RS_CARRIER_CONTRACT,
+    );
+  if (pending)
+    throw new Unequal("disposition", "oracle", pending.fields, pending.rule,
+      "a guarded per-field contract; native hook-text is not a whole-record oracle");
+}
+
+const RS_SIZE_BATCHES = 20;
+const RS_SIZE_FETCHES = 64;
+const RS_SIZE_ALLOWANCE = 8;
+type RsSizeRead = { inBatch: unknown; after: unknown };
+type RsSize = {
+  status: string;
+  reason?: string;
+  baseline?: unknown;
+  reads?: RsSizeRead[];
+  want?: string;
+  wrong?: unknown[];
+};
+function rsSizeVerdict(cell: RsCell, cap: Record<string, unknown>): RsSize {
+  if (rsConsumedLifecycle(cell) === "unreferenced") {
+    const size = cap.sizeAssertion as RsSize | undefined;
+    const want = "one pending claimed fetch registers before handle release, then the index returns to its pre-fetch baseline after GC";
+    if (size?.status === "unavailable" && typeof size.reason === "string" && !("reads" in size) && !("baseline" in size))
+      return { status: "unavailable", reason: size.reason, want: "not measured" };
+    if (size?.status !== "measured" || typeof size.baseline !== "number" || !Number.isInteger(size.baseline) || size.baseline < 0 ||
+        !Array.isArray(size.reads) || size.reads.length !== 1)
+      return { status: "malformed", reason: "no single before/release/after measurement", want };
+    const { inBatch, after } = size.reads[0];
+    const wrong = typeof inBatch === "number" && Number.isInteger(inBatch) && inBatch > size.baseline &&
+      typeof after === "number" && Number.isInteger(after) && after >= 0 && after <= size.baseline
+      ? [] : [{ baseline: size.baseline, inBatch, after }];
+    return { status: wrong.length ? "failed" : "passed", baseline: size.baseline, reads: size.reads, want, wrong };
+  }
+  if (cell.named !== "carrier/abandonment-without-take") return { status: "not part of this cell" };
+  const size = cap.sizeAssertion as RsSize | undefined;
+  const want = `${RS_SIZE_BATCHES} batches, each read in the batch at least ${RS_SIZE_FETCHES - RS_SIZE_ALLOWANCE} above the size before it, and each read after its collections at most ${RS_SIZE_ALLOWANCE} above the baseline`;
+  if (size?.status === "unavailable" && typeof size.reason === "string" && !("reads" in size) && !("baseline" in size))
+    return { status: "unavailable", reason: size.reason, want: "not measured" };
+  if (size?.status !== "measured" || !Array.isArray(size.reads) || typeof size.baseline !== "number")
+    return { status: "malformed", reason: "the cap recorded neither a measurement nor its absence", want };
+  const baseline = size.baseline;
+  const wrong: unknown[] = [];
+  let before = baseline;
+  size.reads.forEach(({ inBatch, after }, n) => {
+    if (typeof inBatch !== "number" || inBatch - before < RS_SIZE_FETCHES - RS_SIZE_ALLOWANCE)
+      wrong.push({ batch: n + 1, inBatch, before });
+    if (typeof after !== "number" || after - baseline > RS_SIZE_ALLOWANCE)
+      wrong.push({ batch: n + 1, after, baseline });
+    if (typeof after === "number") before = after;
+  });
+  if (size.reads.length !== RS_SIZE_BATCHES) wrong.push({ batches: size.reads.length });
+  return { status: wrong.length ? "failed" : "passed", baseline, reads: size.reads, want, wrong };
+}
+
+function rsNeedsArchitect(id: string, runs: Record<string, ChildRun>) {
+  if (!id.includes("worker-terminated-mid-import") && !id.includes("never-settles-realm-teardown") &&
+      id !== "named/carrier/consumed/claimed-pending/worker-terminated") return undefined;
+  const codes = Object.fromEntries(Object.entries(runs).map(([role, run]) => {
+    const record = run.record as unknown as { extra?: { realm?: { terminated?: { value?: { json?: { code?: number } } } } } } | null;
+    return [role, record?.extra?.realm?.terminated?.value?.json?.code];
+  }));
+  if (!Object.values(codes).includes(1)) return undefined;
+  return { codes, reason: "Worker close-code 1 requires architect disposition; first-run H' release is the historical first observation" };
+}
+function diagnosticsMatch(family: string, id: string) {
+  if (family === "rv11") {
+    const cell = cells.find(cell => cell.id === id);
+    return cell?.producer !== "table-own" && cell?.producer !== "table-own-over-hook";
+  }
+  if (["meet", "own", "native", ""].includes(family)) {
+    const cell = recordCells.find(cell => cell.id === id || cell.id === `${family}/${id}`);
+    return cell?.family === "native" || (cell?.decision !== "table-own" && cell?.error === "none");
+  }
+  if (family === "re-entry") {
+    const cell = reentryCells.find(cell => cell.id === id);
+    return !["keyOf", "load", "compiled"].includes(cell?.point ?? "");
+  }
+  if (family === "missing-file") {
+    const cell = mfCells.find(cell => cell.id === id);
+    return !cell?.wantFrom && !cell?.shape.programs.twin.config.hooks.some(hook => hook.role === "stand-in");
+  }
+  if (family === "rs") {
+    const cell = rsCells.find(cell => cell.id === (rsReplayAliases[id] ?? id));
+    return !cell || !!rsConsumedLifecycle(cell) || (!RS_CROSS_STAGE[cell.named ?? ""] &&
+      !cell.named?.startsWith("carrier/persistent-provider-"));
+  }
+  return true;
+}
+function matrixNeedsArchitect(family: string, id: string, runs: Record<string, ChildRun>, diagnostics: string[]) {
+  const worker = family === "rs" ? rsNeedsArchitect(id, runs) : undefined;
+  const cell = family === "rs" ? rsCells.find(cell => cell.id === (rsReplayAliases[id] ?? id)) : undefined;
+  const pending = cell && runs.cap?.record && runs.twin?.record
+    ? rsOraclePending(cell, runs.cap.record as unknown as Record<string, unknown>, runs.twin.record as unknown as Record<string, unknown>)
+    : undefined;
+  return worker || pending || diagnostics.length ? {
+    ...worker,
+    ...(pending ? { oracle: pending } : {}),
+    ...(diagnostics.length ? { diagnostics: {
+      fields: diagnostics,
+      reason: "New diagnostic fields have no matching native stage or stated contract; raw values remain recorded.",
+    } } : {}),
+  } : undefined;
+}
+/** Rejudges saved runs without writing records or starting a child runtime. Unknown cells are rejected. */
+export function replayMatrixCell(family: string, id: string, input: Record<string, unknown>) {
+  const runs = Object.fromEntries(
+    Object.entries(input).filter(([name]) => ["twin", "cap", "twinAlone", "capAlone", "twin-uninstrumented", "cap-uninstrumented"].includes(name))
+      .map(([name, run]) => [name, structuredClone(run)]),
+  ) as Record<string, ChildRun>;
+  let judgement: () => void;
+  let selfCheck: () => void;
+  if (family === "rs") {
+    const cell = rsCells.find(cell => cell.id === (rsReplayAliases[id] ?? id));
+    if (!cell) throw new Error(`Unknown rs cell: ${id}`);
+    judgement = () => rsJudge(cell, runs.twin, runs.cap);
+    selfCheck = () => {
+      same("twin self-check", "exitCode", runs.twin.exitCode, 0);
+      same("twin self-check", "tableCalls", runs.twin.record?.tableCalls, []);
+    };
+  } else if (family === "rf") {
+    const cell = rfCells.find(cell => cell.id === id);
+    if (!cell) throw new Error(`Unknown rf cell: ${id}`);
+    judgement = () => rfJudge(cell, runs.twin, runs.cap);
+    selfCheck = () => {
+      same("twin self-check", "exitCode", runs.twin.exitCode, 0);
+      same("twin self-check", "tableCalls", runs.twin.record?.tableCalls, []);
+    };
+  } else if (family === "rv11") {
+    const cell = cells.find(cell => cell.id === id);
+    if (!cell) throw new Error(`Unknown rv11 cell: ${id}`);
+    const program = cell.slot.program(cell);
+    judgement = () => judge(cell, program, runs as Runs);
+    selfCheck = () => twinSelfChecks(cell, program, runs.twin);
+  } else if (["meet", "own", "native"].includes(family)) {
+    const cell = recordCells.find(cell => cell.id === `${family}/${id}` || (cell.id === id && cell.family === family));
+    if (!cell) throw new Error(`Unknown ${family} cell: ${id}`);
+    judgement = () => recordJudge(cell, runs.twin, runs.cap);
+    selfCheck = () => same("twin self-check", "exitCode", runs.twin.exitCode, 0);
+  } else if (family === "re-entry") {
+    const cell = reentryCells.find(cell => cell.id === id);
+    if (!cell) throw new Error(`Unknown re-entry cell: ${id}`);
+    judgement = () => reentryJudge(cell, runs.twin, runs.cap);
+    selfCheck = () => same("twin self-check", "exitCode", runs.twin.exitCode, 0);
+  } else if (family === "window") {
+    if (!(id in WINDOW_FILES)) throw new Error(`Unknown window cell: ${id}`);
+    judgement = () => windowJudge(id, runs.twin, runs.cap);
+    selfCheck = () => same("twin self-check", "exitCode", runs.twin.exitCode, 0);
+  } else if (family === "provenance") {
+    const cell = provenanceCells.find(cell => cell.id === id);
+    if (!cell) throw new Error(`Unknown provenance cell: ${id}`);
+    judgement = () => provenanceJudge(cell, runs.twin, runs.cap);
+    selfCheck = () => same("twin self-check", "exitCode", runs.twin.exitCode, 0);
+  } else if (family === "stale-data") {
+    if (!(id in STALE_DATA)) throw new Error(`Unknown stale-data cell: ${id}`);
+    judgement = () => staleDataJudge(id, runs.twin, runs.cap);
+    selfCheck = () => same("twin self-check", "exitCode", runs.twin.exitCode, 0);
+  } else if (family === "supersede") {
+    const [scenario, suffix] = id.split("/");
+    if (!(scenario in SUPERSEDE_EDGES)) throw new Error(`Unknown supersede cell: ${id}`);
+    const control = suffix ? supersedeControls.find(control => control.scenario === scenario && suffix === `control-${control.extra}`) : undefined;
+    if (suffix && !control) throw new Error(`Unknown supersede control: ${id}`);
+    judgement = () => {
+      if (!control) return supersedeJudge(scenario as keyof typeof SUPERSEDE_EDGES, runs.twin, runs.cap);
+      let refused: unknown;
+      try {
+        supersedeJudge(scenario as keyof typeof SUPERSEDE_EDGES, runs.twin, runs.cap);
+      } catch (error) {
+        refused = error;
+      }
+      same("cap", "rejected field", refused instanceof Unequal ? refused.field : null, "tableCalls", "the planted table call");
+      same("cap", "refused tableCalls", refused instanceof Unequal ? refused.got : null, control.tableCalls, "the precise extra call");
+    };
+    selfCheck = () => same("twin self-check", "exitCode", runs.twin.exitCode, 0);
+  } else if (family === "overlap") {
+    const control = overlapLabelControls.find(([cell]) => cell.id === id);
+    const cell = overlapCells.find(cell => cell.id === id) ?? control?.[0];
+    if (!cell) throw new Error(`Unknown overlap cell: ${id}`);
+    judgement = () => {
+      if (!control) return overlapJudge(cell, runs.twin, runs.twinAlone, runs.cap, runs.capAlone);
+      let refused: unknown;
+      try {
+        overlapJudge(cell, runs.twin, runs.twinAlone, runs.cap, runs.capAlone);
+      } catch (error) {
+        refused = error;
+      }
+      same("cap", "rejected field", refused instanceof Unequal ? refused.field : null, "label", "the unmade-key label guard");
+      same("cap", "refused makings", refused instanceof Unequal ? refused.got : null, control[1], "the unmade key's recorded makings");
+    };
+    selfCheck = () => {
+      same("twin self-check", "exitCode", runs.twin.exitCode, 0);
+      same("twin self-check", "alone exitCode", runs.twinAlone.exitCode, 0);
+    };
+  } else if (family === "missing-file") {
+    const cell = mfCells.find(cell => cell.id === id);
+    if (!cell) throw new Error(`Unknown missing-file cell: ${id}`);
+    judgement = () => mfJudge(cell, runs.twin, runs.cap);
+    selfCheck = () => {
+      same("twin self-check", "exitCode", runs.twin.exitCode, cell.exit ?? 0);
+      const record = runs.twin.record as unknown as MfRecord;
+      cell.twinCheck?.(record);
+      same("twin self-check", "requests present", record.requests.length > 0, true);
+    };
+  } else if (family === "observer" && id === "K13-wrong-code") {
+    delete runs.cap;
+    judgement = selfCheck = () => {
+      same("twin self-check", "exitCode", runs.twin.exitCode, 0);
+      const record = runs.twin.record as unknown as { request: { error: ErrorRec } };
+      same("twin self-check", "request.error.code", record.request.error.code, "ERR_MODULE_NOT_FOUND");
+      const wrong = structuredClone(record);
+      wrong.request.error.code = "MODULE_NOT_FOUND";
+      same("cap", "unequal fields", differences(wrong, record), ["request.error.code"]);
+    };
+  } else if (family === "observer" && OBSERVER_QUERY_IDS.includes(id)) {
+    judgement = selfCheck = () => queryCorruptionControl(id);
+  } else throw new Error(`Unknown matrix family/cell: ${family}/${id}`);
+  const { failure, diagnostics } = recordedFailure(runs, judgement, selfCheck, diagnosticsMatch(family, id));
+  const needsArchitect = matrixNeedsArchitect(family, id, runs, diagnostics);
+  return { ...verdictOf(id, failure), ...(needsArchitect ? { needsArchitect } : {}) };
+}
+async function runRsCell(cell: RsCell) {
+  const twinExe = await officialTwinExe();
+  let twin: ChildRun;
+  let cap: ChildRun;
+  if (cell.launch === "compiled-commonjs") {
+    twin = await runChild(twinExe, rsFiles(cell, false), "twin", false, [], cell.launch);
+    cap = await runChild(harness().bunExe(), rsFiles(cell, true), "cap", false, [], cell.launch);
+  } else {
+    [twin, cap] = await Promise.all([
+      runChild(twinExe, rsFiles(cell, false), "twin", false, [], cell.launch),
+      runChild(harness().bunExe(), rsFiles(cell, true), "cap", false, [], cell.launch),
+    ]);
+  }
+  if (cap.record && (cell.named === "carrier/abandonment-without-take" || rsConsumedLifecycle(cell) === "unreferenced"))
+    writeCellRecords("rs", cell.id, {
+      sizeAssertion: { id: cell.id, ...rsSizeVerdict(cell, cap.record as unknown as Record<string, unknown>) },
+    });
+  judgeRecorded("rs", cell.id, { twin, cap }, () => rsJudge(cell, twin, cap), () => {
+    same("twin self-check", "exitCode", twin.exitCode, 0);
+    same("twin self-check", "tableCalls", twin.record?.tableCalls, []);
+  });
+}
+
+const RS_CATALOG_NEW: Record<string, true> = {
+  "carrier/entry-captured-before-removal": true, "carrier/take-inside-table-load": true,
+  "carrier/take-inside-answer-validation-getter": true, "carrier/take-inside-table-load/no-take": true,
+  "carrier/pending-take-cache-absent-at-settle": true, "carrier/pending-take-cache-absent-at-settle/no-take": true,
+  "carrier/sync-no-hook-read-for-itself": true,
+};
+const RS_CATALOG_CHANGED: Record<string, true> = {
+  "carrier/replaced-by-module-from-setup": true, "carrier/replaced-by-module-through-kept-build": true,
+};
+const RS_CATALOG_NATIVE_FIELDS = ["request", "inner", "nested", "cache", "later", "importedAgain",
+  "cacheAtEnd", "modules", "identity", "evaluations", "hookCalls", "extra"];
+function rsCatalogSet(record: Record<string, unknown>, path: string, value: unknown) {
+  const parts = path.match(/[^.[\]]+/g)!;
+  let at = record as Record<string, unknown>;
+  for (const [n, part] of parts.slice(0, -1).entries())
+    at = (at[part] ??= /^\d+$/.test(parts[n + 1]) ? [] : {}) as Record<string, unknown>;
+  at[parts.at(-1)!] = value;
+}
+export function oracleCatalog() {
+  const contractReason = RS_CARRIER_CONTRACT;
+  const rsCatalog = rsCells.map(cell => {
+    const name = cell.named ?? "";
+    const lifecycle = rsConsumedLifecycle(cell);
+    const nativeReason = lifecycle
+      ? "carrier-v8 sections 3,4,6: the same consumedRequire post-provide removal/A-restoration recipe reaches a new pending hook on both sides. rsConsumedLifecycleGuard checks serialized refusal/cache stages before Worker termination or release of every test-owned handle; no private claimed bit is asserted. Each refusal prefix's whole stack comes from that same prefix in rsPlain(native), with only exact twin.mjs-to-cap.mjs frame-location roles mapped. Position and sourceURL remain contract literals."
+      : cell.launch === "compiled-commonjs"
+        ? "N's embedded unread-probe import derives builtin bind-existing-without-text, failure/removal and zero body. The native disk pending/require/refetch gives the remaining observer fields. ModuleLoader.cpp:1248 precedes :1332, so cap omits only native refetch hook call 3; later native hook counts shift by one. rsPlain applies that source-ordered field mapping."
+      : name.startsWith("carrier/consumed/")
+      ? `consumedRequire/${name.slice("carrier/consumed/".length)}: the same named user hook acquisition and loader state on N, established by rsConsumedPremise; W JSModuleLoader.cpp:400-425 separates Pending refetch from settled reuse; carrier-v8 sections 1-4 retain this native operation and CommonJS.ts:132-176 completes require. Table-owned and provider stages use their separate field rules.`
+      : name.startsWith("carrier/replaced-by-module-") || name.startsWith("carrier/persistent-provider-")
+        ? `${name}: the require-stage hook removes the captured entry, then its already-acquired text is served once without a table re-acquisition (carrier-v8 section 1 deliverRequireDecision). Native provideFetch and the same synchronous source drain return the replacement entry namespace; CommonJS.ts:132-176 binds that namespace to A. E1's later continuation and provider reach are separate stages.`
+        : cell.nullLoad
+          ? `${name}/load-null: RS_CHILD's same hook-only lifecycle, table load always null; compare native hook order, request/cache/loaded/children/identity/body and later reaches without a CommonJS-answer substitution.`
+          : `RS_CHILD ${cell.id}: the matching native require/body/handler operation of route=${cell.route}, placer=${cell.placer}, moment=${cell.moment}, kind=${cell.kind}, loaded=${cell.loaded}; rsPlain maps only permitted key diagnostics and explicit module filenames. Table-owned stages have separate contract rules.`;
+    const pending = !!rsOraclePending(cell, {}, {});
+    const carrier = (!cell.nullLoad || name.startsWith("carrier/persistent-provider-")) && !!rsCarrierWant(cell);
+    const takes = !cell.nullLoad && !!rsTakeOverrides(cell);
+    const worker = name === "carrier/worker-terminated-mid-import" || name === "carrier/never-settles-realm-teardown" ||
+      lifecycle === "worker";
+    const newFixture = !!RS_CATALOG_NEW[name] || name.startsWith("carrier/persistent-provider-") ||
+      name.startsWith("carrier/consumed/");
+    const changed = !!RS_CATALOG_CHANGED[name] || newFixture || worker;
+    const expectedRecord: Record<string, unknown> = {};
+    const fieldRules: Record<string, unknown>[] = [];
+    const exclusions: { field: string; reason: string }[] = [];
+    const rule = (field: string, mode: string, reason: string, expected?: unknown) => {
+      fieldRules.push({ field, mode, reason, provenance: mode === "native-twin" ? nativeReason : reason,
+        ...(mode === "contract-literal" ? { expected } : {}) });
+      if (mode === "excluded-unmatched-stage") exclusions.push({ field, reason });
+    };
+    if (carrier) {
+      const expected = rsCarrierWant(cell)!;
+      const sourceReason = RS_CROSS_STAGE[name] ?? contractReason;
+      const append = (value: unknown, field: string) => {
+        if (rsUnresolved(rsOraclePending(cell, {}, {}), field) || rsObservedMetadata(cell, field)) return;
+        if (value === undefined) {
+          rule(field, "native-twin", nativeReason);
+          return;
+        }
+        if (value !== null && typeof value === "object" && Object.keys(value).length) {
+          for (const [key, child] of Object.entries(value))
+            append(child, Array.isArray(value) ? `${field}[${key}]` : field ? `${field}.${key}` : key);
+          return;
+        }
+        rule(field, "contract-literal", sourceReason, value);
+        rsCatalogSet(expectedRecord, field, value);
+      };
+      for (const [field, value] of Object.entries(expected))
+        if (field !== "tableCalls" && field !== "hookCalls") append(value, field);
+      const hooks = expected.hookCalls as Record<string, unknown>[];
+      if (hooks.length) {
+        rule("hookCalls", "excluded-unmatched-stage",
+          "Observed-only raw ord metadata; rsJudge compares every other recorded hook property and exact callback count/order.");
+        for (const [n, call] of hooks.entries())
+          for (const [field, value] of Object.entries(call))
+            rule(`hookCalls[${n}].${field}`, "contract-literal", sourceReason, value);
+      } else rule("hookCalls", "contract-literal", sourceReason, []);
+      expectedRecord.hookCalls = hooks;
+      const byKey = rsCallsByKey(rsCarrierExpectedCalls(cell)!);
+      rule("tableCalls", "excluded-unmatched-stage",
+        "Raw ord is observed-only metadata, not a numeric contract. Every other raw property is compared in derived.tableCallsByKey, preserving same-key order; cross-key order has no oracle.");
+      rule("derived.tableCallsByKey", "contract-literal",
+        `${sourceReason} RS_CHILD registerLoad records fn/key/path/text/user; callback phase/step are not recorded by this fixture. rsCarrierCalls drops only ord and compares each same-key callback sequence.`, byKey);
+      rsCatalogSet(expectedRecord, "derived.tableCallsByKey", byKey);
+      const order = rsCarrierOrder(cell);
+      if (order) {
+        rule("derived.carrierCallbackOrder", "contract-literal",
+          `${sourceReason} Only the fixture's synchronous acquisition and later awaited stages impose this order. Raw ord values are retained but only their relative order is used.`, order);
+        rsCatalogSet(expectedRecord, "derived.carrierCallbackOrder", order);
+      }
+      rule("sizeAssertion", "excluded-unmatched-stage", "Cap-only keyedFetchIndexSize; no native count or cleanup claim.");
+      for (const field of rsOraclePending(cell, {}, {})?.fields ?? [])
+        rule(field, "excluded-unmatched-stage", RS_CROSS_STAGE[name]);
+      if (name === "carrier/consumed/claimed-pending/worker-terminated" ||
+          name === "carrier/consumed/claimed-pending/unreferenced-continuation") {
+        const prefix = name.endsWith("/worker-terminated") ? "extra.realm.messages[0].lifecycle" : "extra.lifecycle.pending";
+        for (const array of ["hookCalls", "tableCalls"])
+          rule(`${prefix}.${array}`, "excluded-unmatched-stage",
+            "Only raw ord is observed-only metadata; the more specific literal rules compare every recorded callback field.");
+        if (name.endsWith("/worker-terminated"))
+          for (const field of ["extra.realm.closeCode", "extra.realm.needsArchitect", "extra.realm.terminated.value.json.code"])
+            rule(field, "excluded-unmatched-stage",
+              "rsConsumedLifecycleGuard checks code domain {0,1}, close-code consistency and mandatory needsArchitect marker for 1; no native equality or numeric literal.");
+      }
+    } else if (takes) {
+      const overrides = rsTakeOverrides(cell)!;
+      for (const field of RS_CATALOG_NATIVE_FIELDS) {
+        if (field === "identity") {
+          for (const [pair, value] of Object.entries(overrides.identity as Record<string, unknown>)) {
+            rule(`identity.${pair}`, "contract-literal", "Nonqualifying take: outer answer stays outside cached A; require-side A remains.", value);
+            rsCatalogSet(expectedRecord, `identity.${pair}`, value);
+          }
+          rule("identity", "native-twin", nativeReason);
+        } else if (field in overrides) {
+          rule(field, "contract-literal", "Nonqualifying take: outer answer stays outside cached A; require-side A remains.", overrides[field]);
+          expectedRecord[field] = overrides[field];
+        } else rule(field, "native-twin", nativeReason);
+      }
+      rule("tableCalls", "excluded-unmatched-stage", "rsTableContract: per-key consecutive load text numbers; no native table.");
+      const loads = [1, 2].map(text => ({ key: `<dir>/r.js?${Q}`, text, user: null }));
+      rule("derived.rLoads", "contract-literal",
+        "Derived view: raw tableCalls with fn=load and key r.js, keeping key/text/user; both nonqualifying take loads, not a carrier mark.", loads);
+      rsCatalogSet(expectedRecord, "derived.rLoads", loads);
+    } else {
+      for (const field of RS_CATALOG_NATIVE_FIELDS) rule(field, "native-twin", nativeReason);
+      rule("tableCalls", "excluded-unmatched-stage", "rsTableContract: per-key consecutive load text numbers; no native table.");
+    }
+    if (!pending && !carrier) {
+      rule("sizeAssertion", "excluded-unmatched-stage", "Cap-only keyedFetchIndexSize; unavailable carries no count and proves no cleanup.");
+    }
+    if (worker && lifecycle !== "worker") {
+      rule("extra.realm.terminated.value.json.code", "excluded-unmatched-stage",
+        "Source-derived intentional-termination close-code domain {0,1}, not native equality.");
+      if (!cell.nullLoad && name === "carrier/never-settles-realm-teardown") {
+        rule("extra.realm.messages[1].required.value", "contract-literal",
+          "Fork CommonJS exports serialize as {\"answer\":true}.", '{"answer":true}');
+        rsCatalogSet(expectedRecord, "extra.realm.messages[1].required.value", '{"answer":true}');
+      }
+    }
+    const label = rsLabelOf(cell);
+    for (const field of label?.fields ?? []) {
+      const prior = fieldRules.findIndex(rule => rule.field === field);
+      if (prior >= 0) fieldRules.splice(prior, 1);
+      rule(field, "excluded-unmatched-stage", label!.ruling);
+    }
+    if (RS_REFETCH_NO_MATCH.some(mode => name === `carrier/consumed/${mode}`) ||
+        name === "carrier/consumed/fetching-pending/file-read" || name === "carrier/consumed/fetching-pending/compiled-builtin") {
+      const count = 2;
+      const integrity = "rsFileReadControl treats cap probe integrity as setup and twin integrity as a native self-check. Actual numbered hook stages before the unique return stage determine whether a callback assigned hookCall/hookOrd: requiring calls after 2, call 2 for both roles of the no-match controls, or a cap compiled-builtin or file-read requiring call. Both reference fields must be present exactly when such a callback ran and identify its last event. Table events must be load/compiled with a string key or keyOf with a string path. Hooks and table events have safe positive ordered ordinals whose merged sequence is the observer's complete shared counter; arbitrary interleaving is allowed. Event shapes and identities are validated before window filtering. The return boundary, hook count and cache/evaluation snapshot must agree with that trace.";
+      const behavior = "Cap behavior, not setup: two synchronous acquisitions stay fixed even when a well-recorded callback is absent and hookCall/hookOrd are absent. File-read and the no-match controls clear registrations in decided call 2, so every later synchronous ask finds no callback; the no-match controls apply the same change to the native twin. Compiled builtin precedes native ask 3. Count mismatches are collected beside all other cap differences.";
+      rule("refetchProbe", "excluded-unmatched-stage", `Raw probe and hook/table ordinals are retained and judged by the leaf rules and relational guard, not whole-native ordinal equality. ${integrity}`);
+      rule("refetchProbe.hookCall", "contract-literal", behavior, count);
+      rule("refetchProbe.hooksAtReturn", "contract-literal", behavior, count);
+      rule("refetchProbe.hookOrd", "excluded-unmatched-stage", integrity);
+      rule("refetchProbe.returnedOrd", "excluded-unmatched-stage", integrity);
+      rule("refetchProbe.evaluations", "native-twin", `${nativeReason} ${integrity}`);
+      rule("refetchProbe.cacheAbsent", "native-twin", `${nativeReason} ${integrity}`);
+      rsCatalogSet(expectedRecord, "refetchProbe.hookCall", count);
+      rsCatalogSet(expectedRecord, "refetchProbe.hooksAtReturn", count);
+      if (name.endsWith("/file-read")) {
+        rule("tableCalls.refetch.load", "contract-literal",
+          "Derived view: load keys with hookOrd < ord <= returnedOrd after validating all table ordinals against the shared hook/table counter. An absent fallback has no hook ordinal and an empty derived window. The required keyed null-table load remains cap behavior; absence is collected as a cap failure.",
+          [`<dir>/r.js?${Q}`]);
+        rsCatalogSet(expectedRecord, "tableCalls.refetch.load", [`<dir>/r.js?${Q}`]);
+      }
+      rule("tableCalls.refetch.compiled", "contract-literal",
+        "Derived view: compiled callbacks with hookOrd < ord <= returnedOrd after shared-counter validation; an absent fallback has an empty derived window, not an invented ordinal. Carrier-v8 section 2.2 requires no notification for the import-style read of existing A; a mismatch is collected as a cap failure.", []);
+      rsCatalogSet(expectedRecord, "tableCalls.refetch.compiled", []);
+    }
+    rule("exitCode", "native-twin", nativeReason);
+    rule("stderr", "native-twin", cell.launch === "test-isolate"
+      ? "Raw stderr retained; comparison removes test-run version and duration brackets only." : nativeReason);
+    rule("signalCode", "contract-literal", "Observed absence of a signal; not-recorded is never assumed absent.", null);
+    const provenance = RS_CROSS_STAGE[name] && (carrier || pending) ? RS_CROSS_STAGE[name] :
+      carrier ? contractReason : takes ? "Nonqualifying take: no CommonJS-answer notification; outer answer distinct from cached A." :
+      worker ? "Worker close-code domain {0,1} from VirtualMachine.rs:5866-5878 and web_worker.rs:870-879." : nativeReason;
+    const changedObservation = changed ? {
+      reason: name === "carrier/consumed/fetching-settled"
+        ? "Changed fixture: one trigger microtask separates fulfilled Fetching from its queued record-making reaction; old synchronous-trigger records do not establish this premise."
+        : name.startsWith("carrier/consumed/fetching-pending/") && RS_CROSS_STAGE[name]
+          ? "Changed fixture: the cap's synchronous require meets no user hook, so its table answers undecided; retained records measure a matched hook's refused undefined answer."
+        : name === "carrier/consumed/fetching-pending/file-read"
+          ? "Changed fixture: the cap's refetch after the require's decided hook call meets no user hook, so the null table reads the file; retained records measure a matched hook's refused undefined answer."
+        : RS_REFETCH_NO_MATCH.some(mode => name === `carrier/consumed/${mode}`)
+          ? "Changed fixture in both roles: clear hooks inside decided call 2 and reinstall after require; the refetch meets no callback. Historical refused-answer records do not establish either corrected post-ask route. Only hook-dependent fields change; every non-hook native comparison remains."
+        : newFixture ? "New fixture/control: no retained observation exists." :
+        worker ? "Changed Worker observer records error events, handshake, close and child signal." :
+          "Changed removal-only fixture: retained records and /load-null counterparts need new observations.",
+      newObservationRequirements: [
+        "Complete cap and twin records: request, inner, nested, cache, later, importedAgain, cacheAtEnd, modules, identity, evaluations, hookCalls, tableCalls and extra; exitCode, signalCode and stderr.",
+        ...(name.startsWith("carrier/consumed/") ? [
+          lifecycle
+            ? "rsConsumedLifecycleGuard, not the generic rsConsumedPremise, must validate the nested snapshot's removal, A restoration, pending hook, TypeError and immediate cache cleanup."
+            : "rsConsumedPremise must establish the named native window; record hook/validator/default/export getters, entry removal and A restoration where applicable.",
+          ...(name === "carrier/consumed/fetching-settled" ? ["extra.settledRequire: one acquisition, zero K table loads, and the exact outer namespace identity. The trigger schedules one microtask after the original fetch-promise forwarding job and before its record-making reaction; observe the changed fixture before claiming the settled-Fetching premise."] : []),
+          ...(name.startsWith("carrier/consumed/provider/") ? ["First-hook provider installation, providerCalls/providerAsked, keyOfPaths/keyOfAsked and ownedSetup when applicable."] : []),
+          ...(name.startsWith("carrier/consumed/fetching-pending/") ? ["extra.requireReturned cache/evaluation snapshot; retain original outer settlement and all later requests."] : []),
+          ...(name.startsWith("carrier/consumed/claimed-pending/") ? ["claimed-pending-hook, synchronous refusal/cache snapshot, variant action and subsequent settlement or explicit teardown."] : []),
+          ...(lifecycle === "worker" ? ["Exactly one serialized refusal handshake; messages/termination/close order; raw Worker error events, actual close code, needsArchitect for 1; successful later parent request."] : []),
+          ...(lifecycle === "unreferenced" ? ["The promise/resolver-owning frame returned, hooks/installers/closures/maps released every handle, both hook WeakRefs observed after GC, later request succeeded; cap index size is measured only where exported, otherwise unavailable with no count."] : []),
+          ...(cell.launch ? [
+            `Explicit child launch ${cell.launch}; retain launch.argv/stdout and compiled build argv/stdout/stderr/exit/signal.`,
+            "refetchProbe bounds the synchronous fallback; compiled/embed and isolation/Program premises must pass on N before cap judgment.",
+          ] : []),
+        ] : []),
+      ],
+      provenance,
+    } : null;
+    return {
+      id: cell.id,
+      class: pending ? "unresolved-cross-stage" : carrier ? "guarded-carrier-contract" :
+        takes ? "nonqualifying-take" : cell.nullLoad ? "null-lifecycle" : worker ? "worker-realm" : "native-twin",
+      newFixture, provenance,
+      expectedRecord: Object.keys(expectedRecord).length ? expectedRecord : null,
+      fieldRules,
+      retainedAssertions: ["Complete raw record; no field passes through missing data.",
+        "rsTableContract per-key load numbering", "exitCode", "signalCode", "stderr"],
+      unmatchedStageExclusions: exclusions,
+      changedObservation,
+    };
+  });
+  const changedNonRsCells: Record<string, unknown>[] = [];
+  for (const cell of mfCells) {
+    const nativeKey = cell.shape.programs.twin.config.ops.some(op => op.op === "owned" && op.nativeKey);
+    if (nativeKey) {
+      const premise = cell.id.split("/")[2] === "none";
+      changedNonRsCells.push({ family: "missing-file", id: cell.id,
+        reason: "Two-phase native queried twin: owner.require.resolve(written, options) then owner.require(K, options).",
+        newObservationRequirements: [
+          "setup native-key-request with written, owner filename, resolvedWritten, requestedKey and the resolution's onResolve trace; requests, hooks with exact importers, children, identities.",
+          ...(premise ? ["A no-change present or unchanged query-dir twin without that successful setup entry fails its twin self-check."] : []),
+        ],
+        provenance: "repair-v6 section 2.8 R11 exact-key routing; e751811d owner require.resolve validation; grouped disposition two-phase native queried twins." });
+    }
+    if (cell.id.split("/")[1] === "query-dir" && cell.pathMap)
+      changedNonRsCells.push({ family: "missing-file", id: cell.id,
+        reason: "Question-free native twin: a graph subject under a ? directory is compared with native Bun's same layout without ?, through an explicit path map.",
+        newObservationRequirements: ["The twin under the question-free layout: requests, user hooks, bodies, children, identities, unhandled rejections, exit code, signal and stderr. Its observation alone supplies the expectation; no retained twin or cap value stands for it."],
+        provenance: "33e1c6b1 commit-1 oracle (spec v71 R1's eighth difference); repair-v6 sections 2.6 and 2.8 question-free twins with an explicit path map." });
+    if (cell.id.startsWith("R11-canonical/"))
+      changedNonRsCells.push({ family: "missing-file", id: cell.id,
+        reason: "Canonical saved-handler control: requireStep/requireUnderKey on the real-path key containing physical ?.",
+        newObservationRequirements: ["loadKeys canonical key; extension hook real-path filename; requests, children, bodies."],
+        provenance: "repair-v6 section 2.8 R11 canonical saved-handler controls; OMP canonical query routing account." });
+    if (cell.family === "flag-twin")
+      changedNonRsCells.push({ family: "missing-file", id: cell.id,
+        reason: "New --preserve-symlinks twin for file onLoad hook paths.",
+        newObservationRequirements: ["hooks onLoad path under --preserve-symlinks; requests, bodies, exit and stderr."],
+        provenance: "repair-v6 section 2.6 file onLoad hook paths flag twins." });
+    if (cell.id.startsWith("admitted-"))
+      changedNonRsCells.push({ family: "missing-file", id: cell.id,
+        reason: ["admitted-revisit/R1/vanish", "admitted-revisit/R7/vanish"].includes(cell.id)
+          ? "Changed fixture: public Bun.resolveSync uses the directory base before deletion; old unresolved pre-resolution records do not establish an admitted read."
+          : "Keyed cleanup admitted revisit/delivery/root control.",
+        newObservationRequirements: ["first and second requests, nested outcome, hook trace, admitted read failure provenance.",
+          ...(["admitted-revisit/R1/vanish", "admitted-revisit/R7/vanish"].includes(cell.id)
+            ? [cell.id === "admitted-revisit/R1/vanish"
+              ? 'Pre-resolution succeeds from <dir> to <dir>/sub/m.js before deletion; both static-importer requests reject with BuildMessage and exact ENOENT reading "<dir>/sub/m.js", with no body execution. The rewrite precedes the second request and the user onResolve from <dir>/e2.mjs; the second rejection follows that resolution.'
+              : "Pre-resolution succeeds from <dir> to <dir>/sub/m.js before deletion; the actual request resolves from <dir>/e1.mjs, fails with admitted ENOENT reading, and the fresh root recovers after rewrite."] : [])],
+        provenance: "repair-v6 section 2.8 accepted keyed cleanup source design controls." });
+  }
+  for (const cell of rfCells) {
+    if (cell.id.startsWith("answer-without-loader/table/") && cell.route === "require")
+      changedNonRsCells.push({ family: "rf", id: cell.id,
+        reason: "Loader-less table require answers the resolved target key that direct require asks for.",
+        newObservationRequirements: ["tableServed intended text exactly once; result, calls, tableCalls, exit and stderr."],
+        provenance: "repair-v6 section 2.6 loader-less answers at a link, table text file-read twin." });
+    if ((cell.id.startsWith("loader-rule/hook-answer-loader/") ||
+         cell.id.startsWith("answer-without-loader/")) && cell.flags?.length)
+      changedNonRsCells.push({ family: "rf", id: cell.id,
+        reason: "New --preserve-symlinks counterpart for hook-answer loader selection.",
+        newObservationRequirements: ["calls hook path, result/error, tableServed, exit and stderr under --preserve-symlinks."],
+        provenance: "repair-v6 section 2.6 loader selection at a symlinked path, flag-specific twins." });
+  }
+  const comparatorOnly: Record<string, unknown>[] = [];
+  for (const cell of recordCells)
+    if (recordDroppedR13(cell))
+      comparatorOnly.push({ family: "own", id: cell.id.replace(/^own\//, ""), fields: ["request.error.message"],
+        reason: "Dropped-table R13 post-drop require(K) names K; live-table keeps plain path.",
+        provenance: "repair-v6 section 2.7 dropped-R13 diagnostics; 3fd5091c." });
+  for (const cell of mfCells) {
+    const config = cell.shape.programs.cap.config;
+    if (cell.id.startsWith("R14/") && config.table &&
+        !config.ops.some(op => op.op === "drop") &&
+        !config.hooks.some(hook => hook.hook === "onResolve" && hook.mode === "drop"))
+      comparatorOnly.push({ family: "missing-file", id: cell.id, fields: ["hooks[*].path"],
+        reason: "Live typed-require table: onLoad hook path is plain P, not keyed K.",
+        provenance: "repair-v6 section 2.7 R14 provenance-specific hook path mapping." });
+  }
+  for (const cell of rsCells)
+    if (!cell.nullLoad && !rsCatalog.find(row => row.id === cell.id)!.changedObservation &&
+        (rsCarrierWant(cell) || rsTakeOverrides(cell)))
+      comparatorOnly.push({ family: "rs", id: cell.id,
+        fields: ["request", "cache", "identity", "tableCalls", "extra"],
+        reason: "Per-ID/per-field carrier oracle correction; rejudge retained records without rerun.",
+        provenance: RS_CARRIER_CONTRACT });
+  const offlineControls = OBSERVER_QUERY_IDS.map(id => ({ family: "observer", id,
+    reason: "Pure planted-fault comparator control; no child runtime.",
+    provenance: "repair-v6 sections 2.1 and 2.7 comparator controls." }));
+  return {
+    schemaVersion: 1,
+    replayAliases: Object.entries(rsReplayAliases).map(([fromId, toId]) => ({ family: "rs", fromId, toId,
+      reason: "Renamed scenario accurately: entry removed before binder selection; original retained ID preserved." })),
+    allFamilyIds: {
+      rs: rsCells.map(cell => cell.id),
+      "missing-file": mfCells.map(cell => cell.id),
+      rf: rfCells.map(cell => cell.id),
+      rv11: cells.map(cell => cell.id),
+      own: recordCells.filter(cell => cell.family === "own").map(cell => cell.id.replace(/^own\//, "")),
+      meet: recordCells.filter(cell => cell.family === "meet").map(cell => cell.id.replace(/^meet\//, "")),
+      native: recordCells.filter(cell => cell.family === "native").map(cell => cell.id.replace(/^native\//, "")),
+      "re-entry": reentryCells.map(cell => cell.id),
+      window: Object.keys(WINDOW_FILES),
+      provenance: provenanceCells.map(cell => cell.id),
+      "stale-data": Object.keys(STALE_DATA),
+      supersede: [...Object.keys(SUPERSEDE_EDGES), ...supersedeControls.map(control => `${control.scenario}/control-${control.extra}`)],
+      overlap: [...overlapCells.map(cell => cell.id), ...overlapLabelControls.map(([cell]) => cell.id)],
+      observer: ["K13-wrong-code", ...OBSERVER_QUERY_IDS],
+    },
+    rsCells: rsCatalog,
+    rsDropped,
+    changedNonRsCells,
+    comparatorOnly,
+    offlineControls,
+  };
+}
+
+export const rsMatrixCellList: readonly RsCell[] = rsCells;
+export const rsMatrixDropped: readonly { combination: string; rule: string }[] = rsDropped;
+
+/** Registers one test per RS cell, named `rs matrix [<cell id>]`. */
+export function rsMatrixCells() {
+  for (const cell of rsCells)
+    test.concurrent(`rs matrix [${cell.id}]`, () => runRsCell(cell), cell.launch === "compiled-commonjs" ? 120_000 : 60_000);
+}
+
+// ---------- Family RF: the resolved file ----------
+//
+// Cells named `rf matrix [<group>/<case>/<route>]`. A request of a key whose plain path reaches its file through a
+// symlink, a `?` in a directory, a query, or a loader rule, under a table whose `load` answers null unless the cell
+// says otherwise. The cap requests the key: an import from e.mjs under the key (whose import of the path the table's
+// resolve answers with the key), a require of that ES module, a require of the key, or requireUnderKey with
+// requireStep's step; the twin, on official Bun 1.4.5, makes the same request of what the cap's request wrote, with no
+// table. requireUnderKey refuses a file's own CommonJS body, so its route compares the kind of module each gives, as
+// the earlier link cells did. A layout whose path holds a literal `?` compares with Bun's own load of the same layout
+// without it, since Bun's own load cuts a path at its first `?`: the twin's paths are mapped to the cap's before the
+// comparison. Each child makes its links before its first request; a cell with flags runs its child again under them.
+
+type RfRoute = "import" | "esm-require" | "require" | "require-step" | "compile" | "cjs-answer";
+interface RfCell {
+  id: string;
+  route: RfRoute;
+  files: Record<string, string>;
+  links: Record<string, string>;
+  /** The path the twin's request writes, relative to the child's directory. */
+  at: string;
+  capAt?: string;
+  capFiles?: Record<string, string>;
+  capLinks?: Record<string, string>;
+  /** The cap's key, relative: `<capAt>?<query>` unless given. */
+  key?: string;
+  queries?: string[];
+  attr?: string | null;
+  flags?: string[];
+  hook?: { contents: string; loader?: string } | null;
+  table?: { contents: string; loader?: string } | null;
+  handler?: string | null;
+  /** The cap's require-step route takes this loader for requireUnderKey in place of requireStep's step. */
+  stepLoader?: string;
+  compile?: { source: string; loader: string | null; twinAt: string; capHandler?: boolean };
+  leave?: "published" | "nothing";
+  /** Twin path fragments and the cap's, for a layout whose cap paths hold `?`. */
+  pathMap?: [string, string][];
+}
+
+const rfNeutral = "globalThis.ran.push(typeof arguments);\n";
+const rfPkg = (name: string, type: string | null) => JSON.stringify(type ? { name, type } : { name });
+const rfPackages = (from: string | null, to: string | null, target: string, body = rfNeutral) => ({
+  "link/package.json": rfPkg("link", from),
+  "real/package.json": rfPkg("real", to),
+  [`real/${target}`]: body,
+});
+const rfCells: RfCell[] = [];
+const rfDropped: { combination: string; rule: string }[] = [];
+const rfAdd = (cell: RfCell) => rfCells.push(cell);
+const RF_ROUTES = ["import", "esm-require", "require", "require-step"] as const;
+
+// A link to a file of another loader, with and without --preserve-symlinks, on each route; the `d.json` to `c.toml`
+// link also with a type attribute, the link's and the target's, on the two import routes.
+const RF_LINKS: Record<string, { target: string; body: string; at: string }> = {
+  "m.js-to-d.json": { target: "d.json", body: '{ "from": "file" }\n', at: "link/m.js" },
+  "d.json-to-m.js": { target: "m.js", body: rfNeutral, at: "link/d.json" },
+  "d.json-to-c.toml": { target: "c.toml", body: 'from = "file"\n', at: "link/d.json" },
+};
+for (const [name, link] of Object.entries(RF_LINKS))
+  for (const flags of [[], ["--preserve-symlinks"]])
+    for (const route of RF_ROUTES)
+      for (const attr of name === "d.json-to-c.toml" ? [null, "json", "toml"] : [null]) {
+        const id = `link-loader/${name}${flags.length ? "/preserve-symlinks" : ""}/${route}${attr ? `/type-${attr}` : ""}`;
+        if (attr && (route === "require" || route === "require-step")) {
+          rfDropped.push({ combination: id, rule: "a require writes no type attribute" });
+          continue;
+        }
+        rfAdd({
+          id,
+          route,
+          files: rfPackages("module", "module", link.target, link.body),
+          links: { [link.at]: `real/${link.target}` },
+          at: link.at,
+          attr,
+          flags,
+        });
+      }
+
+// A link to a target under `real/q?x/`, and a link that itself sits under a `?` directory, both under type: commonjs
+// packages, the target's own package of type module; the twin's layout has no `?`.
+const RF_QUESTION: Record<string, Omit<RfCell, "id" | "route">> = {
+  "link-to-target-under-q?x": {
+    files: { ...rfPackages("commonjs", "commonjs", "qx/m.js"), "real/qx/package.json": rfPkg("qx", "module") },
+    links: { "link/m.js": "real/qx/m.js" },
+    at: "link/m.js",
+    capFiles: { "real/q?x/package.json": rfPkg("qx", "module"), "real/q?x/m.js": rfNeutral },
+    capLinks: { "link/m.js": "real/q?x/m.js" },
+    pathMap: [["<dir>/real/qx/", "<dir>/real/q?x/"]],
+  },
+  "link-under-q?y-to-target-under-q?x": {
+    files: {
+      "qy/package.json": rfPkg("qy", "commonjs"),
+      "real/package.json": rfPkg("real", "commonjs"),
+      "real/qx/package.json": rfPkg("qx", "module"),
+      "real/qx/m.js": rfNeutral,
+    },
+    links: { "qy/m.js": "real/qx/m.js" },
+    at: "qy/m.js",
+    capAt: "q?y/m.js",
+    capFiles: {
+      "q?y/package.json": rfPkg("qy", "commonjs"),
+      "real/q?x/package.json": rfPkg("qx", "module"),
+      "real/q?x/m.js": rfNeutral,
+    },
+    capLinks: { "q?y/m.js": "real/q?x/m.js" },
+    pathMap: [
+      ["<dir>/real/qx/", "<dir>/real/q?x/"],
+      ["<dir>/qy/", "<dir>/q?y/"],
+    ],
+  },
+};
+for (const [name, layout] of Object.entries(RF_QUESTION))
+  for (const route of RF_ROUTES) rfAdd({ id: `question-directory/${name}/${route}`, route, ...layout });
+
+// The package type through a link: a commonjs answer whose module.exports carries __esModule, read through a link in
+// a type: commonjs package to r.cjs in a directory q?x of a type: module package, the answer handing no namespace;
+// `load` leaves a module that it published, marked loaded, or nothing in Bun's require map.
+const RF_MARKED =
+  'Object.defineProperty(exports, "__esModule", { value: true });\nexports.default = "chosen";\nexports.named = 1;\n';
+const RF_MARKED_FILE = `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\n${RF_MARKED}`;
+for (const route of ["import", "esm-require"] as const)
+  for (const leave of ["published", "nothing"] as const)
+    rfAdd({
+      id: `package-type/commonjs-answer-through-link-to-q?x/${route}/${leave}`,
+      route: "cjs-answer",
+      files: {
+        "link/package.json": rfPkg("link", "commonjs"),
+        "real/package.json": rfPkg("real", "commonjs"),
+        "real/qx/package.json": rfPkg("qx", "module"),
+        "real/qx/r.cjs": RF_MARKED_FILE,
+        "how.json": JSON.stringify(route),
+      },
+      links: { "link/r.cjs": "real/qx/r.cjs" },
+      at: "link/r.cjs",
+      capFiles: { "real/q?x/package.json": rfPkg("qx", "module"), "real/q?x/r.cjs": RF_MARKED_FILE },
+      capLinks: { "link/r.cjs": "real/q?x/r.cjs" },
+      leave,
+      pathMap: [["<dir>/real/qx/r.cjs", "<dir>/link/r.cjs"]],
+    });
+
+// Loader selection at a symlinked path, one cell per native rule.
+const RF_XYZ_BODY = "globalThis.ran.push(typeof arguments);\nmodule.exports = { body: true };\n";
+for (const [name, link, target] of [
+  ["xyz-link-to-js", "link/m.xyz", "real/m.js"],
+  ["js-link-to-xyz", "link/m.js", "real/m.xyz"],
+] as const)
+  for (const handler of [".xyz", null])
+    rfAdd({
+      id: `loader-rule/${handler ? "extension-handler" : "unknown-extension"}/${name}/require`,
+      route: "require",
+      files: {
+        "link/package.json": rfPkg("link", null),
+        "real/package.json": rfPkg("real", null),
+        [target]: RF_XYZ_BODY,
+      },
+      links: { [link]: target },
+      at: link,
+      handler,
+    });
+// compileCommonJS compiles under the key with the loader it is given, or with a null loader the loader map's pick for
+// the key's plain path, never the extension registry (loader.d.ts, compileCommonJS); the twin is Bun's own require of
+// a file of that loader's extension holding the same text.
+const RF_TS_SOURCE = "const n: number = 1;\nmodule.exports = { n: n + 1 };\n";
+for (const [name, loader, twinAt, capHandler, key] of [
+  ["explicit-ts", "ts", "t/m.ts", false, null],
+  ["explicit-js", "js", "t/m.js", false, null],
+  ["null-loader", null, "t/m.ts", false, null],
+  ["null-loader-with-a-ts-extension-handler", null, "t/m.ts", true, null],
+  ["null-loader-of-a-raw-key", null, "t/m.ts", false, "link/m.ts?raw"],
+] as const)
+  rfAdd({
+    id: `loader-rule/compileCommonJS/${name}`,
+    route: "compile",
+    files: { "link/package.json": rfPkg("link", null), "real/m.js": RF_TS_SOURCE, [twinAt]: RF_TS_SOURCE },
+    links: { "link/m.ts": "real/m.js" },
+    at: "link/m.ts",
+    ...(key ? { key, queries: ["raw"] } : {}),
+    compile: { source: RF_TS_SOURCE, loader, twinAt, capHandler },
+    // The twin's file stands for the key, whose plain path Bun names in messages (loader.d.ts, registerLoad).
+    pathMap: [[`<dir>/${twinAt}`, "<dir>/link/m.ts"]],
+  });
+for (const route of ["import", "require"] as const)
+  for (const flags of [[], ["--preserve-symlinks"]])
+    rfAdd({
+      id: `loader-rule/hook-answer-loader/d.json-to-m.js${flags.length ? "/preserve-symlinks" : ""}/${route}`,
+      route,
+      flags,
+      files: rfPackages("module", "module", "m.js"),
+      links: { "link/d.json": "real/m.js" },
+      at: "link/d.json",
+      hook: { contents: '{ "from": "hook" }', loader: "json" },
+    });
+
+// A key whose resolution returns its own plain path unchanged, which counts as resolved: a file with no link, in a
+// type: commonjs package, and one in a directory whose name holds `?`.
+for (const route of RF_ROUTES) {
+  rfAdd({
+    id: `unchanged-resolution/plain-file/${route}`,
+    route,
+    files: { "real/package.json": rfPkg("real", "commonjs"), "real/m.js": rfNeutral },
+    links: {},
+    at: "real/m.js",
+  });
+  rfAdd({
+    id: `unchanged-resolution/file-under-q?x/${route}`,
+    route,
+    files: { "qx/package.json": rfPkg("q", "commonjs"), "qx/m.js": rfNeutral },
+    links: {},
+    at: "qx/m.js",
+    capAt: "q?x/m.js",
+    capFiles: { "q?x/package.json": rfPkg("q", "commonjs"), "q?x/m.js": rfNeutral },
+    pathMap: [["<dir>/qx/", "<dir>/q?x/"]],
+  });
+}
+
+// A link whose hook or table answers text with no loader: the twin's hook answers the same; the twin of a table
+// answer is the target file holding the answered text.
+const RF_TEXTS: Record<string, { target: string; at: string; text: string }> = {
+  "d.json-to-m.js": {
+    target: "m.js",
+    at: "link/d.json",
+    text: 'globalThis.ran.push("answered");\nexport default "answered";\n',
+  },
+  "m.js-to-d.json": { target: "d.json", at: "link/m.js", text: '{ "from": "answer" }\n' },
+};
+for (const [name, link] of Object.entries(RF_TEXTS))
+  for (const by of ["hook", "table"] as const)
+    for (const route of ["import", "require"] as const)
+      for (const flags of [[], ["--preserve-symlinks"]])
+        rfAdd({
+          id: `answer-without-loader/${by}/${name}${flags.length ? "/preserve-symlinks" : ""}/${route}`,
+          route,
+          flags,
+          files: rfPackages("module", "module", link.target, by === "table" ? link.text : rfNeutral),
+          capFiles: { [`real/${link.target}`]: rfNeutral },
+          links: { [link.at]: `real/${link.target}` },
+          at: link.at,
+          ...(by === "hook" ? { hook: { contents: link.text } } : { table: { contents: link.text } }),
+        });
+
+// The request query (N3): N's own `P?raw` loads text; the cap's key K = P?raw is a key of a load that registered the
+// query `raw`, whose `load` answers null; a symlink reached with that query; a path whose directory name holds a literal
+// `?raw`, which stays path data, compared with the same layout without it; a type attribute and an explicit loader,
+// each over the query.
+const RF_RAW_FILES = {
+  "package.json": "{}",
+  "d.json": '{ "from": "file" }\n',
+  "m.js": rfNeutral,
+  "c.toml": 'from = "file"\n',
+  "real/d.json": '{ "from": "real" }\n',
+  "real/m.js": rfNeutral,
+};
+for (const file of ["d.json", "m.js"])
+  for (const route of ["import", "require"] as const)
+    rfAdd({
+      id: `query/keyed-raw/${file}/${route}`,
+      route,
+      files: RF_RAW_FILES,
+      links: {},
+      at: `${file}?raw`,
+      key: `${file}?raw`,
+      queries: ["raw"],
+    });
+for (const [link, target] of [
+  ["link.json", "real/d.json"],
+  ["link.js", "real/m.js"],
+] as const)
+  for (const route of ["import", "require"] as const)
+    rfAdd({
+      id: `query/symlink-raw/${link}/${route}`,
+      route,
+      files: RF_RAW_FILES,
+      links: { [link]: target },
+      at: `${link}?raw`,
+      key: `${link}?raw`,
+      queries: ["raw"],
+    });
+for (const route of ["import", "require-step"] as const)
+  rfAdd({
+    id: `query/literal-raw-directory/${route}`,
+    route,
+    files: { "package.json": "{}", "qraw/m.js": rfNeutral },
+    links: {},
+    at: "qraw/m.js",
+    capAt: "q?raw/m.js",
+    capFiles: { "q?raw/m.js": rfNeutral },
+    pathMap: [["<dir>/qraw/", "<dir>/q?raw/"]],
+  });
+for (const [file, attr] of [
+  ["d.json", "json"],
+  ["c.toml", "toml"],
+] as const)
+  rfAdd({
+    id: `query/type-attribute-over-raw/${file}/import`,
+    route: "import",
+    files: RF_RAW_FILES,
+    links: {},
+    at: `${file}?raw`,
+    key: `${file}?raw`,
+    queries: ["raw"],
+    attr,
+  });
+// requireUnderKey given an explicit loader: its twin is Bun's own require of the plain path, whose extension gives
+// that loader.
+rfAdd({
+  id: "query/explicit-loader-over-raw/d.json/require-step",
+  route: "require-step",
+  files: RF_RAW_FILES,
+  links: {},
+  at: "d.json",
+  key: "d.json?raw",
+  queries: ["raw"],
+  stepLoader: "json",
+});
+
+const RF_CHILD = String.raw`
+import Module, { createRequire } from "node:module";
+import { readFileSync, symlinkSync } from "node:fs";
+${OBSERVER}
+const c = JSON.parse(readFileSync(import.meta.dir + "/cell.json", "utf8"));
+const dir = import.meta.dir;
+const require = createRequire(import.meta.url);
+const rel = value =>
+  JSON.parse(JSON.stringify(value ?? null, (_, v) => (typeof v === "string" ? v.replaceAll(dir, "<dir>") : v)));
+function describe(value) {
+  if (value === undefined) return "[undefined]";
+  if (typeof value === "function") return "[function]";
+  if (value === null || typeof value !== "object") return value;
+  if (value instanceof Uint8Array) return { bytes: value.length };
+  try {
+    return { json: JSON.parse(JSON.stringify(value)) };
+  } catch {
+    return "[not serializable]";
+  }
+}
+for (const [link, target] of Object.entries(c.links)) symlinkSync(dir + "/" + target, dir + "/" + link);
+const at = dir + "/" + c.at;
+const key = dir + "/" + c.key;
+const written = "./" + c.written;
+const kindOf = value => (Object.prototype.toString.call(value) === "[object Module]" ? "ES module" : "CommonJS module");
+const calls = [];
+const tableCalls = [];
+const tableServed = [];
+globalThis.ran = [];
+globalThis.evaluations = 0;
+let L = null;
+if (c.cap) {
+  L = await import("bun:loader");
+  L.registerLoad({
+    queries: c.queries,
+    boundModule: { default: {} },
+    resolve(specifier, referrer, type) {
+      tableCalls.push({ fn: "resolve", specifier, type });
+      return specifier === written ? { key } : null;
+    },
+    load(k, user, n) {
+      tableCalls.push({ fn: "load", key: k, text: n, user: user ? (user.loader ?? "decision") : null });
+      const target = c.links[c.at];
+      const targetKey = target ? dir + "/" + target + key.slice(key.lastIndexOf("?")) : null;
+      if (k !== key && !(c.table && k === targetKey)) return null;
+      if (c.table) {
+        tableServed.push({ key: k, contents: c.table.contents });
+        return c.table.loader ? { contents: c.table.contents, loader: c.table.loader } : { contents: c.table.contents };
+      }
+      if (c.leave) return commonjsAnswer();
+      return null;
+    },
+    require: k => createRequire(k.slice(0, k.lastIndexOf("?"))),
+    compiled(k, n) {
+      tableCalls.push({ fn: "compiled", key: k, text: n });
+    },
+    keyOf: () => null,
+    builtin: () => false,
+  });
+}
+if (c.hook)
+  Bun.plugin({
+    name: "answers the link",
+    setup(build) {
+      build.onLoad({ filter: /\/(link\/d\.json|link\/m\.js|real\/m\.js|real\/d\.json)$/ }, args => {
+        calls.push({ hook: args.path });
+        return c.hook.loader ? { contents: c.hook.contents, loader: c.hook.loader } : { contents: c.hook.contents };
+      });
+    },
+  });
+if (c.handler && !c.compile)
+  Module._extensions[c.handler] = function (module, filename) {
+    calls.push({ handler: c.handler, filename });
+    module.exports = { handled: c.handler };
+  };
+// The loader's own module of the key, published before it runs the body, or none.
+let placed = null;
+function commonjsAnswer() {
+  const path = at;
+  let exports;
+  if (c.leave === "published") {
+    let module = require.cache[key];
+    if (!module) {
+      module = new Module(key);
+      module.filename = path;
+      module.id = key;
+      require.cache[key] = module;
+    }
+    module.loaded = true;
+    new Function("module", "exports", readFileSync(path, "utf8"))(module, module.exports);
+    exports = module.exports;
+    placed = module;
+  } else {
+    const module = { exports: {} };
+    new Function("module", "exports", readFileSync(path, "utf8"))(module, module.exports);
+    exports = module.exports;
+  }
+  return { loader: "commonjs", exports };
+}
+const entry = dir + "/e.mjs" + (c.cap ? "?" + c.queries[0] : "");
+const viaEntry = ns => ({ ran: globalThis.ran, names: Object.keys(ns), default: describe(ns.default) });
+// A key whose plain path holds "?" is split at its final "?" only once it is recorded, as a key given to a bun:loader
+// function is (loader.d.ts, registerLoad); a direct request of it needs that first.
+if (c.cap && c.record) L.runText(key, 1);
+async function request() {
+  switch (c.route) {
+    case "import":
+      if (!c.viaEntry) return viaEntry(await import(c.cap ? key : at, c.attr ? { with: { type: c.attr } } : undefined));
+      return viaEntry((await import(entry)).ns);
+    case "esm-require":
+      return viaEntry(require(entry).ns);
+    case "require": {
+      const value = require(c.cap ? key : at);
+      return { ran: globalThis.ran, kind: kindOf(value), value: describe(value) };
+    }
+    // requireUnderKey refuses a file's own CommonJS body, so this route compares the kind of module each gives; with
+    // an explicit loader the step gives a value, which is compared too.
+    case "require-step": {
+      if (!c.cap) {
+        const value = require(at);
+        return c.stepLoader ? { kind: kindOf(value), value: describe(value) } : { kind: kindOf(value) };
+      }
+      try {
+        const value = L.requireUnderKey(key, c.stepLoader ? { loader: c.stepLoader } : L.requireStep(at));
+        return c.stepLoader ? { kind: kindOf(value), value: describe(value) } : { kind: kindOf(value) };
+      } catch (error) {
+        if (!/: Bun compiles it as a CommonJS module$/.test(error?.message)) throw error;
+        return { kind: "CommonJS module" };
+      }
+    }
+    case "compile": {
+      if (!c.cap) return { value: describe(require(dir + "/" + c.compile.twinAt)) };
+      if (c.compile.capHandler)
+        Module._extensions[".ts"] = function () {
+          throw new Error("the extension registry was asked");
+        };
+      const compiled = L.compileCommonJS({ key, source: c.compile.source, loader: c.compile.loader, reach: "require", wrapper: null });
+      const module = { exports: {} };
+      compiled.fn.call(module.exports, module.exports, require, module, at, dir);
+      return { value: describe(module.exports) };
+    }
+    case "cjs-answer": {
+      const how = JSON.parse(readFileSync(dir + "/how.json", "utf8"));
+      const ns = how === "import" ? (await import(entry)).ns : require(entry).ns;
+      const required = c.cap ? require.cache[key]?.exports : require(at);
+      const cacheKey = c.cap ? key : require.resolve(at);
+      const cached = require.cache[cacheKey];
+      return {
+        namespace: Object.keys(ns).map(name => [name, describe(ns[name]), ns[name] === required]),
+        required: describe(required),
+        cache: cached ? { id: cached.id, filename: cached.filename, loaded: cached.loaded, exportsAreRequired: cached.exports === required, children: cached.children.length } : null,
+        evaluations: globalThis.evaluations,
+        ...(c.cap ? { same: placed === null || require.cache[key] === placed } : {}),
+      };
+    }
+  }
+}
+let result = null;
+let error = null;
+try {
+  result = await request();
+} catch (thrown) {
+  error = describeError(thrown);
+}
+console.log(JSON.stringify({ record: rel({ result, error, calls, tableCalls, ...(c.table ? { tableServed } : {}) }) }));
+`;
+
+// The cap's key and written specifier, and each child's files.
+function rfConfig(cell: RfCell, cap: boolean) {
+  const capAt = cell.capAt ?? cell.at;
+  const queries = cell.queries ?? [Q];
+  const viaEntry =
+    cell.route === "esm-require" || cell.route === "cjs-answer" || (cell.route === "import" && !cell.key);
+  const key = cell.key ?? `${capAt}?${queries[0]}`;
+  return {
+    ...cell,
+    cap,
+    at: cap ? capAt : cell.at,
+    key,
+    written: capAt,
+    links: cap ? (cell.capLinks ?? cell.links) : cell.links,
+    queries,
+    flags: cell.flags ?? [],
+    hook: cell.hook ?? null,
+    table: cell.table ?? null,
+    handler: cell.handler ?? null,
+    viaEntry,
+    record: !viaEntry && key.slice(0, key.lastIndexOf("?")).includes("?"),
+  };
+}
+function rfFiles(cell: RfCell, cap: boolean): Record<string, string> {
+  const config = rfConfig(cell, cap);
+  const from = `./${config.at}`;
+  const attr = cell.attr ? ` with { type: ${JSON.stringify(cell.attr)} }` : "";
+  return {
+    ...cell.files,
+    ...(cap ? cell.capFiles : {}),
+    "e.mjs": `import * as ns from ${JSON.stringify(from)}${attr};\nexport { ns };\n`,
+    "cell.json": JSON.stringify(config),
+    [`${cap ? "cap" : "twin"}.mjs`]: RF_CHILD,
+  };
+}
+
+function rfWant(cell: RfCell, twin: Record<string, unknown>) {
+  const { tableCalls: _tableCalls, tableServed: _tableServed, ...want } = structuredClone(twin);
+  const config = rfConfig(cell, true);
+  const roles = [
+    { native: "<dir>/e.mjs", keyed: `<dir>/e.mjs?${config.queries[0]}` },
+    { native: `<dir>/${cell.at}`, keyed: `<dir>/${config.key}` },
+  ];
+  const mapped = (value: unknown) => {
+    if (typeof value !== "string") return value;
+    let path = value;
+    for (const [from, to] of cell.pathMap ?? []) if (path.startsWith(from)) path = to + path.slice(from.length);
+    return path;
+  };
+  if (Array.isArray(want.calls))
+    want.calls = want.calls.map(call => ({
+      ...call,
+      ...(call.hook === undefined ? {} : { hook: mapped(call.hook) }),
+      ...(call.filename === undefined ? {} : { filename: mapped(call.filename) }),
+    }));
+  if (cell.route === "cjs-answer" && want.result && typeof want.result === "object") {
+    const result = want.result as Record<string, unknown>;
+    result.same = true;
+    if (result.cache && typeof result.cache === "object") {
+      const cache = result.cache as Record<string, unknown>;
+      const nativeFilename = cache.filename;
+      cache.filename = cell.leave === "published" ? `<dir>/${config.at}` : `<dir>/${config.key}`;
+      if (cell.leave === "published" || cache.id === nativeFilename) cache.id = `<dir>/${config.key}`;
+    }
+  }
+  if (want.error && typeof want.error === "object") {
+    const error = { ...want.error } as Record<string, unknown>;
+    if (cell.compile && typeof error.message === "string") {
+      const aggregate = /^(\d+ errors? building )"([^"]+)"$/.exec(error.message);
+      if (aggregate?.[2] === `<dir>/${cell.compile.twinAt}`)
+        error.message = `${aggregate[1]}"${mapped(aggregate[2])}"`;
+    }
+    for (const field of ["referrer", "sourceURL"]) if (field in error) error[field] = mapped(error[field]);
+    if (error.position && typeof error.position === "object" && "file" in error.position)
+      error.position = { ...error.position, file: mapped(error.position.file) };
+    want.error = expectedError(error, roles);
+  }
+  return want;
+}
+// loader.d.ts: `load` is asked only for a request with no type attribute, each key's texts numbered from 1; `resolve`
+// only for what the entry wrote. A direct request of a link's key is asked under the key of the path that Bun's own
+// resolution gives, the target's (as the kept "which Bun's own resolution gives the target's key" cells have it).
+function rfTableContract(cell: RfCell, calls: { fn: string; key?: string; text?: number; specifier?: string }[]) {
+  const config = rfConfig(cell, true);
+  const query = config.key.slice(config.key.lastIndexOf("?"));
+  const keys = new Set([`<dir>/${config.key}`, `<dir>/e.mjs?${config.queries[0]}`]);
+  const target = config.links[config.at] ?? config.links[config.at.slice(0, config.at.lastIndexOf("?"))];
+  if (target) keys.add(`<dir>/${target}${query}`);
+  const counts = new Map<string, number>();
+  const wrong: unknown[] = [];
+  for (const call of calls) {
+    if (call.fn === "resolve") {
+      if (!config.viaEntry || call.specifier !== `./${config.written}`) wrong.push(call);
+      continue;
+    }
+    if (call.fn !== "load") continue;
+    const next = (counts.get(call.key!) ?? 0) + 1;
+    counts.set(call.key!, next);
+    if (!keys.has(call.key!) || call.text !== next || (call.key === `<dir>/${config.key}` && cell.attr))
+      wrong.push(call);
+  }
+  return wrong;
+}
+
+function rfJudge(cell: RfCell, twin: ChildRun, cap: ChildRun) {
+  same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
+  const t = twin.record as unknown as Record<string, unknown>;
+  const k = cap.record as unknown as Record<string, unknown>;
+  same("twin self-check", "table calls", t.tableCalls, [], "no table");
+  const { tableCalls: _tableCalls, tableServed, ...got } = k;
+  const want = rfWant(cell, t);
+  const unequal: Record<string, { cap: unknown; want: unknown }> = {};
+  for (const path of differences(got, want)) {
+    const parts = path.match(/[^.[\]]+/g) ?? [];
+    const read = (record: unknown) =>
+      parts.reduce<unknown>((at, part) => (at as Record<string, unknown> | undefined)?.[part], record);
+    unequal[path] = { cap: read(got), want: read(want) };
+  }
+  if (cap.exitCode !== twin.exitCode) unequal.exitCode = { cap: cap.exitCode, want: twin.exitCode };
+  if (cap.stderr !== twin.stderr) unequal.stderr = { cap: cap.stderr, want: twin.stderr };
+  const wrongCalls = rfTableContract(cell, k.tableCalls as { fn: string; key?: string; text?: number }[]);
+  if (wrongCalls.length) unequal.tableCalls = { cap: wrongCalls, want: "loader.d.ts's resolve and load calls" };
+  if (cell.table) {
+    if (!Array.isArray(tableServed))
+      unequal.tableServed = { cap: tableServed, want: "a recorded served table answer; new observation required" };
+    else {
+      if (tableServed.length !== 1)
+        unequal.tableServed = { cap: tableServed, want: "exactly one intended table answer" };
+      for (const [n, served] of tableServed.entries())
+        if (served.contents !== cell.table.contents)
+          unequal[`tableServed[${n}].contents`] = { cap: served.contents, want: cell.table.contents };
+    }
+  }
+  if (cap.signalCode !== undefined && cap.signalCode !== null && cap.signalCode !== 0)
+    unequal.signalCode = { cap: cap.signalCode, want: null };
+  const fields = Object.keys(unequal);
+  if (fields.length)
+    throw new Unequal(
+      "cap",
+      fields.join(", "),
+      Object.fromEntries(fields.map(field => [field, unequal[field].cap])),
+      Object.fromEntries(fields.map(field => [field, unequal[field].want])),
+      "twin",
+    );
+}
+
+async function runRfCell(cell: RfCell) {
+  const twinExe = await officialTwinExe();
+  const [twin, cap] = await Promise.all([
+    runChild(twinExe, rfFiles(cell, false), "twin", false, cell.flags),
+    runChild(harness().bunExe(), rfFiles(cell, true), "cap", false, cell.flags),
+  ]);
+  judgeRecorded("rf", cell.id, { twin, cap }, () => rfJudge(cell, twin, cap), () => {
+    same("twin self-check", "exitCode", twin.exitCode, 0);
+    same("twin self-check", "tableCalls", twin.record?.tableCalls, []);
+  });
+}
+
+export const rfMatrixCellList: readonly RfCell[] = rfCells;
+export const rfMatrixDropped: readonly { combination: string; rule: string }[] = rfDropped;
+
+/** Registers one test per RF cell of `routes`, named `rf matrix [<cell id>]`. */
+export function rfMatrixCells(routes: readonly RfRoute[]) {
+  for (const cell of rfCells)
+    if (routes.includes(cell.route)) test.concurrent(`rf matrix [${cell.id}]`, () => runRfCell(cell), 60_000);
+}
+
 /** Registers one test per overlap cell and label control, named `overlap matrix [<cell id>]`. */
 export function overlapMatrixCells() {
   for (const cell of overlapCells) test.concurrent(`overlap matrix [${cell.id}]`, () => runOverlapCell(cell), 60_000);
@@ -7894,8 +12548,8 @@ export function overlapMatrixCells() {
 // with its importer's other imports, and a module that runs before it requires the path; the table answers that
 // `require` with text that does not parse. Its twin overwrites the file with that text before the `require`: Bun's own
 // `require` binds the ES module that the loader already fetched, without reading the file, so it gets that module's
-// namespace (3d801dc7). The table is still asked for the `require`, and its data answer gives way to that ES module
-// before it is parsed (4bbbaef5 item 1). Bun's validator accepts no jsonc or text loader in an answer; xml is a data
+// namespace. The table is still asked for the `require`, and its data answer gives way to that ES module
+// before it is parsed. Bun's validator accepts no jsonc or text loader in an answer; xml is a data
 // loader in official Bun 1.4.5, whose import of an XML file gives its parsed value. `code` is the control: a code answer
 // keeps Bun's handling of a hook's answer for the `require`, so the `require` throws its compile error.
 
@@ -7917,7 +12571,8 @@ const dir = import.meta.dir;
 const id = dir + "/" + c.file;
 const rel = value =>
   JSON.parse(JSON.stringify(value ?? null, (_, v) => (typeof v === "string" ? v.replaceAll(dir, "<dir>") : v)));
-const failure = error => ({ error: { name: error?.name ?? null, message: rel(String(error?.message ?? error)) } });
+${OBSERVER}
+const failure = error => ({ error: rel(describeError(error)) });
 ${SEE_IDENTITY}
 const loads = [];
 if (c.cap)
@@ -7960,26 +12615,2543 @@ async function runStaleDataCell(name: string) {
   });
   const [twin, cap] = await Promise.all([
     runChild(await officialTwinExe(), files("twin"), "twin", false),
-    runChild(bunExe(), files("cap"), "cap", false),
+    runChild(harness().bunExe(), files("cap"), "cap", false),
   ]);
-  same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
-  same("cap", "exit code", cap.exitCode, 0, "a clean exit");
-  const { record: t } = twin;
-  same("twin self-check", "required", t?.identity, { "namespace~required": true }, "the fetched module's namespace");
-  const loads = [
-    { path: `<dir>/${spec.file}`, user: null },
-    { path: `<dir>/${spec.file}`, user: null },
-  ];
-  if (name !== "code") {
-    same("cap", "record", cap.record, { ...t, loads });
-    return;
-  }
-  // Bun's own compile error for that text, as official Bun's import of a file holding it throws.
-  const compileError = { error: { name: "BuildMessage", message: "Expected identifier but found end of file" } };
-  same("cap", "record", cap.record, { ...t, required: compileError, identity: {}, loads }, "the rulings");
+  judgeRecorded("stale-data", name, { twin, cap }, () => staleDataJudge(name, twin, cap));
+}
+function staleDataJudge(name: string, twin: ChildRun, cap: ChildRun) {
+    const spec = STALE_DATA[name];
+    same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
+    same("cap", "exit code", cap.exitCode, 0, "a clean exit");
+    const { record: t } = twin;
+    same("twin self-check", "required", t?.identity, { "namespace~required": true }, "the fetched module's namespace");
+    const loads = [
+      { path: `<dir>/${spec.file}`, user: null },
+      { path: `<dir>/${spec.file}`, user: null },
+    ];
+    if (name !== "code") {
+      same("cap", "record", cap.record, { ...t, loads });
+      return;
+    }
+    const compileError = { error: newError("BuildMessage", "Expected identifier but found end of file") };
+    same("cap", "record", cap.record, { ...t, required: compileError, identity: {}, loads }, "the rulings");
 }
 
 /** Registers one test per stale-data cell, named `stale data [<loader>]`. */
 export function staleDataCells() {
   for (const name of Object.keys(STALE_DATA)) test.concurrent(`stale data [${name}]`, () => runStaleDataCell(name));
+}
+
+// ---------- The observer's wrong-code control (K13) ----------
+//
+// Test named `observer control [K13: wrong code]`. Official Bun 1.4.5's import of an ES module whose static import
+// names no file fails with ERR_MODULE_NOT_FOUND. A copy of that record that is right except for its `code`
+// (MODULE_NOT_FOUND, `require`'s code) must fail the comparison on the code field alone, both where a family lists
+// every unequal field and where it stops at the first one.
+
+const K13_CHILD = String.raw`
+${OBSERVER}
+const dir = import.meta.dir;
+let request;
+try {
+  await import(dir + "/e.mjs");
+  request = { value: "loaded" };
+} catch (error) {
+  request = { error: describeError(error) };
+}
+console.log(JSON.stringify({ record: { request } }, (_, v) => (typeof v === "string" ? v.replaceAll(dir, "<dir>") : v)));
+`;
+
+async function runWrongCodeControl() {
+  const twin = await runChild(
+    await officialTwinExe(),
+    { "e.mjs": 'import "./m.mjs";\n', "twin.mjs": K13_CHILD },
+    "twin",
+    false,
+  );
+  const record = twin.record as unknown as { request: { error: ErrorRec } } | null;
+  const wrong = record && { request: { error: { ...record.request.error, code: "MODULE_NOT_FOUND" } } };
+  judgeRecorded("observer", "K13-wrong-code", { twin }, () => {
+    same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
+    same(
+      "twin self-check",
+      "request",
+      { error: Object.fromEntries(Object.entries(record!.request.error).filter(([key]) => !["stack", "sourceURL", "position"].includes(key))) },
+      {
+        error: {
+          class: { constructor: "ResolveMessage", name: "ResolveMessage" },
+          message: "Cannot find module './m.mjs' imported from <dir>/e.mjs",
+          code: "ERR_MODULE_NOT_FOUND",
+          requireStack: "[undefined]",
+          specifier: "./m.mjs",
+          referrer: "<dir>/e.mjs",
+        },
+      },
+      "Bun's own import failure",
+    );
+    same("cap", "unequal fields", differences(wrong, record), ["request.error.code"], "the code field alone");
+    const step = (error: ErrorRec) => ({ outcome: "rejection", error: { ...error, is: [] } }) as unknown as StepRec;
+    const first = (() => {
+      try {
+        compareRefusal("step[request]", step(wrong!.request.error), step(record!.request.error));
+      } catch (error) {
+        if (error instanceof Unequal) return error.field;
+        throw error;
+      }
+      return null;
+    })();
+    same("cap", "first unequal field", first, "step[request].error.code", "the code field alone");
+  });
+}
+
+const OBSERVER_QUERY_IDS = [
+  "observer/plain-importer-missing-query", "observer/source-written-query-erased",
+  "observer/R13-dropped-plain-message", "observer/R13-live-keyed-message", "observer/R14-keyed-hook-path",
+];
+function queryCorruptionControl(id: string) {
+  if (id === "observer/R14-keyed-hook-path") {
+    const cell = mfCells.find(cell => cell.id === "R14/present/none/onload-serves/one/none")!;
+    const key = `<dir>/${cell.subject}?${Q}`;
+    const want = { hooks: [{ hook: "onLoad", path: mfHookPath(cell, "onLoad", key) }] };
+    same("cap", "live R14 hook path", want.hooks[0].path, `<dir>/${cell.subject}`);
+    const wrong = { hooks: [{ hook: "onLoad", path: key }] };
+    same("cap", "unequal fields", differences(wrong, want), ["hooks[0].path"]);
+    return;
+  }
+  if (id.startsWith("observer/R13-")) {
+    const dropped = id === "observer/R13-dropped-plain-message";
+    const cell = recordCells.find(cell => cell.family === "own" && cell.route === "R13" &&
+      cell.file === "subject.cjs" && cell.key === "made" && cell.state === "filled" &&
+      cell.decision === "hook-pending" && !!recordConfig(cell, "cap").dropBefore === dropped)!;
+    const plain = 'require() async module "<dir>/subject.cjs" is unsupported. use "await import()" instead.';
+    const keyed = `require() async module "<dir>/subject.cjs?${Q}" is unsupported. use "await import()" instead.`;
+    const want = { request: { error: { message: recordPendingMessage(cell, plain) } } };
+    same("cap", "provenance-specific message", want.request.error.message, dropped ? keyed : plain);
+    const wrong = { request: { error: { message: dropped ? plain : keyed } } };
+    same("cap", "unequal fields", differences(wrong, want), ["request.error.message"]);
+    return;
+  }
+  const role = { native: "<dir>/e.mjs", keyed: `<dir>/e.mjs?${Q}` };
+  const native = {
+    request: { error: {
+      class: { constructor: "ResolveMessage", name: "ResolveMessage" },
+      message: "Cannot find module './missing.mjs?v=1?omp-context=1' imported from <dir>/e.mjs",
+      code: "ERR_MODULE_NOT_FOUND", requireStack: null,
+      specifier: "./missing.mjs?v=1?omp-context=1", referrer: "<dir>/e.mjs",
+    } },
+  };
+  const want = expectedDiagnostics(native, [role]);
+  const wrong = structuredClone(want);
+  const field = id.endsWith("plain-importer-missing-query") ? "referrer" : "specifier";
+  wrong.request.error[field] = field === "referrer" ? role.native : "./missing.mjs?v=1";
+  same("cap", "unequal fields", differences(wrong, want), [`request.error.${field}`], "the planted field alone");
+  let failure: unknown;
+  try {
+    same("cap", `request.error.${field}`, wrong.request.error[field], want.request.error[field]);
+  } catch (error) {
+    failure = error;
+  }
+  same("cap", "rejected field", failure instanceof Unequal ? failure.field : null, `request.error.${field}`, "the exact corrupted field");
+  same("cap", "native source-written query", want.request.error.specifier, "./missing.mjs?v=1?omp-context=1", "unchanged source text");
+}
+/** Registers the observer's native wrong-code and no-child query-corruption controls. */
+export function observerControlCells() {
+  test.concurrent("observer control [K13: wrong code]", runWrongCodeControl);
+  for (const id of OBSERVER_QUERY_IDS)
+    test(id, () => queryCorruptionControl(id));
+}
+
+// ---------- Family MF: missing files ----------
+//
+// Cells named `missing-file matrix [<id>]`. A table maps a written specifier to a key K of a file under `sub/`, in one
+// of six file states, by one of the request routes R1-R14; the twin is official Bun 1.4.5 with the written specifier
+// in place of the table's mapping, and where only a table or a hook gives an answer for a file that exists, the twin's
+// file holds the answered text. Each cell runs one child on the build under test and one on official Bun, and compares
+// every request's outcome (its value, or its error as OBSERVER records it), the user hooks' calls, each module's body
+// count, an owner's children and identity pairs. The twin's text changes in two ways: a keyed importer's plain path
+// becomes its key (withForkReferrer), and a graph subject under a `?` directory, whose twin layout has no `?`, gets its
+// physical path (pathMap). The table's calls have no native equal: for a request that the fork
+// must reject at resolution (K an absolute file key, Bun's resolution of K's plain path and of the written specifier
+// both failing), no `load`, `compiled`, `loadKey` or `onLoad` call follows the table's `resolve`.
+
+const MF_CHILD = String.raw`
+import Module, { createRequire } from "node:module";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+${OBSERVER}
+const dir = import.meta.dir;
+const c = JSON.parse(readFileSync(dir + "/cell.json", "utf8"));
+const L = c.cap ? await import("bun:loader") : null;
+const Q = "omp-context=1";
+const at = name => dir + "/" + name;
+const keyOf = name => at(name) + "?" + Q;
+const plainOf = key => (key.endsWith("?" + Q) ? key.slice(0, -Q.length - 1) : key);
+const req = createRequire(at("main.mjs"));
+// "K:<name>" is the name's key in the cap and its plain path in the twin, or its key in both with same; "P:<name>" the
+// plain path; anything else is written as it is.
+const ref = (x, same) =>
+  x.startsWith("K:") ? (c.cap || same ? keyOf(x.slice(2)) : at(x.slice(2))) : x.startsWith("P:") ? at(x.slice(2)) : x;
+for (const name of c.dirs) mkdirSync(at(name), { recursive: true });
+for (const [link, target] of c.links) {
+  mkdirSync(dirname(at(link)), { recursive: true });
+  symlinkSync(at(target), at(link));
+}
+globalThis.bodies = {};
+let ord = 0;
+const events = [];
+const event = (what, detail = {}) => events.push({ ord: ++ord, what, ...detail });
+const requests = [];
+const setup = [];
+const hookCalls = [];
+const tableCalls = [];
+const loadKeyCalls = [];
+const unhandled = [];
+const children = {};
+const seen = new Map();
+process.on("unhandledRejection", error => unhandled.push(describeError(error)));
+class HookError extends Error {}
+HookError.prototype.name = "HookError";
+class LoadError extends Error {}
+LoadError.prototype.name = "LoadError";
+class LoadKeyError extends Error {}
+LoadKeyError.prototype.name = "LoadKeyError";
+class ResolveError extends Error {}
+ResolveError.prototype.name = "ResolveError";
+
+function valueOf(value) {
+  const visited = new Set();
+  const plain = (v, depth) => {
+    if (v === undefined) return "[undefined]";
+    if (typeof v === "function") return "[function]";
+    if (v === null || typeof v !== "object") return typeof v === "bigint" || typeof v === "symbol" ? String(v) : v;
+    if (depth > 4 || visited.has(v)) return "[seen]";
+    visited.add(v);
+    const out = Array.isArray(v) ? [] : Object.prototype.toString.call(v) === "[object Module]" ? { "[namespace]": true } : {};
+    for (const key of Object.keys(v)) {
+      let field;
+      try {
+        field = v[key];
+      } catch {
+        field = "[throws]";
+      }
+      out[key] = plain(field, depth + 1);
+    }
+    return out;
+  };
+  return plain(value, 0);
+}
+// op.see names the request's value, or with op.seeAt one export of it, for the identity pairs.
+function settle(name, outcome, op = {}) {
+  const { raw, ...recorded } = outcome;
+  requests.push({ name, ...recorded });
+  if (op.see && "raw" in outcome) seen.set(op.see, op.seeAt ? raw?.[op.seeAt] : raw);
+  event("settled", { name });
+}
+function outcomeOf(fn) {
+  try {
+    const value = fn();
+    if (value && typeof value.then === "function")
+      return value.then(
+        v => ({ outcome: "value", value: valueOf(v), raw: v }),
+        error => ({ outcome: "rejection", error: describeError(error) }),
+      );
+    return { outcome: "value", value: valueOf(value), raw: value };
+  } catch (error) {
+    return { outcome: "throw", error: describeError(error) };
+  }
+}
+async function request(name, fn, op) {
+  event("request", { name });
+  settle(name, await outcomeOf(fn), op);
+}
+function identity() {
+  const names = [...seen.keys()].sort();
+  const pairs = {};
+  for (let a = 0; a < names.length; a++)
+    for (let b = a + 1; b < names.length; b++) pairs[names[a] + "~" + names[b]] = seen.get(names[a]) === seen.get(names[b]);
+  return pairs;
+}
+function printRecord(exiting) {
+  const record = {
+    requests,
+    setup,
+    hooks: hookCalls,
+    table: tableCalls,
+    loadKeys: loadKeyCalls,
+    bodies: globalThis.bodies,
+    children,
+    unhandled,
+    identity: identity(),
+    events,
+    exiting,
+  };
+  console.log(JSON.stringify({ record }, (_, v) => (typeof v === "string" ? v.replaceAll(dir, "<dir>") : v)));
+}
+
+const owners = {};
+const owner = name => (owners[name] ??= req("./" + name));
+const optionsOf = options =>
+  options === undefined
+    ? []
+    : [JSON.parse(JSON.stringify(options), (_, v) => (v === "@dir" ? dir : typeof v === "string" && v.startsWith("@") ? at(v.slice(1)) : v))];
+
+let drop = () => {};
+function dropTable(where) {
+  if (!c.cap) return;
+  event("drop", { where });
+  drop();
+}
+// An owned require of another specifier that the table maps to the same key, made inside the request.
+function reenter(spec) {
+  const outcome = outcomeOf(() => L.requireWithOwner(keyOf("o.cjs"), owner("o.cjs").require, spec, (_k, load) => load.require()));
+  delete outcome.raw;
+  tableCalls.push({ fn: "inner", spec, ...outcome });
+}
+const MADE = new Error("made by resolve");
+const loadKeys = {
+  require: (_k, load) => load.require(),
+  step: (k, load) => load.requireUnderKey(k, (type, referrer) => L.requireStep(plainOf(k), type, referrer)),
+  "saved-step": (k, load) => load.requireUnderKey(k, (type, referrer) => L.requireStep(plainOf(k), type, referrer)),
+  "throw-own": () => {
+    throw new LoadKeyError("loadKey's own");
+  },
+  "throw-resolution": k => req(plainOf(k)),
+  "make-target": (_k, load) => {
+    try {
+      return load.require();
+    } finally {
+      writeFileSync(at(c.makeTarget), "");
+      event("written", { path: c.makeTarget });
+    }
+  },
+  value: () => ({ fromLoadKey: true }),
+  reentry: (k, load) => {
+    reenter(c.reentry);
+    return loadKeys[c.loadKeyBase](k, load);
+  },
+  "drop-then": (k, load) => {
+    dropTable("loadKey");
+    return loadKeys[c.loadKeyBase](k, load);
+  },
+  made: () => {
+    throw MADE;
+  },
+};
+const loadKeyOf = mode => (k, load) => {
+  loadKeyCalls.push(k);
+  event("loadKey", { key: k });
+  return loadKeys[mode](k, load);
+};
+
+const answerOf = h => ({ contents: h.contents, loader: h.loader });
+// The change hook's own Bun.resolveSync runs the hooks again; that nested call answers nothing.
+let changing = false;
+// R13's hook holds the subject's fetch until the child dropped the table, then answers the file's own text.
+const heldEntered = Promise.withResolvers();
+const held = Promise.withResolvers();
+let preResolving = false;
+function onResolve(h, args) {
+  const role = preResolving && h.mode === "observe" ? "pre-resolution" : h.role;
+  hookCalls.push({ hook: "onResolve", path: args.path, importer: args.importer ?? null, role });
+  event("onResolve", { path: args.path, importer: args.importer ?? null, role });
+  switch (h.mode) {
+    case "observe":
+      return undefined;
+    case "drop":
+      dropTable("onResolve");
+      return undefined;
+    case "throw":
+      throw new ({ HookError, ResolveError }[h.error ?? "HookError"])(h.message ?? "onResolve threw");
+    case "invalid":
+      return { path: 42 };
+    case "terminate":
+      event("terminating");
+      printRecord(true);
+      process.exit(7);
+    case "namespace":
+      return { namespace: h.namespace, path: h.path };
+    case "change": {
+      if (changing) return undefined;
+      changing = true;
+      try {
+        const path = at(h.path);
+        try {
+          Bun.resolveSync(path, dir);
+          event("resolved", { in: "onResolve" });
+        } catch {
+          event("unresolved", { in: "onResolve" });
+        }
+        if (existsSync(path)) {
+          rmSync(path);
+          event("changed", { how: "deleted" });
+        } else {
+          writeFileSync(path, h.contents);
+          event("changed", { how: "created" });
+        }
+        return { path };
+      } finally {
+        changing = false;
+      }
+    }
+    default:
+      return { path: at(h.path) };
+  }
+}
+let activeLoadFailure = null;
+let loadFailureCalls = 0;
+let nestedLoad = false;
+function onLoad(h, args) {
+  hookCalls.push({ hook: "onLoad", path: args.path, namespace: args.namespace, role: h.role });
+  event("onLoad", { path: args.path });
+  const mode = h.mode === "controlled" ? activeLoadFailure : h.mode;
+  const failure = () => {
+    const ErrorClass = { HookError, LoadError, LoadKeyError, ResolveError }[h.error ?? (h.role === "stand-in" ? "LoadError" : "HookError")];
+    return new ErrorClass((h.message ?? "onLoad failed") + (h.mode === "controlled" ? ":" + ++loadFailureCalls : ""));
+  };
+  switch (mode) {
+    case "throw":
+      throw failure();
+    case "invalid-answer":
+      return { loader: "invalid-loader", contents: h.contents };
+    case "getter-throws":
+      return { get contents() { throw failure(); }, loader: "js" };
+    case "reject":
+      return Promise.reject(failure());
+    case "pending-reject":
+      return (async () => {
+        await null;
+        throw failure();
+      })();
+    case "nested":
+      if (nestedLoad) throw failure();
+      nestedLoad = true;
+      try {
+        settle("nested", outcomeOf(() => req(c.cap ? keyOf(h.path) : at(h.path))));
+      } finally {
+        nestedLoad = false;
+      }
+      return answerOf(h);
+    case null:
+      return answerOf(h);
+    case "pending":
+      return (async () => {
+        await null;
+        return answerOf(h);
+      })();
+    case "held":
+      heldEntered.resolve();
+      return held.promise.then(() => ({ contents: readFileSync(plainOf(args.path), "utf8"), loader: h.loader }));
+    default:
+      return answerOf(h);
+  }
+}
+for (const [extension, kind] of Object.entries(c.extensions)) {
+  const saved = Module._extensions[extension];
+  Module._extensions[extension] = function (module, filename) {
+    hookCalls.push({ hook: "extension", path: filename, role: "user" });
+    if (kind === "saved") return saved.call(this, module, filename);
+    globalThis.bodies.handler = (globalThis.bodies.handler ?? 0) + 1;
+    module.exports = { handled: readFileSync(filename, "utf8") };
+  };
+}
+if (c.hooks.length)
+  Bun.plugin({
+    name: "missing-file matrix",
+    setup(build) {
+      for (const h of c.hooks) {
+        const options = { filter: new RegExp(h.filter), ...(h.in ? { namespace: h.in } : {}) };
+        if (h.hook === "onResolve") build.onResolve(options, args => onResolve(h, args));
+        else build.onLoad(options, args => onLoad(h, args));
+      }
+    },
+  });
+for (const v of c.virtual)
+  Bun.plugin({
+    name: "missing-file matrix virtual",
+    setup(build) {
+      build.module(ref(v.name, true), () => ({ exports: v.exports, loader: "object" }));
+    },
+  });
+if (c.cap && c.table) {
+  const t = c.table;
+  drop = L.registerLoad({
+    queries: [Q],
+    boundModule: { default: { bound: true } },
+    resolve(specifier, referrer, type, user, mode) {
+      tableCalls.push({ fn: "resolve", specifier, referrer, type, user, mode });
+      event("table.resolve", { specifier });
+      const a = t.map[specifier];
+      if (!a) return null;
+      if (a.drops) dropTable("resolve");
+      if (a.throws) throw new ResolveError("resolve threw");
+      if (a.publish) {
+        writeFileSync(at(a.publish), t.text);
+        event("written", { path: a.publish });
+      }
+      if (a.bound) return { boundModule: true };
+      if (a.namespace) return { key: a.namespace };
+      return a.key ? { key: keyOf(a.key) } : null;
+    },
+    load(key, user, text) {
+      tableCalls.push({ fn: "load", key, user: user == null ? null : "decision", text });
+      event("table.load", { key });
+      if (plainOf(key) !== at(t.subject)) return user;
+      switch (t.load) {
+        case "null":
+          return null;
+        case "text":
+          return { contents: t.text, loader: t.loader };
+        case "object":
+          return { exports: { from: "table" }, loader: "object" };
+        case "commonjs":
+          return { loader: "commonjs", exports: { from: "table" } };
+        case "throw":
+          throw new LoadError("load threw");
+        case "reentry":
+          reenter(c.reentry);
+          return user;
+        case "create-file":
+          writeFileSync(plainOf(key), t.text);
+          event("written", { path: t.subject });
+          return user;
+        case "register-provider":
+          Bun.plugin({
+            name: "late provider",
+            setup(build) {
+              build.module(key, () => ({ exports: { from: "late" }, loader: "object" }));
+            },
+          });
+          event("registered");
+          return user;
+        default:
+          return user;
+      }
+    },
+    require(key) {
+      tableCalls.push({ fn: "require", key });
+      return createRequire(plainOf(key));
+    },
+    compiled(key, text, source, by, loader) {
+      tableCalls.push({ fn: "compiled", key, text, by: by ?? null, loader: loader ?? null });
+      event("table.compiled", { key });
+    },
+    builtin() {
+      return false;
+    },
+    keyOf(path) {
+      tableCalls.push({ fn: "keyOf", path });
+      return null;
+    },
+  });
+}
+
+function start(op) {
+  switch (op.op) {
+    case "import":
+      return () => (op.type ? import(ref(op.x, op.same), { with: { type: op.type } }) : import(ref(op.x, op.same)));
+    case "require":
+      return () => (op.type ? req(ref(op.x, op.same), { type: op.type }) : req(ref(op.x, op.same)));
+    case "call":
+      return async () => {
+        const module = await import(ref(op.x));
+        return op.arg === undefined ? module[op.fn]() : module[op.fn](op.arg);
+      };
+    case "raw":
+      // An import() whose options N refuses before resolution (K6).
+      return () => import(ref(op.x, op.same), op.options);
+    case "owned":
+      return () => {
+        if (c.cap)
+          return L.requireWithOwner(keyOf(op.owner), owner(op.owner).require, op.spec, loadKeyOf(op.loadKey), ...optionsOf(op.options));
+        if (op.nativeKey) {
+          // The owner's require.resolve gives onResolve hooks the owner's filename as importer, as the cap's owned request does.
+          const hooksBefore = hookCalls.length;
+          const resolvedWritten = owner(op.owner).require.resolve(op.spec, ...optionsOf(op.options));
+          const requestedKey = keyOf(op.nativeKey);
+          setup.push({
+            op: "native-key-request", written: op.spec, owner: owner(op.owner).module.filename, resolvedWritten, requestedKey,
+            onResolve: hookCalls.slice(hooksBefore).filter(call => call.hook === "onResolve"),
+          });
+          return owner(op.owner).require(requestedKey, ...optionsOf(op.options));
+        }
+        return owner(op.owner).require(op.spec, ...optionsOf(op.options));
+      };
+    case "step":
+      return () => (c.cap ? L.requireUnderKey(keyOf(op.path), L.requireStep(at(op.path))) : req(at(op.path)));
+    case "step-handler":
+      // requireStep's handler step: user code calls the Module._extensions handler on a module of the key itself.
+      return () => {
+        if (!c.cap) return req(at(op.path));
+        const step = L.requireStep(at(op.path));
+        if (typeof step.handler !== "function") throw new Error("requireStep gave no handler step: " + Object.keys(step));
+        const module = new Module(keyOf(op.path));
+        module.filename = at(op.path);
+        step.handler(module, at(op.path));
+        return module.exports;
+      };
+  }
+  throw new Error("no request op " + op.op);
+}
+async function run(op) {
+  if (op.twin && c.cap) return;
+  switch (op.op) {
+    case "hook-mode":
+      activeLoadFailure = op.mode;
+      event("hook-mode", { mode: op.mode });
+      return;
+    case "settled": {
+      op.ops.forEach(o => event("request", { name: o.name }));
+      const outcomes = await Promise.all(op.ops.map(o => outcomeOf(start(o))));
+      outcomes.forEach((outcome, n) => settle(op.ops[n].name, outcome, op.ops[n]));
+      return;
+    }
+    case "resolve-delete":
+      try {
+        preResolving = true;
+        const base = op.owner ? at(op.owner) : dir;
+        const resolved = Bun.resolveSync(op.spec, base);
+        event("resolved", { spec: op.spec, base, resolved, type: op.type ?? null });
+      } catch {
+        event("unresolved", { spec: op.spec });
+      } finally {
+        preResolving = false;
+      }
+      rmSync(at(op.path), { force: true });
+      event("deleted", { path: op.path });
+      return;
+    case "write":
+      writeFileSync(at(op.path), op.contents.replaceAll("@dir", dir));
+      event("written", { path: op.path });
+      return;
+    case "refresh":
+      new Bun.FileSystemRouter({ style: "nextjs", dir: at(op.dir) }).reload();
+      event("refreshed", { dir: op.dir });
+      return;
+    case "drop":
+      dropTable("op");
+      return;
+    case "make": {
+      if (!c.cap) return;
+      const outcome = outcomeOf(() => L.requireWithOwner(keyOf(op.owner), owner(op.owner).require, op.spec, loadKeyOf("made")));
+      delete outcome.raw;
+      setup.push({ op: "make", madeByResolve: outcome.error?.message === MADE.message, loadKeys: [...loadKeyCalls] });
+      loadKeyCalls.length = 0;
+      return;
+    }
+    case "decision": {
+      if (!c.cap) return;
+      const outcome = outcomeOf(() => L.requireUnderKey(keyOf(op.path), { decision: { contents: op.contents, loader: "js" } }));
+      if (op.see) seen.set(op.see, outcome.raw);
+      delete outcome.raw;
+      setup.push({ op: "decision", ...outcome, file: existsSync(at(op.path)) });
+      return;
+    }
+    case "children":
+      children[op.owner] = owner(op.owner).module.children.map(child => child.id);
+      return;
+    case "held-import": {
+      event("request", { name: op.name });
+      const pending = outcomeOf(start({ op: "import", x: op.x }));
+      const entered = await Promise.race([heldEntered.promise.then(() => true), Promise.resolve(pending).then(() => false)]);
+      if (entered) {
+        dropTable("held");
+        event("release");
+        held.resolve();
+      }
+      settle(op.name, await pending, op);
+      return;
+    }
+    default:
+      if (op.setup && !c.cap) return;
+      return request(op.name, start(op), op);
+  }
+}
+for (const op of c.ops) await run(op);
+await Bun.sleep(0);
+printRecord(false);
+`;
+
+type MfState = "present" | "absent" | "dangling" | "non-js" | "query-dir" | "directory";
+type MfChange = "none" | "vanish" | "in-hook";
+type MfUser =
+  | "none"
+  | "hook-drops"
+  | "onload-serves"
+  | "onload-throws"
+  | "onload-pending"
+  | "load-null"
+  | "load-text"
+  | "load-throws"
+  | "resolve-drops"
+  | "reentry"
+  | "drop-between";
+type MfSeveral = "one" | "two-specifiers" | "two-modules" | "sequential" | "concurrent" | "direct-sequence";
+type MfPaths = "none" | "lacking" | "holding" | "empty";
+type MfKind =
+  | "static"
+  | "dynamic"
+  | "computed"
+  | "mixed-static"
+  | "mixed-dynamic"
+  | "require-importer"
+  | "owned"
+  | "direct-import"
+  | "resolved-before-drop"
+  | "typed-require";
+type MfRoute = {
+  subject: string;
+  kind: MfKind;
+  type?: "json" | "text";
+  loadKey?: string;
+  extension?: [string, "user" | "saved"];
+};
+// R4, R5, R6 and R11 each name two requests, run as two routes.
+const MF_ROUTES: Record<string, MfRoute> = {
+  R1: { subject: "m.js", kind: "static" },
+  R2: { subject: "m.js", kind: "dynamic" },
+  R3: { subject: "m.js", kind: "computed" },
+  "R4-json": { subject: "d.json", kind: "static", type: "json" },
+  "R4-text": { subject: "t.txt", kind: "static", type: "text" },
+  "R5-json": { subject: "d.json", kind: "dynamic", type: "json" },
+  "R5-text": { subject: "t.txt", kind: "dynamic", type: "text" },
+  "R6-static": { subject: "d.json", kind: "mixed-static" },
+  "R6-dynamic": { subject: "d.json", kind: "mixed-dynamic" },
+  R7: { subject: "m.js", kind: "require-importer" },
+  R8: { subject: "m.js", kind: "owned", loadKey: "require" },
+  R9: { subject: "m.js", kind: "owned", loadKey: "step" },
+  R10: { subject: "m.mfx", kind: "owned", loadKey: "require", extension: [".mfx", "user"] },
+  "R11-js": { subject: "m.js", kind: "owned", loadKey: "require", extension: [".js", "saved"] },
+  "R11-json": { subject: "d.json", kind: "owned", loadKey: "require", extension: [".json", "saved"] },
+  R12: { subject: "m.js", kind: "direct-import" },
+  R13: { subject: "m.js", kind: "resolved-before-drop" },
+  R14: { subject: "d.json", kind: "typed-require", type: "json" },
+};
+const MF_STATES: MfState[] = ["present", "absent", "dangling", "non-js", "query-dir", "directory"];
+const MF_CHANGES: MfChange[] = ["none", "vanish", "in-hook"];
+const MF_USERS: MfUser[] = [
+  "none",
+  "hook-drops",
+  "onload-serves",
+  "onload-throws",
+  "onload-pending",
+  "load-null",
+  "load-text",
+  "load-throws",
+  "resolve-drops",
+  "reentry",
+  "drop-between",
+];
+const MF_SEVERAL: MfSeveral[] = ["one", "two-specifiers", "two-modules", "sequential", "concurrent", "direct-sequence"];
+const MF_PATHS: MfPaths[] = ["none", "lacking", "holding", "empty"];
+const MF_STATIC_KINDS = new Set<MfKind>(["static", "mixed-static", "require-importer", "resolved-before-drop"]);
+const MF_DYNAMIC_KINDS = new Set<MfKind>(["dynamic", "computed", "mixed-dynamic"]);
+const MF_IMPORTER_KINDS = new Set<MfKind>([...MF_STATIC_KINDS, ...MF_DYNAMIC_KINDS]);
+
+type MfOp = {
+  op: string;
+  name?: string;
+  x?: string;
+  same?: boolean;
+  type?: string;
+  fn?: string;
+  arg?: string;
+  owner?: string;
+  spec?: string;
+  loadKey?: string;
+  nativeKey?: string;
+  mode?: string | null;
+  options?: unknown;
+  ops?: MfOp[];
+  see?: string;
+  seeAt?: string;
+  path?: string;
+  contents?: string;
+  dir?: string;
+  setup?: boolean;
+};
+type MfHook = {
+  hook: "onResolve" | "onLoad";
+  filter: string;
+  in?: string;
+  mode: string;
+  role: "user" | "stand-in";
+  path?: string;
+  namespace?: string;
+  contents?: string;
+  loader?: string;
+  message?: string;
+  /** The class a throwing hook throws, by name: HookError by default, LoadError for a stand-in. */
+  error?: string;
+};
+type MfAnswer = { key?: string; drops?: true; throws?: true; publish?: string; bound?: true; namespace?: string };
+type MfConfig = {
+  cap: boolean;
+  dirs: string[];
+  links: [string, string][];
+  ops: MfOp[];
+  hooks: MfHook[];
+  extensions: Record<string, "user" | "saved">;
+  virtual: { name: string; exports: unknown }[];
+  table: { map: Record<string, MfAnswer>; subject: string; load: string; text?: string; loader?: string } | null;
+  reentry?: string;
+  loadKeyBase?: string;
+  makeTarget?: string;
+};
+type MfProgram = { config: MfConfig; files: Record<string, string> };
+type MfRole = "cap" | "twin";
+
+const mfEscape = (text: string) => text.replace(/[.*+?^$(){}|[\]\\]/g, "\\$&");
+/** A hook filter for the subject's specifiers, paths and keys. */
+const mfFilter = (subject: string) => `${mfEscape(subject)}(\\?omp-context=1)?$`;
+const mfBody = (from: string) =>
+  `globalThis.bodies[${JSON.stringify(from)}] = (globalThis.bodies[${JSON.stringify(from)}] ?? 0) + 1;\nexport default { from: ${JSON.stringify(from)} };\n`;
+/** A file of `file`'s extension whose content says where it came from. */
+function mfText(file: string, from: string) {
+  switch (extensionOf(file)) {
+    case ".json":
+      return `{ "from": "${from}" }\n`;
+    case ".toml":
+      return `from = "${from}"\n`;
+    case ".txt":
+    case ".mfx":
+      return `from ${from}\n`;
+  }
+  return mfBody(from);
+}
+const mfLoader = (file: string) =>
+  ({ ".json": "json", ".toml": "toml", ".txt": "text" })[extensionOf(file) as ".json" | ".toml" | ".txt"] ?? "js";
+// The cap's own copy of a subject whose text a table or hook answers: reading it fails.
+const mfUnread = (file: string) =>
+  extensionOf(file) === ".json" ? '{ "the cap read its file": \n' : 'throw new Error("the cap read its file");\n';
+const MF_OWNER = "module.exports = { require, module };\n";
+
+// R1's eighth difference loads a graph file at its whole real path, which holds `?`, where native Bun reads a module
+// path only up to its first `?`. So a graph subject's twin uses the same layout without the `?`, and the cell's pathMap
+// maps the twin's paths to the physical ones.
+const MF_QUESTION_DIR = "real/q?x";
+const MF_NATIVE_QUESTION_DIR = "real/qx";
+
+/** The files and links of a subject `sub/<name>` in `state`, holding `contents` where it is a file. */
+function mfLayout(state: MfState, name: string, contents: string, questionDir = MF_QUESTION_DIR) {
+  const at = `sub/${name}`;
+  const files: Record<string, string> = {};
+  const links: [string, string][] = [];
+  switch (state) {
+    case "present":
+      files[at] = contents;
+      break;
+    case "dangling":
+      links.push([at, `real/${name}`]);
+      break;
+    case "non-js": {
+      const other = name.endsWith(".json") ? "c.toml" : "d.json";
+      files[`real/${other}`] = mfText(other, "file");
+      links.push([at, `real/${other}`]);
+      break;
+    }
+    case "query-dir":
+      files[`${questionDir}/${name}`] = contents;
+      links.push([at, `${questionDir}/${name}`]);
+      break;
+    case "directory":
+      files[`${at}/inner.txt`] = "inner\n";
+      break;
+  }
+  return { files, links };
+}
+
+/** An importer's text for `specs` on `route`; with `tla`, its dynamic requests run as it evaluates. */
+function mfImporter(route: MfRoute, specs: string[], tla: boolean) {
+  const q = JSON.stringify;
+  const attribute = route.type ? ` with { type: ${q(route.type)} }` : "";
+  const option = route.type ? `, { with: { type: ${q(route.type)} } }` : "";
+  const typed = ', { with: { type: "json" } }';
+  const lines: string[] = [];
+  switch (route.kind) {
+    case "static":
+    case "require-importer":
+    case "resolved-before-drop":
+      specs.forEach((s, i) => lines.push(`import * as ns${i} from ${q(s)}${attribute};`));
+      lines.push(`export { ${specs.map((_, i) => `ns${i}`).join(", ")} };`);
+      break;
+    case "mixed-static":
+      specs.forEach((s, i) =>
+        lines.push(`import a${i} from ${q(s)};`, `import b${i} from ${q(s)} with { type: "json" };`),
+      );
+      lines.push(`export { ${specs.map((_, i) => `a${i}, b${i}`).join(", ")} };`);
+      break;
+    case "dynamic":
+      specs.forEach((s, i) =>
+        lines.push(
+          tla
+            ? `export const ns${i} = await import(${q(s)}${option});`
+            : `export const load${i} = () => import(${q(s)}${option});`,
+        ),
+      );
+      break;
+    case "computed":
+      if (tla)
+        specs.forEach((s, i) =>
+          lines.push(`const spec${i} = [${q(s)}][0];`, `export const ns${i} = await import(spec${i});`),
+        );
+      else lines.push("export const load = spec => import(spec);");
+      break;
+    case "mixed-dynamic":
+      specs.forEach((s, i) =>
+        lines.push(
+          ...(tla
+            ? [`export const a${i} = await import(${q(s)});`, `export const b${i} = await import(${q(s)}${typed});`]
+            : [
+                `export const load${i} = () => import(${q(s)});`,
+                `export const typed${i} = () => import(${q(s)}${typed});`,
+              ]),
+        ),
+      );
+      break;
+  }
+  return lines.join("\n") + "\n";
+}
+/** The requests that load or call the importer `x`, named `<name>` or `<name>-<n>`. */
+function mfImporterOps(route: MfRoute, x: string, specs: string[], name: string): MfOp[] {
+  const named = (i: number) => (specs.length > 1 ? `${name}-${i}` : name);
+  switch (route.kind) {
+    case "require-importer":
+      return [{ op: "require", name, x }];
+    case "dynamic":
+      return specs.map((_, i) => ({ op: "call", name: named(i), x, fn: `load${i}` }));
+    case "computed":
+      return specs.map((s, i) => ({ op: "call", name: named(i), x, fn: "load", arg: s }));
+    case "mixed-dynamic":
+      return specs.map((_, i) => ({
+        op: "settled",
+        ops: [
+          { op: "call", name: `${named(i)}-untyped`, x, fn: `load${i}` },
+          { op: "call", name: `${named(i)}-typed`, x, fn: `typed${i}` },
+        ],
+      }));
+  }
+  return [{ op: route.kind === "resolved-before-drop" ? "held-import" : "import", name, x }];
+}
+
+type MfAxes = { route: string; state: MfState; change: MfChange; user: MfUser; several: MfSeveral; paths: MfPaths };
+/** What the generic program of a cell is, beyond its two programs. */
+type MfShape = {
+  programs: Record<MfRole, MfProgram>;
+  referrers: string[];
+  site: boolean;
+  capSpecs: string[];
+};
+
+/** Whether a cell's request reaches a table-answer site, where the load answers its written specifier with K. */
+function mfSite(axes: MfAxes) {
+  const kind = MF_ROUTES[axes.route].kind;
+  return kind !== "direct-import" && kind !== "typed-require" && axes.user !== "hook-drops";
+}
+/** For a graph subject under a `?` directory, each twin file path with the cap's physical path; otherwise none. */
+function mfQuestionPathMap(axes: MfAxes): [string, string][] | undefined {
+  if (axes.state !== "query-dir" || !mfSite(axes)) return undefined;
+  const name = MF_ROUTES[axes.route].subject;
+  return [[`<dir>/${MF_NATIVE_QUESTION_DIR}/${name}`, `<dir>/${MF_QUESTION_DIR}/${name}`]];
+}
+
+/** The generic programs of a cell of MF-a to MF-d. */
+function mfPrograms(axes: MfAxes): MfShape {
+  const route = MF_ROUTES[axes.route];
+  const subject = `sub/${route.subject}`;
+  const written = [`./${subject}`, `./sub/./${route.subject}`];
+  const site = mfSite(axes);
+  const twinQuestionDir = mfQuestionPathMap(axes) ? MF_NATIVE_QUESTION_DIR : MF_QUESTION_DIR;
+  // On the fork, a request after the file vanished is a table-only alias to K, which no native resolution finds.
+  const alias = axes.change === "vanish" && route.kind !== "direct-import" && route.kind !== "typed-require";
+  const capWritten = alias ? [`./alias/${route.subject}`, `./alias/./${route.subject}`] : written;
+  const referrers: string[] = [];
+  const build = (role: MfRole): MfProgram => {
+    const cap = role === "cap";
+    const all = cap ? capWritten : written;
+    const specs = axes.several === "two-specifiers" ? all : [all[0]];
+    const loadText = axes.user === "load-text";
+    const contents = loadText
+      ? cap
+        ? mfUnread(route.subject)
+        : mfText(route.subject, "table")
+      : mfText(route.subject, "file");
+    const layout = mfLayout(axes.state, route.subject, contents, cap ? MF_QUESTION_DIR : twinQuestionDir);
+    const files: Record<string, string> = {
+      "main.mjs": MF_CHILD,
+      [`${role}.mjs`]: 'import "./main.mjs";\n',
+      "o.cjs": MF_OWNER,
+      "o1.cjs": MF_OWNER,
+      "o2.cjs": MF_OWNER,
+      "sub/.keep": "",
+      "real/.keep": "",
+      "away/.keep": "",
+      ...layout.files,
+    };
+    const map: Record<string, MfAnswer> = {};
+    for (const s of capWritten) map[s] = { key: subject, ...(axes.user === "resolve-drops" ? { drops: true } : {}) };
+    const hooks: MfHook[] = [];
+    // Only R12 and R14 write the key itself; elsewhere a key in a hook's path is a request that the cell's own user
+    // code (loadKey's require) makes, which the twin does not.
+    const writesKey = route.kind === "direct-import" || route.kind === "typed-require";
+    const filter = writesKey ? mfFilter(route.subject) : `${mfEscape(route.subject)}$`;
+    const served = { contents: mfText(route.subject, "hook"), loader: mfLoader(route.subject) };
+    if (axes.user === "hook-drops") hooks.push({ hook: "onResolve", filter, mode: "drop", role: "user" });
+    if (axes.user === "onload-serves") hooks.push({ hook: "onLoad", filter, mode: "serve", role: "user", ...served });
+    if (axes.user === "onload-pending")
+      hooks.push({ hook: "onLoad", filter, mode: "pending", role: "user", ...served });
+    if (axes.user === "onload-throws")
+      hooks.push({ hook: "onLoad", filter, mode: "throw", role: "user", message: "onLoad threw" });
+    // A throw that only a table can cause has as its twin the same request failing natively with the same error at
+    // the next user hook call that it makes (the record matrix's rule).
+    if (axes.user === "load-throws" && !cap)
+      hooks.push({ hook: "onLoad", filter, mode: "throw", role: "stand-in", message: "load threw" });
+    if (axes.change === "in-hook")
+      hooks.push({
+        hook: "onResolve",
+        // R12's own setup resolves the written specifier; only its request of the key is the change's.
+        filter: route.kind === "direct-import" ? `${mfEscape(route.subject)}\\?omp-context=1$` : filter,
+        mode: "change",
+        role: "user",
+        path: subject,
+        contents: mfText(route.subject, "file"),
+      });
+    const ops: MfOp[] = [];
+    if (axes.change === "vanish") ops.push({ op: "resolve-delete", spec: `./${subject}`, path: subject });
+    // R13: no user code runs between an import's resolution and its fetch, so its scheduling point is a hook that
+    // holds the fetch it began: the child drops the table while the hook holds it, then lets it answer.
+    if (route.kind === "resolved-before-drop")
+      hooks.push({ hook: "onLoad", filter, mode: "held", role: "user", loader: mfLoader(route.subject) });
+    const importer = (tla: boolean) => mfImporter(route, specs, tla);
+    const dynamicTla = MF_DYNAMIC_KINDS.has(route.kind);
+    if (MF_IMPORTER_KINDS.has(route.kind)) {
+      switch (axes.several) {
+        case "one":
+        case "two-specifiers":
+          files["e.mjs"] = importer(false);
+          ops.push(...mfImporterOps(route, "K:e.mjs", specs, "request"));
+          if (cap) referrers.push("e.mjs");
+          break;
+        case "two-modules":
+          files["e1.mjs"] = importer(dynamicTla);
+          files["e2.mjs"] = importer(dynamicTla);
+          files["root.mjs"] = 'import * as e1 from "./e1.mjs";\nimport * as e2 from "./e2.mjs";\nexport { e1, e2 };\n';
+          map["./e1.mjs"] = { key: "e1.mjs" };
+          map["./e2.mjs"] = { key: "e2.mjs" };
+          ops.push({ op: route.kind === "require-importer" ? "require" : "import", name: "request", x: "K:root.mjs" });
+          if (cap) referrers.push("root.mjs", "e1.mjs", "e2.mjs");
+          break;
+        case "sequential":
+          files["e1.mjs"] = importer(false);
+          files["e2.mjs"] = importer(false);
+          ops.push(
+            ...mfImporterOps(route, "K:e1.mjs", specs, "request-e1"),
+            ...mfImporterOps(route, "K:e2.mjs", specs, "request-e2"),
+          );
+          if (cap) referrers.push("e1.mjs", "e2.mjs");
+          break;
+        case "concurrent":
+          if (MF_STATIC_KINDS.has(route.kind)) {
+            files["e1.mjs"] = importer(false);
+            files["e2.mjs"] = importer(false);
+            ops.push({
+              op: "settled",
+              ops: [
+                ...mfImporterOps(route, "K:e1.mjs", specs, "request-e1"),
+                ...mfImporterOps(route, "K:e2.mjs", specs, "request-e2"),
+              ],
+            });
+            if (cap) referrers.push("e1.mjs", "e2.mjs");
+          } else {
+            files["e.mjs"] = importer(false);
+            const one = mfImporterOps(route, "K:e.mjs", specs, "request-1");
+            const two = mfImporterOps(route, "K:e.mjs", specs, "request-2");
+            ops.push({ op: "settled", ops: [...one, ...two].flatMap(o => (o.op === "settled" ? o.ops! : [o])) });
+            if (cap) referrers.push("e.mjs");
+          }
+          break;
+        case "direct-sequence":
+          files["e.mjs"] = importer(false);
+          ops.push(
+            ...mfImporterOps(route, "K:e.mjs", specs, "request-1"),
+            ...mfImporterOps(route, "K:e.mjs", specs, "request-2"),
+          );
+          if (cap) referrers.push("e.mjs");
+          break;
+      }
+    } else if (route.kind === "owned") {
+      const options =
+        axes.paths === "lacking"
+          ? { paths: ["@away"] }
+          : axes.paths === "holding"
+            ? { paths: ["@dir"] }
+            : axes.paths === "empty"
+              ? { paths: [] }
+              : undefined;
+      const loadKey = axes.user === "reentry" ? "reentry" : axes.user === "drop-between" ? "drop-then" : route.loadKey!;
+      const owned = (name: string, owner: string, spec: string): MfOp => ({
+        op: "owned",
+        name,
+        owner,
+        spec,
+        loadKey,
+        options,
+      });
+      const owners = axes.several === "two-modules" ? ["o1.cjs", "o2.cjs"] : ["o.cjs"];
+      if (axes.several === "two-specifiers")
+        ops.push(owned("request-0", "o.cjs", specs[0]), owned("request-1", "o.cjs", specs[1]));
+      else if (axes.several === "two-modules")
+        ops.push(owned("request-o1", "o1.cjs", specs[0]), owned("request-o2", "o2.cjs", specs[0]));
+      else ops.push(owned("request", "o.cjs", specs[0]));
+      for (const name of owners) ops.push({ op: "children", owner: name });
+    } else if (route.kind === "direct-import") {
+      const k = (name: string): MfOp => ({ op: "import", name, x: `K:${subject}`, same: true });
+      const setup: MfOp[] = [{ op: "make", owner: "o.cjs", spec: `./${subject}` }];
+      if (axes.change === "vanish") ops.unshift(...setup);
+      else ops.push(...setup);
+      ops.push({ op: "drop" });
+      if (axes.several === "concurrent") ops.push({ op: "settled", ops: [k("request-1"), k("request-2")] });
+      else if (axes.several === "direct-sequence") ops.push(k("request-1"), k("request-2"));
+      else ops.push(k("request"));
+    } else ops.push({ op: "require", name: "request", x: `K:${subject}`, same: true, type: route.type });
+    if (axes.user === "reentry") map[`./sub/../${subject}`] = { key: subject };
+    const load =
+      axes.user === "load-null"
+        ? "null"
+        : loadText
+          ? "text"
+          : axes.user === "load-throws"
+            ? "throw"
+            : axes.user === "reentry" && route.kind !== "owned"
+              ? "reentry"
+              : "forward";
+    return {
+      files,
+      config: {
+        cap,
+        dirs: [],
+        links: layout.links,
+        ops,
+        hooks,
+        extensions: route.extension ? { [route.extension[0]]: route.extension[1] } : {},
+        virtual: [],
+        table: {
+          map,
+          subject,
+          load,
+          ...(loadText ? { text: mfText(route.subject, "table"), loader: mfLoader(route.subject) } : {}),
+        },
+        reentry: `./sub/../${subject}`,
+        loadKeyBase: route.loadKey ?? "require",
+      },
+    };
+  };
+  const programs = { twin: build("twin"), cap: build("cap") };
+  return { programs, referrers, site, capSpecs: capWritten };
+}
+
+type MfRequest = { name: string; outcome: string; value?: unknown; error?: Record<string, unknown> };
+type MfRecord = {
+  requests: MfRequest[];
+  setup: Record<string, unknown>[];
+  hooks: { hook: string; path: string; role: string; [field: string]: unknown }[];
+  table: { fn: string; key?: string; specifier?: string; [field: string]: unknown }[];
+  loadKeys: string[];
+  bodies: Record<string, number>;
+  children: Record<string, string[]>;
+  unhandled: Record<string, unknown>[];
+  identity: Record<string, boolean>;
+  events: { ord: number; what: string; [field: string]: unknown }[];
+  exiting: boolean;
+};
+type MfCell = {
+  id: string;
+  family: string;
+  shape: MfShape;
+  /** K's path under the child's directory, whose key the cap's table answers. */
+  subject: string | null;
+  /**
+   * Before any run, the first two conditions for rejecting a request at resolution hold for the cell's requests (or
+   * for `rejects`, the named ones): K is a file key whose plain path names no file when the request is made.
+   */
+  keyAbsent: boolean;
+  rejects?: string[];
+  /** A difference from the twin that a decision allows: its name, that decision, and the guard the cap's record must pass. */
+  label: { name: string; ruling: string; guard: (cap: MfRecord) => boolean } | null;
+  /** A labelled cell's requests whose twin is another request of the twin (cap name to twin name). */
+  twinOf?: Record<string, string>;
+  /** Requests that only the twin makes, which its self-check reads. */
+  twinOnly?: string[];
+  twinCheck?: (twin: MfRecord) => void;
+  /** What the cap's record, beside the twin's, must show before it counts as a result (a setup failure otherwise). */
+  proofs: ((cap: MfRecord, twin: MfRecord) => string | null)[];
+  /** A contract's expected requests, written before the run, in place of the twin's of the same name. */
+  wantFrom?: (twin: MfRecord) => MfRequest[];
+  /** Further fields the cell checks against its contract, with the value each wants. */
+  extra?: (cap: MfRecord) => Record<string, { cap: unknown; want: unknown }>;
+  /** A replacement cell's properties of the removed capability that it keeps. */
+  keeps?: string[];
+  exit?: number;
+  flags?: string[];
+  pathMap?: [string, string][];
+};
+
+const MF_RULES = {
+  nothingToVanish: "the file can vanish only after a resolution of it succeeded; this state names no file to resolve",
+  directoryInHook: "a directory is neither deleted nor created as a file inside the onResolve hook",
+  noTable: "R12 drops the table before its request: no table is asked, so no load, resolve or drop of its own",
+  noSite:
+    "a direct require of the key reaches no table-answer site, so no resolve answers it and no load or loadKey runs for a reentry",
+  typedNoLoad:
+    "a typed request asks no load (loader.d.ts LoadTable.load: Bun asks only for a request with no type attribute)",
+  stepNoLoad:
+    "requireUnderKey reads the plain path from requireStep's step and asks no load (loader.d.ts requireUnderKey)",
+  mixedLoad:
+    "the mixed form's typed request asks no load while its untyped request does, so no one twin file stands for load's text, and no one stand-in hook for its throw",
+  handlerLoadText:
+    "a user Module._extensions handler reads the twin's file itself, where load's text is served as a hook's answer (loader.d.ts LoadTable.load), so no twin file stands for that text",
+  noGapImport:
+    "no user code runs between an import's resolution and its fetch: a static import is resolved and fetched before the next import of its module is resolved, and an import() fetches right after its resolution",
+  r13Drops: "R13's request already drops its table while its fetch is held",
+  r13Hook:
+    "R13's fetch is held by its own onLoad hook, which a user onLoad hook of the same path would answer in its place",
+  r13NoLoad: "R13's table is dropped before its held fetch would ask load, so no load runs, nor a reentry in it",
+  r13DroppedFirst:
+    "R13 drops its table while its fetch is held; user code that drops the table before that (an onResolve hook, or table.resolve) leaves the held fetch no table to drop",
+  directNoImporter:
+    "R12's request is the child's own import(K): it has no importer module, so no second specifier in one module, no graph and no static imports",
+  ownedNoStatic:
+    "an owned require has no static import; its requests one after another are the two-specifiers and two-modules cells",
+  dynamicSequential:
+    "sequential names static imports in modules loaded one after another; a dynamic route's calls one after another are direct-sequence",
+  syncNotConcurrent: "a require is synchronous: no two of its requests are in flight at once",
+  noImportCall: "the route makes no import() call for direct-sequence to repeat",
+};
+const MF_ABSENT_STATES = new Set<MfState>(["absent", "dangling", "directory"]);
+/** The rule that drops a generated combination, or null for a cell. */
+function mfDrop(axes: MfAxes): string | null {
+  const route = MF_ROUTES[axes.route];
+  const kind = route.kind;
+  const loads = axes.user === "load-null" || axes.user === "load-text" || axes.user === "load-throws";
+  if (axes.change === "vanish" && MF_ABSENT_STATES.has(axes.state)) return MF_RULES.nothingToVanish;
+  if (axes.change === "in-hook" && axes.state === "directory") return MF_RULES.directoryInHook;
+  if (
+    kind === "direct-import" &&
+    (loads || ["hook-drops", "resolve-drops", "reentry", "drop-between"].includes(axes.user))
+  )
+    return MF_RULES.noTable;
+  if (kind === "typed-require" && ["resolve-drops", "reentry", "drop-between"].includes(axes.user))
+    return MF_RULES.noSite;
+  if (route.type && (loads || axes.user === "reentry")) return MF_RULES.typedNoLoad;
+  if (route.loadKey === "step" && loads) return MF_RULES.stepNoLoad;
+  if (
+    (kind === "mixed-static" || kind === "mixed-dynamic") &&
+    (axes.user === "load-text" || axes.user === "load-throws")
+  )
+    return MF_RULES.mixedLoad;
+  if (route.extension && axes.user === "load-text") return MF_RULES.handlerLoadText;
+  if (kind === "resolved-before-drop" && axes.user.startsWith("onload-")) return MF_RULES.r13Hook;
+  if (kind === "resolved-before-drop" && (loads || axes.user === "reentry")) return MF_RULES.r13NoLoad;
+  if (kind === "resolved-before-drop" && (axes.user === "hook-drops" || axes.user === "resolve-drops"))
+    return MF_RULES.r13DroppedFirst;
+  if (axes.user === "drop-between" && MF_IMPORTER_KINDS.has(kind))
+    return kind === "resolved-before-drop" ? MF_RULES.r13Drops : MF_RULES.noGapImport;
+  switch (axes.several) {
+    case "two-specifiers":
+    case "two-modules":
+      return kind === "direct-import" ? MF_RULES.directNoImporter : null;
+    case "sequential":
+      if (kind === "direct-import") return MF_RULES.directNoImporter;
+      if (kind === "owned") return MF_RULES.ownedNoStatic;
+      return MF_DYNAMIC_KINDS.has(kind) ? MF_RULES.dynamicSequential : null;
+    case "concurrent":
+      return kind === "require-importer" || kind === "owned" ? MF_RULES.syncNotConcurrent : null;
+    case "direct-sequence":
+      return MF_DYNAMIC_KINDS.has(kind) || kind === "direct-import" ? null : MF_RULES.noImportCall;
+  }
+  return null;
+}
+
+/** Whether `whats` occur in `events` in that order, each after the one before. */
+function mfOrdered(events: MfRecord["events"], whats: ((e: MfRecord["events"][number]) => boolean)[]) {
+  let at = 0;
+  for (const what of whats) {
+    const found = events.findIndex((e, n) => n >= at && what(e));
+    if (found < 0) return false;
+    at = found + 1;
+  }
+  return true;
+}
+const mfReachedSite = (specs: string[]) => (cap: MfRecord) =>
+  cap.table.some(call => call.fn === "resolve" && specs.includes(String(call.specifier)))
+    ? null
+    : "the request reached no table-answer site: no table.resolve of its written specifier";
+// Where the twin's held fetch began, the cap's request was resolved and its fetch began before the drop, and asked
+// table.load of its key only after it.
+const mfHeldOverDrop = (specs: string[], key: string) => (cap: MfRecord, twin: MfRecord) => {
+  if (!twin.events.some(e => e.what === "onLoad")) return null;
+  if (
+    !mfOrdered(cap.events, [
+      e => e.what === "table.resolve" && specs.includes(String(e.specifier)),
+      e => e.what === "onLoad",
+      e => e.what === "drop",
+    ])
+  )
+    return "no table.resolve of the written specifier, then the held onLoad call, then the drop";
+  const dropped = cap.events.findIndex(e => e.what === "drop");
+  if (cap.events.slice(0, dropped).some(e => e.what === "table.load" && e.key === key))
+    return "the request's fetch asked table.load before the drop";
+  return null;
+};
+const mfChangedInHook = (cap: MfRecord) =>
+  mfOrdered(cap.events, [e => e.what === "onResolve", e => e.what === "changed", e => e.what === "settled"])
+    ? null
+    : "the change inside the onResolve hook came after its request settled";
+
+const mfCells: MfCell[] = [];
+const mfDropped: { family: string; id: string; rule: string }[] = [];
+const mfFamilies = new Map<string, string>();
+function mfAdd(family: string, axes: MfAxes) {
+  const id = [axes.route, axes.state, axes.change, axes.user, axes.several, axes.paths].join("/");
+  const rule = mfDrop(axes);
+  if (rule) return void mfDropped.push({ family, id, rule });
+  const first = mfFamilies.get(id);
+  if (first) return void mfDropped.push({ family, id, rule: `the same cell as ${first}'s` });
+  mfFamilies.set(id, family);
+  const shape = mfPrograms(axes);
+  const route = MF_ROUTES[axes.route];
+  const subject = `sub/${route.subject}`;
+  const key = `<dir>/${subject}?omp-context=1`;
+  const proofs: MfCell["proofs"] = [];
+  if (shape.site) proofs.push(mfReachedSite(shape.capSpecs));
+  if (route.kind === "resolved-before-drop") proofs.push(mfHeldOverDrop(shape.capSpecs, key));
+  if (axes.change === "in-hook") proofs.push(mfChangedInHook);
+  const vanishes = axes.change === "vanish" && shape.site;
+  const pathMap = mfQuestionPathMap(axes);
+  mfCells.push({
+    id,
+    family,
+    shape,
+    subject,
+    keyAbsent: shape.site && axes.change === "none" && MF_ABSENT_STATES.has(axes.state),
+    label: vanishes
+      ? {
+          name: "unchanged",
+          ruling:
+            "2459cad7 'Unchanged': a file that vanishes after its request resolved keeps the fetch's read error; the twin requests the path that the alias maps to",
+          guard: cap =>
+            mfOrdered(cap.events, [e => e.what === "resolved", e => e.what === "deleted", e => e.what === "request"]),
+        }
+      : null,
+    proofs,
+    ...(pathMap ? { pathMap } : {}),
+  });
+}
+const MF_ROUTE_NAMES = Object.keys(MF_ROUTES);
+for (const route of MF_ROUTE_NAMES)
+  for (const state of MF_STATES)
+    for (const change of MF_CHANGES)
+      mfAdd("MF-a", { route, state, change, user: "none", several: "one", paths: "none" });
+for (const route of MF_ROUTE_NAMES)
+  for (const user of MF_USERS)
+    for (const state of ["absent", "present"] as const)
+      mfAdd("MF-b", { route, state, change: "none", user, several: "one", paths: "none" });
+const MF_C_ROUTES = MF_ROUTE_NAMES.filter(route => /^R[1-8](-|$)|^R12$/.test(route));
+for (const several of MF_SEVERAL)
+  for (const route of MF_C_ROUTES)
+    for (const state of ["absent", "present"] as const)
+      mfAdd("MF-c", { route, state, change: "none", user: "none", several, paths: "none" });
+for (const paths of MF_PATHS)
+  for (const route of ["R8", "R9"])
+    for (const state of ["absent", "present"] as const)
+      mfAdd("MF-d", { route, state, change: "none", user: "none", several: "one", paths });
+for (const base of [
+  "R13/dangling/in-hook/none/one/none",
+  "R13/query-dir/none/none/one/none",
+]) {
+  const cell = mfCells.find(cell => cell.id === base);
+  if (cell) mfCells.push({ ...cell, id: `${base}/preserve-symlinks`, family: "flag-twin", flags: ["--preserve-symlinks"] });
+}
+
+// ---------- MF's controls K1-K12 and the removed capabilities with their replacements ----------
+//
+// Each is a generated program that a tweak changes per role, or a name for a generated cell (mfAliases).
+
+const MF_W = "./sub/m.js";
+const mfAliases: { name: string; cell: string }[] = [];
+const mfAxes = (route: string, state: MfState, user: MfUser = "none"): MfAxes => ({
+  route,
+  state,
+  change: "none",
+  user,
+  several: "one",
+  paths: "none",
+});
+function mfAlias(name: string, cell: string) {
+  if (!mfFamilies.has(cell)) throw new Error(`${name} names no generated cell ${cell}`);
+  mfAliases.push({ name, cell });
+}
+function mfVariant(
+  id: string,
+  family: "control" | "capability",
+  axes: MfAxes,
+  tweak: (program: MfProgram, role: MfRole, shape: MfShape) => void,
+  more: Partial<MfCell> = {},
+) {
+  const shape = mfPrograms(axes);
+  const pathMap = mfQuestionPathMap(axes);
+  for (const role of ["twin", "cap"] as const) tweak(shape.programs[role], role, shape);
+  mfFamilies.set(id, family);
+  mfCells.push({
+    id,
+    family,
+    shape,
+    subject: `sub/${MF_ROUTES[axes.route].subject}`,
+    keyAbsent: false,
+    label: null,
+    proofs: [],
+    ...(pathMap ? { pathMap } : {}),
+    ...more,
+  });
+}
+const mfOutcome = (record: MfRecord, name: string) => record.requests.find(r => r.name === name);
+const mfTwinValue = (name: string) => (twin: MfRecord) =>
+  same("twin self-check", `${name}.outcome`, mfOutcome(twin, name)?.outcome, "value", "a value");
+const mfTwinUnresolved = (name: string) => (twin: MfRecord) =>
+  same(
+    "twin self-check",
+    `${name}.error.class`,
+    mfOutcome(twin, name)?.error?.class,
+    { constructor: "ResolveMessage", name: "ResolveMessage" },
+    "Bun's own resolution failure",
+  );
+const mfDecided = (cap: MfRecord) => {
+  const decision = cap.setup.find(step => step.op === "decision");
+  return decision?.outcome === "value" && decision.file === false
+    ? null
+    : "the decision step made no record under K, or a file was published";
+};
+const mfImports = (spec: string) => `import * as ns0 from ${JSON.stringify(spec)};\nexport { ns0 };\n`;
+const mfOwned = (name: string, spec: string, loadKey = "require", owner = "o.cjs"): MfOp => ({
+  op: "owned",
+  name,
+  owner,
+  spec,
+  loadKey,
+});
+const MF_UNCHANGED =
+  "2459cad7 'Unchanged': a request whose written specifier resolves natively, or whose file vanished after its resolution, keeps the fetch's read error, which the twin gives for K's plain path";
+const mfEarlierValue = (name: string) => (cap: MfRecord) => mfOutcome(cap, name)?.outcome === "value";
+const mfAsked = (specs: string[]) => (cap: MfRecord) =>
+  cap.table.some(call => call.fn === "resolve" && specs.includes(String(call.specifier)));
+
+// K1: a new direct import(K) after drop() names K and its own importer.
+mfAlias("K1/absent", "R12/absent/none/none/one/none");
+mfAlias("K1/onLoad", "R12/absent/none/onload-serves/one/none");
+mfVariant("K1/onResolve-onLoad", "control", mfAxes("R12", "absent"), p => {
+  p.config.hooks = [
+    {
+      hook: "onResolve",
+      filter: `${mfEscape("m.js")}\\?omp-context=1$`,
+      mode: "answer",
+      path: "sub/m.js",
+      role: "user",
+    },
+    { hook: "onLoad", filter: mfFilter("m.js"), mode: "serve", role: "user", contents: mfBody("hook"), loader: "js" },
+  ];
+});
+// K2: a request admitted before drop() keeps its fetch-time outcome.
+mfAlias("K2/present", "R13/present/none/none/one/none");
+mfAlias("K2/link", "R13/query-dir/none/none/one/none");
+// K3: virtual-module names.
+mfVariant(
+  "K3/key-in-virtual-keys",
+  "control",
+  mfAxes("R1", "absent"),
+  p => {
+    p.config.virtual = [{ name: "K:sub/m.js", exports: { virtual: true } }];
+    p.config.ops = [{ op: "import", name: "first", x: "K:sub/m.js", same: true }, ...p.config.ops];
+  },
+  {
+    label: {
+      name: "virtual route",
+      ruling:
+        "plan v2 2.3 K3: a key already in m_virtualKeys keeps the virtual route's contract, which design B does not change",
+      guard: mfEarlierValue("first"),
+    },
+    wantFrom: twin => [
+      { name: "request", outcome: "value", value: { "[namespace]": true, ns0: mfOutcome(twin, "first")?.value } },
+    ],
+    proofs: [mfReachedSite([MF_W])],
+  },
+);
+mfVariant(
+  "K3/written-specifier-registered",
+  "control",
+  mfAxes("R1", "absent"),
+  p => {
+    p.config.virtual = [{ name: "mf-virtual", exports: { virtual: true } }];
+    p.files["e.mjs"] = mfImports("mf-virtual");
+  },
+  {
+    // BunLoaderKeyedLoad.cpp:1301-1303 answers a registered written specifier before the table is asked.
+    extra: cap =>
+      mfAsked(["mf-virtual"])(cap)
+        ? { table: { cap: cap.table.filter(call => call.fn === "resolve"), want: "no table.resolve of mf-virtual" } }
+        : {},
+  },
+);
+for (const [id, name, imported] of [
+  ["K3/key-registered", "K:sub/m.js", "@dir/sub/m.js?omp-context=1"],
+  ["K3/plain-path-registered", "P:sub/m.js", "@dir/sub/m.js"],
+] as const)
+  mfVariant(
+    id,
+    "control",
+    mfAxes("R1", "absent"),
+    (p, role) => {
+      p.config.virtual = [{ name, exports: { virtual: true } }];
+      // The twin is official Bun's import of the registered name.
+      if (role === "twin")
+        p.config.ops = [{ op: "write", path: "e.mjs", contents: mfImports(imported) }, ...p.config.ops];
+    },
+    { proofs: [mfReachedSite([MF_W])] },
+  );
+mfVariant(
+  "K3/neither-registered",
+  "control",
+  mfAxes("R1", "absent"),
+  p => {
+    p.config.virtual = [{ name: "P:other-virtual.js", exports: { virtual: true } }];
+  },
+  { keyAbsent: true, proofs: [mfReachedSite([MF_W])] },
+);
+// K4: a record that never had a file, reached by a table-only alias.
+mfVariant(
+  "K4/import",
+  "control",
+  mfAxes("R1", "absent"),
+  (p, role) => {
+    p.files["e.mjs"] = mfImports("./alias/m.js");
+    p.config.table!.map["./alias/m.js"] = { key: "sub/m.js" };
+    if (role === "cap")
+      p.config.ops = [{ op: "decision", path: "sub/m.js", contents: mfBody("decision") }, ...p.config.ops];
+  },
+  { keyAbsent: true, proofs: [mfReachedSite(["./alias/m.js"]), mfDecided] },
+);
+mfVariant(
+  "K4/require",
+  "control",
+  mfAxes("R8", "absent"),
+  (p, role) => {
+    p.config.table!.map["./alias/m.js"] = { key: "sub/m.js" };
+    p.config.ops = [
+      ...(role === "cap" ? [{ op: "decision", path: "sub/m.js", contents: mfBody("decision") }] : []),
+      mfOwned("request", "./alias/m.js"),
+      { op: "children", owner: "o.cjs" },
+    ];
+  },
+  { keyAbsent: true, proofs: [mfReachedSite(["./alias/m.js"]), mfDecided] },
+);
+// K5a: P loaded through K, deleted, then reached by a spelling that Bun's resolver cache still resolves.
+for (const [id, file, text, spec] of [
+  ["K5a/another-spelling", "e2.mjs", mfImports("./sub/./m.js"), "./sub/./m.js"],
+  ["K5a/importer-in-directory", "sub/e3.mjs", mfImports("./m.js"), "./m.js"],
+] as const)
+  mfVariant(
+    id,
+    "control",
+    mfAxes("R1", "present"),
+    (p, role, shape) => {
+      p.files[file] = text;
+      p.config.table!.map[spec] = { key: "sub/m.js" };
+      p.config.ops = [
+        { op: "import", name: "first", x: "K:e.mjs", see: "first", seeAt: "ns0" },
+        { op: "resolve-delete", spec: MF_W, path: "sub/m.js" },
+        { op: "import", name: "second", x: `K:${file}`, see: "second", seeAt: "ns0" },
+      ];
+      if (role === "cap") shape.referrers.push(file);
+    },
+    { proofs: [mfReachedSite([spec])] },
+  );
+// K5b: P loaded through K, deleted, then a table-only alias to K: record reuse, compared with official Bun reaching
+// cached P through a resolvable spelling, where official Bun fails the alias itself.
+const MF_REUSE = {
+  name: "record-reuse",
+  ruling:
+    "2459cad7 with loader.d.ts registerLoad (record reuse): an alias that B admits from P's resolver cache reaches K's record; the twin reaches cached P through a resolvable spelling",
+  guard: mfEarlierValue("first"),
+};
+for (const [id, file, capText, twinText, aliasFile, aliasText, aliasSpec] of [
+  [
+    "K5b/import",
+    "ea.mjs",
+    mfImports("./alias/m.js"),
+    mfImports(MF_W),
+    "eb.mjs",
+    mfImports("./alias/m.js"),
+    "./alias/m.js",
+  ],
+  [
+    "K5b/another-importer",
+    "sub/e3.mjs",
+    mfImports("./alias-m.js"),
+    mfImports("./m.js"),
+    "sub/e4.mjs",
+    mfImports("./alias-m.js"),
+    "./alias-m.js",
+  ],
+] as const)
+  mfVariant(
+    id,
+    "control",
+    mfAxes("R1", "present"),
+    (p, role, shape) => {
+      p.files[file] = role === "cap" ? capText : twinText;
+      p.files[aliasFile] = aliasText;
+      p.config.table!.map[aliasSpec] = { key: "sub/m.js" };
+      p.config.ops = [
+        { op: "import", name: "first", x: "K:e.mjs", see: "first", seeAt: "ns0" },
+        { op: "resolve-delete", spec: MF_W, path: "sub/m.js" },
+        { op: "import", name: "second", x: `K:${file}`, see: "second", seeAt: "ns0" },
+        { op: "import", name: "alias", x: `K:${aliasFile}`, twin: true },
+      ];
+      if (role === "cap") shape.referrers.push(file);
+    },
+    {
+      label: MF_REUSE,
+      twinOnly: ["alias"],
+      twinCheck: mfTwinUnresolved("alias"),
+      proofs: [mfReachedSite([aliasSpec])],
+    },
+  );
+mfVariant(
+  "K5b/require",
+  "control",
+  mfAxes("R1", "present"),
+  (p, role) => {
+    p.config.table!.map["./alias/m.js"] = { key: "sub/m.js" };
+    p.config.ops = [
+      { op: "import", name: "first", x: "K:e.mjs", see: "first", seeAt: "ns0" },
+      { op: "resolve-delete", spec: MF_W, path: "sub/m.js" },
+      { ...mfOwned("second", role === "cap" ? "./alias/m.js" : MF_W), see: "second" },
+      { ...mfOwned("alias", "./alias/m.js", "require", "o2.cjs"), twin: true },
+    ];
+  },
+  {
+    label: MF_REUSE,
+    twinOnly: ["alias"],
+    twinCheck: mfTwinUnresolved("alias"),
+    proofs: [mfReachedSite(["./alias/m.js"])],
+  },
+);
+mfVariant(
+  "K5b/cache-refreshed",
+  "control",
+  mfAxes("R1", "present"),
+  (p, _, shape) => {
+    p.files["ea.mjs"] = mfImports("./alias/m.js");
+    p.config.table!.map["./alias/m.js"] = { key: "sub/m.js" };
+    p.config.ops = [
+      { op: "import", name: "first", x: "K:e.mjs" },
+      { op: "resolve-delete", spec: MF_W, path: "sub/m.js" },
+      { op: "refresh", dir: "sub" },
+      { op: "import", name: "second", x: "K:ea.mjs" },
+    ];
+    if (!shape.referrers.includes("ea.mjs")) shape.referrers.push("ea.mjs");
+  },
+  { keyAbsent: true, rejects: ["second"], proofs: [mfReachedSite(["./alias/m.js"])] },
+);
+// K6: an import's options that official Bun refuses before resolution, on an absent K; a static import's is a
+// non-string attribute value. A require takes any options: official Bun refuses none of them.
+const MF_K6_OPTIONS = ["1", "{ with: 1 }", "{ with: { type: 1 } }"];
+for (const [route, text] of [
+  ["R1", 'import * as ns0 from "./sub/m.js" with { type: 1 };\nexport { ns0 };\n'],
+  ["R4-json", 'import * as ns0 from "./sub/d.json" with { type: 1 };\nexport { ns0 };\n'],
+  [
+    "R6-static",
+    'import a0 from "./sub/d.json";\nimport b0 from "./sub/d.json" with { type: 1 };\nexport { a0, b0 };\n',
+  ],
+  ["R7", 'import * as ns0 from "./sub/m.js" with { type: 1 };\nexport { ns0 };\n'],
+] as const)
+  mfVariant(`K6/${route}/type-1`, "control", mfAxes(route, "absent"), p => {
+    p.files["e.mjs"] = text;
+  });
+for (const [n, options] of MF_K6_OPTIONS.entries())
+  for (const [route, text] of [
+    ["R2", `export const load0 = () => import("./sub/m.js", ${options});\n`],
+    ["R3", `export const load = spec => import(spec, ${options});\n`],
+    ["R5-json", `export const load0 = () => import("./sub/d.json", ${options});\n`],
+    [
+      "R6-dynamic",
+      `export const load0 = () => import("./sub/d.json");\nexport const typed0 = () => import("./sub/d.json", ${options});\n`,
+    ],
+  ] as const)
+    mfVariant(`K6/${route}/options-${n + 1}`, "control", mfAxes(route, "absent"), p => {
+      p.files["e.mjs"] = text;
+    });
+for (const route of ["R8", "R9", "R10", "R11-js", "R11-json", "R14"])
+  mfDropped.push({
+    family: "K6",
+    id: `K6/${route}`,
+    rule: "official Bun refuses no option of a require before resolution: require('./absent.js', { type: 1 }) and require('./absent.js', 1) fail with MODULE_NOT_FOUND",
+  });
+// K7: the written specifier resolves natively to another file, so B admits the request, and the fetch's read error
+// of K's absent file stays; with K's file present the request loads K.
+const MF_OTHER = 'export default { from: "other" };\n';
+mfVariant(
+  "K7/import",
+  "control",
+  mfAxes("R1", "absent"),
+  (p, role) => {
+    p.files["other.js"] = MF_OTHER;
+    p.files["e.mjs"] = mfImports("./other.js");
+    p.files["ek.mjs"] = mfImports(MF_W);
+    p.config.table!.map = { "./other.js": { key: "sub/m.js" } };
+    p.config.ops =
+      role === "cap"
+        ? [{ op: "import", name: "request", x: "K:e.mjs" }]
+        : [
+            { op: "import", name: "written", x: "K:e.mjs" },
+            { op: "write", path: "sub/m.js", contents: mfBody("file") },
+            { op: "resolve-delete", spec: MF_W, path: "sub/m.js" },
+            { op: "import", name: "read", x: "K:ek.mjs" },
+          ];
+  },
+  {
+    label: { name: "unchanged", ruling: MF_UNCHANGED, guard: mfAsked(["./other.js"]) },
+    twinOf: { request: "read" },
+    twinOnly: ["written"],
+    twinCheck: mfTwinValue("written"),
+    proofs: [mfReachedSite(["./other.js"])],
+  },
+);
+mfVariant(
+  "K7/require",
+  "control",
+  mfAxes("R8", "absent"),
+  (p, role) => {
+    p.files["other.cjs"] = 'module.exports = { from: "other" };\n';
+    p.config.table!.map = { "./other.cjs": { key: "sub/m.js" } };
+    p.config.ops =
+      role === "cap"
+        ? [mfOwned("request", "./other.cjs"), { op: "children", owner: "o.cjs" }]
+        : [
+            mfOwned("written", "./other.cjs", "require", "o2.cjs"),
+            // loadKey's own require of the key, whose failure an admitted request throws as it is.
+            { op: "require", name: "read", x: "K:sub/m.js", same: true },
+            { op: "children", owner: "o.cjs" },
+          ];
+  },
+  {
+    label: {
+      name: "unchanged",
+      ruling:
+        "2459cad7 'Unchanged' with loader.d.ts requireWithOwner: an admitted request's loadKey throw is thrown as it is; the twin is loadKey's own require of the key",
+      guard: mfAsked(["./other.cjs"]),
+    },
+    twinOf: { request: "read" },
+    twinOnly: ["written"],
+    twinCheck: mfTwinValue("written"),
+    proofs: [mfReachedSite(["./other.cjs"])],
+  },
+);
+mfVariant(
+  "K7/present",
+  "control",
+  mfAxes("R1", "present"),
+  (p, role) => {
+    p.files["other.js"] = MF_OTHER;
+    p.files["e.mjs"] = mfImports("./other.js");
+    p.files["ek.mjs"] = mfImports(MF_W);
+    p.config.table!.map = { "./other.js": { key: "sub/m.js" } };
+    p.config.ops =
+      role === "cap"
+        ? [{ op: "import", name: "request", x: "K:e.mjs" }]
+        : [
+            { op: "import", name: "written", x: "K:e.mjs" },
+            { op: "import", name: "k", x: "K:ek.mjs" },
+          ];
+  },
+  {
+    label: {
+      name: "table answer",
+      ruling:
+        "loader.d.ts LoadTable.resolve: the table's key answers the request; the twin requests the key's plain path",
+      guard: mfAsked(["./other.js"]),
+    },
+    twinOf: { request: "k" },
+    twinOnly: ["written"],
+    twinCheck: mfTwinValue("written"),
+    proofs: [mfReachedSite(["./other.js"])],
+  },
+);
+// K8: the resolved-then-vanished requests keep their BuildMessage.
+mfVariant("K8/import", "control", mfAxes("R12", "present"), p => {
+  p.config.ops = [
+    { op: "resolve-delete", spec: MF_W, path: "sub/m.js" },
+    { op: "import", name: "request", x: "K:sub/m.js", same: true },
+  ];
+});
+mfVariant("K8/requireUnderKey", "control", mfAxes("R12", "present"), p => {
+  p.config.ops = [
+    { op: "resolve-delete", spec: MF_W, path: "sub/m.js" },
+    { op: "step", name: "request", path: "sub/m.js" },
+  ];
+});
+// K9: requireStep and requireUnderKey resolve nothing; their read of a missing file keeps its BuildMessage, which
+// keyed-load.test.ts asserts (the patched C10 cells), with no twin.
+for (const [route, state] of [
+  ["R1", "dangling"],
+  ["R1", "absent"],
+  ["R4-json", "dangling"],
+  ["R4-json", "absent"],
+] as const) {
+  const name = MF_ROUTES[route].subject;
+  mfVariant(
+    `K9/${state}/${name}`,
+    "control",
+    mfAxes(route, state),
+    p => {
+      p.config.ops = [{ op: "step", name: "request", path: `sub/${name}`, setup: true }];
+    },
+    {
+      label: {
+        name: "no resolution",
+        ruling:
+          "plan v2 2.3 K9: the no-resolve requireStep and requireUnderKey keep their BuildMessage (keyed-load.test.ts, C10)",
+        guard: () => true,
+      },
+      wantFrom: () => [
+        { name: "request", outcome: "throw", error: newError("BuildMessage", `ENOENT reading "<dir>/sub/${name}"`) },
+      ],
+    },
+  );
+}
+// K10: bound-module and namespace keys with no file, and the mixed form's fallback.
+mfVariant(
+  "K10/bound-module",
+  "control",
+  mfAxes("R1", "absent"),
+  (p, role) => {
+    if (role === "cap") p.config.table!.map[MF_W] = { bound: true };
+  },
+  {
+    label: {
+      name: "bound module",
+      ruling:
+        "plan v2 2.3 K10: a bound-module answer keeps its contract (loader.d.ts LoadTable.boundModule), which B does not change",
+      guard: mfAsked([MF_W]),
+    },
+    wantFrom: () => [
+      {
+        name: "request",
+        outcome: "value",
+        value: { "[namespace]": true, ns0: { "[namespace]": true, default: { bound: true } } },
+      },
+    ],
+  },
+);
+mfVariant("K10/namespace", "control", mfAxes("R1", "absent"), (p, role) => {
+  p.config.hooks = [
+    {
+      hook: "onLoad",
+      filter: ".*",
+      in: "mfns",
+      mode: "serve",
+      role: "user",
+      contents: mfBody("namespace"),
+      loader: "js",
+    },
+    // The cap's table answers the namespace key; the twin's resolution gets it from a stand-in hook.
+    ...(role === "twin"
+      ? [
+          {
+            hook: "onResolve",
+            filter: `${mfEscape("sub/m.js")}$`,
+            mode: "namespace",
+            namespace: "mfns",
+            path: "m",
+            role: "stand-in",
+          } as MfHook,
+        ]
+      : []),
+  ];
+  if (role === "cap") p.config.table!.map[MF_W] = { namespace: "mfns:m" };
+});
+mfVariant("K10/mixed-fallback", "control", mfAxes("R6-static", "absent"), (p, role) => {
+  if (role === "cap") p.config.table!.map["./sub/d.json"] = { bound: true };
+});
+// K11: the user's onResolve throw, invalid answer and termination pass through; so does a throw of load, loadKey or
+// an onLoad hook on an admitted request.
+for (const mode of ["throw", "invalid", "terminate"])
+  mfVariant(
+    `K11/onResolve-${mode}`,
+    "control",
+    mfAxes("R1", "absent"),
+    p => {
+      p.config.hooks = [{ hook: "onResolve", filter: `${mfEscape("m.js")}$`, mode, role: "user" }];
+    },
+    mode === "terminate" ? { exit: 7 } : {},
+  );
+mfVariant("K11/load-throws-admitted", "control", mfAxes("R1", "absent"), (p, role) => {
+  p.files["other.js"] = MF_OTHER;
+  p.files["e.mjs"] = mfImports("./other.js");
+  p.config.table!.map = { "./other.js": { key: "sub/m.js" } };
+  p.config.table!.load = "throw";
+  if (role === "twin")
+    p.config.hooks = [
+      { hook: "onLoad", filter: "other\\.js$", mode: "throw", role: "stand-in", message: "load threw" },
+    ];
+});
+mfVariant("K11/loadKey-throws-admitted", "control", mfAxes("R8", "absent"), (p, role) => {
+  p.files["other.cjs"] = 'module.exports = { from: "other" };\n';
+  p.config.table!.map = { "./other.cjs": { key: "sub/m.js" } };
+  p.config.ops = [mfOwned("request", "./other.cjs", "throw-own"), { op: "children", owner: "o.cjs" }];
+  if (role === "twin")
+    p.config.hooks = [
+      {
+        hook: "onLoad",
+        filter: "other\\.cjs$",
+        mode: "throw",
+        role: "stand-in",
+        error: "LoadKeyError",
+        message: "loadKey's own",
+      },
+    ];
+});
+mfAlias("K11/onLoad-throws-admitted", "R1/present/none/onload-throws/one/none");
+// K12: a failed owned require adds no child edge.
+mfAlias("K12/R8", "R8/absent/none/none/one/none");
+mfAlias("K12/R9", "R9/absent/none/none/one/none");
+
+// The removed capabilities: each variant shows the capability gone, native's resolution
+// error with its callback not called; each replacement shows what it keeps.
+const MF_NAMESPACE_KEEPS =
+  "none of the file key's metadata, typed-file assets, per-load identity, CommonJS cache semantics or loadKey call";
+// Row 1: table.load serves text, data or an object for a key with no file.
+mfAlias("row1/gone/text", "R1/absent/none/load-text/one/none");
+mfVariant(
+  "row1/gone/data",
+  "capability",
+  mfAxes("R1", "absent"),
+  p => {
+    Object.assign(p.config.table!, { load: "text", text: '{ "from": "table" }\n', loader: "json" });
+  },
+  { keyAbsent: true, proofs: [mfReachedSite([MF_W])] },
+);
+mfVariant(
+  "row1/gone/object",
+  "capability",
+  mfAxes("R1", "absent"),
+  p => {
+    p.config.table!.load = "object";
+  },
+  { keyAbsent: true, proofs: [mfReachedSite([MF_W])] },
+);
+mfVariant(
+  "row1/namespace-provider",
+  "capability",
+  mfAxes("R1", "absent"),
+  p => {
+    p.config.hooks = [
+      {
+        hook: "onResolve",
+        filter: `${mfEscape("m.js")}$`,
+        mode: "namespace",
+        namespace: "mfns",
+        path: "m",
+        role: "user",
+      },
+      {
+        hook: "onLoad",
+        filter: ".*",
+        in: "mfns",
+        mode: "serve",
+        role: "user",
+        contents: mfBody("namespace"),
+        loader: "js",
+      },
+    ];
+  },
+  { keeps: [MF_NAMESPACE_KEEPS] },
+);
+mfVariant(
+  "row1/published-in-resolve",
+  "capability",
+  mfAxes("R1", "present", "load-text"),
+  (p, role) => {
+    if (role !== "cap") return;
+    delete p.files["sub/m.js"];
+    p.config.table!.map[MF_W] = { key: "sub/m.js", publish: "sub/m.js" };
+  },
+  {
+    keeps: [
+      "the table protocol: resolve answers the key, load is asked for it and compiled told of its text",
+      "the key's identity per load",
+    ],
+    proofs: [mfReachedSite([MF_W])],
+    extra: cap =>
+      cap.table.some(call => call.fn === "load" && call.key === "<dir>/sub/m.js?omp-context=1")
+        ? {}
+        : { table: { cap: cap.table, want: "a load call of the published key" } },
+  },
+);
+mfAlias("row6/replacement", "row1/published-in-resolve");
+// Row 2: a commonjs answer under a key with no file; its replacement publishes the file before resolution.
+mfVariant(
+  "row2/gone",
+  "capability",
+  mfAxes("R1", "absent"),
+  p => {
+    p.config.table!.load = "commonjs";
+  },
+  { keyAbsent: true, proofs: [mfReachedSite([MF_W])] },
+);
+mfVariant(
+  "row2/published",
+  "capability",
+  mfAxes("R1", "present"),
+  (p, role) => {
+    p.files["sub/m.js"] = `module.exports = { from: "${role === "cap" ? "file" : "table"}" };\n`;
+    if (role === "cap") p.config.table!.load = "commonjs";
+  },
+  { keeps: ["the commonjs answer as the key's record"], proofs: [mfReachedSite([MF_W])] },
+);
+// Row 3: an onLoad hook serves, throws or stays pending for such a key; the replacement is an onResolve answer that
+// official Bun accepts, mapped to the hook's target.
+for (const [mode, user] of [
+  ["serve", "onload-serves"],
+  ["throw", "onload-throws"],
+  ["pending", "onload-pending"],
+] as const) {
+  mfAlias(`row3/gone/${mode}`, `R1/absent/none/${user}/one/none`);
+  mfVariant(
+    `row3/onResolve-answer/${mode}`,
+    "capability",
+    mfAxes("R1", "absent"),
+    p => {
+      p.config.hooks = [
+        { hook: "onResolve", filter: `${mfEscape("m.js")}$`, mode: "answer", path: "sub/m.js", role: "user" },
+        {
+          hook: "onLoad",
+          filter: `${mfEscape("m.js")}$`,
+          mode,
+          role: "user",
+          contents: mfBody("hook"),
+          loader: "js",
+          message: "onLoad threw",
+        },
+      ];
+    },
+    { keeps: ["the hook's answer for the key's plain path"], proofs: [mfReachedSite([MF_W])] },
+  );
+}
+// Row 4: loadKey returns a value or throws its own error; replacements: a virtual module, or a file published before
+// resolution, whose loadKey result is the result (loader.d.ts requireWithOwner).
+for (const [mode, loadKey] of [
+  ["value", "value"],
+  ["throw", "throw-own"],
+] as const) {
+  mfVariant(
+    `row4/gone/${mode}`,
+    "capability",
+    mfAxes("R8", "absent"),
+    p => {
+      p.config.ops = [mfOwned("request", MF_W, loadKey), { op: "children", owner: "o.cjs" }];
+    },
+    { keyAbsent: true, proofs: [mfReachedSite([MF_W])] },
+  );
+  mfVariant(
+    `row4/published/${mode}`,
+    "capability",
+    mfAxes("R8", "present"),
+    (p, role) => {
+      // loadKey's result has no native equal: the contract alone is the expectation.
+      p.config.ops = role === "cap" ? [mfOwned("request", MF_W, loadKey)] : [];
+    },
+    {
+      label: {
+        name: "loadKey result",
+        ruling:
+          "loader.d.ts requireWithOwner: a key of a file in a load is given to loadKey, whose result is the result and any other throw is thrown as it is",
+        guard: cap => cap.loadKeys.includes("<dir>/sub/m.js?omp-context=1"),
+      },
+      wantFrom: () => [
+        mode === "value"
+          ? { name: "request", outcome: "value", value: { fromLoadKey: true } }
+          : { name: "request", outcome: "throw", error: newError("LoadKeyError", "loadKey's own") },
+      ],
+      keeps: ["the loadKey call and its result"],
+      proofs: [mfReachedSite([MF_W])],
+    },
+  );
+}
+mfVariant(
+  "row4/virtual-module",
+  "capability",
+  mfAxes("R8", "absent"),
+  (p, role) => {
+    p.config.virtual = [{ name: "P:sub/m.js", exports: { fromVirtual: true } }];
+    if (role === "cap") p.config.table!.map = {};
+  },
+  { keeps: [MF_NAMESPACE_KEEPS] },
+);
+// Row 5: a Module._extensions handler runs for such a key; replacements: the file published before resolution, and
+// requireStep's split handler call.
+mfAlias("row5/gone", "R10/absent/none/none/one/none");
+mfAlias("row5/published", "R10/present/none/none/one/none");
+mfVariant(
+  "row5/split-step",
+  "capability",
+  mfAxes("R10", "present"),
+  p => {
+    p.config.ops = [{ op: "step-handler", name: "request", path: "sub/m.mfx" }];
+  },
+  { keeps: ["the user handler's call, through requireStep's step"] },
+);
+// Row 6: a callback creates the file or registers a provider late.
+mfVariant(
+  "row6/gone/load-creates",
+  "capability",
+  mfAxes("R1", "absent"),
+  p => {
+    Object.assign(p.config.table!, { load: "create-file", text: mfBody("created") });
+  },
+  { keyAbsent: true, proofs: [mfReachedSite([MF_W])] },
+);
+mfVariant(
+  "row6/gone/loadKey-creates",
+  "capability",
+  mfAxes("R8", "absent"),
+  p => {
+    p.config.makeTarget = "sub/m.js";
+    p.config.ops = [mfOwned("request", MF_W, "make-target"), { op: "children", owner: "o.cjs" }];
+  },
+  { keyAbsent: true, proofs: [mfReachedSite([MF_W])] },
+);
+mfVariant(
+  "row6/gone/registers-provider",
+  "capability",
+  mfAxes("R1", "absent"),
+  p => {
+    p.config.table!.load = "register-provider";
+  },
+  { keyAbsent: true, proofs: [mfReachedSite([MF_W])] },
+);
+// Row 7: a live generated record reached through an unresolved alias; replacements: a virtual or a file-backed
+// resolution.
+mfAlias("row7/gone/import", "K4/import");
+mfAlias("row7/gone/require", "K4/require");
+mfVariant(
+  "row7/virtual",
+  "capability",
+  mfAxes("R1", "absent"),
+  p => {
+    p.config.virtual = [{ name: "mf-alias", exports: { fromVirtual: true } }];
+    p.files["e.mjs"] = mfImports("mf-alias");
+  },
+  { keeps: [MF_NAMESPACE_KEEPS] },
+);
+mfVariant(
+  "row7/file-backed",
+  "capability",
+  mfAxes("R1", "absent"),
+  (p, role) => {
+    const write: MfOp = { op: "write", path: "sub/m.js", contents: mfBody("decision") };
+    p.config.ops = [
+      ...(role === "cap" ? [{ op: "decision", path: "sub/m.js", contents: mfBody("decision") }] : []),
+      write,
+      ...p.config.ops,
+    ];
+  },
+  { keeps: ["the generated record, which its resolution now reaches"], proofs: [mfReachedSite([MF_W]), mfDecided] },
+);
+// Row 8: the error or side effects of load or loadKey replace native's error; replacements: a throw from onResolve
+// or from table.resolve.
+mfAlias("row8/gone/load-throws", "R1/absent/none/load-throws/one/none");
+mfAlias("row8/gone/loadKey-throws", "row4/gone/throw");
+mfAlias("row8/gone/side-effects", "R1/absent/none/reentry/one/none");
+mfAlias("row8/onResolve-throws", "K11/onResolve-throw");
+mfVariant(
+  "row8/resolve-throws",
+  "capability",
+  mfAxes("R1", "absent"),
+  (p, role) => {
+    if (role === "cap") p.config.table!.map[MF_W] = { throws: true };
+    // The twin's resolution throws the same error from a stand-in hook.
+    else
+      p.config.hooks = [
+        {
+          hook: "onResolve",
+          filter: `${mfEscape("m.js")}$`,
+          mode: "throw",
+          role: "stand-in",
+          error: "ResolveError",
+          message: "resolve threw",
+        },
+      ];
+  },
+  { keeps: ["the user's own error for the request"], proofs: [mfReachedSite([MF_W])] },
+);
+
+const mfRevisitControls: {
+  id: string; route: "R1" | "R7" | "R6-static"; mode: string; root?: "import" | "require";
+}[] = [];
+for (const route of ["R1", "R7"] as const)
+  for (const mode of ["throw", "invalid-answer", "getter-throws", "reject", "pending-reject", "pending", "nested", "vanish"])
+    mfRevisitControls.push({ id: `admitted-revisit/${route}/${mode}`, route, mode });
+for (const mode of ["throw", "invalid-answer", "getter-throws", "reject", "pending-reject", "pending"])
+  mfRevisitControls.push({ id: `admitted-delivery/R6-static/${mode}`, route: "R6-static", mode });
+for (const root of ["import", "require"] as const)
+  mfRevisitControls.push({ id: `admitted-root/${root}/throw`, route: "R1", mode: "throw", root });
+function mfR1VanishOrder(record: MfRecord) {
+  const ordered = [
+    record.events.find(event => event.what === "resolved"),
+    record.events.find(event => event.what === "deleted" && event.path === "sub/m.js"),
+    record.events.find(event => event.what === "request" && event.name === "first"),
+    record.events.find(event => event.what === "onResolve" && event.role === "user" &&
+      event.path === "./sub/m.js" && event.importer === "<dir>/e1.mjs"),
+    record.events.find(event => event.what === "settled" && event.name === "first"),
+    record.events.find(event => event.what === "written" && event.path === "sub/m.js"),
+    record.events.find(event => event.what === "request" && event.name === "second"),
+    record.events.find(event => event.what === "onResolve" && event.role === "user" &&
+      event.path === "./sub/m.js" && event.importer === "<dir>/e2.mjs"),
+    record.events.find(event => event.what === "settled" && event.name === "second"),
+  ];
+  return ordered.every((event, index) =>
+    event !== undefined && Number.isSafeInteger(event.ord) && event.ord > 0 &&
+    (index === 0 || event.ord > (ordered[index - 1]?.ord ?? Infinity)));
+}
+for (const control of mfRevisitControls) {
+  mfVariant(control.id, "control", mfAxes(control.route, "present"), (p, role, shape) => {
+    const file = MF_ROUTES[control.route].subject;
+    const spec = `./sub/${file}`;
+    const source = mfImporter(MF_ROUTES[control.route], [spec], false);
+    p.files["e1.mjs"] = source;
+    p.files["e2.mjs"] = source;
+    const op = control.root ?? (control.route === "R7" ? "require" : "import");
+    const request1: MfOp = { op, name: "first", x: control.root ? `K:sub/${file}` : "K:e1.mjs" };
+    const request2: MfOp = { op, name: "second", x: control.root ? `K:sub/${file}` : "K:e2.mjs" };
+    const body = mfText(file, "file");
+    if (control.mode === "vanish") {
+      p.config.hooks = [{ hook: "onResolve", filter: mfFilter(file), mode: "observe", role: "user" }];
+      p.config.ops = [
+        { op: "resolve-delete", spec, path: `sub/${file}` },
+        request1,
+        { op: "write", path: `sub/${file}`, contents: body },
+        request2,
+      ];
+    } else {
+      p.config.hooks = [{
+        hook: "onLoad", filter: mfFilter(file), mode: "controlled", role: "user",
+        path: `sub/${file}`, contents: body, loader: mfLoader(file), message: "admitted hook",
+      }];
+      p.config.ops = [
+        { op: "hook-mode", mode: control.mode },
+        request1,
+        { op: "hook-mode", mode: null },
+        request2,
+      ];
+    }
+    if (role === "cap") {
+      shape.referrers.splice(0, shape.referrers.length, ...(control.root ? [] : ["e1.mjs", "e2.mjs"]));
+      shape.capSpecs = [spec];
+    }
+  }, {
+    keyAbsent: false,
+    twinCheck: twin => {
+      const first = twin.requests.find(request => request.name === "first");
+      const second = twin.requests.find(request => request.name === "second");
+      if (control.route === "R1" && control.mode === "vanish") {
+        for (const request of [first, second]) {
+          same("twin self-check", `${request?.name}.outcome`, request?.outcome, "rejection");
+          same("twin self-check", `${request?.name}.error.class`, request?.error?.class,
+            { constructor: "BuildMessage", name: "BuildMessage" });
+          same("twin self-check", `${request?.name}.error.message`, request?.error?.message,
+            'ENOENT reading "<dir>/sub/m.js"');
+        }
+        same("twin self-check", "bodies", twin.bodies, {}, "neither admitted read executes the subject");
+        same("twin self-check", "second.onResolve", twin.hooks.some(call =>
+          call.hook === "onResolve" && call.role === "user" && call.path === "./sub/m.js" &&
+          call.importer === "<dir>/e2.mjs"), true, "the second static importer reaches the user's resolver");
+        same("twin self-check", "revisit.order", mfR1VanishOrder(twin), true,
+          "resolve, delete, first request and settlement, rewrite, second request, e2 resolution and settlement");
+      } else if (["vanish", "nested"].includes(control.mode))
+        same("twin self-check", "second.outcome", second?.outcome, "value", "a fresh request after recovery");
+      if (control.mode === "throw") {
+        same("twin self-check", "first.error.class", first?.error?.class,
+          { constructor: "HookError", name: "HookError" }, "the immediate onLoad CALL throw");
+        same("twin self-check", "first.error.message", first?.error?.message, "admitted hook:1");
+      }
+      if (control.mode === "vanish") {
+        const readError = first?.error;
+        const errorClass = readError?.class as { name?: string } | undefined;
+        same("twin self-check", "first.admittedRead", errorClass?.name !== "ResolveMessage" &&
+          typeof readError?.message === "string" && /ENOENT reading/.test(readError.message) &&
+          readError.message.includes("<dir>/sub/m.js"), true, "an admitted native read failure, not resolution refusal");
+        const resolved = twin.events.find(event => event.what === "resolved");
+        same("twin self-check", "pre-resolution", resolved && {
+          spec: resolved.spec, base: resolved.base, resolved: resolved.resolved, type: resolved.type,
+        }, { spec: "./sub/m.js", base: "<dir>", resolved: "<dir>/sub/m.js", type: null });
+        same("twin self-check", "resolution.trace", twin.events.some(event =>
+          event.what === "onResolve" && event.role === "user" && event.path === "./sub/m.js" &&
+          event.importer === "<dir>/e1.mjs" &&
+          event.ord > (twin.events.find(event => event.what === "request" && event.name === "first")?.ord ?? Infinity)),
+          true, "the admitted request itself resolved the identical written specifier and importer base");
+      } else if (control.mode === "nested") {
+        same("twin self-check", "first.outcome", first?.outcome, "value", "the outer root survives the caught inner failure");
+        same("twin self-check", "nested.outcome", twin.requests.find(request => request.name === "nested")?.outcome,
+          "throw", "the inner same-key synchronous request fails inside the outer hook");
+      }
+    },
+    proofs: [
+      cap => cap.requests.some(request => request.name === "first") && cap.requests.some(request => request.name === "second")
+        ? null : "both static-importer requests were not observed",
+      ...(control.route === "R1" && control.mode === "vanish"
+        ? [(cap: MfRecord) => mfR1VanishOrder(cap) ? null :
+          "R1 read revisit did not resolve, delete, finish the first request, rewrite, request e2, resolve in the user hook and settle in order"]
+        : []),
+    ],
+  });
+}
+for (const cell of mfCells) {
+  const [route, state, change, user] = cell.id.split("/");
+  if (!["R11-js", "R11-json"].includes(route)) continue;
+  const linkQuery = state === "query-dir" && user === "none" && ["none", "vanish", "in-hook"].includes(change);
+  const dropped = state === "present" && change === "none" && ["drop-between", "hook-drops", "resolve-drops"].includes(user);
+  if (!linkQuery && !dropped) continue;
+  const ops = cell.shape.programs.twin.config.ops;
+  for (const op of ops) if (op.op === "owned") op.nativeKey = cell.subject!;
+  if (change !== "none") continue;
+  const twinTarget = cell.shape.programs.twin.config.links.find(([link]) => link === cell.subject)?.[1];
+  const premise = ops.filter(op => op.op === "owned").map(op => ({
+    op: "native-key-request", written: op.spec, owner: `<dir>/${op.owner}`,
+    resolvedWritten: `<dir>/${twinTarget ?? cell.subject}`, requestedKey: `<dir>/${cell.subject}?${Q}`,
+  }));
+  // A no-change twin that never reached its queried-key load measures the fixture, not the product.
+  cell.twinCheck = twin => same("twin self-check", "setup", twin.setup.map(({ onResolve: _, ...entry }) => entry), premise,
+    "the successful native-key-request of the written specifier");
+}
+for (const route of ["R11-js", "R11-json"]) {
+  const file = MF_ROUTES[route].subject;
+  mfVariant(`R11-canonical/${file}/physical-question-mark`, "control", mfAxes(route, "present"), (p, role, shape) => {
+    const physical = role === "cap" ? `real/q?x/${file}` : `real/qx/${file}`;
+    p.files[physical] = mfText(file, "canonical");
+    p.config.table!.subject = physical;
+    p.config.table!.map[`./sub/${file}`] = { key: physical };
+    p.config.ops = [mfOwned("request", `./sub/${file}`, "saved-step"), { op: "children", owner: "o.cjs" }];
+    if (role === "twin") p.config.ops = [
+      { op: "owned", name: "request", owner: "o.cjs", spec: `./${physical}`, loadKey: "require" },
+      { op: "children", owner: "o.cjs" },
+    ];
+    if (role === "cap") shape.capSpecs = [`./sub/${file}`];
+  }, {
+    subject: `real/q?x/${file}`,
+    pathMap: [[`<dir>/real/qx/${file}`, `<dir>/real/q?x/${file}`]],
+    proofs: [cap => cap.loadKeys.includes(`<dir>/real/q?x/${file}?${Q}`) &&
+      cap.hooks.some(call => call.hook === "extension" && call.path === `<dir>/real/q?x/${file}`)
+      ? null : "the canonical saved-handler route did not receive the real-path key and filename"],
+  });
+}
+function mfHookPath(cell: MfCell, hook: string, path: string) {
+  const config = cell.shape.programs.cap.config;
+  const liveTyped = cell.id.startsWith("R14/") && config.table &&
+    !config.ops.some(op => op.op === "drop") &&
+    !config.hooks.some(hook => hook.hook === "onResolve" && hook.mode === "drop");
+  return liveTyped && hook === "onLoad" && path === `<dir>/${cell.subject}?${Q}`
+    ? `<dir>/${cell.subject}` : path;
+}
+/**
+ * `error` with each twin path of `pathMap` replaced by the cap's physical path in the fields that name a file: the read
+ * message, stack frames, `sourceURL`, `referrer`, `requireStack` and `position.file`. In a `file:` URL the physical
+ * path's `?` is `%3F`. `specifier` is what a source wrote, so it stays as the twin recorded it.
+ */
+function mfPhysicalError(error: Record<string, unknown>, pathMap: readonly [string, string][]) {
+  if (!pathMap.length) return error;
+  const mapped = (value: unknown) => {
+    if (typeof value !== "string") return value;
+    let text = value;
+    for (const [from, to] of pathMap)
+      text = text.replace(new RegExp(`(file://)?${mfEscape(from)}(?![\\w./-])`, "g"),
+        (_, url: string | undefined) => (url ? url + to.replaceAll("?", "%3F") : to));
+    return text;
+  };
+  const out = { ...error };
+  for (const field of ["message", "stack", "sourceURL", "referrer"]) if (field in out) out[field] = mapped(out[field]);
+  if (Array.isArray(out.requireStack)) out.requireStack = out.requireStack.map(mapped);
+  const position = out.position;
+  if (position && typeof position === "object" && "file" in position) out.position = { ...position, file: mapped(position.file) };
+  return out;
+}
+/** The compared part of a record: requests, user hook calls, body counts, owners' children, identities, rejections. */
+function mfCompared(record: MfRecord) {
+  return {
+    requests: record.requests,
+    hooks: record.hooks.filter(call => call.role === "user").map(({ role: _, ...call }) => call),
+    bodies: record.bodies,
+    children: record.children,
+    identity: record.identity,
+    unhandled: record.unhandled,
+  };
+}
+function mfJudge(cell: MfCell, twinRun: ChildRun, capRun: ChildRun) {
+  const twin = twinRun.record as unknown as MfRecord;
+  const cap = capRun.record as unknown as MfRecord;
+  same("twin self-check", "exit code", twinRun.exitCode, cell.exit ?? 0, "the cell's exit");
+  cell.twinCheck?.(twin);
+  for (const proof of cell.proofs) {
+    const failed = proof(cap, twin);
+    if (failed) throw new Unequal("setup", "proof", failed, "the cell's setup", "expected");
+  }
+  const roles = cell.shape.referrers.map(r => ({ native: `<dir>/${r}`, keyed: `<dir>/${r}?${Q}` }));
+  const referred = (error: Record<string, unknown>) => expectedError(mfPhysicalError(error, cell.pathMap ?? []), roles);
+  const want = mfCompared(twin);
+  const twinName = Object.fromEntries(Object.entries(cell.twinOf ?? {}).map(([c, t]) => [t, c]));
+  want.requests = twin.requests
+    .filter(r => !cell.twinOnly?.includes(r.name))
+    .map(r => ({ ...r, name: twinName[r.name] ?? r.name, ...(r.error ? { error: referred(r.error) } : {}) }));
+  for (const contract of cell.wantFrom?.(twin) ?? []) {
+    const at = want.requests.findIndex(r => r.name === contract.name);
+    if (at < 0) want.requests.push(contract);
+    else want.requests[at] = contract;
+  }
+  want.unhandled = twin.unhandled.map(referred);
+  const wanted = structuredClone(want);
+  const physical = (path: string) => cell.pathMap?.find(([from]) => from === path)?.[1] ?? path;
+  wanted.hooks = wanted.hooks.map(call => call.hook === "onResolve" ? call :
+    { ...call, path: mfHookPath(cell, call.hook, physical(call.path)) });
+  const childKeys = new Map<string, string>();
+  for (const answer of Object.values(cell.shape.programs.cap.config.table?.map ?? {})) {
+    if (!answer.key) continue;
+    const keyPath = `<dir>/${answer.key}`;
+    childKeys.set(keyPath, `${keyPath}?${Q}`);
+    const target = cell.shape.programs.twin.config.links.find(([link]) => link === answer.key)?.[1];
+    if (target) childKeys.set(physical(`<dir>/${target}`), `${keyPath}?${Q}`);
+  }
+  for (const [owner, children] of Object.entries(wanted.children))
+    wanted.children[owner] = children.map(child => {
+      const path = physical(child);
+      return childKeys.get(path) ?? path;
+    });
+  const got = mfCompared(cap);
+  const fields: Record<string, { cap: unknown; want: unknown }> = {};
+  for (const [path, c, w] of mfLeaves(got, wanted)) fields[path] = { cap: c, want: w };
+  if (capRun.exitCode !== twinRun.exitCode) fields.exitCode = { cap: capRun.exitCode, want: twinRun.exitCode };
+  if (capRun.stderr !== twinRun.stderr) fields.stderr = { cap: capRun.stderr, want: twinRun.stderr };
+  if (capRun.signalCode !== undefined && capRun.signalCode !== null && capRun.signalCode !== 0)
+    fields.signalCode = { cap: capRun.signalCode, want: null };
+  if (cell.label && !cell.label.guard(cap))
+    fields.label = { cap: cap.events, want: `the guard of label ${cell.label.name}` };
+  Object.assign(fields, cell.extra?.(cap));
+  // The table-call contract, written before any run: a request that the fork must reject at resolution gets no load,
+  // compiled, loadKey or onLoad call after its resolution. It must reject where conditions 1 and 2 hold when the
+  // request is made and Bun's own resolution of the written specifier fails, as the twin's resolution error shows
+  // (condition 3).
+  const named = cell.rejects ?? twin.requests.map(r => r.name);
+  const rejected =
+    cell.keyAbsent &&
+    named.length > 0 &&
+    named.every(name => {
+      const error = twin.requests.find(r => r.name === name)?.error;
+      return (error?.class as { name?: string } | undefined)?.name === "ResolveMessage";
+    });
+  if (rejected && cell.subject) {
+    const key = `<dir>/${cell.subject}?omp-context=1`;
+    const plain = `<dir>/${cell.subject}`;
+    const from = cap.events.findIndex(e => e.what === "request" && named.includes(String(e.name)));
+    const after = cap.events
+      .slice(Math.max(from, 0))
+      .filter(
+        e =>
+          ((e.what === "table.load" || e.what === "table.compiled" || e.what === "loadKey") && e.key === key) ||
+          (e.what === "onLoad" && (e.path === plain || e.path === key)),
+      )
+      .map(({ ord: _, ...e }) => e);
+    if (after.length) fields.table = { cap: after, want: [] };
+  }
+  const paths = Object.keys(fields);
+  if (paths.length)
+    throw new Unequal(
+      "cap",
+      paths.join(", "),
+      Object.fromEntries(paths.map(p => [p, fields[p].cap])),
+      Object.fromEntries(paths.map(p => [p, fields[p].want])),
+      cell.label ? `the twin under label ${cell.label.name}` : "twin",
+    );
+}
+/** `differences`, with each unequal leaf's two values. */
+function mfLeaves(got: unknown, want: unknown, path = ""): [string, unknown, unknown][] {
+  got = comparisonValue(got, want, path);
+  if (Bun.deepEquals(got, want)) return [];
+  const composite = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object";
+  if (
+    !composite(got) ||
+    !composite(want) ||
+    Array.isArray(got) !== Array.isArray(want) ||
+    (Array.isArray(got) && got.length !== (want as unknown[]).length)
+  )
+    return [[path || ".", got, want]];
+  return [...new Set([...Object.keys(got), ...Object.keys(want)])].flatMap(key =>
+    mfLeaves(got[key], want[key], Array.isArray(got) ? `${path}[${key}]` : path ? `${path}.${key}` : key),
+  );
+}
+
+async function runMfCell(cell: MfCell) {
+  const files = (role: MfRole) => ({
+    ...cell.shape.programs[role].files,
+    "cell.json": JSON.stringify(cell.shape.programs[role].config),
+  });
+  const [twin, cap] = await Promise.all([
+    runChild(await officialTwinExe(), files("twin"), "twin", false, cell.flags),
+    runChild(harness().bunExe(), files("cap"), "cap", false, cell.flags),
+  ]);
+  judgeRecorded("missing-file", cell.id, { twin, cap }, () => mfJudge(cell, twin, cap), () => {
+    same("twin self-check", "exit code", twin.exitCode, cell.exit ?? 0, "the cell's exit");
+    cell.twinCheck?.(twin.record as unknown as MfRecord);
+    const record = twin.record as unknown as MfRecord;
+    same("twin self-check", "requests present", record.requests.length > 0, true, "at least one observed request");
+  });
+}
+
+export const missingFileMatrixCellList: readonly MfCell[] = mfCells;
+
+/**
+ * Registers the cell list, named `missing-file matrix [cell list]`, which prints every cell and every dropped
+ * combination with its rule, and one test per cell, named `missing-file matrix [<cell id>]`.
+ */
+export function missingFileMatrixCells() {
+  test("missing-file matrix [cell list]", () => {
+    const generated = { "MF-a": 0, "MF-b": 0, "MF-c": 0, "MF-d": 0 } as Record<string, number>;
+    for (const { family } of [...mfCells, ...mfDropped]) if (family in generated) generated[family]++;
+    console.log(
+      JSON.stringify(
+        {
+          cells: mfCells.map(cell => ({
+            id: cell.id,
+            family: cell.family,
+            label: cell.label?.name ?? null,
+            keeps: cell.keeps ?? null,
+          })),
+          aliases: mfAliases,
+          dropped: mfDropped,
+        },
+        null,
+        1,
+      ),
+    );
+    const routes = MF_ROUTE_NAMES.length;
+    same(
+      "setup",
+      "generated combinations",
+      generated,
+      {
+        "MF-a": routes * MF_STATES.length * MF_CHANGES.length,
+        "MF-b": routes * MF_USERS.length * 2,
+        "MF-c": MF_SEVERAL.length * MF_C_ROUTES.length * 2,
+        "MF-d": MF_PATHS.length * 2 * 2,
+      },
+      "every combination of the axes, as a cell or dropped by a named rule",
+    );
+  });
+  for (const cell of mfCells) test.concurrent(`missing-file matrix [${cell.id}]`, () => runMfCell(cell));
 }

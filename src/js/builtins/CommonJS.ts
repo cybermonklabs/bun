@@ -86,7 +86,10 @@ export function requireResolved(
 
   // A resolved id may carry a `?query` suffix (part of the module cache key);
   // match the native-addon extension against the path portion only.
-  const queryIndex = id.indexOf("?");
+  let queryIndex = id.indexOf("?");
+  if (queryIndex !== -1 && id.indexOf("?", queryIndex + 1) !== -1) {
+    queryIndex = $moduleQueryStart(id);
+  }
   if (queryIndex === -1 ? id.endsWith(".node") : id.endsWith(".node", queryIndex)) {
     return $internalRequire(id, this, requireMap);
   }
@@ -143,30 +146,7 @@ export function requireResolved(
   // `mod` itself comes back where the loader's fetch for this require gave `mod` its CommonJS text, whose body ran
   // there (functionEsmLoadSync): the require goes on as Bun's own require of the file does.
   if (out !== mod) {
-    const namespace = out as RequiredESMNamespace;
-    // In a require cycle the namespace is live while the module body is still
-    // running, so an export named `__esModule` / `module.exports` may be in TDZ.
-    let esModule, moduleExports;
-    try {
-      esModule = namespace.__esModule;
-      moduleExports = namespace["module.exports"];
-    } catch {}
-    // In Bun, when __esModule is not defined, it's a CustomAccessor on the prototype.
-    // Various libraries expect __esModule to be set when using ESM from require().
-    // We don't want to always inject the __esModule export into every module,
-    // And creating an Object wrapper causes the actual exports to not be own properties.
-    // So instead of either of those, we make it so that the __esModule property can be set at runtime.
-    // It only supports "true" and undefined. Anything non-truthy is treated as undefined.
-    // https://github.com/oven-sh/bun/issues/14411
-    if (esModule === undefined) {
-      try {
-        namespace.__esModule = true;
-      } catch {
-        // https://github.com/oven-sh/bun/issues/17816
-      }
-    }
-
-    return (mod.exports = moduleExports ?? namespace);
+    return $assignCommonJSNamespace(mod, out as RequiredESMNamespace);
   }
 
   const c = $evaluateCommonJSModule(mod, this);
@@ -196,7 +176,10 @@ export function internalRequire(id: string, parent: JSCommonJSModule, requireMap
   }
   // `id` keys the module cache and may carry a `?query` suffix;
   // `process.dlopen` needs the on-disk path.
-  const queryIndex = id.indexOf("?");
+  let queryIndex = id.indexOf("?");
+  if (queryIndex !== -1 && id.indexOf("?", queryIndex + 1) !== -1) {
+    queryIndex = $moduleQueryStart(id);
+  }
   const filename = queryIndex === -1 ? id : id.substring(0, queryIndex);
   $assert(filename.endsWith(".node"));
 
@@ -243,18 +226,17 @@ export function requireESMFromHijackedExtension(this: JSCommonJSModule, id: stri
   // there (functionEsmLoadSync), so the body's exports stand, as after Bun's own require of the file.
   if (namespace === this) return;
 
-  // See `overridableRequire`: TDZ-safe reads for the require-cycle case.
+  $assignCommonJSNamespace(this, namespace);
+}
+
+$visibility = "Private";
+export function assignCommonJSNamespace(module: JSCommonJSModule, namespace: RequiredESMNamespace) {
+  // A require cycle can leave either binding in TDZ.
   let esModule, moduleExports;
   try {
     esModule = namespace.__esModule;
     moduleExports = namespace["module.exports"];
   } catch {}
-  // In Bun, when __esModule is not defined, it's a CustomAccessor on the prototype.
-  // Various libraries expect __esModule to be set when using ESM from require().
-  // We don't want to always inject the __esModule export into every module,
-  // And creating an Object wrapper causes the actual exports to not be own properties.
-  // So instead of either of those, we make it so that the __esModule property can be set at runtime.
-  // It only supports "true" and undefined. Anything non-truthy is treated as undefined.
   // https://github.com/oven-sh/bun/issues/14411
   if (esModule === undefined) {
     try {
@@ -263,8 +245,19 @@ export function requireESMFromHijackedExtension(this: JSCommonJSModule, id: stri
       // https://github.com/oven-sh/bun/issues/17816
     }
   }
+  return (module.exports = moduleExports ?? namespace);
+}
 
-  this.exports = moduleExports ?? namespace;
+$visibility = "Private";
+export function applyOwnedCommonJSChild(
+  child: JSCommonJSModule,
+  parent: JSCommonJSModule,
+  phase: "native-cache-hit" | "consumer-cache-hit" | "completed-module",
+  evaluate?: () => void,
+) {
+  const c = phase === "native-cache-hit" ? $evaluateCommonJSModule(child, parent) : $beginCommonJSChild(child, parent);
+  if (phase === "consumer-cache-hit" && evaluate !== undefined) evaluate();
+  if (c && c.indexOf(child) === -1) c.push(child);
 }
 
 $visibility = "Private";

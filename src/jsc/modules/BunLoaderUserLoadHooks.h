@@ -12,6 +12,8 @@ class GlobalObject;
 }
 
 namespace Bun {
+struct OwnedLoadRequest;
+JSC::JSValue requireUnderKeyImpl(Zig::GlobalObject*, JSC::JSValue key, JSC::JSValue step, const OwnedLoadRequest* attribution = nullptr);
 
 namespace UserLoadHooks {
 // Hands `source` to the module loader as the key's ES module source, draining its reactions synchronously.

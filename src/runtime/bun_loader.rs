@@ -12,7 +12,7 @@ use bun_bundler::transpiler::{MAX_EMPTY_LEN, parses_empty};
 use bun_collections::HashMap;
 use bun_core::strings;
 use bun_jsc::resolved_source::Tag as ResolvedSourceTag;
-use bun_jsc::virtual_machine::{ResolveMode, VirtualMachine};
+use bun_jsc::virtual_machine::{ResolveMode, ResolveSpecifier, VirtualMachine};
 use bun_jsc::{
     ErrorableResolvedSource, ErrorableString, JSGlobalObject, JSValue, JsResult, ResolveMessage,
     ResolvedSource,
@@ -22,9 +22,9 @@ use bun_options_types::schema::api;
 use bun_sourcemap::ParsedSourceMap;
 
 use crate::jsc_hooks::{
-    RequireLoader, empty_commonjs_source, get_loader_and_virtual_source, module_type_of,
-    package_module_type, read_source, require_loader, takes_empty_commonjs,
-    transpile_virtual_source, transpiles_concurrently,
+    FilePath, LoaderInput, RequireLoader, empty_commonjs_source, get_loader_and_virtual_source,
+    module_type_of, package_module_type, read_source, require_loader, takes_empty_commonjs,
+    transpile_file, transpile_virtual_source, transpiles_concurrently,
 };
 
 /// No `onResolve` hook answered.
@@ -137,15 +137,10 @@ const READ_FAILED: i32 = -1;
 /// `Bun__transpileFile` gives it.
 const REQUIRE_HANDLER: i32 = 2;
 
-/// The loader Bun's own `import`, or with `require` its own `require`, of `key` with `type_attribute`, the request's
-/// `type` attribute (none for an untyped request), uses, and, when it is a JavaScript-family loader, the text Bun's own
-/// read of the key's plain path gives: of the file that Bun's own resolution of `key` in that request's mode gives,
-/// as for `BunLoader__packageTypeModule` ([`loaded_path`]). A `require` picks as Bun's own `require` of that file does
-/// ([`require_loader`]). An exception that the resolution throws is left pending.
 #[unsafe(no_mangle)]
 extern "C" fn BunLoader__readKeyedFile(
     global: &JSGlobalObject,
-    key: &bun_core::String,
+    file: &ResolvedFile,
     type_attribute: Option<&bun_core::String>,
     require: bool,
     loader: &mut api::Loader,
@@ -154,21 +149,14 @@ extern "C" fn BunLoader__readKeyedFile(
 ) -> i32 {
     bun_jsc::mark_binding();
     let jsc_vm: *mut VirtualMachine = global.bun_vm_ptr();
-    let mode = if require {
-        ResolveMode::Require
-    } else {
-        ResolveMode::Esm
-    };
-    let Ok(loaded) = loaded_path(global, key, mode) else {
-        return OTHER_LOADER;
-    };
-    let path_utf8 = loaded.as_ref().unwrap_or(key).to_utf8();
+    let path_utf8 = file.path.to_utf8();
+    let query_utf8 = file.query_owner.to_utf8();
     let mut virtual_source: Option<bun_ast::Source> = None;
     let mut blob: Option<crate::webcore::Blob> = None;
     // SAFETY: `jsc_vm` is the live per-thread VM.
     let Ok(lr) = (unsafe {
         get_loader_and_virtual_source(
-            path_utf8.slice(),
+            file.loader_input(path_utf8.slice(), query_utf8.slice()),
             jsc_vm,
             global,
             &mut virtual_source,
@@ -184,7 +172,7 @@ extern "C" fn BunLoader__readKeyedFile(
     // SAFETY: `jsc_vm` is the live per-thread VM.
     let vm = unsafe { &*jsc_vm };
     let picked = if require {
-        // The registry matches the plain path's extension, which the key's query would hide.
+        // The registry matches the physical path's extension, not the request query.
         match require_loader(vm, lr.path.text, &lr) {
             RequireLoader::Loader(picked) => picked,
             RequireLoader::Handler(handler) => {
@@ -217,6 +205,63 @@ extern "C" fn BunLoader__readKeyedFile(
     READ_JS
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn BunLoader__transpileFile(
+    global: &JSGlobalObject,
+    key: &bun_core::String,
+    file: &ResolvedFile,
+    referrer: &bun_core::String,
+    type_attribute: Option<&bun_core::String>,
+    loader: api::Loader,
+    ret: &mut ErrorableResolvedSource,
+    allow_promise: bool,
+    require: bool,
+) -> *mut c_void {
+    bun_jsc::mark_binding();
+    let path = file.path.to_utf8();
+    let query = file.query_owner.to_utf8();
+    // SAFETY: file owns both input strings and this is the live per-thread VM.
+    unsafe {
+        transpile_file(
+            global.bun_vm_ptr(),
+            global,
+            key,
+            file.loader_input(path.slice(), query.slice()),
+            referrer,
+            type_attribute,
+            ret,
+            allow_promise,
+            require,
+            loader as u8,
+            JSValue::ZERO,
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn BunLoader__fileDefaultLoader(
+    global: &JSGlobalObject,
+    file: &ResolvedFile,
+) -> api::Loader {
+    bun_jsc::mark_binding();
+    let query = file.query_owner.to_utf8();
+    if &query[file.query_start..] == b"?raw" {
+        return api::Loader::text;
+    }
+    let path = file.path.to_utf8();
+    let loader = global
+        .bun_vm()
+        .transpiler
+        .options
+        .loader(bun_resolver::fs::PathName::init(path.slice()).ext)
+        .to_api();
+    if loader == api::Loader::file {
+        api::Loader::js
+    } else {
+        loader
+    }
+}
+
 /// `loader` as `Bun__transpileFile` takes a loader it is to use: `to_api` would give jsonc as json, bunsh as file and
 /// sqlite_embedded as sqlite.
 fn forced_loader(loader: Loader) -> api::Loader {
@@ -244,55 +289,135 @@ extern "C" fn BunLoader__readFile(
     true
 }
 
-fn loaded_path(
+#[repr(transparent)]
+pub(crate) struct ResolvedFilePath(bun_core::String);
+
+impl ResolvedFilePath {
+    fn to_utf8(&self) -> bun_core::Utf8Bytes<'_> {
+        self.0.to_utf8()
+    }
+}
+
+#[repr(C)]
+pub(crate) struct ResolvedFile {
+    path: ResolvedFilePath,
+    query_owner: bun_core::String,
+    query_start: usize,
+    package_json: Option<&'static bun_resolver::package_json::PackageJSON>,
+}
+
+impl ResolvedFile {
+    fn loader_input<'a>(&self, path: &'a [u8], query: &'a [u8]) -> LoaderInput<'a> {
+        LoaderInput::File {
+            path: FilePath(path),
+            query: &query[self.query_start..],
+            package_json: self.package_json,
+        }
+    }
+}
+
+fn resolved_file(
     global: &JSGlobalObject,
     key: &bun_core::String,
     mode: ResolveMode,
-) -> JsResult<Option<bun_core::String>> {
-    let resolved = match VirtualMachine::resolve_after_on_resolve::<true>(
+) -> JsResult<(ResolvedFile, Option<JSValue>)> {
+    let key_utf8 = key.to_utf8();
+    let split = bun_jsc::virtual_machine::key_query_start(global, key_utf8.slice());
+    let query_start = split.unwrap_or(key_utf8.len());
+    let plain = &key_utf8[..query_start];
+    let plain_string = bun_core::String::borrow_utf8(plain);
+    let (path, failure) = match VirtualMachine::resolve_after_on_resolve::<true>(
         global,
-        key,
+        ResolveSpecifier::FilePath(&plain_string),
         key,
         None,
         mode,
         None,
     )? {
-        Ok(path) => path,
-        Err(_) => return Ok(None),
+        Ok(path) => (path, None),
+        Err(failure) => (
+            if split.is_none() {
+                key.clone()
+            } else {
+                bun_core::String::clone_utf8(plain)
+            },
+            Some(failure),
+        ),
     };
-    let key_utf8 = key.to_utf8();
-    let key_bytes = key_utf8.slice();
-    let plain = match bun_jsc::virtual_machine::key_query_start(global, key_bytes) {
-        Some(query) => &key_bytes[..query],
-        None => key_bytes,
+    let path_utf8 = path.to_utf8();
+    let dir = bun_resolver::fs::Path::init(path_utf8.slice()).name().dir;
+    let package_json = if bun_paths::is_absolute(dir) {
+        match global
+            .bun_vm()
+            .as_mut()
+            .transpiler
+            .resolver
+            .read_dir_info(dir)
+        {
+            Ok(Some(info)) => info.package_json().or(info.enclosing_package_json),
+            _ => None,
+        }
+    } else {
+        None
     };
-    let unchanged = resolved.to_utf8().slice() == plain;
-    Ok((!unchanged).then_some(resolved))
+    drop(path_utf8);
+    Ok((
+        ResolvedFile {
+            path: ResolvedFilePath(path),
+            query_owner: key.clone(),
+            query_start,
+            package_json,
+        },
+        failure,
+    ))
 }
 
-/// Whether the `package.json` nearest the file that Bun's own import of the plain path of `key` reads has
-/// `"type": "module"`, as Bun's own transpile reads it for a CommonJS file there, which it then tags
-/// `PackageJsonTypeModule` so that its record ignores an `__esModule` marker
-/// (`JSCommonJSModule::ignoreESModuleAnnotation`). That file is the one that Bun's own resolution of `key` gives
-/// ([`loaded_path`]), which follows a symlink as Bun's own import does, under its `--preserve-symlinks` setting; where
-/// that resolution gives the plain path unchanged or finds no file, the plain path is read, split as Bun splits `key`.
-/// False with an exception pending where the resolution threw.
+#[repr(i32)]
+enum FileResolution {
+    Exception = -1,
+    NotResolved = 0,
+    Resolved = 1,
+}
+
 #[unsafe(no_mangle)]
-extern "C" fn BunLoader__packageTypeModule(
+extern "C" fn BunLoader__resolveFile(
     global: &JSGlobalObject,
     key: &bun_core::String,
-) -> bool {
+    require: bool,
+    file: &mut ResolvedFile,
+    failure: &mut JSValue,
+) -> FileResolution {
     bun_jsc::mark_binding();
-    let Ok(loaded) = loaded_path(global, key, ResolveMode::Esm) else {
-        return false;
+    let mode = if require {
+        ResolveMode::Require
+    } else {
+        ResolveMode::Esm
     };
-    let path_utf8 = loaded.as_ref().unwrap_or(key).to_utf8();
-    let mut virtual_source: Option<bun_ast::Source> = None;
-    let mut blob: Option<crate::webcore::Blob> = None;
-    // SAFETY: `global`'s VM is the live per-thread VM.
+    match resolved_file(global, key, mode) {
+        Ok((resolved, error)) => {
+            *file = resolved;
+            if let Some(error) = error {
+                *failure = error;
+                FileResolution::NotResolved
+            } else {
+                FileResolution::Resolved
+            }
+        }
+        Err(_) => FileResolution::Exception,
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn BunLoader__packageTypeModule(global: &JSGlobalObject, file: &ResolvedFile) -> bool {
+    bun_jsc::mark_binding();
+    let path_utf8 = file.path.to_utf8();
+    let query_utf8 = file.query_owner.to_utf8();
+    let mut virtual_source = None;
+    let mut blob = None;
+    // SAFETY: this is the live per-thread VM; file owns both input strings.
     match unsafe {
         get_loader_and_virtual_source(
-            path_utf8.slice(),
+            file.loader_input(path_utf8.slice(), query_utf8.slice()),
             global.bun_vm_ptr(),
             global,
             &mut virtual_source,
@@ -305,66 +430,34 @@ extern "C" fn BunLoader__packageTypeModule(
     }
 }
 
-/// Whether `path` names a file now, a symlink counting as its target, as `LoadTables::recordAnswer` asks about the
-/// plain path of a key that `table.resolve` answered.
-#[unsafe(no_mangle)]
-extern "C" fn BunLoader__namesFile(path: &bun_core::String) -> bool {
-    bun_jsc::mark_binding();
-    let path_utf8 = path.to_utf8();
-    let zpath = bun_core::ZBox::from_bytes(path_utf8.slice());
-    matches!(
-        bun_sys::exists_at_type(bun_sys::Fd::cwd(), &zpath),
-        Ok(bun_sys::ExistsAtType::File)
-    )
-}
-
-/// Whether `value` is the error of Bun's own resolution failure of `specifier`: a `ResolveMessage` whose resolve
-/// metadata names exactly that specifier.
-#[unsafe(no_mangle)]
-extern "C" fn BunLoader__resolveFailureOf(value: JSValue, specifier: &bun_core::String) -> bool {
-    bun_jsc::mark_binding();
-    let Some(message) = value.as_class_ref::<ResolveMessage>() else {
-        return false;
-    };
-    let bun_ast::Metadata::Resolve(resolve) = &message.msg.metadata else {
-        return false;
-    };
-    resolve.specifier.slice(&message.msg.data.text) == specifier.to_utf8().slice()
-}
-
 /// `requireStep` answers with the loader Bun's own `require` compiles the file with.
 const STEP_LOADER: i32 = 0;
 /// `requireStep` answers with the handler Bun's own `require` calls in place of a loader.
 const STEP_HANDLER: i32 = 1;
 
-/// What Bun's own `require` of `path` does once the user's `onLoad` hooks did not decide: calls the handler that
-/// user code assigned to `Module._extensions`, written into `handler`, or compiles the file with the loader named in
-/// `loader`. The file is the one that Bun's own resolution of `path` in its `require` mode gives, as for
-/// `BunLoader__packageTypeModule` ([`loaded_path`]), where `path` is all path, as the caller holds it for this call.
 #[unsafe(no_mangle)]
 extern "C" fn BunLoader__requireStep(
     global: &JSGlobalObject,
-    path: &bun_core::String,
+    file: &ResolvedFile,
+    type_attribute: Option<&bun_core::String>,
     handler: &mut JSValue,
     loader: &mut bun_core::String,
 ) -> i32 {
     bun_jsc::mark_binding();
     let jsc_vm: *mut VirtualMachine = global.bun_vm_ptr();
-    let Ok(loaded) = loaded_path(global, path, ResolveMode::Require) else {
-        return THREW;
-    };
-    let path_utf8 = loaded.as_ref().unwrap_or(path).to_utf8();
+    let path_utf8 = file.path.to_utf8();
+    let query_utf8 = file.query_owner.to_utf8();
     let mut virtual_source: Option<bun_ast::Source> = None;
     let mut blob: Option<crate::webcore::Blob> = None;
     // SAFETY: `jsc_vm` is the live per-thread VM.
     let Ok(lr) = (unsafe {
         get_loader_and_virtual_source(
-            path_utf8.slice(),
+            file.loader_input(path_utf8.slice(), query_utf8.slice()),
             jsc_vm,
             global,
             &mut virtual_source,
             &mut blob,
-            None,
+            type_attribute.and_then(|s| s.as_utf8()),
         )
     }) else {
         let error = global
@@ -413,20 +506,11 @@ const COMMON_JS_MODULE_TYPE: i32 = 2;
 /// alike (`Bun__transpileVirtualModule`).
 const TEXT_MODULE_TYPE: i32 = 3;
 
-/// Transpiles `source_code` with `loader` as the text of `key`, under the key, with the module type that
-/// `module_type_from` names: [`PACKAGE_MODULE_TYPE`], [`COMMON_JS_MODULE_TYPE`], [`TEXT_MODULE_TYPE`], or else (0)
-/// the one Bun gives the key's plain path ([`module_type_of`]), as Bun's own `require` does; each as Bun's own `import`
-/// with `type_attribute`, the request's `type` attribute (none for an untyped request), reads the plain path, which is
-/// the file that Bun's own resolution of `key` gives, as for `BunLoader__packageTypeModule` ([`loaded_path`]). A text
-/// that parses empty, of a `.cjs` or `.cts` plain path, is the synthetic CommonJS module where the plain path's own
-/// module type applies, as Bun's own load on the JS thread gives it ([`takes_empty_commonjs`]). `written` receives
-/// what [`note_written_specifiers`] found, as `linked`, NUL, `written`, NUL, `site`, NUL, ..., where `site` is
-/// `line:column` for an `import()` and empty for any other record (empty when the linker renamed nothing). An
-/// exception that the resolution throws is left pending, and nothing is transpiled.
 #[unsafe(no_mangle)]
 extern "C" fn BunLoader__transpileKeyed(
     global: &JSGlobalObject,
     key: &bun_core::String,
+    file: Option<&ResolvedFile>,
     referrer: &bun_core::String,
     source_code: &bun_core::EncodedSlice,
     loader: api::Loader,
@@ -444,14 +528,13 @@ extern "C" fn BunLoader__transpileKeyed(
     let mut module_type = if module_type_from == TEXT_MODULE_TYPE {
         ModuleType::Unknown
     } else {
-        let Ok(loaded) = loaded_path(global, key, ResolveMode::Esm) else {
-            return;
-        };
-        let path_utf8 = loaded.as_ref().unwrap_or(key).to_utf8();
+        let file = file.expect("file module type requires the request's resolved file");
+        let path_utf8 = file.path.to_utf8();
+        let query_utf8 = file.query_owner.to_utf8();
         // SAFETY: `jsc_vm` is the live per-thread VM.
         match unsafe {
             get_loader_and_virtual_source(
-                path_utf8.slice(),
+                file.loader_input(path_utf8.slice(), query_utf8.slice()),
                 jsc_vm,
                 global,
                 &mut virtual_source,
@@ -489,9 +572,18 @@ extern "C" fn BunLoader__transpileKeyed(
         module_type = ModuleType::Cjs;
     }
     let mut pairs: Vec<(Box<[u8]>, Box<[u8]>, Option<[u32; 2]>)> = Vec::new();
+    let key_utf8 = (module_type_from == COMMON_JS_MODULE_TYPE).then(|| key.to_utf8());
+    let error_path = key_utf8.as_ref().map(|key| {
+        bun_core::String::borrow_utf8(
+            &key[..file
+                .expect("CommonJS compilation requires a resolved file")
+                .query_start],
+        )
+    });
     transpile_virtual_source(
         global,
         key,
+        error_path.as_ref().unwrap_or(key),
         referrer,
         source_code,
         loader,

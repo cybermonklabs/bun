@@ -35,7 +35,7 @@ declare module "bun:loader" {
     | "module-wrapper"
     | "plain-load"
     | "call-site"
-    | "resolve-origin"
+    | "owned-load"
     | "plain-record"
     | "key-split"
     | "mixed-form"
@@ -72,39 +72,47 @@ declare module "bun:loader" {
   ): (this: This, ...args: Args) => Result;
 
   /**
-   * The `require` of `specifier` that `nativeRequire` makes, owned by the load whose table holds the query of
-   * `ownerKey`. `nativeRequire` must be a `require` function of this realm that Bun made: a module's own `require` or
-   * one that `createRequire` made, with no bound argument; its module's `filename` is the base, read once. Bun runs
-   * the user's `onResolve` hooks apart from {@link nativeOnlyResolveHook} registrations, then the owner's
-   * `table.resolve`, then its own resolution in its `require` mode, once. A key of a file in a load whose module Bun's
-   * require map holds is served from that module, as Bun's own `require` serves it: no hook runs, `loadKey` is not
-   * called, the result is the module's exports as they stand, and the module becomes a child of `nativeRequire`'s
-   * module. Any other key of a file in a load is given to `loadKey` before Bun's require map holds anything for it, and
-   * its result, `undefined` included, is the result. Where `loadKey`'s own load puts the key's module in the map when
-   * its evaluation starts, as {@link requireUnderKey} does, that module stays there. Otherwise each return of `loadKey`
-   * writes the key's map entry with its result, so in a cycle an inner `require` of the key reaches `loadKey` again,
-   * whose own cache gives the module in progress, and the outermost return writes last; a throw of `loadKey` removes
-   * its key's entry, whichever call of that key wrote it, and an entry of another key whose body completed stays. A
-   * later `require` of the key gets the entry from the map, running no hook, until `require.cache[key]` is deleted. The
-   * first load makes the key's module a child of `nativeRequire`'s module where Bun's own `require` makes it one: a
-   * CommonJS module or an object's `__esModule` default, not an ES module, and none for a load that throws. Any
-   * other result continues as Bun's own `require` continues with it, with `options` and the number of arguments of
-   * the call. A key that is the name of a `build.module()` or `mock.module()` module, and that its load neither made
-   * nor gives a file of its graph (`keyOf`), is that module's, also where it ends in a load's query, and Bun's own
-   * `require` serves it. With no live table holding the query of `ownerKey`, for an `ownerKey` that is such a module's,
-   * or while user code replaced `Module.prototype.require`, it is the plain call of `nativeRequire` with `specifier`
-   * and the arguments after `loadKey`. Throws a TypeError, before any other read, for an `ownerKey` that is not a
-   * string, a `nativeRequire` that is no such function, or a `loadKey` that is not a function.
-   * A throw of `loadKey` that is Bun's own resolution failure of the key, as a `require` of the key gives, fails as
-   * Bun's own `require` of `specifier` from the base, with the `paths` of `options`, fails, where the key's plain path
-   * named no file when the owner's `table.resolve` answered it and that `require` still finds none; any other throw is
-   * thrown as it is.
+   * A call-scoped operation selector for an owned require. Each method refuses reentry or a second successful
+   * selection before reading operation properties. A throwing operation permits reselection without rolling back
+   * its native effects. Every retained selector refuses after its callback exits.
+   */
+  export interface OwnedLoad {
+    require(): unknown;
+    requireUnderKey(key: string, step: OwnedStep | ((type: string | undefined, referrer: string) => OwnedStep)): unknown;
+    /** Fills a caller-named record without publishing it, changing its parent or flags, or removing it on failure. */
+    firstCommonJS(module: NodeJS.Module, evaluate: () => void): unknown;
+    /** Captures native child state before the optional continuation and reads exports after the child phase. */
+    cachedCommonJS(module: NodeJS.Module, evaluate?: () => void): unknown;
+    noChild(): void;
+  }
+
+  export type OwnedStep =
+    | { decision: unknown; loader?: never; handler?: never; evaluate?: never }
+    | { loader: string; evaluate?: (module: NodeJS.Module) => () => void; decision?: never; handler?: never }
+    | { handler: (this: NodeJS.Module, module: NodeJS.Module, filename: string) => unknown; decision?: never; loader?: never; evaluate?: never };
+
+  /**
+   * Resolves once through the owner's table, preserving native filename, paths, type and argument-count order.
+   * A present native cache entry bypasses the callback. Otherwise `loadKey` receives the resolved file key and a
+   * selector; its original result, including undefined, is returned. Selected operations apply child effects at
+   * their native point. A later callback throw neither replays nor reverses them.
+   *
+   * Without a successful selection, only the exact marked module made or reused by Bun's cache writer supplies a
+   * default child. Unmarked incidental records supply none. Explicit no-child and namespace selections take precedence.
+   * A fresh owned fill publishes before its filename/type prelude and supplier; fill failure removes the requested
+   * key unconditionally, except on termination. Namespace assignment, child append and final exports reads occur
+   * outside that region. Supplied-record operations remove nothing. The original callback exception propagates
+   * after marked-synthetic cleanup, without late resolution-error substitution.
+   *
+   * `nativeRequire` must be an unbound-argument require of this realm. No live owner, a virtual owner, a graph
+   * parent, or a replaced Module.prototype.require keeps its native bypass. A missing-file resolution failure
+   * calls no callback. The owned-load capability replaces resolve-origin; mixed versions refuse by missing name.
    */
   export function requireWithOwner(
     ownerKey: string,
     nativeRequire: NodeJS.Require,
     specifier: string,
-    loadKey: (resolvedKey: string) => unknown,
+    loadKey: (resolvedKey: string, load: OwnedLoad) => unknown,
     options?: unknown,
   ): unknown;
 
@@ -126,20 +134,23 @@ declare module "bun:loader" {
    * `undefined`, an import gets the namespace that Bun's own import of a CommonJS file gives for that
    * `module.exports`: `default` is `exports`, with the names Bun derives from it. Handed
    * names hold until Bun's own handling replaces the record's `module.exports`, as `mock.module()` does, or runs a body
-   * in it; an import made after that gets the names Bun derives from `module.exports`. The record is the key's one
-   * record, whichever request comes first: a Bun module object that `require.cache[key]` holds when `load` starts, one
-   * that user code put there or one that a `require` in progress placed, takes the answer even if `load` replaces it
-   * there, and `exports` becomes its `module.exports`, as an assignment to `module.exports` does. With no Bun module
-   * object there then, one that `load` leaves there takes the answer where its `module.exports` is already the answer's
-   * `exports`, as a module that the load published and ran the body in has; where its `module.exports` is another
-   * value, the answer goes into a new record of the key that is not put in `require.cache`, and that module, its
-   * `module.exports` and its `loaded` stay as user code left them, as Bun's own `require` or import of a CommonJS file
-   * leaves a module that a `Module._extensions` handler or the file's body puts there. The request gets its record, and
-   * a later `require` gets what `require.cache[key]` then holds. Any other value there, or none, gets a new module of
-   * the key in its place, as Bun's own import of a CommonJS file puts one there. Only `load` may answer the commonjs
-   * shape: an answer of it from a user `onLoad` hook or from the plain table's `load` is refused as Bun refuses a
-   * loader it does not know. A `namespace` that is neither an object nor `undefined` is refused with a TypeError, and
-   * nothing is loaded.
+   * in it; an import made after that gets the names Bun derives from `module.exports`.
+   *
+   * | Request | Placer and moment | Record |
+   * | --- | --- | --- |
+   * | Direct require | Its own published target | The target takes the answer. |
+   * | A require's binder fetch | The require's exact record before its fetch | The binder takes the answer. |
+   * | Import with a qualifying take | Its exact captured JavaScript entry, during its live fetch | A deferred bridge reads the cache at record making, even if empty. |
+   * | Other import | A cached module with matching exports at record making | That exact module. |
+   * | Other import | A cached module with different exports at record making | A separate record; cache, exports and loaded stay unchanged. |
+   * | Other import | No cached module at record making | A new module published under the key. |
+   *
+   * Placement before or during `load`, including nested loads, does not itself select a record.
+   * Ordinary pre-table reuse remains separate and may avoid `load`. Only a qualifying CommonJS-answer take can
+   * replace a table's own answer after `load`; CommonJS text, data and handler takes do not qualify.
+   * A typed entry, provisional root without an entry, removed replacement entry or retired lease receives no other
+   * entry's take. An already-captured live entry can still receive its own take after removal.
+   * Only load tables may answer this shape; invalid namespaces refuse before loading.
    */
   type TableAnswer = Contents | { loader: "commonjs"; exports: unknown; namespace?: Record<string, unknown> };
 
@@ -200,6 +211,31 @@ declare module "bun:loader" {
      *
      * It is not asked about a request whose user `onResolve` hook answered another namespace or the name of a
      * `build.module()` or `mock.module()` module: that answer decides, as in Bun's own resolution.
+     *
+     * Before loading an answered absolute file key, Bun rejects the request when both the key's plain path and the
+     * written specifier fail native resolution. The key's query must belong to this resolving table, captured before
+     * hooks run, or to another live load. Bun uses the request's import or require mode. Only the written specifier
+     * uses the captured `onResolve` answer and the require's `options.paths`. The error is that written request's
+     * native resolution error, with the importing key or the require's effective parent as its referrer.
+     * A registered virtual-module name, either the exact key or its plain path, is excluded.
+     *
+     * For a rejected request, none of these later capabilities runs:
+     * 1. `load` serving text, data or an object without a file. Use a plugin namespace provider, or publish the file
+     *    inside `resolve` before answering. A namespace provider does not retain file metadata, typed-file assets,
+     *    per-load identity, CommonJS cache semantics or `loadKey` calls.
+     * 2. A `commonjs` answer without a file. Publish the file before resolution.
+     * 3. An `onLoad` hook serving, throwing or remaining pending. Return a native-accepted target from `onResolve`.
+     * 4. `loadKey` returning a value or throwing its own error. Use a virtual module or publish the file first.
+     * 5. A `Module._extensions` handler running. Publish the file first; a separate `requireStep` handler call stays.
+     * 6. A callback creating the file or registering a provider after resolution. Publish inside `resolve`.
+     * 7. An unresolved alias reaching a live generated record. Use virtual or file-backed resolution; a live record
+     *    alone does not admit the alias.
+     * 8. Errors or side effects of `load` or `loadKey` replacing the resolution error. Throw from `onResolve` or
+     *    `resolve` instead.
+     *
+     * The rule does not change no-resolve `requireStep` or `requireUnderKey`, bound-module or namespace keys, virtual
+     * keys, a key whose plain path resolves, a request whose written specifier resolves, or the read error of a file
+     * that vanishes after its request resolved. Native refusal of an unsupported type still precedes resolution.
      */
     resolve(
       specifier: string,
@@ -211,28 +247,29 @@ declare module "bun:loader" {
     ): Resolved | null;
 
     /**
-     * What Bun loads for `key`, given the settled decision of the user's `file` hooks for the key's plain path,
+     * What Bun loads for `key`, given the settled decision of the user's `file` hooks for the request's resolved file,
      * unchanged (`user`; null when none matched): Bun runs those hooks once, in registration order, and the first
      * match decides. Bun serves the answer as it serves a hook's answer for the request's target, except that its own
      * answer of a data loader gives every `require` the parsed value as its `module.exports` and an import the data
      * module, as a file holding that text would. Null is no answer: Bun does what it does with no table, so a hook's
-     * decision stands, served as Bun serves it, and with none Bun reads the key's plain path as its own request of that
-     * path reads it: for a `require`, a function that user code assigned to `Module._extensions` runs in its place,
-     * given the plain path and the `require`'s module bound to the load, so that a saved builtin extension handler or
+     * decision stands, served as Bun serves it, and with none Bun reads the request's resolved file, following the
+     * native symlink flag. For a `require`, a function that user code assigned to `Module._extensions` runs in its place,
+     * given the resolved file path and the `require`'s module bound to the load, so that a saved builtin handler or
      * `_compile` that it calls compiles under the key; a file of an extension Bun has no loader for compiles as
      * TypeScript, a CommonJS body runs in the `require`'s module inside an overriding `Module.wrapper`, and a data
      * file's value is the `require`'s `module.exports`; {@link registerLoad} says what a later import of the key gets.
-     * A read that fails, for a key that `resolve` answered while its plain path named no file, a symlink counting as
-     * its target, fails as Bun's own resolution of the specifier that request wrote fails, from its referrer, where
-     * that resolution still finds no file; any other read that fails throws the error of Bun's own read.
-     * Bun asks synchronously: an answer that is a promise is refused with a TypeError, and nothing is loaded. Text that
-     * `load` answers while no hook decided gets the module type that Bun's own load of the key's plain path gives it,
+     * A failed native read or transpile propagates its original error. The missing-file rule in `resolve` rejects
+     * qualifying requests before any load callback runs.
+     * Bun asks synchronously: an answer that is a promise is refused with a TypeError, and nothing is loaded. Table
+     * text without a loader uses the resolved file's default where the native counterpart reads a file, with the
+     * request's query and type precedence. A user's hook answer keeps native hook-answer defaults and errors.
+     * Text that `load` answers while no hook decided gets the module type of the request's resolved file,
      * so a CommonJS text is a CommonJS module whose body runs, for a `require` in the `require`'s module inside an
      * overriding `Module.wrapper`, as Bun's own `require` runs a file's body; with a decision, Bun serves the text as
      * it serves a hook's text: one ES record of what Bun printed, whose CommonJS body does not run. Bun reads a hook's
      * answer once: `user` is that answer object, and when `load` answers that same object Bun serves it from that
      * read. `text` is the number Bun gives the text this call settles, counted from 1 per key. Bun asks only for a
-     * request with no `type` attribute: a typed request of a key gets what Bun's own import of its plain path with
+     * request with no `type` attribute: a typed request of a key gets what Bun's own import of its resolved file with
      * that `type` gives, the hooks' decision first. A `require` given a `type` is a typed request of its key too: it
      * gets what Bun's own `require` gives for that asset, one asset per key and type. For a key whose CommonJS body the
      * loader has run itself, `load` may answer the commonjs shape of {@link TableAnswer}.
@@ -260,10 +297,10 @@ declare module "bun:loader" {
      * reports it before that module runs. A text that no entry takes, because it does not compile or because the entry
      * it goes to is still loading or already holds a record, is not reported and changes no written-specifier answer of
      * the key; one that `load` answered keeps the number that `load` was asked with, and any other takes none. An
-     * `import` or a `require` reports the text Bun's own read of the plain path gives after a null `load` answer, under
+     * `import` or a `require` reports the text Bun's own read of the resolved file gives after a null `load` answer, under
      * that load's number, and the JavaScript-family text that a request with a `type` attribute, which `load` is not
      * asked about, runs under the next number: the code that a user `file` hook decided for it, or else the text Bun's
-     * own read of the plain path gives with the loader of Bun's own import or `require` with that `type`; each with
+     * own read of the resolved file gives with the loader of Bun's own import or `require` with that `type`; each with
      * `by` naming the request. A user hook's decision that `load` returns unchanged, as that same object, or
      * leaves standing with a null answer is reported when its text is JavaScript-family, from Bun's one read of the
      * answer, under `load`'s number, with `by` naming Bun's path that compiles it: `"require"` where Bun's own
@@ -317,9 +354,9 @@ declare module "bun:loader" {
    * `mock.module()` module never serves it. While Bun's require cache or its module loader keeps the record that a
    * request of the key made, every later request of the key with no `type` attribute gets that record, and no table
    * is asked about it: neither the table that made it, nor a later table of the same query. A user's `file` `onLoad`
-   * hooks still run where Bun's own load would run them, about the key's plain path while a live load holds its
-   * query and about the key itself with none, and their answer goes through Bun's own handling for that request, as
-   * any answer does. Any error of that handling fails the request as it fails Bun's own: a throw, a rejected answer,
+   * hooks still run where Bun's own load would run them, about the native resolved file while a live load holds its
+   * query and about the key itself with none. The native symlink flag applies. Their answer goes through Bun's own
+   * handling for that request. Any error fails the request as it fails Bun's own: a throw, a rejected answer,
    * an answer that Bun refuses, code that does not compile, a throwing `__esModule` or `default` getter of an object
    * that a `require` meets, or for a `require` any promise. Otherwise the answer's value is not used, and it gets no
    * text number, `compiled` report or table call. A record that is not marked loaded and holds no text, such as one
@@ -465,9 +502,13 @@ declare module "bun:loader" {
    * `require` would compile the file with, from its extension registry, its loader map (bunfig `[loader]`, `--loader`)
    * and the path's default. `path` is all path in this call: a `?` in it is part of the path. Nothing is recorded for
    * it, so Bun splits the same string elsewhere as it splits any other (see {@link registerLoad}).
+   * A nonempty string `type` goes to Bun's native selector; only strings count. `referrer` names the importer when
+   * a pending hook answer is refused and later compiled. Omission keeps the empty referrer.
    */
   export function requireStep(
     path: string,
+    type?: string,
+    referrer?: string,
   ):
     | { decision: Contents }
     | { handler: (module: NodeJS.Module, filename: string) => unknown }
@@ -498,8 +539,7 @@ declare module "bun:loader" {
    * into the key's module goes to `table.compiled` with `by` `"require"`, before that module runs; a text that does
    * not compile, a file's own CommonJS body, and a text that goes to an entry of the key still being loaded go
    * nowhere.
-   * A read of the file that fails, for a key that `resolve` answered while its plain path named no file, fails as
-   * Bun's own resolution of what that request wrote fails, as for `load`.
+   * This operation does not resolve a written specifier. A failed file read keeps Bun's original read error.
    */
   export function requireUnderKey(
     key: string,
@@ -512,8 +552,9 @@ declare module "bun:loader" {
    * the module body does not run; a custom wrapper's outer program runs, as Bun's loading runs it to obtain `fn`.
    * A null loader is the loader map's pick for the key's plain path, never the extension registry. `reach` wraps the
    * text as Bun's `require` or `import` does, with `wrapper` in place of an overridden `Module.wrapper`; null or Bun's
-   * own pair keeps Bun's wrapper. A parse or transform failure throws Bun's own error, and text that Bun compiles as
-   * an ES module throws a TypeError. `text` is the key's next text number, kept with the compiled source, or null for
+   * own pair keeps Bun's wrapper. A parse or transform failure throws Bun's own error. Its aggregate error message
+   * names the native file path; each parse message's `position.file` keeps `key`. Text that Bun compiles as an ES
+   * module throws a TypeError. `text` is the key's next text number, kept with the compiled source, or null for
    * a key whose query no live table holds.
    */
   export function compileCommonJS(request: {

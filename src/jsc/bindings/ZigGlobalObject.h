@@ -15,6 +15,7 @@ class Identifier;
 class LazyClassStructure;
 class ScriptFetcher;
 class ScriptFetchParameters;
+class ModuleRegistryEntry;
 class WebAssemblyCompileOptions;
 enum class JSPromiseRejectionOperation : unsigned;
 } // namespace JSC
@@ -56,6 +57,7 @@ struct node_module;
 
 #include "root.h"
 #include "headers-handwritten.h"
+#include <JavaScriptCore/ScriptFetchParameters.h>
 #include <JavaScriptCore/TopExceptionScope.h>
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/JSTypeInfo.h>
@@ -821,21 +823,31 @@ public:
         // The require asked the user's hooks and none matched (JSCommonJSModule::hooksUnmatched), so its own fetch
         // does not ask them again (requireBinderAsksNoHooks).
         bool hooksUnmatched;
-        // That fetch gave `record` what Bun's own require keeps in its record: its CommonJS text
-        // (createCommonJSModule), whose body then runs there, a data value or a replaced handler's exports
-        // (requireBinderTakes). The require goes on with the record as Bun's own require of the file does.
+        bool claimed;
+        JSC::ModuleRegistryEntry* capturedEntry;
+        // Native CommonJS completion; only an answer take also notifies the captured entry's fetch leases.
         bool tookResult { false };
         // That fetch's result, where functionEsmLoadSync made the fetch before the loader asked for it: the loader's
         // fetch for the require gets it (moduleLoaderFetch).
         JSC::JSPromise* fetched { nullptr };
     };
     RequireBinderFrame* m_requireBinderFrames { nullptr };
+    Ref<Bun::KeyedFetchIndex> m_keyedFetchIndex { Bun::KeyedFetchIndex::create() };
+    struct KeyedNewClaimFrame {
+        JSC::ModuleRegistryEntry* entry { nullptr };
+        WTF::String key;
+        JSC::ScriptFetchParameters::Type rawType { JSC::ScriptFetchParameters::Type::JavaScript };
+        KeyedNewClaimFrame* prev { nullptr };
+        bool cleanupEligible { false };
+    };
+    KeyedNewClaimFrame* m_keyedNewClaimFrames { nullptr };
     // Marks the innermost frame of `record` once its require's own fetch gave it what Bun's own require keeps there.
-    void requireBinderTookResult(Bun::JSCommonJSModule* record);
+    void requireBinderTookResult(Bun::JSCommonJSModule* record, bool commonJSAnswer = false);
     // Whether the innermost frame of `record` is the own fetch of a require that reads the file first (readsAsRequire).
     bool requireBinderReads(const Bun::JSCommonJSModule* record) const;
     // Whether the innermost frame of `record` is the own fetch of a require whose hooks none matched (hooksUnmatched).
     bool requireBinderAsksNoHooks(const Bun::JSCommonJSModule* record) const;
+    bool requireBinderClaimed(const Bun::JSCommonJSModule* record) const;
 
     // node:crypto deprecation warnings are emitted at most once per realm, like Node, whose
     // flags live in per-realm module state (lib/internal/crypto/keys.js). They must not be

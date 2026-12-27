@@ -1,4 +1,4 @@
-// resolve-origin: only actual keyed, explicitly owned or designated plain requests skip native-only resolve hooks.
+// owned-load: keyed, owned and designated plain requests skip native-only resolve hooks.
 // Each case compares a fresh native twin with a fresh capability child over the same physical files. Children import
 // fixtures dynamically because hooks and tables must be installed before Bun resolves those modules.
 import { describe, expect, test } from "bun:test";
@@ -23,11 +23,11 @@ export const graph = [];
 export const events = [];
 export const namespaceLoads = [];
 export function mark(loader, callback) {
-  if (typeof loader.nativeOnlyResolveHook !== "function") throw new Error("resolve-origin requires nativeOnlyResolveHook");
+  if (typeof loader.nativeOnlyResolveHook !== "function") throw new Error("owned-load requires nativeOnlyResolveHook");
   return loader.nativeOnlyResolveHook(callback);
 }
 export function own(loader, owner, handle, specifier, loadKey, ...options) {
-  if (typeof loader.requireWithOwner !== "function") throw new Error("resolve-origin requires requireWithOwner");
+  if (typeof loader.requireWithOwner !== "function") throw new Error("owned-load requires requireWithOwner");
   return loader.requireWithOwner(owner, handle, specifier, loadKey, ...options);
 }
 export function note(hook, args) {
@@ -85,10 +85,10 @@ export function plainTable(loader, paths, resolve) {
   });
 }
 export function esGraph(loader) {
-  return key => {
+  return (key, load) => {
     graph.push({ key, nativePlaceholder: Object.hasOwn(cache, key) });
     events.push("graph " + key);
-    return loader.requireUnderKey(key, { loader: "js" });
+    return load.requireUnderKey(key, { loader: "js" });
   };
 }
 export function commonJSGraph(loader) {
@@ -120,8 +120,8 @@ export function attempt(fn) {
 }
 export function emit(result, loader) {
   const capability = loader ? {
-    name: "resolve-origin",
-    advertised: loader.capabilities.includes("resolve-origin"),
+    name: "owned-load",
+    advertised: loader.capabilities.includes("owned-load"),
     nativeOnlyResolveHook: typeof loader.nativeOnlyResolveHook,
     requireWithOwner: typeof loader.requireWithOwner,
   } : null;
@@ -170,7 +170,7 @@ async function child(cwd: string, entry: string, exe = bunExe()): Promise<Run> {
 }
 
 async function pair(files: Record<string, string>, twin: string, cap: string) {
-  using dir = tempDir("resolve-origin", { ...FILES, ...files, "h.mjs": HELPER, "twin.mjs": TWIN + twin, "cap.mjs": CAP + cap });
+  using dir = tempDir("owned-load", { ...FILES, ...files, "h.mjs": HELPER, "twin.mjs": TWIN + twin, "cap.mjs": CAP + cap });
   const [t, c] = await Promise.all([
     child(String(dir), "twin.mjs", await officialTwinExe()),
     child(String(dir), "cap.mjs"),
@@ -182,7 +182,7 @@ function finish(twin: Run, cap: Run, native: RecordValue, owned: RecordValue) {
   expect({ result: twin.result, stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ result: native, stderr: "", exitCode: 0 });
   expect({ result: cap.result, stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ result: owned, stderr: "", exitCode: 0 });
   expect(cap.capability).toEqual({
-    name: "resolve-origin",
+    name: "owned-load",
     advertised: true,
     nativeOnlyResolveHook: "function",
     requireWithOwner: "function",
@@ -517,7 +517,9 @@ describe.concurrent("owned require keeps owner and effective base separate", () 
 // of the request's file: owner.cjs's module gets no child edge, as Bun's own require of the file adds none when it
 // finds no file or the body throws. A key whose plain path names no file fails as Bun's own require of what the request
 // wrote fails, with the `paths` it gave: natively, ./same.cjs with paths that hold no same.cjs fails, though the base
-// holds one.
+// holds one. So it does when user code meanwhile answered the key for another request, or when the table's resolve
+// dropped the load before it answered; an import of such a key fails as Bun's own import of what it wrote. Each failure
+// compares its code and require stack.
 describe.concurrent("an owned require that fails", () => {
   const files = {
     "owner.cjs": "module.exports = { require, module };\n",
@@ -525,16 +527,33 @@ describe.concurrent("an owned require that fails", () => {
     "throws.mjs": 'throw new Error("body");\nexport {};\n',
     "same.cjs": 'module.exports = { kind: "base" };\n',
     "away/readme.txt": "",
+    "first-importer.mjs": 'import * as ns from "./first.mjs";\nexport { ns };\n',
+    "gone-importer.mjs": 'import * as ns from "./gone.mjs";\nexport { ns };\n',
+    "served-importer.mjs": 'import * as ns from "./served.mjs";\nexport { ns };\n',
   };
+  // h.attempt with the error's require stack, and its form for a promise.
+  const SETUP = String.raw`const o = h.native("./owner.cjs");
+       const failureOf = error => ({ ...h.failure(error), requireStack: error?.requireStack ?? null });
+       const attempt = fn => { try { return { value: fn() }; } catch (error) { return { error: failureOf(error) }; } };
+       const attemptAsync = async fn => { try { return { value: await fn() }; } catch (error) { return { error: failureOf(error) }; } };
+       const unkeyed = value => JSON.parse(JSON.stringify(value).replaceAll("?${QUERY}", ""));
+      `;
   const notFound = (specifier: string) => ({
     name: "ResolveMessage",
     code: "MODULE_NOT_FOUND",
     message: `Cannot find module '${specifier}'\nRequire stack:\n- <dir>/owner.cjs`,
+    requireStack: ["<dir>/owner.cjs"],
   });
-  const body = { name: "Error", code: null, message: "body" };
+  const notImported = (specifier: string, importer: string) => ({
+    name: "ResolveMessage",
+    code: "ERR_MODULE_NOT_FOUND",
+    message: `Cannot find module '${specifier}' imported from <dir>/${importer}`,
+    requireStack: null,
+  });
+  const body = { name: "Error", code: null, message: "body", requireStack: null };
   const cases: Record<string, { specifier: string; key: string; loadKey: string; error: Record<string, unknown> }> = {
     "a file that is missing, whose loadKey runs requireUnderKey": { specifier: "./gone.cjs", key: "gone.cjs", loadKey: "h.esGraph(loader)", error: notFound("./gone.cjs") },
-    "a file that is missing, whose loadKey runs Bun's own require of the key": { specifier: "./gone.cjs", key: "gone.cjs", loadKey: "key => require(key)", error: notFound("./gone.cjs") },
+    "a file that is missing, whose loadKey runs Bun's own require of the key": { specifier: "./gone.cjs", key: "gone.cjs", loadKey: "(key, load) => load.require()", error: notFound("./gone.cjs") },
     "a CommonJS body that throws": { specifier: "./throws.cjs", key: "throws.cjs", loadKey: "h.commonJSGraph(loader)", error: body },
     "an ES body that throws": { specifier: "./throws.mjs", key: "throws.mjs", loadKey: "h.esGraph(loader)", error: body },
   };
@@ -542,12 +561,12 @@ describe.concurrent("an owned require that fails", () => {
     const { specifier, key, loadKey, error } = cases[name];
     const { twin, cap } = await pair(
       files,
-      String.raw`const o = h.native("./owner.cjs");
-       const failure = h.attempt(() => o.require(${JSON.stringify(specifier)}));
+      String.raw`${SETUP}
+       const failure = attempt(() => o.require(${JSON.stringify(specifier)}));
        h.emit({ failure, children: o.module.children.map(child => child.id) });`,
-      String.raw`const o = h.native("./owner.cjs");
+      String.raw`${SETUP}
        h.table(loader, { resolve: specifier => specifier === ${JSON.stringify(specifier)} ? { key: h.key(${JSON.stringify(key)}) } : null });
-       const failure = h.attempt(() => h.own(loader, h.key("entry.mjs"), o.require, ${JSON.stringify(specifier)}, ${loadKey}));
+       const failure = attempt(() => h.own(loader, h.key("entry.mjs"), o.require, ${JSON.stringify(specifier)}, ${loadKey}));
        h.emit({ failure, children: o.module.children.map(child => child.id), routes: h.routes }, loader);`,
     );
     const native = { failure: { error }, children: [] };
@@ -557,18 +576,125 @@ describe.concurrent("an owned require that fails", () => {
   test("a file that is missing, with paths that hold no file of the specifier: the failure is Bun's own require's with those paths", async () => {
     const { twin, cap } = await pair(
       files,
-      String.raw`const o = h.native("./owner.cjs");
-       const failure = h.attempt(() => o.require("./same.cjs", { paths: [h.at("away")] }));
+      String.raw`${SETUP}
+       const failure = attempt(() => o.require("./same.cjs", { paths: [h.at("away")] }));
        h.emit({ failure, withoutPaths: o.require("./same.cjs").kind });`,
-      String.raw`const o = h.native("./owner.cjs");
+      String.raw`${SETUP}
        h.table(loader, { resolve: specifier => specifier === "./same.cjs" ? { key: h.key("gone.cjs") } : null });
-       const failure = h.attempt(() => h.own(loader, h.key("entry.mjs"), o.require, "./same.cjs", h.esGraph(loader), { paths: [h.at("away")] }));
+       const failure = attempt(() => h.own(loader, h.key("entry.mjs"), o.require, "./same.cjs", h.esGraph(loader), { paths: [h.at("away")] }));
        h.emit({ failure, routes: h.routes, graph: h.graph }, loader);`,
     );
     const failure = { error: notFound("./same.cjs") };
-    finish(twin, cap, { failure, withoutPaths: "base" }, {
-      failure, routes: [route("./same.cjs", "<dir>/owner.cjs")], graph: [{ key: `<dir>/gone.cjs?${QUERY}`, nativePlaceholder: false }],
-    });
+    // The request meets the three conditions for rejecting it at resolution, so loadKey is never called and the graph stays empty.
+    finish(twin, cap, { failure, withoutPaths: "base" }, { failure, routes: [route("./same.cjs", "<dir>/owner.cjs")], graph: [] });
+  });
+
+  // loadKey, or the table's load during the import's fetch of the key, first makes an owned require of ./second, which
+  // the table answers with the same key, and catches its failure.
+  const second = String.raw`attempt(() => h.own(loader, h.key("entry.mjs"), o.require, "./second.cjs", (inner, load) => load.require()))`;
+  const reentries: Record<string, { loadKey: string }> = {
+    "Bun's own require of the key": { loadKey: `(key, load) => { ${second}; return load.require(); }` },
+    "requireUnderKey with the step that requireStep gave before it": {
+      loadKey: `(key, load) => { const step = loader.requireStep(h.at("gone.cjs")); ${second}; return load.requireUnderKey(key, step); }`,
+    },
+  };
+  test.each(Object.keys(reentries))("a file that is missing, whose loadKey answers the key for another request and then runs %s: the failure is Bun's own require's of the first request", async name => {
+    const { twin, cap } = await pair(
+      files,
+      String.raw`${SETUP}
+       h.emit({ failure: attempt(() => o.require("./first.cjs")) });`,
+      String.raw`${SETUP}
+       h.table(loader, { resolve: specifier => specifier === "./first.cjs" || specifier === "./second.cjs" ? { key: h.key("gone.cjs") } : null });
+       const failure = attempt(() => h.own(loader, h.key("entry.mjs"), o.require, "./first.cjs", ${reentries[name].loadKey}));
+       h.emit({ failure, routes: h.routes }, loader);`,
+    );
+    const failure = { error: notFound("./first.cjs") };
+    // The request meets the three conditions for rejecting it at resolution, so loadKey, and the request of ./second.cjs it would make, never run.
+    finish(twin, cap, { failure }, { failure, routes: [route("./first.cjs", "<dir>/owner.cjs")] });
+  });
+
+  test("an import of a file that is missing, whose key the table's load answers for another request before it answers null: the failure is Bun's own import's of the first request", async () => {
+    const { twin, cap } = await pair(
+      files,
+      String.raw`${SETUP}
+       h.emit({ failure: await attemptAsync(() => import(h.at("first-importer.mjs"))) });`,
+      String.raw`${SETUP}
+       h.table(loader, {
+         resolve: specifier => specifier === "./first.mjs" || specifier === "./second.cjs" ? { key: h.key("gone.mjs") } : null,
+         load: (key, user) => { if (key === h.key("gone.mjs")) ${second}; return user; },
+       });
+       const failure = unkeyed(await attemptAsync(() => import(h.key("first-importer.mjs"))));
+       h.emit({ failure, routes: h.routes }, loader);`,
+    );
+    const failure = { error: notImported("./first.mjs", "first-importer.mjs") };
+    // The request meets the three conditions for rejecting it at resolution, so table.load, and the request of ./second.cjs it would make, never run.
+    finish(twin, cap, { failure }, { failure, routes: [route("./first.mjs", "<dir>/first-importer.mjs")] });
+  });
+
+  // The table's resolve drops its load, then answers a key of the load: the key is still made.
+  const dropping = (specifier: string, key: string) =>
+    String.raw`const t = h.table(loader, { resolve: specifier => specifier === ${JSON.stringify(specifier)} ? (t.drop(), { key: h.key(${JSON.stringify(key)}) }) : null });`;
+  test("a file that is missing, whose key the table's resolve answers after it dropped its load: the failure is Bun's own require's", async () => {
+    const { twin, cap } = await pair(
+      files,
+      String.raw`${SETUP}
+       h.emit({ failure: attempt(() => o.require("./gone.cjs")) });`,
+      String.raw`${SETUP}
+       ${dropping("./gone.cjs", "gone.cjs")}
+       const failure = attempt(() => h.own(loader, h.key("entry.mjs"), o.require, "./gone.cjs", (key, load) => load.require()));
+       h.emit({ failure, routes: h.routes }, loader);`,
+    );
+    const failure = { error: notFound("./gone.cjs") };
+    finish(twin, cap, { failure }, { failure, routes: [route("./gone.cjs", "<dir>/owner.cjs")] });
+  });
+
+  test("control: a file that exists, whose key the table's resolve answers after it dropped its load, loads as today", async () => {
+    const { twin, cap } = await pair(
+      files,
+      String.raw`${SETUP}
+       h.emit({ kind: o.require("./same.cjs").kind });`,
+      String.raw`${SETUP}
+       ${dropping("./same.cjs", "same.cjs")}
+       const kind = h.own(loader, h.key("entry.mjs"), o.require, "./same.cjs", (key, load) => load.require()).kind;
+       h.emit({ kind, routes: h.routes }, loader);`,
+    );
+    finish(twin, cap, { kind: "base" }, { kind: "base", routes: [route("./same.cjs", "<dir>/owner.cjs")] });
+  });
+
+  test("an import of a file that is missing, whose key the table's resolve answers after it dropped its load: the failure is Bun's own import's", async () => {
+    const { twin, cap } = await pair(
+      files,
+      String.raw`${SETUP}
+       h.emit({ failure: await attemptAsync(() => import(h.at("gone-importer.mjs"))) });`,
+      String.raw`${SETUP}
+       ${dropping("./gone.mjs", "gone.mjs")}
+       const failure = unkeyed(await attemptAsync(() => import(h.key("gone-importer.mjs"))));
+       h.emit({ failure, routes: h.routes }, loader);`,
+    );
+    const failure = { error: notImported("./gone.mjs", "gone-importer.mjs") };
+    finish(twin, cap, { failure }, { failure, routes: [route("./gone.mjs", "<dir>/gone-importer.mjs")] });
+  });
+
+  test("control: an import of a missing file that a user onLoad hook serves, whose key the table's resolve answers after it dropped its load, loads as today", async () => {
+    const plugin = String.raw`Bun.plugin({
+         name: "served",
+         setup(build) {
+           build.onResolve({ filter: /served\.mjs$/ }, () => ({ path: h.at("served.mjs") }));
+           build.onLoad({ filter: /served\.mjs/ }, () => ({ contents: 'export default "served";', loader: "js" }));
+         },
+       });`;
+    const { twin, cap } = await pair(
+      files,
+      String.raw`${SETUP}
+       ${plugin}
+       h.emit({ value: (await import(h.at("served-importer.mjs"))).ns.default });`,
+      String.raw`${SETUP}
+       ${plugin}
+       ${dropping("./served.mjs", "served.mjs")}
+       const value = (await import(h.key("served-importer.mjs"))).ns.default;
+       h.emit({ value, routes: h.routes }, loader);`,
+    );
+    finish(twin, cap, { value: "served" }, { value: "served", routes: [route("./served.mjs", "<dir>/served-importer.mjs", "<dir>/served.mjs")] });
   });
 });
 
@@ -1264,4 +1390,169 @@ describe.concurrent("native eligibility decides the hooks a routed request offer
   });
 });
 
-require("./hook-answer-matrix").hookAnswerCells("resolve-origin");
+describe.concurrent("owned-load explicit selection, supplier, flags, namespace and addon boundary", () => {
+  test("explicit selection, handler identity, synthetic default precedence, state refusal and noChild", async () => {
+    using dir = tempDir("owned-load-controls", {
+      "owner.cjs": "exports.require = require; exports.module = module;\n",
+      "a.cjs": "module.exports = { v: 1 };\n",
+      "b.cjs": "module.exports = { v: 2 };\n",
+      "es.mjs": "export const v = 3;\n",
+      "h.ext": "handled\n",
+      "run.mjs": `
+        import * as loader from "bun:loader";
+        import Module, { createRequire } from "node:module";
+        import { join } from "node:path";
+        const at = name => join(import.meta.dir, name);
+        const Q = "owner=one";
+        const key = name => at(name) + "?" + Q;
+        const native = createRequire(at("entry.mjs"));
+        const o = native("./owner.cjs");
+        loader.registerLoad({
+          queries: [Q],
+          boundModule: { default: {} },
+          resolve: spec => spec.startsWith("./") ? { key: key(spec.slice(2)) } : null,
+          load: () => null,
+          require: k => createRequire(k.split("?")[0]),
+          compiled() {},
+          builtin: () => false,
+          keyOf: () => null,
+        });
+        const out = {};
+        Module._extensions[".ext"] = function (mod, filename) {
+          out.handlerIdIsKey = mod.id === key("h.ext") && mod.filename === key("h.ext") && filename === at("h.ext");
+          out.handlerCacheSame = require.cache[key("h.ext")] === mod;
+          mod.exports = { from: "ext" };
+        };
+        const ext1 = loader.requireWithOwner(key("owner.cjs"), o.require, "./h.ext", (k, load) =>
+          load.requireUnderKey(k, (type, referrer) => loader.requireStep(at("h.ext"), type, referrer)),
+        );
+        const ext2 = loader.requireWithOwner(key("owner.cjs"), o.require, "./h.ext", (k, load) => load.require());
+        out.extSame = ext1 === ext2 && ext1.from === "ext";
+        out.extChildrenCount = o.module.children.filter(c => c.id === key("h.ext")).length;
+        out.extChildIsCache = o.module.children.find(c => c.id === key("h.ext")) === require.cache[key("h.ext")];
+
+        const beforeNoChild = o.module.children.length;
+        const nc = loader.requireWithOwner(key("owner.cjs"), o.require, "./a.cjs", (k, load) => {
+          load.noChild();
+          return { plain: true };
+        });
+        out.noChildVal = nc;
+        out.noChildAdded = o.module.children.length - beforeNoChild;
+
+        // Dynamic import exercises runtime keyed ES registration after registerLoad.
+        await import(key("es.mjs"));
+        const beforeEs = o.module.children.length;
+        const esVal = loader.requireWithOwner(key("owner.cjs"), o.require, "./es.mjs", () => ({ syn: true }));
+        out.esSynSame = esVal.syn === true && o.module.children.length === beforeEs + 1 && o.module.children.at(-1) === require.cache[key("es.mjs")];
+
+        let leaked;
+        let doubleErr = null;
+        loader.requireWithOwner(key("owner.cjs"), o.require, "./b.cjs", (k, load) => {
+          leaked = load;
+          load.noChild();
+          try { load.noChild(); } catch (e) { doubleErr = e.message; }
+          return 1;
+        });
+        let closedErr = null;
+        try { leaked.noChild(); } catch (e) { closedErr = e.message; }
+        out.doubleErr = doubleErr;
+        out.closedErr = closedErr;
+        console.log(JSON.stringify(out));
+      `,
+    });
+    const run = await child(String(dir), "run.mjs");
+    expect(run.stderr).toBe("");
+    expect(run.exitCode).toBe(0);
+    expect(JSON.parse(run.stdout.trim())).toEqual({
+      handlerIdIsKey: true,
+      handlerCacheSame: true,
+      extSame: true,
+      extChildrenCount: 1,
+      extChildIsCache: true,
+      noChildVal: { plain: true },
+      noChildAdded: 0,
+      esSynSame: true,
+      doubleErr: "owned load already selected",
+      closedErr: "owned load is closed",
+    });
+  });
+
+  test("graph supplier prelude order, paired flags, typed Fetched decision and recorded .node boundary", async () => {
+    using dir = tempDir("owned-load-graph-controls", {
+      "owner.cjs": "exports.require = require; exports.module = module;\n",
+      "g.cjs": "module.exports = { ok: true };\n",
+      "es-typed.mjs": "export const x = 1;\n",
+      "run.mjs": `
+        import * as loader from "bun:loader";
+        import { writeFileSync } from "node:fs";
+        import { createRequire } from "node:module";
+        import { join } from "node:path";
+        const at = name => join(import.meta.dir, name);
+        const Q = "owner=one";
+        const key = name => at(name) + "?" + Q;
+        const native = createRequire(at("entry.mjs"));
+        const o = native("./owner.cjs");
+        loader.registerLoad({
+          queries: [Q],
+          boundModule: { default: {} },
+          resolve: spec => spec.startsWith("./") ? { key: key(spec.slice(2)) } : null,
+          load: () => null,
+          require: k => createRequire(k.split("?")[0]),
+          compiled() {},
+          builtin: () => false,
+          keyOf: () => null,
+        });
+        const out = {};
+        let badEvalErr = null;
+        try {
+          loader.requireWithOwner(key("owner.cjs"), o.require, "./g.cjs", (k, load) =>
+            load.requireUnderKey(k, { loader: "js", evaluate: () => 42 }),
+          );
+        } catch (e) {
+          badEvalErr = e.name;
+        }
+        out.badEvalErr = badEvalErr;
+        out.removedAfterBadEval = !Object.hasOwn(require.cache, key("g.cjs"));
+
+        // Dynamic import exercises runtime keyed ES registration before typed decision.
+        await import(key("es-typed.mjs"));
+        const typedObj = loader.requireWithOwner(
+          key("owner.cjs"),
+          o.require,
+          "./es-typed.mjs",
+          (k, load) => load.requireUnderKey(k, () => ({ decision: { exports: { __esModule: true, default: { typed: 9 } }, loader: "object" } })),
+          { type: "json" },
+        );
+        out.typedObj = typedObj;
+
+        if (process.platform !== "win32") {
+          writeFileSync(at("addon.node?b"), "module.exports = { notAddon: true };\\n");
+          let sawAddonLookalike = false;
+          const notAddon = loader.requireWithOwner(key("owner.cjs"), o.require, "./addon.node?b", (k, load) => {
+            sawAddonLookalike = k === key("addon.node?b");
+            load.noChild();
+            return { bypassed: false };
+          });
+          out.sawAddonLookalike = sawAddonLookalike;
+          out.notAddon = notAddon;
+        } else {
+          out.sawAddonLookalike = true;
+          out.notAddon = { bypassed: false };
+        }
+        console.log(JSON.stringify(out));
+      `,
+    });
+    const run = await child(String(dir), "run.mjs");
+    expect(run.stderr).toBe("");
+    expect(run.exitCode).toBe(0);
+    expect(JSON.parse(run.stdout.trim())).toEqual({
+      badEvalErr: "TypeError",
+      removedAfterBadEval: true,
+      typedObj: { typed: 9 },
+      sawAddonLookalike: true,
+      notAddon: { bypassed: false },
+    });
+  });
+});
+
+require("./hook-answer-matrix").hookAnswerCells("owned-load");

@@ -5,6 +5,7 @@
 #include "BunClientData.h"
 #include "BunLoaderKeyedLoad.h"
 #include "BunLoaderOwnHooks.h"
+#include "BunLoaderUserLoadHooks.h"
 #include "helpers.h"
 #include "ImportMetaObject.h"
 #include "JSCommonJSModule.h"
@@ -16,18 +17,198 @@
 #include <JavaScriptCore/JSBoundFunction.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSMap.h>
+#include <JavaScriptCore/JSFunction.h>
+#include <JavaScriptCore/ObjectConstructor.h>
+#include <wtf/Scope.h>
 #include <JavaScriptCore/JSMapInlines.h>
-#include <JavaScriptCore/JSModuleLoader.h>
-#include <JavaScriptCore/JSModuleRecord.h>
-#include <JavaScriptCore/ModuleRegistryEntry.h>
-#include <JavaScriptCore/ScriptFetchParameters.h>
-
-// src/runtime/bun_loader.rs
-extern "C" bool BunLoader__resolveFailureOf(JSC::EncodedJSValue, const BunString* specifier);
 
 namespace Bun {
 
 using namespace JSC;
+
+JSValue callOwnedRequire(Zig::GlobalObject* globalObject, const OwnedLoadRequest& request, JSValue key)
+{
+    MarkedArgumentBuffer arguments;
+    arguments.append(key);
+    arguments.append(request.specifier);
+    arguments.append(request.parentFilename);
+    arguments.append(jsNumber(request.argumentCount));
+    arguments.append(request.options);
+    ASSERT(!arguments.hasOverflowed());
+    return JSC::call(globalObject, request.requireResolved, JSC::getCallData(request.requireResolved), request.parent, arguments);
+}
+
+void applyOwnedCommonJSChild(Zig::GlobalObject* globalObject, JSValue child, JSValue parent, ASCIILiteral phase, JSValue evaluate)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    MarkedArgumentBuffer arguments;
+    arguments.append(child);
+    arguments.append(parent);
+    arguments.append(jsString(vm, String(phase)));
+    arguments.append(evaluate);
+    ASSERT(!arguments.hasOverflowed());
+    JSValue function = globalObject->get(globalObject, WebCore::clientData(vm)->builtinNames().applyOwnedCommonJSChildPrivateName());
+    RETURN_IF_EXCEPTION(scope, );
+    Strong<Unknown> keptFunction(vm, function);
+    scope.release();
+    JSC::call(globalObject, function, JSC::getCallData(function), jsUndefined(), arguments);
+}
+
+enum class OwnedOperation : uint8_t { Require,
+    UnderKey,
+    First,
+    Cached,
+    NoChild };
+
+static EncodedJSValue ownedOperation(JSGlobalObject* lexicalGlobalObject, CallFrame* frame, OwnedOperation operation)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* cell = dynamicDowncast<JSOwnedLoad>(frame->thisValue());
+    if (!cell)
+        return throwVMTypeError(globalObject, scope, "owned load method expects an owned load"_s);
+    if (cell->state() == JSOwnedLoad::State::Closed)
+        return throwVMTypeError(globalObject, scope, "owned load is closed"_s);
+    if (cell->state() != JSOwnedLoad::State::Unselected)
+        return throwVMTypeError(globalObject, scope, "owned load already selected"_s);
+    JSValue module = frame->argument(0);
+    JSValue evaluate = frame->argument(1);
+    if (operation == OwnedOperation::UnderKey && (!module.isString() || !evaluate.isObject()))
+        return throwVMTypeError(globalObject, scope, "requireUnderKey expects a key and step or supplier"_s);
+    if ((operation == OwnedOperation::First || operation == OwnedOperation::Cached)
+        && (!module.isObject() || (operation == OwnedOperation::First ? !evaluate.isCallable() : !evaluate.isUndefined() && !evaluate.isCallable())))
+        return throwVMTypeError(globalObject, scope, "CommonJS operation expects a module object and continuation"_s);
+    cell->setState(JSOwnedLoad::State::Running);
+    auto reset = WTF::makeScopeExit([&] {
+        if (cell->state() == JSOwnedLoad::State::Running)
+            cell->setState(JSOwnedLoad::State::Unselected);
+    });
+    OwnedLoadRequest request = cell->request();
+    MarkedArgumentBuffer roots;
+    roots.append(request.parent);
+    roots.append(module);
+    roots.append(evaluate);
+    ASSERT(!roots.hasOverflowed());
+    JSValue result = jsUndefined();
+    switch (operation) {
+    case OwnedOperation::Require:
+        result = callOwnedRequire(globalObject, request, request.id);
+        break;
+    case OwnedOperation::UnderKey:
+        result = requireUnderKeyImpl(globalObject, module, evaluate, &request);
+        break;
+    case OwnedOperation::First: {
+        commonJSRequirePrelude(globalObject, request.parentFilename, request.argumentCount, request.options);
+        RETURN_IF_EXCEPTION(scope, {});
+        MarkedArgumentBuffer arguments;
+        JSC::call(globalObject, evaluate, JSC::getCallData(evaluate), jsUndefined(), arguments);
+        RETURN_IF_EXCEPTION(scope, {});
+        applyOwnedCommonJSChild(globalObject, module, request.parent, "completed-module"_s);
+        RETURN_IF_EXCEPTION(scope, {});
+        result = module.get(globalObject, WebCore::clientData(vm)->builtinNames().exportsPublicName());
+        break;
+    }
+    case OwnedOperation::Cached:
+        applyOwnedCommonJSChild(globalObject, module, request.parent, "consumer-cache-hit"_s, evaluate);
+        RETURN_IF_EXCEPTION(scope, {});
+        result = module.get(globalObject, WebCore::clientData(vm)->builtinNames().exportsPublicName());
+        break;
+    case OwnedOperation::NoChild:
+        break;
+    }
+    RETURN_IF_EXCEPTION(scope, {});
+    cell->setState(JSOwnedLoad::State::Selected);
+    return JSValue::encode(result);
+}
+
+JSC_DEFINE_HOST_FUNCTION(ownedRequire, (JSGlobalObject * globalObject, CallFrame* frame))
+{
+    return ownedOperation(globalObject, frame, OwnedOperation::Require);
+}
+JSC_DEFINE_HOST_FUNCTION(ownedUnderKey, (JSGlobalObject * globalObject, CallFrame* frame))
+{
+    return ownedOperation(globalObject, frame, OwnedOperation::UnderKey);
+}
+JSC_DEFINE_HOST_FUNCTION(ownedFirst, (JSGlobalObject * globalObject, CallFrame* frame))
+{
+    return ownedOperation(globalObject, frame, OwnedOperation::First);
+}
+JSC_DEFINE_HOST_FUNCTION(ownedCached, (JSGlobalObject * globalObject, CallFrame* frame))
+{
+    return ownedOperation(globalObject, frame, OwnedOperation::Cached);
+}
+JSC_DEFINE_HOST_FUNCTION(ownedNoChild, (JSGlobalObject * globalObject, CallFrame* frame))
+{
+    return ownedOperation(globalObject, frame, OwnedOperation::NoChild);
+}
+
+JSOwnedLoad::JSOwnedLoad(VM& vm, Structure* structure)
+    : Base(vm, structure)
+{
+}
+
+JSOwnedLoad* JSOwnedLoad::create(Zig::GlobalObject* globalObject, const OwnedLoadRequest& request)
+{
+    auto& vm = globalObject->vm();
+    auto& tables = globalObject->m_loadTables;
+    auto& structure = tables.ownedLoadStructure();
+    if (!structure) {
+        auto* prototype = constructEmptyObject(globalObject);
+        tables.ownedLoadPrototype().set(vm, globalObject, prototype);
+        prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "require"_s), 0, ownedRequire, ImplementationVisibility::Public, NoIntrinsic, 0);
+        prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "requireUnderKey"_s), 2, ownedUnderKey, ImplementationVisibility::Public, NoIntrinsic, 0);
+        prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "firstCommonJS"_s), 2, ownedFirst, ImplementationVisibility::Public, NoIntrinsic, 0);
+        prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "cachedCommonJS"_s), 2, ownedCached, ImplementationVisibility::Public, NoIntrinsic, 0);
+        prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "noChild"_s), 0, ownedNoChild, ImplementationVisibility::Public, NoIntrinsic, 0);
+        structure.set(vm, globalObject, Structure::create(vm, globalObject, prototype, TypeInfo(ObjectType, StructureFlags), info()));
+    }
+    auto* cell = new (NotNull, allocateCell<JSOwnedLoad>(vm)) JSOwnedLoad(vm, structure.get());
+    cell->Base::finishCreation(vm);
+    cell->m_parent.set(vm, cell, request.parent);
+    cell->m_id.set(vm, cell, request.id);
+    cell->m_specifier.set(vm, cell, request.specifier);
+    cell->m_parentFilename.set(vm, cell, request.parentFilename);
+    cell->m_options.set(vm, cell, request.options);
+    cell->m_requireResolved.set(vm, cell, request.requireResolved);
+    cell->m_argumentCount = request.argumentCount;
+    return cell;
+}
+
+OwnedLoadRequest JSOwnedLoad::request() const
+{
+    return { m_parent.get(), m_id.get(), m_specifier.get(), m_parentFilename.get(), m_options.get(), m_requireResolved.get(), m_argumentCount };
+}
+
+bool JSOwnedLoad::close()
+{
+    bool selected = m_state == State::Selected;
+    m_state = State::Closed;
+    m_parent.clear();
+    m_id.clear();
+    m_specifier.clear();
+    m_parentFilename.clear();
+    m_options.clear();
+    m_requireResolved.clear();
+    return selected;
+}
+
+const ClassInfo JSOwnedLoad::s_info = { "OwnedLoad"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSOwnedLoad) };
+
+template<typename Visitor>
+void JSOwnedLoad::visitChildrenImpl(JSCell* cell, Visitor& visitor)
+{
+    auto* thisObject = uncheckedDowncast<JSOwnedLoad>(cell);
+    Base::visitChildren(thisObject, visitor);
+    visitor.append(thisObject->m_parent);
+    visitor.append(thisObject->m_id);
+    visitor.append(thisObject->m_specifier);
+    visitor.append(thisObject->m_parentFilename);
+    visitor.append(thisObject->m_options);
+    visitor.append(thisObject->m_requireResolved);
+}
+DEFINE_VISIT_CHILDREN(JSOwnedLoad);
 
 namespace ResolveOrigin {
 
@@ -62,17 +243,6 @@ static bool requireIsReplaced(Zig::GlobalObject* globalObject)
 } // namespace ResolveOrigin
 
 using namespace ResolveOrigin;
-
-bool OwnedRequire::isFileKey(Zig::GlobalObject* globalObject, const String& key) const
-{
-    if (!isAbsolutePath(key))
-        return false;
-    size_t query = globalObject->m_loadTables.queryStart(key);
-    if (query == notFound)
-        return false;
-    String keyQuery = key.substring(query + 1);
-    return queries.contains(keyQuery) || globalObject->m_loadTables.holds(keyQuery);
-}
 
 JSObject* nativeOnlyResolveCallback(JSObject* callback)
 {
@@ -121,11 +291,9 @@ JSValue resolveOwnedRequire(Zig::GlobalObject* globalObject, OwnedRequire& owned
         if (!answer.isUndefinedOrNull()) {
             String key = KeyedLoad::keyOfResolveAnswer(globalObject, owned.tableId, answer);
             RETURN_IF_EXCEPTION(scope, {});
-            Vector<String> searched;
-            searched.reserveInitialCapacity(paths.size());
-            for (auto& path : paths)
-                searched.append(path.toWTFString());
-            tables.recordAnswer(key, { resolving, from, user, true, WTF::move(searched) });
+            std::optional<NativeResolution> request;
+            rejectMissingFileKey(globalObject, key, owned.queries.span(), resolving, from, user, true, paths, request);
+            RETURN_IF_EXCEPTION(scope, {});
             return jsString(vm, key);
         }
     }
@@ -222,7 +390,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
     // A file of a load goes to the loader, unless Bun's require map holds a module of its key, which answers as it
     // answers Bun's own require. A key that Bun's own virtual-module path serves is that module's, which Bun's own
     // require serves.
-    bool fileOfLoad = owned.table && owned.isFileKey(globalObject, resolved);
+    bool fileOfLoad = owned.table && tables.isFileKey(resolved, owned.queries.span());
     if (fileOfLoad) {
         bool virtualModule = servesVirtualModule(globalObject, resolved);
         RETURN_IF_EXCEPTION(scope, {});
@@ -236,9 +404,11 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
     if (placed)
         RELEASE_AND_RETURN(scope, JSValue::encode(requireAsBun()));
 
-    // Nothing of the key goes in the map before `loadKey`: an entry that its own load puts there stays as that load
-    // leaves it. A `loadKey` that keeps its own module puts none there, so each return writes the key's entry with its
-    // result, the outermost last, and a throw removes it; only the entries written here are written or removed here.
+    size_t query = tables.queryStart(resolved);
+    if (StringView(resolved).left(query == notFound ? resolved.length() : query).endsWith(".node"_s))
+        RELEASE_AND_RETURN(scope, JSValue::encode(requireAsBun()));
+    auto* cell = JSOwnedLoad::create(globalObject, { parent, id, specifier, parentFilename, options, requireResolved, argumentCount });
+    auto close = WTF::makeScopeExit([&] { cell->close(); });
     Identifier ownedEntryName = Identifier::fromUid(tables.ownedEntryName());
     auto ownedEntry = [&](JSValue entry) -> JSCommonJSModule* {
         auto* module = dynamicDowncast<JSCommonJSModule>(entry);
@@ -246,11 +416,18 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
     };
     MarkedArgumentBuffer arguments;
     arguments.append(id);
+    arguments.append(cell);
     ASSERT(!arguments.hasOverflowed());
     JSValue result = JSC::call(globalObject, loadKey, JSC::getCallData(loadKey), jsUndefined(), arguments);
+    MarkedArgumentBuffer completionRoots;
+    completionRoots.append(result ? result : jsUndefined());
+    completionRoots.append(parent);
+    ASSERT(!completionRoots.hasOverflowed());
+    bool selected = cell->close();
     if (auto* exception = scope.exception()) {
         if (vm.isTerminationException(exception))
             return {};
+        JSC::Strong<JSC::Exception> original(vm, exception);
         (void)scope.tryClearException();
         JSValue entry = requireMap->get(globalObject, id);
         RETURN_IF_EXCEPTION(scope, {});
@@ -258,44 +435,28 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
             requireMap->remove(globalObject, id);
             RETURN_IF_EXCEPTION(scope, {});
         }
-        // A require that throws gets no child edge: Bun's own require adds none, whether the body threw or it found
-        // no file. Bun's own resolution failure of the key, for a key whose plain path named no file when the table
-        // answered it, fails as Bun's own require of what this request wrote fails.
-        BunString resolvedZ = Bun::toString(resolved);
-        if (BunLoader__resolveFailureOf(JSValue::encode(exception->value()), &resolvedZ)) {
-            EncodedJSValue failure = absentFileFailure(globalObject, resolved);
-            RETURN_IF_EXCEPTION(scope, {});
-            if (failure) {
-                throwException(globalObject, scope, JSValue::decode(failure));
-                return {};
-            }
-        }
-        throwException(globalObject, scope, exception);
+        throwException(globalObject, scope, original.get());
         return {};
     }
     JSValue entry = requireMap->get(globalObject, id);
     RETURN_IF_EXCEPTION(scope, {});
-    auto* module = dynamicDowncast<JSCommonJSModule>(entry);
-    if (auto* written = ownedEntry(entry))
+    JSCommonJSModule* syntheticDefault = nullptr;
+    if (auto* written = ownedEntry(entry)) {
+        syntheticDefault = written;
+        completionRoots.append(written);
         written->setExportsObject(result);
-    else if (entry.isUndefined()) {
+    } else if (entry.isUndefined()) {
         // Marked evaluated, so a map hit runs nothing (JSCommonJSModule::load).
-        module = JSCommonJSModule::create(globalObject, resolved, result, true, parent);
+        auto* module = JSCommonJSModule::create(globalObject, resolved, result, true, parent);
         RETURN_IF_EXCEPTION(scope, {});
+        syntheticDefault = module;
+        completionRoots.append(module);
         module->putDirect(vm, ownedEntryName, jsBoolean(true));
         requireMap->set(globalObject, id, module);
         RETURN_IF_EXCEPTION(scope, {});
     }
-    // The child edge that Bun's own require adds for a first load, which it adds for the CommonJS module that it
-    // returns, whether a body, a value or a replaced `Module._extensions` handler filled it, and not for an ES module
-    // (CommonJS.ts requireResolved): its map hit adds the same edge. The record of the key's JavaScript entry tells an
-    // ES module, since user code can mark the module loaded meanwhile; a module that is not marked loaded is an ES
-    // module's wherever that entry holds any record.
-    auto* esEntry = globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(vm, resolved), ScriptFetchParameters::Type::JavaScript);
-    auto* esRecord = esEntry ? esEntry->record() : nullptr;
-    bool esModule = esRecord && dynamicDowncast<JSModuleRecord>(esRecord);
-    if (module && !esModule && (module->hasEvaluated || !esRecord)) {
-        requireAsBun();
+    if (!selected && syntheticDefault) {
+        applyOwnedCommonJSChild(globalObject, syntheticDefault, parent, "completed-module"_s);
         RETURN_IF_EXCEPTION(scope, {});
     }
     return JSValue::encode(result);
