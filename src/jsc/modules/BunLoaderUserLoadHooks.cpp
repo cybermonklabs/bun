@@ -291,7 +291,7 @@ static JSValue requireKeyAsBun(Zig::GlobalObject* globalObject, JSValue keyValue
     // them again rather than reusing what the owned request captured: the parent's `filename`, then `options.paths`.
     JSValue parentFilename = attribution ? jsUndefined() : jsEmptyString(vm);
     if (!parent.isUndefinedOrNull()) {
-        parentFilename = parent.get(globalObject, builtinNames.filenamePublicName());
+        parentFilename = Bun::requireParentFilename(parent, parent.get(globalObject, builtinNames.filenamePublicName()));
         RETURN_IF_EXCEPTION(scope, {});
     }
     JSValue paths = jsUndefined();

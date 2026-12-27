@@ -239,6 +239,8 @@ bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObject, JS
         if (tables.isOwnedKey(key)) {
             String path = tables.plainPathOfKey(key);
             bodyFilename = jsString(vm, path);
+            if (filename == moduleObject->filename())
+                moduleObject->m_shownFilename.set(vm, moduleObject, asString(bodyFilename));
             size_t dirnameEnd = key.reverseFind(PLATFORM_SEP);
             if (dirnameEnd != notFound && dirnameEnd >= path.length()) {
                 size_t physicalDirnameEnd = path.reverseFind(PLATFORM_SEP);
@@ -246,6 +248,11 @@ bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObject, JS
                 RETURN_IF_EXCEPTION(scope, false);
             }
         }
+    }
+    // A handler's `_compile` can run the body with another filename; `module.filename` still follows the module's key.
+    if (filename != moduleObject->filename()) {
+        moduleObject->showPathOfOwnedKey(globalObject);
+        RETURN_IF_EXCEPTION(scope, false);
     }
 
     if (Bun__VM__specifierIsEvalEntryPoint(globalObject->bunVM(), JSValue::encode(filename))) [[unlikely]] {
@@ -415,6 +422,20 @@ JSValue beginCommonJSChild(VM& vm, JSValue child, JSValue parent)
 JSC_DEFINE_HOST_FUNCTION(jsFunctionBeginCommonJSChild, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     return JSValue::encode(beginCommonJSChild(globalObject->vm(), callFrame->argument(0), callFrame->argument(1)));
+}
+
+JSValue requireParentFilename(JSValue parent, JSValue filename)
+{
+    auto* module = dynamicDowncast<JSCommonJSModule>(parent);
+    JSString* shown = module ? module->m_shownFilename.get() : nullptr;
+    if (shown && filename == JSValue(shown))
+        return module->m_filename.get();
+    return filename;
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionRequireParentFilename, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    return JSValue::encode(requireParentFilename(callFrame->argument(0), callFrame->argument(1)));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionEvaluateCommonJSModule, (JSGlobalObject * lexicalGlobalObject, CallFrame* callframe))
@@ -614,6 +635,8 @@ JSC_DEFINE_CUSTOM_GETTER(getterFilename, (JSC::JSGlobalObject * globalObject, JS
     if (!thisObject) [[unlikely]] {
         return JSValue::encode(jsUndefined());
     }
+    if (JSString* shown = thisObject->m_shownFilename.get())
+        return JSValue::encode(shown);
     return JSValue::encode(thisObject->m_filename.get());
 }
 JSC_DEFINE_CUSTOM_GETTER(getterId, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
@@ -807,6 +830,7 @@ JSC_DEFINE_CUSTOM_SETTER(setterFilename,
     JSString* string = JSValue::decode(value).toString(globalObject);
     RETURN_IF_EXCEPTION(scope, false);
     thisObject->m_filename.set(globalObject->vm(), thisObject, string);
+    thisObject->m_shownFilename.clear();
     return true;
 }
 
@@ -1349,6 +1373,20 @@ void JSCommonJSModule::setExportsObject(JSC::JSValue exportsObject)
     this->putDirect(vm(), JSC::PropertyName(clientData(vm())->builtinNames().exportsPublicName()), exportsObject, 0);
 }
 
+void JSCommonJSModule::showPathOfOwnedKey(Zig::GlobalObject* globalObject)
+{
+    auto& tables = globalObject->m_loadTables;
+    JSValue key = m_filename.get();
+    if (!tables.hasOwnedKeys() || !key.isString())
+        return;
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    String keyString = asString(key)->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, );
+    if (tables.isOwnedKey(keyString))
+        m_shownFilename.set(vm, this, jsString(vm, tables.plainPathOfKey(keyString)));
+}
+
 void JSCommonJSModule::setCommonJSAnswer(JSC::VM& vm, JSC::JSValue exports, JSC::JSObject* names, bool ignoreESModuleAnnotation)
 {
     setExportsObject(exports);
@@ -1383,6 +1421,7 @@ void JSCommonJSModule::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     // Use appendHidden so it doesn't show up in the heap snapshot twice.
     visitor.appendHidden(thisObject->m_id);
     visitor.appendHidden(thisObject->m_filename);
+    visitor.appendHidden(thisObject->m_shownFilename);
     visitor.appendHidden(thisObject->m_dirname);
     visitor.appendHidden(thisObject->m_paths);
     visitor.appendHidden(thisObject->m_overriddenParent);

@@ -11948,6 +11948,14 @@ function rsAt(record: Record<string, unknown>, path: string): unknown {
   const value = record[head] as Record<string, unknown> | undefined;
   return rest.length === 0 ? value : value?.[rest.join(".")];
 }
+// The cells where Bun itself builds r.js under the key that the load made: load answers null, or CommonJS text. That
+// module's filename is the plain path, as with no loader (8a8b5308), so the twin's stands.
+const RS_BUN_BUILT_AT_MADE_KEY: Record<string, true> = {
+  "binder/deleted-entry-keeps-handed-names": true,
+  "carrier/abandoned-rejected/load-null": true,
+  "carrier/never-settles-realm-teardown/load-null": true,
+  "carrier/take-commonjs-text": true,
+};
 function rsPlain(cell: RsCell, native: Record<string, unknown>): Record<string, unknown> {
   const roleFiles = ["file-read", "drop-before-refetch", "isolation-cache", "no-loader", "plain-table",
     "hijacked-extension", "no-decision"]
@@ -11981,7 +11989,8 @@ function rsPlain(cell: RsCell, native: Record<string, unknown>): Record<string, 
     const keyedTwin =
       cell.named === "carrier/consumed/provider/keyof-claimed" ||
       cell.named === "carrier/consumed/provider/owned-excluded";
-    if (!published && !keyedTwin && module.filename === "<dir>/r.js") module.filename = `<dir>/r.js?${Q}`;
+    if (!published && !keyedTwin && !RS_BUN_BUILT_AT_MADE_KEY[cell.named ?? ""] && module.filename === "<dir>/r.js")
+      module.filename = `<dir>/r.js?${Q}`;
     if (Array.isArray(module.children))
       module.children = module.children.map(child => roles.find(role => role.native === child)?.keyed ?? child);
   }
@@ -12854,7 +12863,8 @@ function rsTakeOverrides(cell: RsCell): Record<string, unknown> | undefined {
   const want: Record<string, unknown> = {};
   const exports = name === "carrier/take-commonjs-text" ? { answer: true } :
     name === "carrier/take-data-value" ? { data: 1 } : { fromHandler: true };
-  const module = { loaded: name !== "carrier/take-replaced-handler", filename: `<dir>/r.js?${Q}`, children: [], exports: { json: exports } };
+  const filename = RS_BUN_BUILT_AT_MADE_KEY[name ?? ""] ? "<dir>/r.js" : `<dir>/r.js?${Q}`;
+  const module = { loaded: name !== "carrier/take-replaced-handler", filename, children: [], exports: { json: exports } };
   const outer = { value: { namespace: [["default", { json: { outer: true } }], ["outer", true]] } };
   want.request = outer;
   want.importedAgain = structuredClone(outer);
@@ -13240,21 +13250,28 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
     same("twin self-check", "physical twin recorded", physicalTwin?.record !== undefined && physicalTwin?.record !== null,
       true, "a separate native plain-path observation");
     same("twin self-check", "physical twin exit code", physicalTwin!.exitCode, 0, "a clean native P exit");
-    const keyed = twin.record as unknown as { request: { value: Record<string, unknown> } };
+    const keyed = twin.record as unknown as {
+      request: { value: Record<string, unknown> };
+      cache: Record<string, unknown>;
+    };
     const plain = physicalTwin!.record as unknown as typeof keyed;
-    for (const [field, expected] of [["__filename", "<dir>/body.cjs"], ["__dirname", "<dir>"]])
+    for (const [field, expected] of [["__filename", "<dir>/body.cjs"], ["__dirname", "<dir>"], ["moduleFilename", "<dir>/body.cjs"]])
       same("twin self-check", `physical.request.value.${field}`, plain.request?.value?.[field], expected,
         "native plain-path body, spec v71 line 46");
+    same("twin self-check", "physical.cache.filename", plain.cache?.filename, "<dir>/body.cjs", "native plain-path record");
     for (const field of ["moduleId", "moduleFilename"])
       same("twin self-check", `request.value.${field}`, keyed.request?.value?.[field],
         "<dir>/body.cjs?omp-context=1", "native K metadata, spec v71 line 62");
+    // At a key that a load made, every filename is the plain path, as with no loader (8a8b5308); module.id keeps the key.
     same("cap", "record", cap.record, {
       ...twin.record,
       request: { ...keyed.request, value: {
         ...keyed.request.value,
         __filename: plain.request.value.__filename,
         __dirname: plain.request.value.__dirname,
+        moduleFilename: plain.request.value.moduleFilename,
       } },
+      cache: { ...keyed.cache, filename: plain.cache.filename },
     });
     same("cap", "stderr", cap.stderr, twin.stderr);
     same("cap", "signalCode", cap.signalCode, twin.signalCode);
@@ -13723,19 +13740,37 @@ export function oracleCatalog() {
     if (name === "metadata/body-paths")
       return {
         id: cell.id, class: "native-twin", newFixture: true,
-        provenance: "Spec v71 line 46: __filename/__dirname are physical; line 62: module.id/module.filename retain K.",
+        provenance: "Spec v71 line 46: __filename/__dirname are physical; 8a8b5308: at a key that a load made module.filename is physical too; line 62: module.id retains K.",
         expectedRecord: null,
         fieldRules: [
           { field: "request.value.__filename", mode: "physical-twin", reason: "Only this field uses native require(P), spec v71 line 46." },
           { field: "request.value.__dirname", mode: "physical-twin", reason: "Only this field uses native require(P), spec v71 line 46." },
           { field: "request.value.moduleId", mode: "native-twin", reason: "Native require(K), spec v71 line 62." },
-          { field: "request.value.moduleFilename", mode: "native-twin", reason: "Native require(K), spec v71 line 62." },
-          { field: "cache", mode: "native-twin", reason: "Native require(K), with strict exports identity." },
+          {
+            field: "request.value.moduleFilename",
+            mode: "physical-twin",
+            reason: "Native require(P): the plain path at a key that a load made (8a8b5308).",
+          },
+          {
+            field: "cache.filename",
+            mode: "physical-twin",
+            reason: "Native require(P): the plain path at a key that a load made (8a8b5308).",
+          },
+          {
+            field: "cache",
+            mode: "native-twin",
+            reason: "Native require(K), with strict exports identity; its filename as above.",
+          },
           { field: "exitCode", mode: "native-twin", reason: "Both native observations and cap must exit cleanly." },
           { field: "signalCode", mode: "native-twin", reason: "Compared with the K twin." },
           { field: "stderr", mode: "native-twin", reason: "Compared with the K twin." },
         ],
-        retainedAssertions: ["complete keyed record except the two physical body paths", "exitCode", "signalCode", "stderr"],
+        retainedAssertions: [
+          "complete keyed record except the physical body paths, module.filename and cache filename",
+          "exitCode",
+          "signalCode",
+          "stderr",
+        ],
         unmatchedStageExclusions: [],
         changedObservation: {
           reason: "Independent body-path fixture records native K and plain P separately without changing existing RS fixtures.",

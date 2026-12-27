@@ -22,8 +22,9 @@ export function require(this: JSCommonJSModule, _id: string) {
 $overriddenName = "require";
 $visibility = "Private";
 export function overridableRequire(this: JSCommonJSModule, originalId: string, options?: { paths?: string[] }) {
-  // `filename` can be a user getter, so read it once, before the module is added to the require map.
-  const parentFilename = this?.filename;
+  // `filename` can be a user getter, so read it once, before the module is added to the require map. A module Bun
+  // built under a recorded key shows the key's path there; its requires still resolve from the key.
+  const parentFilename = $requireParentFilename(this, this?.filename);
   const id = $resolveSync(originalId, parentFilename, false, false, options ? options.paths : undefined, this, options);
   return $requireResolved.$call(this, id, originalId, parentFilename, $argumentCount(), $argument(1));
 }
@@ -162,7 +163,7 @@ export function requireResolve(this: JSCommonJSModule, id: string, options: { pa
   // Only `options.paths` extraction happens here; builtin bypass and paths
   // validation are native (functionImportMeta__resolveSyncPrivate).
   const paths = typeof options === "object" && options !== null ? options.paths : undefined;
-  return $resolveSync(id, this.filename, false, true, paths, this, options ?? {});
+  return $resolveSync(id, $requireParentFilename(this, this.filename), false, true, paths, this, options ?? {});
 }
 
 $visibility = "Private";

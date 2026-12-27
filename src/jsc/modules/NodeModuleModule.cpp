@@ -479,7 +479,7 @@ PathResolveModule getParent(VM& vm, JSGlobalObject* global, JSValue maybe_parent
         value.paths = dynamicDowncast<JSArray>(paths);
     }
 
-    JSValue filename = parent->get(global, builtinNames.filenamePublicName());
+    JSValue filename = Bun::requireParentFilename(parent, parent->get(global, builtinNames.filenamePublicName()));
     RETURN_IF_EXCEPTION(scope, value);
     if (filename.isString()) {
         value.filename = filename.toString(global);

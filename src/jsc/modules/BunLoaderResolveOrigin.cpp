@@ -390,7 +390,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
     auto& builtinNames = WebCore::clientData(vm)->builtinNames();
     JSValue parentFilename = jsUndefined();
     if (!parent.isUndefinedOrNull()) {
-        parentFilename = parent.get(globalObject, builtinNames.filenamePublicName());
+        parentFilename = Bun::requireParentFilename(parent, parent.get(globalObject, builtinNames.filenamePublicName()));
         RETURN_IF_EXCEPTION(scope, {});
     }
     JSValue options = callFrame->argument(4);

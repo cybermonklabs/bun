@@ -315,6 +315,7 @@ declare function $requireResolved(
 declare function $moduleQueryStart(id: string): number;
 declare function $assignCommonJSNamespace(module: JSCommonJSModule, namespace: object): unknown;
 declare function $beginCommonJSChild(child: JSCommonJSModule, parent: JSCommonJSModule): JSCommonJSModule[];
+declare function $requireParentFilename(parent: unknown, filename: unknown): unknown;
 declare function $applyOwnedCommonJSChild(
   child: JSCommonJSModule,
   parent: JSCommonJSModule,

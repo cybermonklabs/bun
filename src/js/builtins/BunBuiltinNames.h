@@ -166,6 +166,7 @@ using namespace JSC;
     macro(requireESM) \
     macro(requireMap) \
     macro(requireNativeModule) \
+    macro(requireParentFilename) \
     macro(requireResolved) \
     macro(resolveSync) \
     macro(runTail) \

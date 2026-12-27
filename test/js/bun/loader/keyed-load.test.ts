@@ -5797,7 +5797,7 @@ describe("require-route native handler delegation", () => {
     for (const wrapper of [false, true]) {
       for (const typed of [false, true]) {
         test(`${handler}, ${wrapper ? "custom" : "default"} Module.wrapper, ${typed ? "typed" : "untyped"} require: handler receives the plain filename and delegates on the keyed target`, async () => {
-          const source = `globalThis.__delegateBodies++;\nmodule.exports = { token: globalThis.__delegateToken, dependency: require("./dep.cjs") };\n`;
+          const source = `globalThis.__delegateBodies++;\nmodule.exports = { token: globalThis.__delegateToken, dependency: require("./dep.cjs"), moduleFilename: module.filename };\n`;
           const script = (cap: boolean) => `
             import Module, { createRequire } from "node:module";
             import { readFileSync } from "node:fs";
@@ -5815,6 +5815,7 @@ describe("require-route native handler delegation", () => {
                 filename,
                 cache: require.cache[id] === module,
                 id: module.id,
+                moduleFilename: module.filename,
                 thisIsModule: this === module,
               });
               ${handler === "saved builtin" ? "own(module, filename);" : 'module._compile(readFileSync(filename, "utf8"), filename);'}
@@ -5827,6 +5828,7 @@ describe("require-route native handler delegation", () => {
               outcome: {
                 token: first.token === globalThis.__delegateToken,
                 dependency: first.dependency,
+                moduleFilename: first.moduleFilename,
                 same: first === second,
                 cache: require.cache[id].exports === first,
                 bodies: globalThis.__delegateBodies,
@@ -5855,6 +5857,13 @@ describe("require-route native handler delegation", () => {
           expect(((cap.record.outcome as Rec).seen as Rec[]).map(({ filename }) => filename)).toEqual(
             ((twin.record.outcome as Rec).seen as Rec[]).map(({ filename }) => filename),
           );
+          // No load made this hand-written key, so the module keeps it as its filename.
+          const handWritten = `<dir>/subject.js?${Q}`;
+          const capOutcome = cap.record.outcome as Rec;
+          expect({
+            body: capOutcome.moduleFilename,
+            handler: (capOutcome.seen as Rec[]).map(({ moduleFilename }) => moduleFilename),
+          }).toEqual({ body: handWritten, handler: [handWritten] });
           expect(cap.record.compiled).toEqual([
             { key: `<dir>/subject.js?${Q}`, source, reach: handler === "_compile" ? ["compile"] : ["require", "js"] },
           ]);
@@ -5904,7 +5913,7 @@ describe("require-route native handler delegation", () => {
             const second = require(path);
             report({
               record: {
-                resolved, handled, from: first.from, bodyId: first.id,
+                resolved, handled, from: first.from, bodyId: first.id, bodyFilename: first.filename,
                 token: first.token === globalThis.handlerToken,
                 same: first === second, cached: require.cache[id]?.exports === first,
                 bodies: globalThis.handlerBodies,
@@ -5917,8 +5926,8 @@ describe("require-route native handler delegation", () => {
             {
               "package.json": '{"type":"commonjs"}',
               "link/.keep": "",
-              "real/m.js": 'globalThis.handlerBodies++;\nmodule.exports = { from: "subject", id: module.id, token: globalThis.handlerToken };\n',
-              "other.js": 'globalThis.handlerBodies++;\nmodule.exports = { from: "other", id: module.id, token: globalThis.handlerToken };\n',
+              "real/m.js": 'globalThis.handlerBodies++;\nmodule.exports = { from: "subject", id: module.id, filename: module.filename, token: globalThis.handlerToken };\n',
+              "other.js": 'globalThis.handlerBodies++;\nmodule.exports = { from: "other", id: module.id, filename: module.filename, token: globalThis.handlerToken };\n',
               "twin.mjs": script(false),
               "cap.mjs": script(true),
             },
@@ -5933,6 +5942,7 @@ describe("require-route native handler delegation", () => {
               handled: [{ filename, id: filename, cached: true }],
               from: anotherFile ? "other" : "subject",
               bodyId: filename,
+              bodyFilename: filename,
               token: true,
               same: true,
               cached: true,
@@ -5947,6 +5957,9 @@ describe("require-route native handler delegation", () => {
               ...(twin.record.record as Rec),
               handled: [{ filename, id: key, cached: true }],
               bodyId: key,
+              // runText recorded the key, so module.filename is the key's path without its query, as __filename is
+              // there; for the file link that path is the link, not the real path that the twin gives.
+              bodyFilename: `<dir>/${written}`,
             },
             keyOf: anotherFile ? [{ path: "<dir>/other.js" }] : [],
           });
@@ -7305,12 +7318,14 @@ try {
     const path = "<dir>/real/m.js";
     const key = path + query;
     expect(P.observed).toMatchObject({ id: path, filename: path, bodyFilename: path,
-      bodyDirname: "<dir>/real", runs: 1, cacheKeys: [path], childIds: [path], error: { sourceURL: path } });
+      bodyDirname: "<dir>/real", runs: 1, cacheKeys: [path], cacheFilenames: [path], childIds: [path], error: { sourceURL: path } });
     expect(K.observed).toMatchObject({ id: key, filename: key, runs: 1, cacheKeys: [key], childIds: [key], error: { sourceURL: path } });
     expect(P.observed.error.frames.length).toBeGreaterThan(0);
     expect(K.observed.error.frames).toEqual(P.observed.error.frames);
     expect(cap.observed).toEqual({
       ...K.observed,
+      filename: P.observed.filename,
+      cacheFilenames: P.observed.cacheFilenames,
       bodyFilename: P.observed.bodyFilename,
       bodyDirname: P.observed.bodyDirname,
       // Native queried frames omit the query; the keyed-text diagnostic contract requires that one substitution.
@@ -7324,11 +7339,13 @@ try {
   });
 
   test("two links answered by link keys share one record and one body", async () => {
-    const { K, cap } = await roles("two-links", ["K", "cap"]);
-    const key = "<dir>/real/m.js" + query;
+    const { P, K, cap } = await roles("two-links", ["P", "K", "cap"]);
+    const path = "<dir>/real/m.js";
+    const key = path + query;
+    expect(P.observed).toMatchObject({ id: path, filename: path, runs: 1, cacheKeys: [path], cacheFilenames: [path] });
     expect(K.observed).toMatchObject({ id: key, runs: 1, cacheKeys: [key], childIds: [key],
       same12: true, same1Real: true, sameRecord: true, cacheExportsAreValue: [true] });
-    expect(cap.observed).toEqual(K.observed);
+    expect(cap.observed).toEqual({ ...K.observed, filename: P.observed.filename, cacheFilenames: P.observed.cacheFilenames });
     expect(cap.loadKeys).toEqual([key]);
     expect(cap.calls!.filter(call => call.fn === "load")).toEqual([]);
   });
@@ -7337,10 +7354,11 @@ try {
     const { P, K, cap } = await roles("handler", ["P", "K", "cap"], { keyOf });
     const path = "<dir>/real/m.js";
     const key = path + query;
-    expect(P.observed).toMatchObject({ id: path, runs: 1, handlerFilenames: [path], bodyFilename: path });
+    expect(P.observed).toMatchObject({ id: path, filename: path, runs: 1, handlerFilenames: [path], bodyFilename: path,
+      cacheFilenames: [path] });
     expect(K.observed).toMatchObject({ id: key, runs: 1, cacheKeys: [key], childIds: [key] });
-    expect(cap.observed).toEqual({ ...K.observed, bodyFilename: P.observed.bodyFilename,
-      handlerFilenames: P.observed.handlerFilenames });
+    expect(cap.observed).toEqual({ ...K.observed, filename: P.observed.filename, cacheFilenames: P.observed.cacheFilenames,
+      bodyFilename: P.observed.bodyFilename, handlerFilenames: P.observed.handlerFilenames });
     expect(cap.calls!.filter(call => call.fn === "keyOf")).toEqual([]);
     expect(cap.calls!.filter(call => call.fn === "compiled")).toEqual([{ fn: "compiled", key }]);
   });
@@ -7354,7 +7372,7 @@ try {
     expect(K.observed).toEqual({ value: { from: "file" }, resolved: key, cacheKeys: [key], cacheIds: [key],
       cacheFilenames: [key], cacheExportsAreValue: [true], childIds: [key] });
     const { resolved: _resolved, ...expected } = K.observed;
-    expect(cap.observed).toEqual(expected);
+    expect(cap.observed).toEqual({ ...expected, cacheFilenames: P.observed.cacheFilenames });
     expect(cap.loadKeys).toEqual([key]);
   });
 
@@ -7362,19 +7380,30 @@ try {
     const live = await roles("direct", ["cap"]);
     const dropped = await roles("direct", ["K", "cap"], { dropped: true });
     const link = "<dir>/sub/d.json" + query;
-    expect(live.cap.observed).toMatchObject({ value: { from: "file" }, cacheKeys: [link], cacheIds: [link], cacheFilenames: [link] });
+    expect(live.cap.observed).toMatchObject({
+      value: { from: "file" },
+      cacheKeys: [link],
+      cacheIds: [link],
+      cacheFilenames: ["<dir>/sub/d.json"],
+    });
     const real = "<dir>/real/d.json" + query;
     expect(dropped.K.observed).toMatchObject({ value: { from: "file" }, cacheKeys: [real], cacheIds: [real], cacheFilenames: [real] });
     expect(dropped.cap.observed).toEqual({ ...dropped.K.observed, childIds: [] });
   });
 
   test("post-drop R?q keeps the same record and body without another table call", async () => {
-    const { K, cap } = await roles("post-drop", ["K", "cap"]);
-    const key = "<dir>/real/m.js" + query;
+    const { P, K, cap } = await roles("post-drop", ["P", "K", "cap"]);
+    const path = "<dir>/real/m.js";
+    const key = path + query;
+    expect(P.observed).toMatchObject({ id: path, filename: path, runs: 1, cacheKeys: [path], cacheFilenames: [path] });
     expect(K.observed).toMatchObject({ id: key, runs: 1, sameCached: true, sameImported: true, sameRecord: true,
       cacheKeys: [key], cacheExportsAreValue: [true] });
     const { beforeDropCalls, afterDropCalls, ...observed } = cap.observed;
-    expect(observed).toEqual(K.observed);
+    expect(observed).toEqual({
+      ...K.observed,
+      filename: P.observed.filename,
+      cacheFilenames: P.observed.cacheFilenames,
+    });
     expect(beforeDropCalls).toBeGreaterThan(0);
     expect(afterDropCalls).toBe(beforeDropCalls);
   });
@@ -7393,6 +7422,103 @@ try {
     });
     expect(cap.loadKeys).toEqual([key]);
     expect(cap.calls!.filter(call => call.fn === "load").map(call => call.key)).toEqual(["<dir>/e.mjs" + query]);
+  });
+});
+
+// A CommonJS file that Bun reads itself under a key that runText recorded: module.filename shows the key's path, while
+// Bun's require resolves from the key, its diagnostics name the key, and a user's assignment to module.filename wins.
+describe.concurrent("a served CommonJS module's names", () => {
+  const body = `const Module = require("node:module");
+const at = f => {
+  try {
+    return f();
+  } catch (e) {
+    return { error: { name: e?.name, message: String(e?.message), code: e?.code ?? null, specifier: e?.specifier ?? null,
+      referrer: e?.referrer ?? null, requireStack: e?.requireStack ?? null } };
+  }
+};
+const out = { filename: module.filename };
+if (globalThis.assign) {
+  module.filename = globalThis.assign;
+  out.assigned = module.filename;
+}
+out.nested = at(() => require("./dep.cjs").from);
+out.resolved = at(() => require.resolve("./dep.cjs"));
+out.moduleRequire = at(() => module.require("./dep.cjs").from);
+out.resolveFilename = at(() => Module._resolveFilename("./dep.cjs", module));
+out.missing = at(() => require("./missing.cjs"));
+module.exports = out;
+`;
+  async function served(assign: boolean) {
+    const script = (cap: boolean) => `
+      import { createRequire } from "node:module";
+      import { callsOf, makeTable, report } from "./observe.mjs";
+      ${cap ? 'import { registerLoad, runText } from "bun:loader";' : ""}
+      const require = createRequire(import.meta.url);
+      const plain = import.meta.dir + "/body.cjs";
+      const onResolve = [];
+      Bun.plugin({ name: "importers", setup(build) {
+        build.onResolve({ filter: /(dep|missing)\\.cjs$/ }, args => { onResolve.push({ path: args.path, importer: args.importer }); });
+      } });
+      globalThis.assign = ${assign ? 'import.meta.dir + "/sub/x.cjs"' : "null"};
+      ${cap ? `registerLoad(makeTable());\n      runText(plain + "?${Q}", 1);` : ""}
+      const value = require(plain${cap ? ` + "?${Q}"` : ""});
+      report({ value, onResolve${cap ? ', resolves: callsOf("resolve").map(({ specifier, referrer }) => ({ specifier, referrer }))' : ""} });
+    `;
+    return pair({
+      "body.cjs": body,
+      "dep.cjs": 'module.exports = { from: "dir" };\n',
+      "sub/dep.cjs": 'module.exports = { from: "sub" };\n',
+      "twin.mjs": script(false),
+      "cap.mjs": script(true),
+    });
+  }
+
+  test("Bun's require, require.resolve, module.require and Module._resolveFilename resolve as the twin's, with the importer its hooks see, and no table is asked", async () => {
+    const result = await served(false);
+    const twin = result.twin();
+    const cap = result.cap();
+    expect(twin.record.value).toMatchObject({ filename: "<dir>/body.cjs", nested: "dir", resolved: "<dir>/dep.cjs" });
+    const pick = (value: Rec) => ({
+      nested: value.nested,
+      resolved: value.resolved,
+      moduleRequire: value.moduleRequire,
+      resolveFilename: value.resolveFilename,
+    });
+    expect({
+      ...pick(cap.record.value as Rec),
+      onResolve: cap.record.onResolve,
+      resolves: cap.record.resolves,
+    }).toEqual({
+      ...pick(twin.record.value as Rec),
+      onResolve: twin.record.onResolve,
+      resolves: [],
+    });
+    expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  });
+
+  test("module.filename is the twin's, and a nested require of a missing file names the twin's referrer and require stack", async () => {
+    const result = await served(false);
+    const twin = result.twin();
+    const cap = result.cap();
+    expect((twin.record.value as Rec).missing).toMatchObject({
+      error: { name: "ResolveMessage", requireStack: ["<dir>/body.cjs"] },
+    });
+    expect({ filename: (cap.record.value as Rec).filename, missing: (cap.record.value as Rec).missing }).toEqual({
+      filename: (twin.record.value as Rec).filename,
+      missing: (twin.record.value as Rec).missing,
+    });
+  });
+
+  test("a user's module.filename assignment wins: the getter gives it, and the body's requires resolve from it, as the twin's do", async () => {
+    const result = await served(true);
+    const twin = result.twin();
+    expect(twin.record.value).toMatchObject({
+      assigned: "<dir>/sub/x.cjs",
+      nested: "sub",
+      resolved: "<dir>/sub/dep.cjs",
+    });
+    expect(result.cap().record).toEqual({ ...twin.record, resolves: [] });
   });
 });
 

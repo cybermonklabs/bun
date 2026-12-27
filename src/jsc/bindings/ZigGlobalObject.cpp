@@ -3140,6 +3140,7 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
         { BuiltinName::k_esmLoadSync, 4, functionEsmLoadSync },
         { BuiltinName::k_moduleQueryStart, 1, Bun::jsFunctionModuleQueryStart },
         { BuiltinName::k_beginCommonJSChild, 2, Bun::jsFunctionBeginCommonJSChild },
+        { BuiltinName::k_requireParentFilename, 2, Bun::jsFunctionRequireParentFilename },
         { BuiltinName::k_makeErrorWithCode, 2, jsFunctionMakeErrorWithCode },
         { BuiltinName::k_toClass, 1, jsFunctionToClass },
         { BuiltinName::k_inherits, 1, jsFunctionInherits },

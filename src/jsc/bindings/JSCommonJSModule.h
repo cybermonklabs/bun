@@ -31,6 +31,7 @@ static constexpr ASCIILiteral commonJSDefaultWrapperEnd = "})"_s;
 JSC_DECLARE_HOST_FUNCTION(jsFunctionCreateCommonJSModule);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionEvaluateCommonJSModule);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionBeginCommonJSChild);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionRequireParentFilename);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionRequireCommonJS);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionRequireNativeModule);
 JSC_DECLARE_HOST_FUNCTION(functionJSCommonJSModule_compile);
@@ -51,6 +52,10 @@ public:
     mutable JSC::WriteBarrier<JSString> m_id;
     // Initialized eagerly; can be overridden.
     mutable JSC::WriteBarrier<Unknown> m_filename;
+    // `module.filename` as user code reads it, where it differs from m_filename: the path of the recorded key that
+    // m_filename holds, for a module Bun built under that key, as `__filename` gives it. m_filename keeps the key, which
+    // Bun's require map and diagnostics use.
+    mutable JSC::WriteBarrier<JSString> m_shownFilename;
     // Initialized eagerly; can be overridden.
     mutable JSC::WriteBarrier<JSString> m_dirname;
     // Initialized lazily; can be overridden.
@@ -195,6 +200,8 @@ public:
     // derives the names with an `__esModule` marker ignored as `ignoreESModuleAnnotation` says.
     void setCommonJSAnswer(JSC::VM&, JSC::JSValue exports, JSC::JSObject* names, bool ignoreESModuleAnnotation);
     JSValue filename() { return m_filename.get(); }
+    // Gives `module.filename` the path of the recorded key that m_filename holds, for a data module Bun fills under it.
+    void showPathOfOwnedKey(Zig::GlobalObject*);
 
     bool load(JSC::VM& vm, Zig::GlobalObject* globalObject);
 
@@ -228,6 +235,9 @@ JSC::Structure* createCommonJSModuleStructure(
 bool evaluateCommonJSModuleOnce(JSC::VM&, Zig::GlobalObject*, JSCommonJSModule*, JSC::JSString* dirname, JSC::JSValue filename, JSC::JSValue require = {});
 
 JSC::JSValue beginCommonJSChild(JSC::VM&, JSC::JSValue child, JSC::JSValue parent);
+// The filename Bun's require resolves from, given `filename`, what a read of the parent's `filename` gave: the key,
+// where that read gave the key's path that `module.filename` shows for a module Bun built under a recorded key.
+JSC::JSValue requireParentFilename(JSC::JSValue parent, JSC::JSValue filename);
 struct CommonJSRequirePrelude {
     WTF::String referrer;
     WTF::String type;
