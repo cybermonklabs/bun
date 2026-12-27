@@ -2443,6 +2443,25 @@ for (const form of ["import", "require"] as const) {
     { variant: "map-then-delete" },
   );
 }
+// A require of a .cjs file whose hook answers code with loader "js": Bun's own require returns an empty namespace and
+// runs no body, so the keyed route must too.
+{
+  const slot = defineSlot({
+    id: "S12-step-underkey-cjs",
+    route: "10+12",
+    capability: "user-load-hooks",
+    key: "unmade",
+    table: "live",
+    state: "none",
+    form: "requireStep+requireUnderKey",
+    file: "v.cjs",
+    program: keyedProgram("v.cjs", [HOOK, request("step", "K:v.cjs", { tw: fresh })]),
+  });
+  add(slot, "hook", "settled", "code-cjs", {
+    ...twinRule(() => [], slot)("code-cjs", "settled"),
+    tables: [exact("request", NONE, [compiled("K:v.cjs", 1, "require", "js", "decision")], "K:v.cjs")],
+  });
+}
 {
   const slot = defineSlot({
     id: "S11-step-underkey-after-import",
