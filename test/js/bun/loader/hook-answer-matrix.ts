@@ -9829,8 +9829,9 @@ async function runOverlapLabelControl(cell: OverlapCell, makings: KeyMaking[]) {
 // placer puts a module under the key in Bun's require map at a moment. The twin, on official Bun 1.4.5, runs the same
 // user code at the native point of each cap point. Placement before the request stays before the request, after the
 // user's onLoad hook and before any table is asked. Unloaded published records whose filename is the plain path are
-// observed natively under K, because a plain-path request cannot retain an entry under K after filename-based failure
-// removal. The cap's `load` stands for the file's body, a nested `load` for r2.js's body, and an answer getter for a
+// observed natively twice: under K for the names, and under P for the entries, later reaches and identities, as Bun's
+// failed import removes a module by its own filename and the loader's placement stands for the plain path. The cap's
+// `load` stands for the file's body, a nested `load` for r2.js's body, and an answer getter for a
 // getter on module.exports. Bun's own body supplies the during-load published twin's exports, while its loaded flag
 // follows the answer-adoption contract separately. On the import route, a `require` in progress while `load` runs is
 // the twin's require between `import()` and its await. Each child records the
@@ -10026,6 +10027,17 @@ rsCells.push({
   id: "named/metadata/body-paths", named: "metadata/body-paths",
   route: null, placer: null, moment: null, kind: null, loaded: null,
 });
+// The host's own module of P beside the publish cells' placement at K, then the failed import of K (be723987).
+const RS_HOST_ENTRY = "publish/failed-import-keeps-host-entry";
+rsCells.push({
+  id: `named/${RS_HOST_ENTRY}`,
+  named: RS_HOST_ENTRY,
+  route: null,
+  placer: null,
+  moment: null,
+  kind: null,
+  loaded: null,
+});
 
 export const rsReplayAliases: Readonly<Record<string, string>> = {
   "named/carrier/entry-replaced-during-binder": "named/carrier/entry-removed-before-binder-selection",
@@ -10168,13 +10180,15 @@ function rsPreTable(cell: RsCell): boolean {
     cell.named === "moved/published-then-load-puts-B"
   );
 }
-// The twin places P under K as the cap does where P is not marked loaded: a failed import evicts by the module's own
-// filename, so only the K form keeps P, whose filename is the plain path, under the key (e874dd1a rule 3, b46e6a54).
+// The twin places P under K as the cap does where P is not marked loaded, and its K run gives the names. Behaviour comes
+// from a second twin that places P under P (rsFiles `plainForm`): a failed import evicts by the module's own filename,
+// and the plain path is what the loader's placement stands for (fd6daf6f item 1, f97092c8).
 function rsPublishTwinKeyed(cell: RsCell): boolean {
   return (
     cell.placer === "publish" && cell.loaded === false && (cell.moment === "before-load" || cell.route === "require")
   );
 }
+const RS_PLAIN_TWIN_FIELDS = ["cache", "cacheAtEnd", "later", "identity"];
 function rsLabelOf(cell: RsCell): RsLabel | null {
   if (rsHookEsTwin(cell)) return null;
   if (cell.placer === "hook") return hookStandsInLabel(cell.moment === "nested" ? "r2.js" : "r.js", BODY_TWIN);
@@ -12097,13 +12111,74 @@ console.log(JSON.stringify({ record: {
 } }, (_, value) => typeof value === "string" ? value.replaceAll(import.meta.dir, "<dir>") : value));
 `;
 
+// The host requires P, then the publish cells' placement (placeP) at the key, then the failed import of the key. In P
+// form the key is P, so the placement takes the host's entry.
+const RS_HOST_ENTRY_CHILD = String.raw`
+import Module, { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
+const config = JSON.parse(readFileSync(import.meta.dir + "/cell.json", "utf8"));
+const require = createRequire(import.meta.url);
+const path = import.meta.dir + "/r.js";
+const key = config.plainForm ? path : path + "?omp-context=1";
+if (config.cap) {
+  const L = await import("bun:loader");
+  L.registerLoad({
+    queries: ["omp-context=1"], boundModule: {}, resolve: () => null, load: () => null,
+    require: () => createRequire(path), compiled() {}, keyOf: () => null, builtin: () => false,
+  });
+}
+const hostExports = require(path);
+const host = require.cache[path];
+const placed = new Module(key);
+placed.filename = path;
+placed.id = path;
+placed.loaded = false;
+placed.exports = { published: true };
+require.cache[key] = placed;
+const failure = error => ({ error: { name: error?.name ?? null, message: error?.message ?? String(error) } });
+let imported;
+try {
+  await import(key);
+  imported = { fulfilled: true };
+} catch (error) {
+  imported = failure(error);
+}
+const entryOf = id =>
+  !(id in require.cache) ? null : require.cache[id] === host ? "host" : require.cache[id] === placed ? "placed" : "other";
+const keyEntry = entryOf(key);
+const hostEntry = entryOf(path);
+let requireAgain;
+try {
+  requireAgain = { isHostExports: require(path) === hostExports };
+} catch (error) {
+  requireAgain = failure(error);
+}
+console.log(JSON.stringify({ record: {
+  import: imported,
+  keyEntry,
+  hostEntry,
+  requireAgain,
+  evaluations: globalThis.evaluations,
+} }, (_, value) => typeof value === "string" ? value.replaceAll(import.meta.dir, "<dir>") : value));
+`;
+// R1 (spec v71 line 40) keeps the host's own record of P apart from every load: the failed import of K leaves it, and
+// the host's body runs once (be723987). The P twin has one entry for both, so these fields are R1's.
+const RS_HOST_ENTRY_R1 = { hostEntry: "host", requireAgain: { isHostExports: true }, evaluations: 1 };
+
 const RS_ENTRY = 'import * as ns from "./r.js";\nexport { ns };\n';
-function rsFiles(cell: RsCell, cap: boolean, physical = false): Record<string, string> {
+function rsFiles(cell: RsCell, cap: boolean, physical = false, plainForm = false): Record<string, string> {
   if (cell.named === "metadata/body-paths")
     return {
       "body.cjs": "globalThis.bodyRuns = (globalThis.bodyRuns ?? 0) + 1;\nglobalThis.bodyModule = module;\nmodule.exports = { __filename, __dirname, moduleId: module.id, moduleFilename: module.filename };\n",
       "cell.json": JSON.stringify({ cap, physical }),
       [`${cap ? "cap" : "twin"}.mjs`]: RS_BODY_PATH_CHILD,
+    };
+  if (cell.named === RS_HOST_ENTRY)
+    return {
+      "package.json": "{}",
+      "r.js": RS_R,
+      "cell.json": JSON.stringify({ cap, plainForm }),
+      [`${cap ? "cap" : "twin"}.mjs`]: RS_HOST_ENTRY_CHILD,
     };
   const files: Record<string, string> = {
     "package.json": "{}",
@@ -12119,7 +12194,7 @@ function rsFiles(cell: RsCell, cap: boolean, physical = false): Record<string, s
     "cell.json": JSON.stringify({
       ...cell,
       cap,
-      nativeKeyedCache: !cap && rsPublishTwinKeyed(cell),
+      nativeKeyedCache: !cap && !plainForm && rsPublishTwinKeyed(cell),
       sizeBatches: RS_SIZE_BATCHES,
       sizeFetches: RS_SIZE_FETCHES,
     }),
@@ -12150,6 +12225,9 @@ export function rsRecipe(id: string) {
   return {
     cap: rsFiles(cell, true), twin: rsFiles(cell, false), userHooks: RS_USER_HOOKS,
     ...(cell.named === "metadata/body-paths" ? { physicalTwin: rsFiles(cell, false, true) } : {}),
+    ...(rsPublishTwinKeyed(cell) || cell.named === RS_HOST_ENTRY
+      ? { plainTwin: rsFiles(cell, false, false, true) }
+      : {}),
   };
 }
 type RsObservation = {
@@ -13245,7 +13323,14 @@ const RS_DELETED_ENTRY_CALLS = [
   { fn: "load", key: `<dir>/r.js?${Q}`, text: 2, user: null },
   { fn: "compiled", key: `<dir>/r.js?${Q}`, text: 1, by: "import", loader: "jsx" },
 ];
-function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: ChildRun, messageTwin?: ChildRun) {
+function rsJudge(
+  cell: RsCell,
+  twin: ChildRun,
+  cap: ChildRun,
+  physicalTwin?: ChildRun,
+  messageTwin?: ChildRun,
+  plainTwin?: ChildRun,
+) {
   if (cell.launch === "compiled-commonjs") {
     rsCleanRun(cap);
     return;
@@ -13282,6 +13367,33 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
       } },
       cache: { ...keyed.cache, filename: plain.cache.filename },
     });
+    same("cap", "stderr", cap.stderr, twin.stderr);
+    same("cap", "signalCode", cap.signalCode, twin.signalCode);
+    return;
+  }
+  if (cell.named === RS_HOST_ENTRY) {
+    same("twin self-check", "exit code", twin.exitCode, 0, "a clean native K exit");
+    same("twin self-check", "plain twin recorded", !!plainTwin?.record, true, "the same operation in P form");
+    same("twin self-check", "plain twin exit code", plainTwin!.exitCode, 0, "a clean native P exit");
+    const keyed = twin.record as unknown as Record<string, unknown>;
+    const plain = plainTwin!.record as unknown as Record<string, unknown>;
+    same("twin self-check", "plain twin import", plain.import, keyed.import, "the same failed import in P form");
+    // The premise: official Bun's eviction by filename, the planted fault, removes the host's module under K.
+    same(
+      "twin self-check",
+      "entries after the failed import",
+      [keyed.keyEntry, keyed.hostEntry, keyed.requireAgain, keyed.evaluations],
+      ["placed", null, { isHostExports: false }, 2],
+      "official 1.4.5 keeps K and removes the host's P (be723987)",
+    );
+    same(
+      "cap",
+      "record",
+      cap.record,
+      { ...keyed, keyEntry: plain.keyEntry, ...RS_HOST_ENTRY_R1 },
+      "the K twin's names, the P twin's entry at the key and R1's host entry",
+    );
+    same("cap", "exitCode", cap.exitCode, twin.exitCode);
     same("cap", "stderr", cap.stderr, twin.stderr);
     same("cap", "signalCode", cap.signalCode, twin.signalCode);
     return;
@@ -13347,6 +13459,12 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
   let expected = rsPlain(cell, t);
   if (!cell.nullLoad)
     expected = rsCarrierWant(cell, rsPlain(cell, t)) ?? rsTakeWant(cell, t);
+  if (rsPublishTwinKeyed(cell)) {
+    same("twin self-check", "plain twin recorded", !!plainTwin?.record, true, "the same placement in P form");
+    same("twin self-check", "plain twin exit code", plainTwin!.exitCode, 0, "a clean native P exit");
+    const plain = rsPlain(cell, plainTwin!.record as unknown as Record<string, unknown>);
+    for (const field of RS_PLAIN_TWIN_FIELDS) expected[field] = plain[field];
+  }
   if (rsPendingLaterMessage(t)) {
     const message = nativeKeyMessage(messageTwin, cell.id, `<dir>/r.js?${Q}`);
     const laterError = (expected.later as { error?: { class?: { name?: string }; message?: string; stack?: unknown } } | undefined)?.error;
@@ -13533,6 +13651,7 @@ export function replayMatrixCell(family: string, id: string, input: Record<strin
             "failure-twin",
             "file-twin",
             "physical-twin",
+            "plain-twin",
             "names-twin",
             "importer-e1-twin",
             "importer-e2-twin",
@@ -13552,9 +13671,14 @@ export function replayMatrixCell(family: string, id: string, input: Record<strin
     if (!cell) throw new Error(`Unknown rs cell: ${id}`);
     judgement = () => {
       if (cell.launch === "compiled-commonjs") return rsCleanRun(runs.cap);
-      rsJudge(cell, resolveRsObservations("twin", runs.twin, runs),
-        resolveRsObservations("cap", runs.cap, runs), runs["physical-twin"],
-        runs["message-twin"]);
+      rsJudge(
+        cell,
+        resolveRsObservations("twin", runs.twin, runs),
+        resolveRsObservations("cap", runs.cap, runs),
+        runs["physical-twin"],
+        runs["message-twin"],
+        runs["plain-twin"] && resolveRsObservations("plain-twin", runs["plain-twin"], runs),
+      );
       rsWorkerObservers(cell, runs);
     };
     selfCheck = () => {
@@ -13563,7 +13687,8 @@ export function replayMatrixCell(family: string, id: string, input: Record<strin
         return;
       }
       same("twin self-check", "exitCode", runs.twin.exitCode, 0);
-      if (cell.named !== "metadata/body-paths") same("twin self-check", "tableCalls", runs.twin.record?.tableCalls, []);
+      if (cell.named !== "metadata/body-paths" && cell.named !== RS_HOST_ENTRY)
+        same("twin self-check", "tableCalls", runs.twin.record?.tableCalls, []);
     };
   } else if (family === "rf") {
     const cell = rfCells.find(cell => cell.id === id);
@@ -13684,18 +13809,23 @@ async function runRsCell(cell: RsCell) {
     ? await runChild(twinExe, rsFiles(cell, false, true), "twin", false) : undefined;
   const messageTwin = rsPendingLaterMessage(twin.record)
     ? await runChild(twinExe, rsPendingMessageRecipe(cell.id), "twin", false) : undefined;
+  const plainTwin =
+    rsPublishTwinKeyed(cell) || cell.named === RS_HOST_ENTRY
+      ? await runChild(twinExe, rsFiles(cell, false, false, true), "twin", false, [], cell.launch)
+      : undefined;
   const runs: Record<string, ChildRun> = {
     twin,
     cap,
     ...(physicalTwin ? { "physical-twin": physicalTwin } : {}),
     ...(messageTwin ? { "message-twin": messageTwin } : {}),
+    ...(plainTwin ? { "plain-twin": plainTwin } : {}),
   };
-  for (const role of ["twin", "cap"])
+  for (const role of ["twin", "cap", ...(plainTwin ? ["plain-twin"] : [])])
     await runRsObservers(
       runs,
       role,
       role === "cap" ? harness().bunExe() : twinExe,
-      rsFiles(cell, role === "cap"),
+      rsFiles(cell, role === "cap", false, role === "plain-twin"),
       cell.launch,
     );
   if (cap.record && (cell.named === "carrier/abandonment-without-take" || rsConsumedLifecycle(cell) === "unreferenced"))
@@ -13712,11 +13842,19 @@ async function runRsCell(cell: RsCell) {
           cap: resolvedCap.rsObservationStatus,
         },
       });
-      rsJudge(cell, resolvedTwin, resolvedCap, physicalTwin, messageTwin);
+      rsJudge(
+        cell,
+        resolvedTwin,
+        resolvedCap,
+        physicalTwin,
+        messageTwin,
+        plainTwin && resolveRsObservations("plain-twin", plainTwin, runs),
+      );
       rsWorkerObservers(cell, runs);
     }, () => {
       same("twin self-check", "exitCode", twin.exitCode, 0);
-      if (cell.named !== "metadata/body-paths") same("twin self-check", "tableCalls", twin.record?.tableCalls, []);
+      if (cell.named !== "metadata/body-paths" && cell.named !== RS_HOST_ENTRY)
+        same("twin self-check", "tableCalls", twin.record?.tableCalls, []);
     });
 }
 
@@ -13787,6 +13925,39 @@ export function oracleCatalog() {
           newObservationRequirements: ["cap, twin (K), physical-twin (P), including both body paths, module.id/module.filename and cache identity."],
         },
       };
+    if (name === RS_HOST_ENTRY) {
+      const r1Reason =
+        "R1 (spec v71 line 40), be723987: the host's own record of P stays apart from every load, so the failed import of K leaves it and the host's body runs once; official 1.4.5 removes it and keeps K, and a P twin has one entry for both.";
+      return {
+        id: cell.id,
+        class: "contract-literal",
+        newFixture: true,
+        provenance:
+          "be723987 (fd6daf6f item 1): the host requires P, then the publish cells' placement at K and the failed import of K.",
+        expectedRecord: RS_HOST_ENTRY_R1,
+        fieldRules: [
+          { field: "import", mode: "native-twin", reason: "Official Bun's import of K; the K run gives names." },
+          { field: "keyEntry", mode: "plain-twin", reason: "fd6daf6f item 1: the P run of the same operation." },
+          ...Object.entries(RS_HOST_ENTRY_R1).map(([field, expected]) => ({
+            field,
+            mode: "contract-literal",
+            expected,
+            reason: r1Reason,
+          })),
+          { field: "exitCode", mode: "native-twin", reason: "Compared with the K twin." },
+          { field: "signalCode", mode: "native-twin", reason: "Compared with the K twin." },
+          { field: "stderr", mode: "native-twin", reason: "Compared with the K twin." },
+        ],
+        retainedAssertions: ["the K twin keeps K and removes the host's P", "exitCode", "signalCode", "stderr"],
+        unmatchedStageExclusions: [],
+        changedObservation: {
+          reason: "New fixture/control: no retained observation exists.",
+          newObservationRequirements: [
+            "cap, twin (K) and plain-twin (P): the import's outcome, the entries at the key and at P after it, the host's next require of P and the body count.",
+          ],
+        },
+      };
+    }
     if (cell.launch === "compiled-commonjs")
       return {
         id: cell.id, class: "clean-run-only", newFixture: true, provenance: RS_COMPILED_BUILTIN_LIMIT,
@@ -13988,11 +14159,12 @@ export function oracleCatalog() {
       rule("hookCalls[*].ord", "excluded-unmatched-stage", RS_REMOVED_BINDER_LIMIT);
     }
     if (u3KeyedCache) {
-      const kReason = "Rule 3 (e874dd1a): native's import generator removes a failed module by its own filename (N-JSCommonJSModule.cpp:1692,:339). In the P form key and filename are one path, so a keyed cache entry with a plain-path filename is a state no plain-path request can make; native K runs (8129dcca native-placed-body/summary.json, cb8cddcb publish-before-load/K/not-loaded) set cache/cacheAtEnd.";
-      for (const field of cell.route === "import" ? ["cache", "cacheAtEnd"] : ["cacheAtEnd"]) {
+      const kReason =
+        "fd6daf6f item 1 (f97092c8): the P run of the cap's own placement, P placed under P with filename P, gives cache, cacheAtEnd, later and the identities, since native's failed import removes a module by its own filename (N-JSCommonJSModule.cpp:1692) and the loader's placement stands for the plain path; the K run gives the names only.";
+      for (const field of RS_PLAIN_TWIN_FIELDS) {
         const prior = fieldRules.findIndex(entry => entry.field === field);
         if (prior >= 0) fieldRules.splice(prior, 1);
-        rule(field, "native-twin", kReason);
+        rule(field, "plain-twin", kReason);
       }
     }
     if (u3PreTable) {
@@ -14097,9 +14269,9 @@ export function oracleCatalog() {
         : rsHookEsTwin(cell)
           ? "Changed fixture in both roles (131f155b): the hook answers with ES module text and places B, the table forwards the hook's answer, and the twin runs the same hook; retained records measure a table answer over a hook's text and a body twin, with hookCalls left out."
         : u3ChangedTwin
-          ? "e874dd1a U3: twin runs the same pre-request placement as cap (under K when unloaded with plain-path filename per Rule 3), and pre-table reuse/failure asserts tableCalls: []."
+          ? "e874dd1a U3: twin runs the same pre-request placement as cap, under K for the names when unloaded with plain-path filename (Rule 3) and again under P for the behaviour (fd6daf6f item 1), and pre-table reuse/failure asserts tableCalls: []."
         : requirePublishTwin
-          ? "3258ea71 (e874dd1a, b46e6a54): the twin places P as the cap's load does, the loader's own module with the plain path as filename, at the start of the require's body for during-load/placed, and under K where P is not marked loaded."
+          ? "3258ea71 (e874dd1a, fd6daf6f item 1): the twin places P as the cap's load does, the loader's own module with the plain path as filename, at the start of the require's body for during-load/placed; where P is not marked loaded, under K for the names and under P for the behaviour."
         : nestedBeforeBodyTwin
           ? "Changed twin: runs nested require(r2.js) -> require(r.js) before r.js's body runs, matching the cap's load order."
         : newFixture ? "New fixture/control: no retained observation exists." :
@@ -14107,6 +14279,7 @@ export function oracleCatalog() {
           "Changed removal-only fixture: retained records and /load-null counterparts need new observations.",
       newObservationRequirements: [
         "Complete cap and twin records: request, inner, nested, cache, later, importedAgain, cacheAtEnd, modules, identity, evaluations, hookCalls, tableCalls and extra; exitCode, signalCode and stderr.",
+        ...(u3KeyedCache ? ["plain-twin: the same placement in P form, with its own observer runs, for cache, cacheAtEnd, later and the identities (fd6daf6f item 1)."] : []),
         ...(name.startsWith("carrier/consumed/") ? [
           lifecycle
             ? "rsConsumedLifecycleGuard, not the generic rsConsumedPremise, must validate the nested snapshot's removal, A restoration, pending hook, TypeError and immediate cache cleanup."
