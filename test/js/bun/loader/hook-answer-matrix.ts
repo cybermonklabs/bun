@@ -2264,11 +2264,16 @@ for (const [form, route, first] of [
     ),
   });
   // After the body threw, a hook's object answer is the require's own module, as Bun's own require serves it, and
-  // every other answer throws the body's error again (loader.d.ts registerLoad).
+  // every other answer throws the body's error again (loader.d.ts registerLoad). That object answer leaves no record
+  // that keeps the body's error for a later require, so its reaches take the twin's values too.
   const aside = setAside(slot, "require");
   const native = twinRule(noLoad("K:throw.mjs"), slot);
+  const twinReaches: Reach[] = [
+    { form: "import", expected: "native-twin" },
+    { form: "require", expected: "native-twin" },
+  ];
   cross(slot, { name: "min", extra: { settled: ["code-bad"], pending: [] } }, (kind: string, mode: Mode) =>
-    kind === "obj-esm-default" ? native(kind, mode) : aside(kind, mode),
+    kind === "obj-esm-default" ? { ...native(kind, mode), reaches: twinReaches } : aside(kind, mode),
   );
 }
 for (const [form, route, first] of [
