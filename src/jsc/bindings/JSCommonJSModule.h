@@ -120,6 +120,11 @@ public:
     // which Bun's own `require` reads before the module loader fetches it, so that require's own fetch of the entry
     // makes that read (functionEsmLoadSync takes the mark for its frame).
     bool bindsUnread { false };
+    // A saved builtin extension handler under the record's load requires the key's ES module with the record as the
+    // require's own (builtinLoaderUnderLoad). That fetch reads the file as an import does, and a CommonJS text it reads
+    // goes to the record, as Bun's own handler runs a CommonJS file in the record it was given (functionEsmLoadSync
+    // takes the mark for its frame).
+    bool takesFetchText { false };
     // Its `require` asked the user's hooks about the key and none matched (requireLoadRecord, requireImportedRecord),
     // so that require's own fetch of the entry does not ask them again, as Bun's own `require` asks them once before it
     // reads the file. Where a hook decided, that fetch asks them (functionEsmLoadSync takes the mark for its frame).
@@ -249,6 +254,9 @@ inline bool takesText(const JSCommonJSModule* record, const JSCommonJSModule* ta
 }
 
 JSCommonJSModule* fileReadBinder(Zig::GlobalObject*, JSCommonJSModule*);
+// `binder` where its require's own fetch gives it a CommonJS text that it reads: a require that reads the file first
+// (fileReadBinder) or a saved builtin handler's (JSCommonJSModule::takesFetchText); else null.
+JSCommonJSModule* textBinder(Zig::GlobalObject*, JSCommonJSModule*);
 
 // Whether `record` is one that Bun's own require placed (placedByRequire) and that neither ran a body nor got a text or
 // exports from Bun, as one that its `require` has not filled yet, or one that a replaced `Module._extensions` handler

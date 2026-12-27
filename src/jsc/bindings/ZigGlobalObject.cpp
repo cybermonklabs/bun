@@ -941,6 +941,7 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
     auto* requireRecord = dynamicDowncast<Bun::JSCommonJSModule>(callFrame->argument(2));
     bool requireReads = requireRecord && std::exchange(requireRecord->bindsUnread, false);
     bool hooksUnmatched = requireRecord && std::exchange(requireRecord->hooksUnmatched, false);
+    bool takesFetchText = requireRecord && std::exchange(requireRecord->takesFetchText, false);
     bool decisionConsumed = requireRecord && std::exchange(requireRecord->decisionConsumed, false);
     // CommonJS.ts require deletes the record that it passes apart from its requirer when this throws, so that failed
     // record stops being the load's own module of the key; the other callers pass one module as both and remove it
@@ -1000,7 +1001,7 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         }
     }
     EnsureStillAliveScope keepCapturedEntry(capturedEntry);
-    Zig::GlobalObject::RequireBinderFrame frame { binderParameters.get(), requireRecord, keyString, globalObject->m_requireBinderFrames, requireReads, hooksUnmatched, claimed, capturedEntry, callFrame->argument(3) };
+    Zig::GlobalObject::RequireBinderFrame frame { binderParameters.get(), requireRecord, keyString, globalObject->m_requireBinderFrames, requireReads, hooksUnmatched, takesFetchText, claimed, capturedEntry, callFrame->argument(3) };
     if (binderParameters)
         globalObject->m_requireBinderFrames = &frame;
     auto removeFrame = WTF::makeScopeExit([&] {
@@ -3940,6 +3941,15 @@ bool GlobalObject::requireBinderAsksNoHooks(const Bun::JSCommonJSModule* record)
     for (auto* frame = m_requireBinderFrames; frame; frame = frame->prev) {
         if (frame->record == record)
             return frame->hooksUnmatched;
+    }
+    return false;
+}
+
+bool GlobalObject::requireBinderTakesText(const Bun::JSCommonJSModule* record) const
+{
+    for (auto* frame = m_requireBinderFrames; frame; frame = frame->prev) {
+        if (frame->record == record)
+            return frame->takesFetchText;
     }
     return false;
 }

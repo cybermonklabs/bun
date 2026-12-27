@@ -489,8 +489,9 @@ void keepWrittenSpecifiers(Zig::GlobalObject* globalObject, const String& key, u
 
 // The module source of what Bun's transpiler made of a keyed text that Bun's own read of the key's file gave, as
 // fetchESMSourceCode makes it. `key`: the key as a JS string, which a caller that already made one passes, else null.
-// Where that read is the own fetch of a `require` that reads the file first (requireBinderReads), what Bun's own
-// `require` keeps in its record goes there (requireBinderTakes), and the fetch gives the bridge to the record.
+// Where that read is the own fetch of a `require` that reads the file first (requireBinderReads), or a saved builtin
+// handler's (requireBinderTakesText) for a CommonJS text, what Bun's own `require` keeps in its record goes there
+// (requireBinderTakes, createCommonJSModule), and the fetch gives the bridge to the record.
 static JSValue sourceCodeOf(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, ErrorableResolvedSource& res, unsigned text, JSString* key)
 {
     auto& vm = globalObject->vm();
@@ -501,7 +502,7 @@ static JSValue sourceCodeOf(Zig::GlobalObject* globalObject, const KeyedFetch& f
     }
     auto& source = res.result.value;
     if (source.isCommonJSModule) {
-        auto created = Bun::createCommonJSModule(globalObject, nullptr, key ? key : jsString(vm, fetch.key), source, false, fetch.tableId, text, true, Bun::fileReadBinder(globalObject, fetch.binder));
+        auto created = Bun::createCommonJSModule(globalObject, nullptr, key ? key : jsString(vm, fetch.key), source, false, fetch.tableId, text, true, Bun::textBinder(globalObject, fetch.binder));
         RETURN_IF_EXCEPTION(scope, {});
         if (!created.has_value())
             return {};
@@ -634,7 +635,7 @@ static JSValue compileReadText(Zig::GlobalObject* globalObject, const KeyedFetch
         JSString* key = jsString(vm, fetch.key);
         auto* held = requiredCommonJSModule(globalObject, key);
         RETURN_IF_EXCEPTION(scope, {});
-        bool takes = !held || takesText(held, Bun::fileReadBinder(globalObject, fetch.binder));
+        bool takes = !held || takesText(held, Bun::textBinder(globalObject, fetch.binder));
         if (takes && !text)
             text = globalObject->m_loadTables.nextText(fetch.tableId, fetch.key);
         ImportTextUndo undo(held);

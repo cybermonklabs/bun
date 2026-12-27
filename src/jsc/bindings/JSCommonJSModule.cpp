@@ -1508,6 +1508,11 @@ JSCommonJSModule* fileReadBinder(Zig::GlobalObject* globalObject, JSCommonJSModu
 {
     return binder && globalObject->requireBinderReads(binder) ? binder : nullptr;
 }
+
+JSCommonJSModule* textBinder(Zig::GlobalObject* globalObject, JSCommonJSModule* binder)
+{
+    return binder && (globalObject->requireBinderReads(binder) || globalObject->requireBinderTakesText(binder)) ? binder : nullptr;
+}
 #define REQUIRE_CJS_RETURN_IF_EXCEPTION      \
     if (throwScope.exception()) [[unlikely]] \
     return finishRequireWithError(globalObject, child, throwScope, specifierValue)

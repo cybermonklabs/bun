@@ -829,6 +829,9 @@ public:
         // The require asked the user's hooks and none matched (JSCommonJSModule::hooksUnmatched), so its own fetch
         // does not ask them again (requireBinderAsksNoHooks).
         bool hooksUnmatched;
+        // The require is a saved builtin handler's (JSCommonJSModule::takesFetchText), so a CommonJS text that its own
+        // fetch reads goes to its record although that fetch reads as an import does (requireBinderTakesText).
+        bool takesFetchText;
         bool claimed;
         JSC::ModuleRegistryEntry* capturedEntry;
         // Rooted by functionEsmLoadSync's fourth argument for the frame's synchronous lifetime.
@@ -854,6 +857,8 @@ public:
     bool requireBinderReads(const Bun::JSCommonJSModule* record) const;
     // Whether the innermost frame of `record` is the own fetch of a require whose hooks none matched (hooksUnmatched).
     bool requireBinderAsksNoHooks(const Bun::JSCommonJSModule* record) const;
+    // Whether the innermost frame of `record` is the own fetch of a saved builtin handler's require (takesFetchText).
+    bool requireBinderTakesText(const Bun::JSCommonJSModule* record) const;
     bool requireBinderClaimed(const Bun::JSCommonJSModule* record) const;
 
     // node:crypto deprecation warnings are emitted at most once per realm, like Node, whose
