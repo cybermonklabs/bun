@@ -7216,8 +7216,8 @@ const RECORD_FAILED = {
  * A reach's failure that the rulings give in place of the twin's outcome. It is Bun's own new error, so it is not an
  * error that the cell's code threw.
  */
-function ruledFailure(want: Record<string, unknown>, field: string) {
-  want[field] = RECORD_FAILED;
+function ruledFailure(want: Record<string, unknown>, field: string, failed: Record<string, unknown> = RECORD_FAILED) {
+  want[field] = failed;
   const identity = want.identity as Identity;
   if (Object.keys(identity).some(pair => pair.split("~").includes("thrown")))
     want.identity = { ...identity, [pairOf(`${field}.error`, "thrown")]: false };
@@ -7803,7 +7803,12 @@ function reuseIdentity(reach: { value?: unknown; error?: unknown }, twin: Identi
   return want;
 }
 
-function recordWant(cell: RecordCell, twin: Record<string, unknown>, cap: Record<string, unknown>) {
+function recordWant(
+  cell: RecordCell,
+  twin: Record<string, unknown>,
+  cap: Record<string, unknown>,
+  failureTwin?: Record<string, unknown>,
+) {
   const { calls: _, ...want } = twin;
   // A throw of `load` or `compiled` uses a throwing twin hook in its place, so its hook calls have no native equal.
   if ((cell.label === "record-reuse" && cell.family === "meet") || (cell.family !== "native" && cell.error !== "none"))
@@ -7812,7 +7817,8 @@ function recordWant(cell: RecordCell, twin: Record<string, unknown>, cap: Record
   const cache = want.cache as { exports: unknown } | null;
   // A handler still running when the import binds the record writes its own exports.
   if (cell.family === "meet") {
-    if (bodyless(cell.state)) ruledFailure(want, "request");
+    if (bodyless(cell.state))
+      ruledFailure(want, "request", failureTwin?.request as Record<string, unknown> | undefined);
     else want.request = { value: cache?.exports ?? null };
   } else if (
     // A record that a replaced handler finished has no body, so record reuse fails the import in flight (6bb35775 (1)).
@@ -7835,21 +7841,38 @@ function recordWant(cell: RecordCell, twin: Record<string, unknown>, cap: Record
 const SYNC_TRANSPILER_TWINS = new Set([
   "meet/import/unmade/live/waiting/table-null/none/subject.cjs",
   "meet/import/unmade/live/waiting/table-own/none/subject.cjs",
+  "meet/import/made/live/waiting/hook-settled/none/subject.cjs",
 ]);
 const recordTwinEnv = (cell: RecordCell): Record<string, string> =>
   SYNC_TRANSPILER_TWINS.has(cell.id) ? { BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER: "1" } : {};
 
+// A ruled failure takes the form that Bun's own `Failed to evaluate module` has in the cell's twin environment: the
+// request of the same scenario with no hook decision, which Bun's own import fails so.
+const failureTwinOf = (cell: RecordCell) =>
+  cell.label === "record-reuse" && SYNC_TRANSPILER_TWINS.has(cell.id)
+    ? { ...cell, decision: "no-hook" as const }
+    : null;
+
 async function runRecordCell(cell: RecordCell) {
   const twinExe = await officialTwinExe();
-  const [twin, cap] = await Promise.all([
+  const failureCell = failureTwinOf(cell);
+  const [twin, cap, failureTwin] = await Promise.all([
     runChild(twinExe, recordFiles(cell, "twin"), "twin", false, [], "script", undefined, recordTwinEnv(cell)),
     runChild(harness().bunExe(), recordFiles(cell, "cap"), "cap", false),
+    failureCell
+      ? runChild(twinExe, recordFiles(failureCell, "twin"), "twin", false, [], "script", undefined, recordTwinEnv(cell))
+      : undefined,
   ]);
   const messageTwin = recordKeyMessage(cell)
     ? await runChild(twinExe, nativePendingMessageRecipe(cell.id, cell.file), "twin", false)
     : undefined;
-  const runs = { twin, cap, ...(messageTwin ? { "message-twin": messageTwin } : {}) };
-  await judgeRecorded("", cell.id, runs, () => recordJudge(cell, twin, cap, messageTwin));
+  const runs = {
+    twin,
+    cap,
+    ...(messageTwin ? { "message-twin": messageTwin } : {}),
+    ...(failureTwin ? { "failure-twin": failureTwin } : {}),
+  };
+  await judgeRecorded("", cell.id, runs, () => recordJudge(cell, twin, cap, messageTwin, failureTwin));
 }
 // requireUnderKey's route requests the key itself, as RECORD_CHILD writes it, so the message of its pending refusal is
 // native require(K)'s; every other field keeps the plain-path twin.
@@ -7893,7 +7916,7 @@ function recordHarnessFrames(value: unknown): unknown {
   ]));
 }
 
-function recordJudge(cell: RecordCell, twin: ChildRun, cap: ChildRun, messageTwin?: ChildRun) {
+function recordJudge(cell: RecordCell, twin: ChildRun, cap: ChildRun, messageTwin?: ChildRun, failureTwin?: ChildRun) {
   const twinRecord = structuredClone(twin.record) as unknown as Record<string, unknown>;
   const capRecord = structuredClone(cap.record) as unknown as Record<string, unknown>;
   if (recordDroppedR13(cell)) {
@@ -7933,11 +7956,24 @@ function recordJudge(cell: RecordCell, twin: ChildRun, cap: ChildRun, messageTwi
     recordPendingMessage(cell, request.error?.message);
     replaceMessage(request.error!, nativeKeyMessage(messageTwin, cell.id, `<dir>/${cell.file}?${Q}`));
   }
-  const want = recordWant(
-    cell,
-    mappedTwin,
-    capRecord,
-  );
+  let failed: Record<string, unknown> | undefined;
+  if (failureTwinOf(cell)) {
+    same("twin self-check", "failure-twin.exitCode", failureTwin?.exitCode, 0, "a clean exit");
+    const request = (failureTwin!.record as unknown as Record<string, { error?: { message?: unknown } }>).request;
+    same(
+      "twin self-check",
+      "failure-twin.request.error.message",
+      request?.error?.message,
+      "Failed to evaluate module",
+      "Bun's own failure of the import",
+    );
+    failed = expectedRecordFields(
+      failureTwin!.record as unknown as Record<string, unknown>,
+      `<dir>/${cell.file}`,
+      !twinQueried,
+    );
+  }
+  const want = recordWant(cell, mappedTwin, capRecord, failed);
   const fields: Record<string, { cap: unknown; want: unknown }> = {};
   // The labelled reach is the import in flight, answered at settlement, for `own`, and the request for `meet`.
   const answered = cell.family === "own" ? "settlement" : "request";
@@ -13341,6 +13377,7 @@ export function replayMatrixCell(family: string, id: string, input: Record<strin
             "cap-uninstrumented",
             "message-twin",
             "record-twin",
+            "failure-twin",
             "file-twin",
             "physical-twin",
             "names-twin",
@@ -13392,7 +13429,7 @@ export function replayMatrixCell(family: string, id: string, input: Record<strin
   } else if (["meet", "own", "native"].includes(family)) {
     const cell = recordCells.find(cell => cell.id === `${family}/${id}` || (cell.id === id && cell.family === family));
     if (!cell) throw new Error(`Unknown ${family} cell: ${id}`);
-    judgement = () => recordJudge(cell, runs.twin, runs.cap, runs["message-twin"]);
+    judgement = () => recordJudge(cell, runs.twin, runs.cap, runs["message-twin"], runs["failure-twin"]);
     selfCheck = () => same("twin self-check", "exitCode", runs.twin.exitCode, 0);
   } else if (family === "re-entry") {
     const cell = reentryCells.find(cell => cell.id === id);
