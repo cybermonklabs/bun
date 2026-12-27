@@ -11180,7 +11180,10 @@ const NAMED = {
   // Oh My Pi's evaluateGraphCommonJs order: a loaded module goes under the key before the body runs into it, so the
   // body's own require of the key returns that module's exports. The twin is Bun's own read of the file (9838d6bf).
   async "carrier/reentry-record-first"() {
-    globalThis.atBody = () => {
+    // The twin's B is the module that Bun's own read holds under the key when the body starts, as the cap's B is the
+    // loader's P (a9997286).
+    globalThis.atBody = module => {
+      if (!c.cap) S.B ??= module;
       if (S.reentered) return;
       S.reentered = true;
       innerRequire();
@@ -11715,7 +11718,10 @@ function rsPlain(cell: RsCell, native: Record<string, unknown>): Record<string, 
     const tail = parts.at(-1)!;
     const module = parent?.[tail] as Record<string, unknown> | null;
     if (!module) continue;
-    const published = cell.placer === "publish" && (tail === "B" || module.is === "B");
+    // The loader's own module P keeps the plain path as its filename (a9997286), in a publish cell and in record-first.
+    const published =
+      (cell.placer === "publish" || cell.named === "carrier/reentry-record-first") &&
+      (tail === "B" || module.is === "B");
     if (!published && module.filename === "<dir>/r.js") module.filename = `<dir>/r.js?${Q}`;
     if (Array.isArray(module.children))
       module.children = module.children.map(child => roles.find(role => role.native === child)?.keyed ?? child);
