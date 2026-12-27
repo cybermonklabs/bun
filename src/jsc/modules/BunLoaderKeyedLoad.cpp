@@ -57,18 +57,19 @@ namespace Bun {
 
 using namespace JSC;
 
-KeyedFetchLease::KeyedFetchLease(KeyedFetchIndex& index, uint64_t token, ModuleRegistryEntry* entry)
+KeyedFetchLease::KeyedFetchLease(KeyedFetchIndex& index, uint64_t token, ModuleRegistryEntry* entry, const String& provisionalKey)
     : m_index(&index)
     , m_entry(entry)
+    , m_provisionalKey(provisionalKey)
     , m_token(token)
     , m_captured(!!entry)
 {
 }
 
-Ref<KeyedFetchLease> KeyedFetchLease::create(KeyedFetchIndex& index, uint64_t token, ModuleRegistryEntry* entry)
+Ref<KeyedFetchLease> KeyedFetchLease::create(KeyedFetchIndex& index, uint64_t token, ModuleRegistryEntry* entry, const String& provisionalKey)
 {
-    auto lease = adoptRef(*new KeyedFetchLease(index, token, entry));
-    if (entry)
+    auto lease = adoptRef(*new KeyedFetchLease(index, token, entry, entry ? String() : provisionalKey));
+    if (entry || !lease->provisionalKey().isNull())
         index.add(lease);
     return lease;
 }
@@ -101,14 +102,15 @@ void KeyedFetchIndex::remove(uint64_t token)
         m_items.remove(token);
 }
 
-void KeyedFetchIndex::took(ModuleRegistryEntry* entry, uint64_t order)
+void KeyedFetchIndex::took(ModuleRegistryEntry* entry, const String& key, uint64_t order)
 {
-    if (m_detached || !entry)
+    if (m_detached || (!entry && key.isNull()))
         return;
     Vector<Ref<KeyedFetchLease>> matching;
     for (auto& item : m_items) {
-        if (item.value->entry() == entry)
-            matching.append(Ref { *item.value });
+        auto* lease = item.value;
+        if ((entry && lease->entry() == entry) || (!lease->captured() && !key.isNull() && lease->provisionalKey() == key))
+            matching.append(Ref { *lease });
     }
     for (auto& lease : matching)
         lease->took(order);
@@ -736,8 +738,11 @@ static bool keepsOwnDecision(Zig::GlobalObject* globalObject, const KeyedFetch& 
     return !captured || captured != globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(globalObject->vm(), fetch.key), ScriptFetchParameters::Type::JavaScript);
 }
 
-// Pre-table reuse follows native cache predicates; a table's own CommonJS answer needs its exact entry's take.
-static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, const CheckedAnswer* decision, bool commonJSAnswer, bool ownDecision = false)
+// Contract (loader.d.ts TableAnswer): pre-table reuse follows native cache predicates; a qualifying CommonJS-answer
+// take marks captured entries and provisional untyped roots, selecting Bun's own keyed read under load's text number
+// when undecided with an empty cache. A made key's record that stands when a decided import settles answers, also once
+// that import's registry entry is gone: no plugin can remove the entry and leave the record.
+static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, const CheckedAnswer* decision, bool commonJSAnswer, bool* ownRead = nullptr)
 {
     if (fetch.require || fetch.binder)
         return std::nullopt;
@@ -753,11 +758,19 @@ static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject,
         auto* record = entry->record();
         superseding = record ? JSValue(record) : jsUndefined();
     } else if (commonJSAnswer && fetch.lease && fetch.lease->take()) {
+        if (!decision && ownRead) {
+            auto* required = requiredCommonJSModule(globalObject, jsString(vm, fetch.key));
+            RETURN_IF_EXCEPTION(scope, std::nullopt);
+            if (!required) {
+                *ownRead = true;
+                return std::nullopt;
+            }
+        }
         superseding = JSValue(JSSourceCode::create(vm, requiredCommonJSModuleSource(fetch.key)));
     } else if (!commonJSAnswer && !fetch.refetchOwned && fetch.type.isNull() && globalObject->m_loadTables.isOwnedKey(fetch.key)) {
         auto* required = requiredCommonJSModule(globalObject, jsString(vm, fetch.key));
         RETURN_IF_EXCEPTION(scope, std::nullopt);
-        if (required && required->decidedUnmadeAt <= fetch.began && ((decision && !ownDecision) || !readsFileForItself(required)))
+        if (required && required->decidedUnmadeAt <= fetch.began && (decision || !readsFileForItself(required)))
             superseding = JSValue(JSSourceCode::create(vm, requiredCommonJSModuleSource(fetch.key)));
     } else if (!commonJSAnswer && !fetch.refetchOwned && fetch.type.isNull() && !decision && fetch.placedBeforeFetch && !globalObject->m_loadTables.isOwnedKey(fetch.key)) {
         auto* required = requiredCommonJSModule(globalObject, jsString(vm, fetch.key));
@@ -810,11 +823,12 @@ static JSValue loadUnderTable(Zig::GlobalObject* globalObject, const KeyedFetch&
         RETURN_IF_EXCEPTION(scope, {});
     }
     bool commonJSAnswer = served && served != decision && served->checked.type == OnLoadResultTypeCommonJS;
-    auto superseding = supersedingRecord(globalObject, fetch, decision, commonJSAnswer);
+    bool ownRead = false;
+    auto superseding = supersedingRecord(globalObject, fetch, decision, commonJSAnswer, &ownRead);
     RETURN_IF_EXCEPTION(scope, {});
     if (superseding)
         return *superseding;
-    if (!served)
+    if (!served || ownRead)
         RELEASE_AND_RETURN(scope, loadPlainPath(globalObject, fetch, tableObject, text, target));
     bool forwarded = served == decision;
     ASCIILiteral report = forwarded ? (fetch.require ? "require"_s : "import"_s) : ASCIILiteral();
@@ -824,6 +838,11 @@ static JSValue loadUnderTable(Zig::GlobalObject* globalObject, const KeyedFetch&
     BunString referrer = Bun::toString(fetch.referrer);
     JSValue result = serveAnswer<allowPromise>(globalObject, *served, { &key, &referrer, target, &keyed });
     RETURN_IF_EXCEPTION(scope, {});
+    if (commonJSAnswer && target && result == JSValue(target)) {
+        auto order = globalObject->m_loadTables.nextOrder();
+        auto* entry = globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(vm, fetch.key), ScriptFetchParameters::Type::JavaScript);
+        globalObject->m_keyedFetchIndex->took(entry, fetch.key, order);
+    }
     // A table's own answer installs the key's record, which every later request meets as a made key's; an answer
     // that Bun refuses or that does not compile installs none.
     auto* promise = result ? dynamicDowncast<JSPromise>(result) : nullptr;
@@ -838,7 +857,7 @@ static JSValue loadSettled(Zig::GlobalObject* globalObject, const KeyedFetch& fe
     CheckedAnswer decision = settleUserHooks(globalObject, fetch.file.path.toWTFString(), value);
     RETURN_IF_EXCEPTION(scope, {});
     bool ownDecision = keepsOwnDecision(globalObject, fetch);
-    auto superseding = supersedingRecord(globalObject, fetch, &decision, false, ownDecision);
+    auto superseding = supersedingRecord(globalObject, fetch, &decision, false);
     RETURN_IF_EXCEPTION(scope, {});
     if (superseding)
         return *superseding;
@@ -1819,7 +1838,8 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
     RefPtr<KeyedFetchLease> lease;
     if (!target && !binder) {
         auto* entry = globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(vm, key), rawType);
-        lease = KeyedFetchLease::create(globalObject->m_keyedFetchIndex, began, entry);
+        bool untyped = !typeAttribute && rawType == ScriptFetchParameters::Type::JavaScript;
+        lease = KeyedFetchLease::create(globalObject->m_keyedFetchIndex, began, entry, untyped ? key : String());
     }
     if (!target) {
         bool virtualModule = servesVirtualModule(globalObject, key);

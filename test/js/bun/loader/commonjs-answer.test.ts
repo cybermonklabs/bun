@@ -1857,5 +1857,494 @@ test.concurrent("compiled-builtin Condition 2: plain-named embedded CommonJS imp
   }
 });
 
+test.concurrent("qualifying take with deleted cache entry runs Bun's own keyed file read under load's text number, preserves table.require dependency identity, and does not ask load again", async () => {
+  const result = await pair({
+    "dep.cjs": `globalThis.depRuns = (globalThis.depRuns ?? 0) + 1;\nmodule.exports = { dep: true, run: globalThis.depRuns };\n`,
+    "r.cjs": `globalThis.targetRuns = (globalThis.targetRuns ?? 0) + 1;\nconst dep = require("./dep.cjs");\nmodule.exports = { run: globalThis.targetRuns, dep };\n`,
+    "twin.mjs": `
+      import { createRequire } from "node:module";
+      import { report } from "./observe.mjs";
+      const require = createRequire(import.meta.url);
+      const rPath = import.meta.dir + "/r.cjs";
+      const depPath = import.meta.dir + "/dep.cjs";
+      const pending = import(rPath);
+      const inner = require(rPath);
+      delete require.cache[rPath];
+      const ns = await pending;
+      const directDep = require(depPath);
+      report({
+        targetRuns: globalThis.targetRuns ?? 0,
+        depRuns: globalThis.depRuns ?? 0,
+        names: Object.keys(ns).sort(),
+        innerRun: inner.run,
+        importedRun: ns.default?.run,
+        defaultIsInner: ns.default === inner,
+        importedDepIsInnerDep: ns.default?.dep === inner.dep,
+        importedDepIsDirectDep: ns.default?.dep === directDep,
+        cacheHasEntry: rPath in require.cache,
+        cacheExportsAreDefault: require.cache[rPath]?.exports === ns.default,
+      });
+    `,
+    "cap.mjs": `
+      import { registerLoad } from "bun:loader";
+      import { readFileSync } from "node:fs";
+      import { createRequire } from "node:module";
+      import { report } from "./observe.mjs";
+      const require = createRequire(import.meta.url);
+      const rPath = import.meta.dir + "/r.cjs";
+      const depPath = import.meta.dir + "/dep.cjs";
+      const rKey = rPath + "?${Q}";
+      const depKey = depPath + "?${Q}";
+      const tableCalls = [];
+      let inner = null;
+      const boundRequire = specifier => require(specifier === "./dep.cjs" ? depKey : specifier);
+      const runCjs = file => {
+        const module = { exports: {} };
+        new Function("module", "exports", "require", readFileSync(file, "utf8"))(module, module.exports, boundRequire);
+        return module.exports;
+      };
+      registerLoad({
+        queries: ["${Q}"],
+        boundModule: { default: {} },
+        resolve: specifier => (specifier === "./dep.cjs" ? { key: depKey } : null),
+        load(key, user, text) {
+          tableCalls.push({ fn: "load", key, text, user: user ? (user.loader ?? "decision") : null });
+          if (key === depKey) return { loader: "commonjs", exports: runCjs(depPath) };
+          if (key !== rKey) return null;
+          if (text === 1) {
+            inner = require(rKey);
+            delete require.cache[rKey];
+            return { loader: "commonjs", exports: inner, namespace: { handedOnly: true } };
+          }
+          return { loader: "commonjs", exports: runCjs(rPath) };
+        },
+        require(key) {
+          tableCalls.push({ fn: "require", key });
+          return boundRequire;
+        },
+        compiled(key, text) {
+          tableCalls.push({ fn: "compiled", key, text });
+        },
+        keyOf: () => null,
+        builtin: () => false,
+      });
+      const ns = await import(rKey);
+      const directDep = require(depKey);
+      report({
+        targetRuns: globalThis.targetRuns ?? 0,
+        depRuns: globalThis.depRuns ?? 0,
+        names: Object.keys(ns).sort(),
+        innerRun: inner.run,
+        importedRun: ns.default?.run,
+        defaultIsInner: ns.default === inner,
+        importedDepIsInnerDep: ns.default?.dep === inner.dep,
+        importedDepIsDirectDep: ns.default?.dep === directDep,
+        cacheHasEntry: rKey in require.cache,
+        cacheExportsAreDefault: require.cache[rKey]?.exports === ns.default,
+        tableCalls,
+      });
+    `,
+  });
+  const twin = result.twin();
+  const cap = result.cap();
+  const { tableCalls, ...capRecord } = cap.record;
+  expect(twin.record).toEqual({
+    targetRuns: 2,
+    depRuns: 1,
+    names: ["default", "dep", "run"],
+    innerRun: 1,
+    importedRun: 2,
+    defaultIsInner: false,
+    importedDepIsInnerDep: true,
+    importedDepIsDirectDep: true,
+    cacheHasEntry: true,
+    cacheExportsAreDefault: true,
+  });
+  expect(capRecord).toEqual(twin.record);
+  expect(tableCalls).toEqual([
+    { fn: "load", key: `<dir>/r.cjs?${Q}`, text: 1, user: null },
+    { fn: "load", key: `<dir>/r.cjs?${Q}`, text: 2, user: null },
+    { fn: "load", key: `<dir>/dep.cjs?${Q}`, text: 1, user: null },
+    { fn: "compiled", key: `<dir>/r.cjs?${Q}`, text: 1 },
+    { fn: "require", key: `<dir>/r.cjs?${Q}` },
+  ]);
+  expect({ stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+});
+
+// Control only: under a forwarding table, a user hook's answer stands on an empty cache entry (unmade or deleted made
+// key) without entering the commonjs-answer take own-read branch.
+describe.concurrent("deleted-entry user-hook control under a forwarding load table", () => {
+  const cases = [
+    { name: "unmade key, settled hook", makeFirst: false, pending: false },
+    { name: "made key after delete, settled hook", makeFirst: true, pending: false },
+    { name: "made key after delete, pending hook", makeFirst: true, pending: true },
+  ] as const;
+
+  for (const { name, makeFirst, pending } of cases) {
+    test(name, async () => {
+      const child = (cap: boolean) => `
+        ${cap ? 'import { registerLoad } from "bun:loader";' : ""}
+        import { readFileSync } from "node:fs";
+        import { createRequire } from "node:module";
+        import { report } from "./observe.mjs";
+        const require = createRequire(import.meta.url);
+        const rPath = import.meta.dir + "/r.cjs";
+        const id = rPath${cap ? ` + "?${Q}"` : ""};
+        const tableCalls = [];
+        let hookCalls = 0;
+        ${
+          cap
+            ? `const runCjs = file => {
+          const module = { exports: {} };
+          new Function("module", "exports", readFileSync(file, "utf8"))(module, module.exports);
+          return module.exports;
+        };
+        registerLoad({
+          queries: ["${Q}"],
+          boundModule: { default: {} },
+          resolve: () => null,
+          load(key, user, text) {
+            tableCalls.push({ fn: "load", key, text, user: user ? (user.loader ?? "decision") : null });
+            if (user !== null) return user;
+            if (key !== id) return null;
+            return { loader: "commonjs", exports: runCjs(rPath) };
+          },
+          require: key => createRequire(key.split("?")[0]),
+          compiled(key, text) {
+            tableCalls.push({ fn: "compiled", key, text });
+          },
+          keyOf: () => null,
+          builtin: () => false,
+        });`
+            : ""
+        }
+        let first = null;
+        ${makeFirst ? "first = require(id);\ndelete require.cache[id];" : ""}
+        const hookEntered = Promise.withResolvers();
+        const hookAnswer = Promise.withResolvers();
+        Bun.plugin({
+          name: "deleted-entry-user-hook-control",
+          setup(build) {
+            build.onLoad({ filter: /\\/r\\.cjs(\\?${Q})?$/ }, () => {
+              hookCalls++;
+              hookEntered.resolve();
+              return ${pending ? "hookAnswer.promise" : '{ loader: "object", exports: { from: "hook" } }'};
+            });
+          },
+        });
+        const request = import(id);
+        ${pending ? 'await hookEntered.promise;\nhookAnswer.resolve({ loader: "object", exports: { from: "hook" } });' : ""}
+        const ns = await request;
+        report({
+          first,
+          evaluations: globalThis.evaluations ?? 0,
+          hookCalls,
+          names: Object.keys(ns).sort(),
+          from: ns.from,
+          defaultValue: ns.default,
+          ${cap ? "tableCalls," : ""}
+        });
+      `;
+      const result = await pair({
+        "r.cjs": body('{ from: "file" }'),
+        "twin.mjs": child(false),
+        "cap.mjs": child(true),
+      });
+      const twin = result.twin();
+      const cap = result.cap();
+      const { tableCalls, ...capRecord } = cap.record;
+      expect(twin.record).toEqual({
+        first: makeFirst ? { from: "file" } : null,
+        evaluations: makeFirst ? 1 : 0,
+        hookCalls: 1,
+        names: ["from"],
+        from: "hook",
+      });
+      expect(capRecord).toEqual(twin.record);
+      expect(tableCalls).toEqual(
+        makeFirst
+          ? [
+              { fn: "load", key: `<dir>/r.cjs?${Q}`, text: 1, user: null },
+              { fn: "load", key: `<dir>/r.cjs?${Q}`, text: 2, user: "object" },
+            ]
+          : [{ fn: "load", key: `<dir>/r.cjs?${Q}`, text: 1, user: "object" }],
+      );
+      expect({ stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    });
+  }
+});
+
+// A user's hook holds an import of r.cjs; during the hold a require of the same file runs, and then the held hook
+// answers or fails. Each ask of the hook gets its own numbered answer. The cap's load table hands a user hook's decision
+// back unchanged and answers an undecided fetch with commonjs of the file's body, as Oh My Pi's loadForLoad does, or,
+// where the cell says so, with null, so that Bun reads the file itself.
+const heldImportChild = String.raw`
+import { readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { report } from "./observe.mjs";
+const { cap, via, kind, release, removal = "none", table = "forward" } = globalThis.cell;
+const require = createRequire(import.meta.url);
+const path = import.meta.dir + "/r.cjs";
+const id = path + (cap ? "?omp-context=1" : "");
+const trace = (globalThis.trace = []);
+const loads = [];
+if (cap) {
+  const { registerLoad } = await import("bun:loader");
+  registerLoad({
+    queries: ["omp-context=1"],
+    boundModule: { default: {} },
+    resolve: () => null,
+    load(key, user) {
+      loads.push(user === null ? null : (user.loader ?? "decision"));
+      if (user !== null) return user;
+      if (key !== id || table === "null") return null;
+      const module = { exports: {} };
+      new Function("module", "exports", readFileSync(path, "utf8"))(module, module.exports);
+      return { loader: "commonjs", exports: module.exports };
+    },
+    require: key => createRequire(key.split("?")[0]),
+    compiled() {},
+    keyOf: () => null,
+    builtin: () => false,
+  });
+}
+let entry = id;
+if (via === "static") {
+  entry = import.meta.dir + "/e.mjs";
+  writeFileSync(entry, "import * as ns from " + JSON.stringify(id) + ';\nglobalThis.trace.push("importer body");\nexport { ns };\n');
+}
+let asks = 0;
+let held;
+const asked = Promise.withResolvers();
+Bun.plugin({
+  name: "held import",
+  setup(build) {
+    build.onLoad({ filter: /\/r\.cjs(\?.*)?$/ }, () => {
+      const n = ++asks;
+      trace.push("ask" + n);
+      if (n === 1) {
+        held = Promise.withResolvers();
+        asked.resolve();
+        return held.promise;
+      }
+      const thrown = kind === "textthrow" ? "throw new Error(" + JSON.stringify("hook" + n + " body") + ");\n" : "";
+      return {
+        contents: "globalThis.trace.push(" + JSON.stringify("run" + n) + ");\n" + thrown + "export const from = " + JSON.stringify("hook" + n) + ";\n",
+        loader: "js",
+      };
+    });
+  },
+});
+// build.module() with clearAll() removes both the key's registry entry and its require.cache entry: no plugin can
+// remove the entry alone.
+const removeEntry = () => {
+  Bun.plugin({
+    name: "remove",
+    setup(build) {
+      build.module(id, () => ({ exports: { virtual: true }, loader: "object" }));
+    },
+  });
+  Bun.plugin.clearAll();
+};
+const failure = error => ({ name: error?.name ?? null, message: String(error?.message ?? error) });
+let state = "pending";
+let outcome = null;
+let namespace;
+const request = import(entry).then(
+  ns => {
+    namespace = via === "static" ? ns.ns : ns;
+    state = "fulfilled";
+    outcome = { from: namespace.from };
+    trace.push("settled");
+  },
+  error => {
+    state = "rejected";
+    outcome = { error: failure(error) };
+    trace.push("settled");
+  },
+);
+await asked.promise;
+if (removal === "before") removeEntry();
+if (kind === "body") Bun.plugin.clearAll();
+trace.push("require(");
+let required;
+let requireOutcome;
+try {
+  required = require(id);
+  requireOutcome = { from: required.from };
+} catch (error) {
+  requireOutcome = { error: failure(error) };
+}
+trace.push(")");
+if (removal === "after") removeEntry();
+// No event marks an import that is still pending; one task turn lets a settlement that the require caused run first.
+const turn = Promise.withResolvers();
+setTimeout(turn.resolve, 0);
+await turn.promise;
+const beforeRelease = state;
+const cacheAtRelease = id in require.cache;
+trace.push("release");
+if (release === "answers")
+  held.resolve({ contents: 'globalThis.trace.push("run1");\nexport const from = "hook1";\n', loader: "js" });
+else held.reject(new Error("hook1 failed"));
+await request;
+report({
+  require: requireOutcome,
+  beforeRelease,
+  state,
+  outcome,
+  sameObject: required !== undefined && (required === namespace || required === namespace?.default),
+  asks,
+  trace,
+  ...(removal === "none" ? {} : { cacheAtRelease }),
+  loads,
+});
+`;
+
+function heldImport(cell: Record<string, string>) {
+  return pair({
+    "r.cjs": 'globalThis.trace.push("body");\nmodule.exports = { from: "body" };\n',
+    "held.mjs": heldImportChild,
+    "twin.mjs": `globalThis.cell = ${JSON.stringify({ ...cell, cap: false })};\nawait import("./held.mjs");\n`,
+    "cap.mjs": `globalThis.cell = ${JSON.stringify({ ...cell, cap: true })};\nawait import("./held.mjs");\n`,
+  });
+}
+
+// The require's hook answer makes an ES module: a static importer settles inside the require, and a direct import
+// waits for its own hook, as in official Bun. Bun's own module loader gives each of these values.
+describe.concurrent("a require that a user's hook answers while that hook holds an import, under a forwarding load table", () => {
+  const directTrace = ["ask1", "require(", "ask2", "run2", ")", "release", "settled"];
+  const cases = [
+    {
+      name: "direct import, the held hook fails after the require: the import is rejected with the held hook's error",
+      cell: { via: "direct", kind: "text", release: "fails" },
+      record: {
+        require: { from: "hook2" },
+        beforeRelease: "pending",
+        state: "rejected",
+        outcome: { error: { name: "Error", message: "hook1 failed" } },
+        sameObject: false,
+        asks: 2,
+        trace: directTrace,
+      },
+    },
+    {
+      name: "direct import, the require's body throws and the held hook answers: the import is rejected with the body's error",
+      cell: { via: "direct", kind: "textthrow", release: "answers" },
+      record: {
+        require: { error: { name: "Error", message: "hook2 body" } },
+        beforeRelease: "pending",
+        state: "rejected",
+        outcome: { error: { name: "Error", message: "hook2 body" } },
+        sameObject: false,
+        asks: 2,
+        trace: directTrace,
+      },
+    },
+    {
+      name: "static importer, the held hook fails after the require: the import is fulfilled with the require's module",
+      cell: { via: "static", kind: "text", release: "fails" },
+      record: {
+        require: { from: "hook3" },
+        beforeRelease: "fulfilled",
+        state: "fulfilled",
+        outcome: { from: "hook3" },
+        sameObject: true,
+        asks: 3,
+        trace: ["ask1", "require(", "ask2", "ask3", "run3", "importer body", ")", "settled", "release"],
+      },
+    },
+  ] as const;
+
+  for (const { name, cell, record } of cases) {
+    test(name, async () => {
+      const result = await heldImport(cell);
+      const twin = result.twin();
+      const cap = result.cap();
+      const { loads: twinLoads, ...twinRecord } = twin.record;
+      const { loads, ...capRecord } = cap.record;
+      expect(twinLoads).toEqual([]);
+      expect(twinRecord).toEqual(record);
+      expect(capRecord).toEqual(twinRecord);
+      expect((loads as unknown[]).length > 0 && (loads as unknown[]).every(user => user === "js")).toBe(true);
+      expect({ stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    });
+  }
+});
+
+// No hook answers the require, so the table's commonjs answer makes the load's own record, a CommonJS module: the held
+// import takes its own hook's answer or error, as in official Bun, except that a load's own record standing at settle
+// answers in place of the hook's value. build.module() drops the record with the entry, so only a removal before the
+// require leaves it standing; there official Bun still gives the hook's value.
+describe.concurrent("a static import that a user's hook holds, a require that reads the file, and build.module() removing the key's entry", () => {
+  const hookTrace = ["ask1", "require(", "body", ")", "release", "run1", "importer body", "settled"];
+  const failedTrace = ["ask1", "require(", "body", ")", "release", "settled"];
+  const answered = { state: "fulfilled", outcome: { from: "hook1" }, trace: hookTrace };
+  const failed = { state: "rejected", outcome: { error: { name: "Error", message: "hook1 failed" } }, trace: failedTrace };
+  const cases = [
+    {
+      name: "removal after the require made the record: the record is gone and the held hook's answer stands",
+      cell: { via: "static", kind: "body", release: "answers", removal: "after" },
+      twin: { ...answered, cacheAtRelease: false },
+      cap: {},
+      loads: [null, "js"],
+    },
+    {
+      name: "removal after the require made the record, the held hook fails: the import is rejected with the hook's error",
+      cell: { via: "static", kind: "body", release: "fails", removal: "after" },
+      twin: { ...failed, cacheAtRelease: false },
+      cap: {},
+      loads: [null],
+    },
+    {
+      name: "removal before the require made the record: the load's own record stands and answers in place of the held hook's value",
+      cell: { via: "static", kind: "body", release: "answers", removal: "before" },
+      twin: { ...answered, cacheAtRelease: true },
+      cap: { outcome: { from: "body" }, sameObject: true, trace: ["ask1", "require(", "body", ")", "release", "importer body", "settled"] },
+      loads: [null],
+    },
+    {
+      name: "removal before a require that Bun's own read answered: that record stands and answers in place of the held hook's value",
+      cell: { via: "static", kind: "body", release: "answers", removal: "before", table: "null" },
+      twin: { ...answered, cacheAtRelease: true },
+      cap: { outcome: { from: "body" }, sameObject: true, trace: ["ask1", "require(", "body", ")", "release", "importer body", "settled"] },
+      loads: [null],
+    },
+    {
+      name: "removal before the require made the record, the held hook fails: the import is rejected with the hook's error",
+      cell: { via: "static", kind: "body", release: "fails", removal: "before" },
+      twin: { ...failed, cacheAtRelease: true },
+      cap: {},
+      loads: [null],
+    },
+  ] as const;
+
+  for (const { name, cell, twin: twinWant, cap: capWant, loads: loadsWant } of cases) {
+    test(name, async () => {
+      const result = await heldImport(cell);
+      const twin = result.twin();
+      const cap = result.cap();
+      const { loads: twinLoads, ...twinRecord } = twin.record;
+      const { loads, ...capRecord } = cap.record;
+      const twinExpected = {
+        require: { from: "body" },
+        beforeRelease: "pending",
+        sameObject: false,
+        asks: 1,
+        ...twinWant,
+      };
+      expect(twinLoads).toEqual([]);
+      expect(twinRecord).toEqual(twinExpected);
+      expect(capRecord).toEqual({ ...twinExpected, ...capWant });
+      expect(loads).toEqual(loadsWant);
+      expect({ stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    });
+  }
+});
+
 require("./hook-answer-matrix").rsMatrixCells();
 require("./hook-answer-matrix").rfMatrixCells(["cjs-answer"]);

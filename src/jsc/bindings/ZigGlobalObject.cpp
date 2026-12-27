@@ -3908,7 +3908,7 @@ void GlobalObject::requireBinderTookResult(Bun::JSCommonJSModule* record, Requir
         if (frame->record == record) {
             frame->took = kind;
             if (kind == RequireBinderTake::CommonJSAnswer && frame->capturedEntry)
-                m_keyedFetchIndex->took(frame->capturedEntry, m_loadTables.nextOrder());
+                m_keyedFetchIndex->took(frame->capturedEntry, frame->key, m_loadTables.nextOrder());
             return;
         }
     }

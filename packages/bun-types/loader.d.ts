@@ -157,20 +157,25 @@ declare module "bun:loader" {
    * | --- | --- | --- |
    * | Direct require | Its own published target | The target takes the answer. |
    * | A require's binder fetch | The require's exact record before its fetch | The binder takes the answer. |
-   * | Import with a qualifying take | Its exact captured JavaScript entry, during its live fetch | A deferred bridge reads the cache at record making, even if empty. |
+   * | Import whose pending fetch a qualifying take finished | Its exact captured JavaScript entry, or its key for an untyped dynamic import with no entry yet, during its live fetch | The module that Bun's require cache holds when the import's record is made. Where no user hook decided the import and the cache holds none when `load` returns, Bun reads the key's file itself, under the key and `load`'s text number, and does not ask `load` again; with a hook's decision, a deferred bridge reads the cache at record making, even if empty. |
    * | Other import | A cached module with matching exports at record making | That exact module; a record that Bun's own `require` placed, or whose body Bun has not run yet, is marked loaded, and any other record (including one user code made or {@link makeModuleRecord} made) keeps its `loaded`. |
-   * | Other import | A cached module with different exports at record making | A separate record; cache, exports and loaded stay unchanged. |
+   * | Other import | A cached module with different exports at record making, and no qualifying take finished the import | A separate record; cache, exports and loaded stay unchanged. |
    * | Other import | No cached module at record making | A new module published under the key. |
    *
    * For an import of an unmade key, the order is the user's `onLoad` hooks, then a real `Module` already in Bun's
    * require cache (plain objects are ignored and run the file), then `table.load`. A matching user `onLoad` hook wins
    * directly without asking `table.load` and leaves the placed module unchanged; with no matching hook, the placed
-   * module binds or fails before `table.load` is asked. Placement during `load`, including nested loads, does not
-   * itself select a record; an unmarked adopted record with no source stays unloaded, so a later fresh import fails as
-   * native does. Ordinary pre-table reuse remains separate and may avoid `load`. Only a qualifying CommonJS-answer
-   * take can replace a table's own answer after `load`; CommonJS text, data and handler takes do not qualify.
-   * A typed entry, provisional root without an entry, removed replacement entry or retired lease receives no other
-   * entry's take. An already-captured live entry can still receive its own take after removal.
+   * module binds or fails before `table.load` is asked.
+   * Placement during `load`, including nested loads, does not itself select a record. A qualifying `require` take while
+   * the import is pending does: the import then gets the module that Bun's require cache holds when its record is made,
+   * whoever put it there (or Bun's own keyed file read when the cache is empty and no user hook decided the import). An
+   * unmarked adopted record with no source stays unloaded, so a later fresh import fails as native does.
+   * Ordinary pre-table reuse remains separate and may avoid `load`. A take qualifies only where that `require`'s record
+   * gets a table's own CommonJS answer, through the `require`'s own fetch or its binder fetch. CommonJS text, data and
+   * handler takes do not qualify.
+   * A typed entry, removed replacement entry or retired lease receives no other entry's take; a provisional untyped
+   * dynamic root receives only a qualifying take for its key. An already-captured live entry can still receive its own
+   * take after removal.
    * Only load tables may answer this shape; invalid namespaces refuse before loading.
    */
   type TableAnswer = Contents | { loader: "commonjs"; exports: unknown; namespace?: Record<string, unknown> };

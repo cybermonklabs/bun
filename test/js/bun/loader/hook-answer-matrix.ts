@@ -9715,8 +9715,6 @@ const S = {
   load: null, keyOf: null, drop: () => {}, pending: [], pendingCount: 0, hookSync: false, skipImportAgain: false,
 };
 const operandA = (!c.named && c.placer === "require" && c.kind === "placed" && c.route === "require") ||
-  c.named === "carrier/entry-captured-before-removal" ||
-  c.named === "carrier/pending-take-cache-absent-at-settle" ||
   c.named?.startsWith("carrier/replaced-by-module-") || c.named?.startsWith("carrier/persistent-provider-") ||
   (c.named?.startsWith("carrier/consumed/") && /restored|\/new$|\/remove-in-|\/replace-in-|\/claimed-pending\//.test(c.named));
 const prebodyOperand = c.named?.startsWith("carrier/consumed/") ||
@@ -9902,6 +9900,8 @@ const freshLoad = (key, user, n) => {
   captureA();
   return answerOf(runFile(path, { exports: {} }));
 };
+// Oh My Pi's loadForLoad: a user hook's decision goes back unchanged; an undecided fetch gets the table's own answer.
+const forwardLoad = (key, user, n) => (user !== null ? user : freshLoad(key, user, n));
 async function requestImport(meanwhile, target = id) {
   const pending = import(target);
   await meanwhile?.();
@@ -10026,7 +10026,13 @@ async function generated() {
     });
   if (route === "import")
     await requestImport(
-      placer === "require" && (moment === "before-load" || moment === "during-load") && !c.cap ? innerRequire : null,
+      placer === "require" && !c.cap
+        ? moment === "before-load" || moment === "during-load"
+          ? innerRequire
+          : moment === "nested"
+            ? duringLoad
+            : null
+        : null,
     );
   else {
     requestRequire();
@@ -10115,29 +10121,25 @@ function removeEntry(name) {
   Bun.plugin.clearAll();
   for (const install of installers) install();
 }
-async function carrierTakeAtTable(getter = false, take = true) {
+async function carrierTakeAtTable(take = true, forward = false) {
   S.extra.stages = [];
   pendingHook(/\/r\.js$/, path);
-  if (c.cap)
+  if (c.cap && forward) S.load = forwardLoad;
+  else if (c.cap)
     S.load = (key, user, n) => {
       if (key !== id) return null;
       if (S.innerRequiring) return freshLoad(key, user, n);
       S.extra.stages.push({ at: "outer-load", cacheAbsent: !(id in require.cache), user: user?.loader ?? null });
-      const act = () => {
-        S.extra.stages.push({ at: getter ? "answer-loader-getter" : "inside-load", cacheAbsent: !(id in require.cache) });
-        if (take) innerRequire();
-        else placeB(true, { answer: true });
-      };
-      if (!getter) act();
-      return getter
-        ? { get loader() { act(); return "commonjs"; }, exports: { outer: true } }
-        : answerOf({ outer: true });
+      S.extra.stages.push({ at: "inside-load", cacheAbsent: !(id in require.cache) });
+      if (take) innerRequire();
+      else placeB(true, { answer: true });
+      return answerOf({ outer: true });
     };
   await requestImport(async () => {
     await nextTask();
     S.extra.pendingStatic = S.pendingCount;
     S.extra.cacheBeforeSettle = !(id in require.cache);
-    if (!c.cap) {
+    if (!c.cap || forward) {
       if (take) innerRequire();
       else placeB(true, { answer: true });
     }
@@ -10146,24 +10148,14 @@ async function carrierTakeAtTable(getter = false, take = true) {
 }
 async function carrierPendingTake(remove = false, take = true) {
   S.extra.stages = [];
-  let outerLoads = 0;
-  pendingHook(/\/r\.js$/, path);
-  if (c.cap)
-    S.load = (key, user, n) => {
-      if (key !== id) return null;
-      if (S.innerRequiring) {
-        captureA();
-        if (remove) {
-          removeEntry(id);
-          S.extra.stages.push({ at: "binder-load-after-removal", cacheAbsent: !(id in require.cache) });
-        }
-        return freshLoad(key, user, n);
-      }
-      S.extra.stages.push({ at: ++outerLoads === 1 ? "old-outer-load" : "replacement-outer-load", cacheAbsent: !(id in require.cache), user: user?.loader ?? null });
-      require.cache[id] = take ? S.A : S.B;
-      S.extra.stages.push({ at: "restore-cache", isA: observeRsCache("restore-cache", entry => entry === S.A, "A") });
-      return answerOf({ outer: true });
-    };
+  let removed = false;
+  pendingHook(/\/r\.js$/, path, "fulfill", () => {
+    if (!remove || removed) return;
+    removed = true;
+    removeEntry(id);
+    S.extra.stages.push({ at: "require-hook-after-removal", cacheAbsent: !(id in require.cache) });
+  });
+  if (c.cap) S.load = forwardLoad;
   await requestImport(async () => {
     await nextTask();
     S.extra.pendingStatic = S.pendingCount;
@@ -10830,8 +10822,8 @@ const NAMED = {
   },
   "carrier/entry-captured-before-removal": () => carrierPendingTake(true),
   "carrier/take-inside-table-load": () => carrierTakeAtTable(),
-  "carrier/take-inside-answer-validation-getter": () => carrierTakeAtTable(true),
-  "carrier/take-inside-table-load/no-take": () => carrierTakeAtTable(false, false),
+  "carrier/take-inside-answer-validation-getter": () => carrierTakeAtTable(true, true),
+  "carrier/take-inside-table-load/no-take": () => carrierTakeAtTable(false),
   "carrier/pending-take-cache-absent-at-settle": () => carrierPendingTake(),
   "carrier/pending-take-cache-absent-at-settle/no-take": () => carrierPendingTake(false, false),
   "carrier/sync-no-hook-read-for-itself": () => carrierSyncReadForItself(),
@@ -10887,6 +10879,7 @@ const NAMED = {
   "carrier/abandoned-rejected": () => pendingImport({ target: entryId, settles: "reject" }),
   "carrier/abandoned-removed": () =>
     pendingImport({
+      load: forwardLoad,
       target: entryId,
       meanwhile: () => {
         innerRequire();
@@ -11752,7 +11745,7 @@ export function resolveRsObservations(role: string, run: ChildRun, probes: Recor
 }
 
 const RS_CARRIER_CONTRACT =
-  "repair v6 section 2.5; d6c2d5d8 and cfc3fb2b: ordinary pre-table reuse; exact captured-entry CommonJS take selects post-table reuse even with an empty cache; 956f7990: consume each acquired require decision once, preserving native refetch";
+  "d6c2d5d8 and cfc3fb2b: ordinary pre-table reuse; a qualifying CommonJS-answer take on an exact captured JavaScript entry or provisional untyped dynamic root selects the cache module at record making (with a hook decision, a deferred bridge reads the cache even if empty; with no hook decision and an empty cache when load returns, Bun reads the key's file itself under load's text number without asking load again); 956f7990: consume each acquired require decision once, preserving native refetch";
 const RS_N2_CELLS = ["carrier/consumed/fetching-pending/table-data", "carrier/consumed/fetching-pending/lazy-cjs-text",
   "carrier/consumed/fetching-pending/lazy-cjs-throw"];
 const RS_N2_RULE =
@@ -12022,15 +12015,11 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
   const anchors = ["carrier/pending-hook-commonjs", "carrier/two-dynamic-roots", "carrier/late-fulfill-after-replacement",
     "carrier/stale-earlier-import-binder", "carrier/removed-and-collected",
     "carrier/static-beside-dynamic-root", "carrier/static-and-sync-refetch", "carrier/drop-while-pending",
-    "carrier/never-settles-continuation-collected", "carrier/abandoned-rejected", "carrier/late-reject-after-replacement",
-    "carrier/abandoned-removed"];
-  const tableTake = name === "carrier/take-inside-table-load" || name === "carrier/take-inside-answer-validation-getter";
-  const tableNoTake = name === "carrier/take-inside-table-load/no-take";
-  const pendingTake = name === "carrier/pending-take-cache-absent-at-settle";
-  const pendingNoTake = name === "carrier/pending-take-cache-absent-at-settle/no-take";
-  const removed = name === "carrier/entry-captured-before-removal";
+    "carrier/never-settles-continuation-collected", "carrier/abandoned-rejected", "carrier/late-reject-after-replacement"];
+  const tableTake = name === "carrier/take-inside-table-load";
+  const noTake = name === "carrier/take-inside-table-load/no-take";
   const sync = name === "carrier/sync-no-hook-read-for-itself";
-  if (!anchors.includes(name ?? "") && !tableTake && !tableNoTake && !pendingTake && !pendingNoTake && !removed && !sync)
+  if (!anchors.includes(name ?? "") && !tableTake && !noTake && !sync)
     return undefined;
   const carrierModule = module(value);
   const outer = { namespace: [["default", { json: { outer: true } }], ["outer", true]] };
@@ -12043,9 +12032,7 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
   const never = name === "carrier/never-settles-continuation-collected";
   const rejected = name === "carrier/abandoned-rejected";
   const lateRejected = name === "carrier/late-reject-after-replacement";
-  const abandoned = name === "carrier/abandoned-removed";
-  const noTake = tableNoTake || pendingNoTake;
-  const staticRequest = late || lateRejected || tableTake || noTake || pendingTake || removed || sync || stale || refetch || dropped;
+  const staticRequest = late || lateRejected || tableTake || noTake || sync || stale || refetch || dropped;
   const cacheName = stale ? "other" : noTake ? "B" : "A";
   const identity: Record<string, boolean | null> = {
     "A~B": null, "A~entry": true, "B~entry": null,
@@ -12058,10 +12045,6 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
   if (stale) Object.assign(identity, {
     "A~entry": false, "default~req": false, "default~A:exports": false, "later~req": false,
   });
-  if (abandoned) {
-    for (const pair of Object.keys(identity)) identity[pair] = null;
-    identity["req~A:exports"] = true;
-  }
   if (never || rejected) Object.assign(identity, {
     "default~req": null, "default~A:exports": null, "default~entry:exports": null,
     "default~answered": null, "namespace~namespaceAgain": null,
@@ -12072,7 +12055,6 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
     "default~entry:exports": false, "default~answered": null, "B:exports~answered": null,
     "later~req": null, "later~B:exports": true, "later~answered": null,
   });
-  if (removed) identity["namespace~namespaceAgain"] = false;
   if (sync) Object.assign(identity, {
     "A~B": false, "B~entry": false, "req~B:exports": false,
     "default~B:exports": false, "B:exports~answered": false, "later~B:exports": false,
@@ -12084,28 +12066,12 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
   if (beside) extra = { static: result(through(ns)), "static~root": true };
   if (refetch) extra = { refetch: result(ns) };
   if (lateRejected) extra = { old: (native?.extra as Record<string, unknown> | undefined)?.old };
-  if (tableTake || tableNoTake) extra = {
+  if (tableTake || noTake) extra = {
     stages: [
       { at: "outer-load", cacheAbsent: true, user: "js" },
-      { at: name === "carrier/take-inside-answer-validation-getter" ? "answer-loader-getter" : "inside-load", cacheAbsent: true },
+      { at: "inside-load", cacheAbsent: true },
     ],
     pendingStatic: 1, cacheBeforeSettle: true,
-  };
-  if (pendingTake || pendingNoTake || removed) extra = {
-    stages: [
-      ...(removed ? [{ at: "binder-load-after-removal", cacheAbsent: true }] : []),
-      { at: "old-outer-load", cacheAbsent: true, user: "js" },
-      { at: "restore-cache", isA: !noTake },
-      ...(removed ? [
-        { at: "replacement-outer-load", cacheAbsent: true, user: "js" },
-        { at: "restore-cache", isA: true },
-      ] : []),
-    ],
-    pendingStatic: 1, cacheAfterTake: !removed && !noTake, cacheBeforeSettle: true,
-    ...(removed ? {
-      old: result(through(ns)), replacementPending: 2, cacheBeforeReplacementSettle: true,
-      replacement: result(through(outer)), "replacement-default~req": false, "replacement~old": false,
-    } : {}),
   };
   if (sync) extra = {
     stages: [
@@ -12114,24 +12080,24 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
     ],
     pendingStatic: 1, cacheBeforeSyncFetch: true, old: result(through(ns)),
   };
-  const hookCount = abandoned ? 5 : sync || refetch || dropped || never ? 3 :
-    late || lateRejected || removed || stale || beside || rejected ? 4 : two ? 3 :
-      tableTake || pendingTake ? 3 : noTake ? 1 : 2;
+  const hookCount = sync || refetch || dropped || never ? 3 :
+    late || lateRejected || stale || beside || rejected ? 4 : two ? 3 :
+      tableTake ? 3 : noTake ? 1 : 2;
   return {
-    request: abandoned ? result(through({ namespace: [] })) : never ? { pending: "pending" } :
+    request: never ? { pending: "pending" } :
       rejected ? native?.request : result(staticRequest ? through(noTake ? outer : ns) : ns),
     inner: noTake ? null : result(value),
     nested: null,
-    cache: abandoned ? null : { is: cacheName, ...carrierModule },
-    later: abandoned ? native?.later : result(value),
-    importedAgain: never ? { skipped: true } : rejected || abandoned ? { pending: "after 5000ms" } :
-      result(removed || noTake ? outer : ns),
-    cacheAtEnd: abandoned ? null : { is: cacheName, ...carrierModule },
+    cache: { is: cacheName, ...carrierModule },
+    later: result(value),
+    importedAgain: never ? { skipped: true } : rejected ? { pending: "after 5000ms" } :
+      result(noTake ? outer : ns),
+    cacheAtEnd: { is: cacheName, ...carrierModule },
     modules: {
       A: noTake ? null : carrierModule,
       B: noTake ? carrierModule : sync ? { ...carrierModule, loaded: false, exports: { json: { readForItself: true } } } : null,
     },
-    identity, evaluations: noTake ? 0 : stale || abandoned ? 2 : 1,
+    identity, evaluations: noTake ? 0 : stale ? 2 : 1,
     hookCalls: Array.from({ length: hookCount }, () => ({ path: "<dir>/r.js" })),
     tableCalls: [], extra,
   };
@@ -12172,8 +12138,6 @@ function rsCarrierExpectedCalls(cell: RsCell): Record<string, unknown>[] | undef
   if (name === "carrier/pending-hook-commonjs" || name === "carrier/two-dynamic-roots") want = [load(1)];
   else if (name === "carrier/late-fulfill-after-replacement" || name === "carrier/late-reject-after-replacement")
     want = [...entry("e.mjs"), ...entry("e2.mjs"), load(1)];
-  else if (name === "carrier/entry-captured-before-removal")
-    want = [...entry("e.mjs"), load(1), load(2), ...entry("e2.mjs"), load(3)];
   else if (name === "carrier/stale-earlier-import-binder" || name === "carrier/removed-and-collected")
     want = [...entry("e.mjs"), ...entry("e2.mjs"), load(1), load(2)];
   else if (name === "carrier/sync-no-hook-read-for-itself")
@@ -12789,6 +12753,16 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
     if (!Bun.deepEquals(gotLoads, wantLoads))
       unequal["tableCalls.r.loads"] = { cap: gotLoads, want: wantLoads };
   }
+  if (cell.named === "binder/deleted-entry-keeps-handed-names") {
+    const gotCalls = rsCallbackView(k.tableCalls as Record<string, unknown>[]);
+    const wantCalls = [
+      { fn: "load", key: `<dir>/r.js?${Q}`, text: 1, user: null },
+      { fn: "load", key: `<dir>/r.js?${Q}`, text: 2, user: null },
+      { fn: "compiled", key: `<dir>/r.js?${Q}`, text: 1 },
+    ];
+    if (!Bun.deepEquals(gotCalls, wantCalls))
+      unequal["tableCalls.r"] = { cap: gotCalls, want: wantCalls };
+  }
   Object.assign(unequal, rsFileReadControl(cell, k, "cap", t));
   const wrongCalls = rsTableContract(k.tableCalls as { fn: string; key?: string; text?: number }[]);
   if (wrongCalls.length)
@@ -13100,6 +13074,7 @@ const RS_CATALOG_NEW: Record<string, true> = {
   "carrier/sync-no-hook-read-for-itself": true, "carrier/reentry-record-first": true,
 };
 const RS_CATALOG_CHANGED: Record<string, true> = {
+  "carrier/abandoned-removed": true,
   "carrier/replaced-by-module-from-setup": true, "carrier/replaced-by-module-through-kept-build": true,
   "carrier/reentry-while-new": true,
 };
@@ -13191,7 +13166,8 @@ export function oracleCatalog() {
       (cell.route === "import" || cell.kind === "placed")) || name === "moved/published-then-load-puts-B";
     const u4DuringLoad = cell.id === "import/publish/during-load/placed/not-loaded";
     const removedBinder = name === "carrier/entry-removed-before-binder-selection" && !cell.nullLoad;
-    const changed = !!RS_CATALOG_CHANGED[name] || newFixture || worker || u3ChangedTwin || removedBinder || rsHookEsTwin(cell);
+    const nestedBeforeBodyTwin = cell.route === "import" && cell.placer === "require" && cell.moment === "nested";
+    const changed = !!RS_CATALOG_CHANGED[name] || newFixture || worker || u3ChangedTwin || removedBinder || rsHookEsTwin(cell) || nestedBeforeBodyTwin;
     const expectedRecord: Record<string, unknown> = {};
     const fieldRules: Record<string, unknown>[] = [];
     const exclusions: { field: string; reason: string }[] = [];
@@ -13310,6 +13286,21 @@ export function oracleCatalog() {
         "e874dd1a (spec line 62): pre-table reuse or failure on an unmade key asks no table; native has no table.", []);
       rsCatalogSet(expectedRecord, "tableCalls", []);
     }
+    if (name === "binder/deleted-entry-keeps-handed-names") {
+      const prior = fieldRules.findIndex(entry => entry.field === "tableCalls");
+      if (prior >= 0) fieldRules.splice(prior, 1);
+      const priorExclusion = exclusions.findIndex(entry => entry.field === "tableCalls");
+      if (priorExclusion >= 0) exclusions.splice(priorExclusion, 1);
+      const wantCalls = [
+        { fn: "load", key: `<dir>/r.js?${Q}`, text: 1, user: null },
+        { fn: "load", key: `<dir>/r.js?${Q}`, text: 2, user: null },
+        { fn: "compiled", key: `<dir>/r.js?${Q}`, text: 1 },
+      ];
+      rule("tableCalls", "contract-literal",
+        "Own keyed file read after a qualifying take empties require.cache reports compiled under load's text number without asking load again.",
+        wantCalls);
+      rsCatalogSet(expectedRecord, "tableCalls", wantCalls);
+    }
     if (u4DuringLoad) {
       const u4Reason = "e874dd1a U4 contract (native-probe.txt hook.cjs; N-JSCommonJSModule.cpp:218,:732,:801; JSCommonJSModule.cpp:1508,:1755-1804): adoption marks a require-placed or source-holding record loaded and preserves loaded on any other record, including user-placed and makeModuleRecord records.";
       for (const field of ["cache.loaded", "cacheAtEnd.loaded", "modules.B.loaded"]) {
@@ -13381,6 +13372,8 @@ export function oracleCatalog() {
           ? "Changed fixture in both roles (131f155b): the hook answers with ES module text and places B, the table forwards the hook's answer, and the twin runs the same hook; retained records measure a table answer over a hook's text and a body twin, with hookCalls left out."
         : u3ChangedTwin
           ? "e874dd1a U3: twin runs the same pre-import placement as cap (under K when unloaded with plain-path filename per Rule 3), and pre-table reuse/failure asserts tableCalls: []."
+        : nestedBeforeBodyTwin
+          ? "Changed twin: runs nested require(r2.js) -> require(r.js) before r.js's body runs, matching the cap's load order."
         : newFixture ? "New fixture/control: no retained observation exists." :
         worker ? "Changed Worker observer records error events, handshake, close and child signal." :
           "Changed removal-only fixture: retained records and /load-null counterparts need new observations.",

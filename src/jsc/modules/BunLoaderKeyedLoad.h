@@ -41,7 +41,7 @@ public:
     static Ref<KeyedFetchIndex> create() { return adoptRef(*new KeyedFetchIndex); }
     void add(KeyedFetchLease&);
     void remove(uint64_t);
-    void took(JSC::ModuleRegistryEntry*, uint64_t);
+    void took(JSC::ModuleRegistryEntry* entry, const WTF::String& key, uint64_t order);
     void detach();
     size_t size() const { return m_items.size(); }
 
@@ -52,19 +52,22 @@ private:
 
 class KeyedFetchLease final : public WTF::RefCounted<KeyedFetchLease> {
 public:
-    static Ref<KeyedFetchLease> create(KeyedFetchIndex&, uint64_t, JSC::ModuleRegistryEntry*);
+    static Ref<KeyedFetchLease> create(KeyedFetchIndex&, uint64_t, JSC::ModuleRegistryEntry*, const WTF::String& provisionalKey);
     ~KeyedFetchLease();
     void retire();
     uint64_t token() const { return m_token; }
     uint64_t take() const { return m_take; }
     JSC::ModuleRegistryEntry* entry() const;
+    const WTF::String& provisionalKey() const { return m_provisionalKey; }
     bool captured() const { return m_captured; }
     void took(uint64_t order) { m_take = order; }
 
 private:
-    KeyedFetchLease(KeyedFetchIndex&, uint64_t, JSC::ModuleRegistryEntry*);
+    KeyedFetchLease(KeyedFetchIndex&, uint64_t, JSC::ModuleRegistryEntry*, const WTF::String& provisionalKey);
     RefPtr<KeyedFetchIndex> m_index;
     JSC::Weak<JSC::ModuleRegistryEntry> m_entry;
+    // Dynamic import() has no ModuleRegistryEntry while fetch runs, so untyped roots match takes by key.
+    WTF::String m_provisionalKey;
     uint64_t m_token;
     uint64_t m_take { 0 };
     bool m_captured;
@@ -377,10 +380,11 @@ void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF:
 // `binder` what Bun's own `require` keeps in its record, a CommonJS text (createCommonJSModule), a data value or a
 // replaced handler's exports (requireBinderTakes), reading the file first as Bun's own `require` does where that
 // `require` bound the entry without reading it (GlobalObject::requireBinderReads), and gives the entry anything else.
-// An import's fetch gives a record of the key that supersedes it in place of its answer (supersedingRecord). For an
-// untyped import of an unmade key with a non-require-placed JSCommonJSModule already in `require.cache`, user `onLoad`
-// hooks run first and win directly without asking `table.load`; when no hook answers, that cached module binds without
-// asking `table.load`.
+// An import's fetch gives a record of the key that supersedes it in place of its answer (supersedingRecord), or falls
+// back to Bun's own keyed read under load's text number when a qualifying take leaves an undecided import's cache
+// empty. For an untyped import of an unmade key with a non-require-placed JSCommonJSModule already in `require.cache`,
+// user `onLoad` hooks run first and win directly without asking `table.load`; when no hook answers, that cached module
+// binds without asking `table.load`.
 template<bool allowPromise>
 JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, JSCommonJSModule* target, JSCommonJSModule* binder, std::optional<ResolvedFile>* = nullptr, HookCallFailure* = nullptr, bool* retiredToVirtual = nullptr, JSC::ScriptFetchParameters::Type rawType = JSC::ScriptFetchParameters::Type::JavaScript, JSC::JSValue originalSpecifier = {});
 
