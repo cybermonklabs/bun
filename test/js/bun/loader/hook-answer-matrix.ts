@@ -13859,11 +13859,16 @@ export function oracleCatalog() {
         reason: "Question-free native twin: a graph subject under a ? directory is compared with native Bun's same layout without ?, through an explicit path map.",
         newObservationRequirements: ["The twin under the question-free layout: requests, user hooks, bodies, children, identities, unhandled rejections, exit code, signal and stderr. Its observation alone supplies the expectation; no retained twin or cap value stands for it."],
         provenance: "33e1c6b1 commit-1 oracle (spec v71 R1's eighth difference); repair-v6 sections 2.6 and 2.8 question-free twins with an explicit path map." });
+    if (/^R11-(js|json)\/query-dir\/[^/]+\/none\//.test(cell.id))
+      changedNonRsCells.push({ family: "missing-file", id: cell.id,
+        reason: "Plain-path twin: Bun's own require of the written path in the ?-free layout, with the same extension handler, gives the handler call and the recorded child; only the child's name is the catalogued K, since native cannot load a real path holding ?.",
+        newObservationRequirements: ["The twin makes no native-key-request and calls the handler once, on the ?-free real path, and its owner records that child. Requests, user hooks, bodies, children, identities and unhandled rejections are compared through the path map."],
+        provenance: "7690eebc (the R11-js query-dir rows: a new plain-path twin with the same handler, by f97092c8's rule; the 9 query-dir rows' name is the catalogued K); 15659f19 (the R11-json query-dir twin with the user wrapper); 6d8798f1; member19-not-explained-67-same-k-evidence.tar.gz@v1." });
     if (cell.id.startsWith("R11-canonical/"))
       changedNonRsCells.push({ family: "missing-file", id: cell.id,
         reason: "Canonical saved-handler control: requireStep/requireUnderKey on the real-path key containing physical ?.",
-        newObservationRequirements: ["loadKeys canonical key; extension hook real-path filename; requests, children, bodies."],
-        provenance: "repair-v6 section 2.8 R11 canonical saved-handler controls; OMP canonical query routing account." });
+        newObservationRequirements: ["loadKeys canonical key; extension hook real-path filename; requests, bodies; the child's id and its require.cache key."],
+        provenance: "repair-v6 section 2.8 R11 canonical saved-handler controls; OMP canonical query routing account; 7690eebc check 1: module.id, the cache key and the child id compared for .js and .json." });
     if (cell.family === "flag-twin")
       changedNonRsCells.push({ family: "missing-file", id: cell.id,
         reason: "New --preserve-symlinks twin for file onLoad hook paths.",
@@ -15273,6 +15278,7 @@ const tableCalls = [];
 const loadKeyCalls = [];
 const unhandled = [];
 const children = {};
+const cacheKeys = {};
 const seen = new Map();
 process.on("unhandledRejection", error => unhandled.push(describeError(error)));
 class HookError extends Error {}
@@ -15352,6 +15358,7 @@ function printRecord(exiting) {
     loadKeys: loadKeyCalls,
     bodies: globalThis.bodies,
     ...(c.observeFileLoads ? { fileLoads: globalThis.fileLoads } : {}),
+    ...(c.observeCacheKeys ? { cacheKeys } : {}),
     children,
     unhandled,
     identity: identity(),
@@ -15737,6 +15744,9 @@ async function run(op) {
     }
     case "children":
       children[op.owner] = owner(op.owner).module.children.map(child => child.id);
+      if (c.observeCacheKeys)
+        cacheKeys[op.owner] = owner(op.owner).module.children.map(child =>
+          Object.keys(req.cache).filter(key => req.cache[key] === child));
       return;
     case "place": {
       const module = new Module(keyOf(op.path));
@@ -15899,6 +15909,7 @@ type MfConfig = {
   makeTarget?: string;
   requestBodyCounts?: boolean;
   observeFileLoads?: boolean;
+  observeCacheKeys?: boolean;
 };
 type MfProgram = { config: MfConfig; files: Record<string, string> };
 type MfRole = "cap" | "twin";
@@ -16261,6 +16272,7 @@ type MfRecord = {
   loadKeys: string[];
   bodies: Record<string, number>;
   fileLoads?: { file: string; id: string }[];
+  cacheKeys?: Record<string, string[][]>;
   children: Record<string, string[]>;
   unhandled: Record<string, unknown>[];
   identity: Record<string, boolean>;
@@ -17531,9 +17543,20 @@ for (const cell of mfCells) {
   const savedHandler = ["R11-js", "R11-json"].includes(route);
   const postDropRoute = ["R9", "R10"].includes(route);
   if (!savedHandler && !postDropRoute) continue;
-  const linkQuery = savedHandler && state === "query-dir" && user === "none" && ["none", "vanish", "in-hook"].includes(change);
+  if (savedHandler && state === "query-dir" && user === "none") {
+    // The twin is Bun's own require of the written path in the ?-free layout with the same extension handler, which
+    // runs on the file's real path and records that child (7690eebc); only the child's name is the catalogued K.
+    const real = `<dir>/${cell.shape.programs.twin.config.links.find(([link]) => link === cell.subject)![1]}`;
+    cell.twinCheck = twin => {
+      same("twin self-check", "setup", twin.setup, [], "Bun's own require of the written path, with no request of K");
+      same("twin self-check", "hooks.extension", twin.hooks.filter(call => call.hook === "extension"),
+        [{ hook: "extension", path: real, role: "user" }], "the handler runs on the file's real path");
+      same("twin self-check", "children", twin.children, { "o.cjs": [real] }, "the owner records that child");
+    };
+    continue;
+  }
   const dropped = state === "present" && change === "none" && ["drop-between", "hook-drops", "resolve-drops"].includes(user);
-  if (!linkQuery && !dropped) continue;
+  if (!dropped) continue;
   const ops = cell.shape.programs.twin.config.ops;
   const dropStage = postDropRoute && dropped
     ? ({ "drop-between": "loadKey", "hook-drops": "onResolve", "resolve-drops": "resolve" } as const)[user] : undefined;
@@ -17592,6 +17615,7 @@ for (const route of ["R11-js", "R11-json"]) {
     p.config.table!.subject = physical;
     p.config.table!.map[`./sub/${file}`] = { key: physical };
     p.config.ops = [mfOwned("request", `./sub/${file}`, "saved-step"), { op: "children", owner: "o.cjs" }];
+    p.config.observeCacheKeys = true;
     if (role === "twin") p.config.ops = [
       { op: "owned", name: "request", owner: "o.cjs", spec: `./${physical}`, loadKey: "saved-step" },
       { op: "children", owner: "o.cjs" },
@@ -17673,6 +17697,7 @@ function mfCompared(cell: MfCell, record: MfRecord, category: "setup" | "twin se
     hooks: record.hooks.filter(call => call.role === "user").map(({ role: _, ...call }) => call),
     bodies,
     ...(cell.shape.programs.cap.config.observeFileLoads ? { fileLoads: record.fileLoads } : {}),
+    ...(cell.shape.programs.cap.config.observeCacheKeys ? { cacheKeys: record.cacheKeys } : {}),
     children: record.children,
     identity: record.identity,
     unhandled: record.unhandled,
@@ -17775,6 +17800,8 @@ function mfJudge(cell: MfCell, twinRun: ChildRun, capRun: ChildRun, importerTwin
       const path = url ? load.id.slice(url.length) : load.id;
       return { ...load, id: url + (childKeys.get(path) ?? path) };
     });
+  for (const [owner, keys] of Object.entries(wanted.cacheKeys ?? {}))
+    wanted.cacheKeys![owner] = keys.map(entry => entry.map(key => childKeys.get(physical(key)) ?? physical(key)));
   const got = mfCompared(cell, cap, "setup");
   if (mfHasCompetingStaticImporters(cell)) {
     const candidates = importerTwins.map((run, index) => {
