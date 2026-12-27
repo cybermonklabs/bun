@@ -4474,7 +4474,7 @@ export async function main(asRole, loader, uninstrumented) {
       cache[T(cell.reach)] = placed;
     }
     if (form === "import") await awaitStep(name, () => import(T(cell.reach)));
-    else syncStep(name, () => req(T(cell.reach)));
+    else syncStep(name, () => req(cell.twinKeyRequire ? join(dir, cell.reach.slice(2)) + "?" + Q : T(cell.reach)));
   }
   if (!stopped) {
     await Promise.allSettled(answerPromises);
@@ -4888,6 +4888,19 @@ function expectedRv11Twin(cell: Cell, program: Program, twin: ChildRecord, messa
         keyedChildren.has(child.id) ? { ...child, id: `${child.id}?${Q}` } : child,
       );
   }
+  // Where the twin requests what the cell's code writes, its own names stand: the step's requireStep(P) names P, and
+  // the require of K that both write character for character names K (0f1ddc3e, fd6daf6f item 2).
+  if (twinRequestsKey(cell)) {
+    const ownNames = new Set([
+      "reach[require]",
+      ...program.ops.filter(op => op.op === "step" && op.s).map(op => op.s!),
+    ]);
+    for (const step of want.steps)
+      if (ownNames.has(step.name)) step.error = structuredClone(stepOf(twin, step.name, "twin self-check").error);
+    want.unhandled = want.unhandled.map((entry, n) =>
+      ownNames.has(String(entry.step)) ? structuredClone(twin.unhandled[n]) : entry,
+    );
+  }
   const messageSteps = pendingMessageSteps(cell, program, twin);
   if (messageSteps.length) {
     const target = rv11PendingRequireSteps(cell, program).find(entry => entry.step === messageSteps[0])!.target;
@@ -4900,6 +4913,13 @@ function expectedRv11Twin(cell: Cell, program: Program, twin: ChildRecord, messa
   }
   return want;
 }
+// The eager step cells' refused parse of a pending code-bad answer reaches unhandled as a BuildMessage that only a
+// native run of the same request can name, so their twin's require reach requests K as the cap's does.
+const twinRequestsKey = (cell: Cell) =>
+  cell.slot.form === "requireStep+requireUnderKey" &&
+  cell.mode === "pending" &&
+  cell.kind === "code-bad" &&
+  !cell.variant;
 const refPath = (ref: Ref) => `<dir>/${ref.slice(2)}${ref[0] === "K" ? "?" + Q : ""}`;
 const inFlight = (slot: Slot) => /^(es-entry-no-record|no entry)/.test(slot.state);
 const isDirect = (slot: Slot) => slot.state.startsWith("no entry");
@@ -4981,6 +5001,7 @@ function childConfig(cell: Cell, program: Program) {
     plainRecord: !!program.plainRecord,
     keyed: !!program.keyed,
     twinKeyString: !!program.twinKeyString,
+    twinKeyRequire: twinRequestsKey(cell),
     policy: program.policy ?? "each",
     first: program.first ?? null,
     keyOfStep: program.keyOfStep ?? null,
