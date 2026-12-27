@@ -2231,7 +2231,13 @@ for (const [form, route, first] of [
       { resolves: { "./throw.mjs": "throw.mjs" } },
     ),
   });
-  cross(slot, { name: "min", extra: { settled: ["code-bad"], pending: [] } }, setAside(slot, "require"));
+  // After the body threw, a hook's object answer is the require's own module, as Bun's own require serves it, and
+  // every other answer throws the body's error again (loader.d.ts registerLoad).
+  const aside = setAside(slot, "require");
+  const native = twinRule(noLoad("K:throw.mjs"), slot);
+  cross(slot, { name: "min", extra: { settled: ["code-bad"], pending: [] } }, (kind: string, mode: Mode) =>
+    kind === "obj-esm-default" ? native(kind, mode) : aside(kind, mode),
+  );
 }
 for (const [form, route, first] of [
   ["import", "5", "require"],

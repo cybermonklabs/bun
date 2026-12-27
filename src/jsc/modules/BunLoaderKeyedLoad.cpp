@@ -20,6 +20,7 @@
 
 #include <JavaScriptCore/AbstractModuleRecord.h>
 #include <JavaScriptCore/CodeBlock.h>
+#include <JavaScriptCore/CyclicModuleRecord.h>
 #include <JavaScriptCore/FunctionExecutable.h>
 #include <JavaScriptCore/JSArray.h>
 #include <JavaScriptCore/JSCInlines.h>
@@ -1403,6 +1404,12 @@ JSValue requireImportedRecord(Zig::GlobalObject* globalObject, JSModuleLoader* l
     Identifier identifier = Identifier::fromString(vm, key);
     auto* entry = loader->getRegisteredMayBeNull(identifier, ScriptFetchParameters::Type::JavaScript);
     if (!entry || entry->status() == ModuleRegistryEntry::Status::New || globalObject->m_loadTables.recordInMaking(key))
+        return {};
+    // A record whose module body threw answers no `require` (loader.d.ts registerLoad): requireLoadRecord serves it as
+    // Bun's own `require`, so a hook's object answer is the require's own module and anything else throws the body's
+    // error again.
+    auto* cyclic = dynamicDowncast<CyclicModuleRecord>(entry->record());
+    if (cyclic && cyclic->evaluationError())
         return {};
     // requireLoadRecord then serves the `require`, decided or not, as it serves one of a key with no import entry.
     bool unplaced = requireRecordUnplaced(globalObject, entry, target, key);

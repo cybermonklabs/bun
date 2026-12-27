@@ -441,7 +441,10 @@ declare module "bun:loader" {
    * handling for that request. Any error fails the request as it fails Bun's own: a throw, a rejected answer,
    * an answer that Bun refuses, code that does not compile, a throwing `__esModule` or `default` getter of an object
    * that a `require` meets, or for a `require` any promise. Otherwise the answer's value is not used, and it gets no
-   * text number, `compiled` report or table call. A record that is not marked loaded and holds no text, such as one
+   * text number, `compiled` report or table call. An ES record whose module body threw is the exception for a
+   * `require`, which goes on as Bun's own `require` does: a hook's object answer is the `require`'s exports, in a
+   * module of its own that Bun's require cache then holds, and any other answer, or no matching hook, throws the body's
+   * error again. A record that is not marked loaded and holds no text, such as one
    * that a `require` of the key has not filled yet, one that a replaced `Module._extensions` handler finished without
    * running the file, or one that user code marked not loaded, fails an import that a hook decided with Bun's error;
    * Bun's require cache keeps the record only when Bun's own `require` placed it, so a record user code made leaves the
