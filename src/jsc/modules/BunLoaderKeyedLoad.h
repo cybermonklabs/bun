@@ -331,14 +331,8 @@ private:
     LoadTables* m_tables { nullptr };
 };
 
-// Whether Bun's own virtual-module path serves `key`, a key whose query a live load holds: `key` is a name that a table
-// answered while it was registered (LoadTables::isVirtualKey), or the name of a build.module() or mock.module() module
-// that a load did not make and that the load gives no file of its graph (`table.keyOf` of its plain path answers
-// another key or null). The table is never asked to claim a name that resolve already left to its registered
-// provider. Otherwise, a key that a load made or that the load gives a file of its graph is the load's, whatever
-// module a user registered under that name. Either decision is kept for the realm (LoadTables::recordVirtualKey,
-// recordMadeKey), also once the table is dropped. A throw of `keyOf`, or a TypeError for a non-string answer, is left
-// pending.
+// Whether Bun's virtual-module path serves a registered name that no load made. A provider registered before the
+// request cannot be claimed by a later keyOf call; the virtual-key record survives the table.
 bool servesVirtualModule(Zig::GlobalObject*, const WTF::String& key);
 
 // fetchESMSourceCode, before any table, for an untyped request of `key`, a key that a load made
@@ -347,8 +341,8 @@ bool servesVirtualModule(Zig::GlobalObject*, const WTF::String& key);
 // value when the cache holds no such record. No table is asked. File hooks use the resolved file while a live load
 // holds the query and keep the key itself with none. Their settled answer keeps native import handling: a throw, a
 // rejected answer, one that Bun refuses or code that does not compile fails the request, as it fails Bun's own load;
-// otherwise the record answers, and one that is not marked loaded and holds no text fails the request with Bun's error
-// and stays in the require cache (requiredCommonJSModuleSource). An object answer's exports are read when the
+// otherwise the record answers. A bodyless record not marked loaded fails with Bun's error; only a record Bun's
+// own require placed stays in its require cache. An object answer's exports are read when the
 // request's module record is made, as Bun's own import reads them, so a getter's error fails that record and the key
 // keeps it, as natively (requiredCommonJSModuleSourceReadingAnswer). `referrer` is the importer, as Bun's own import
 // passes it. Where nothing answered, no hook deciding the import and the record being Bun's own read of the file
@@ -360,16 +354,10 @@ bool servesVirtualModule(Zig::GlobalObject*, const WTF::String& key);
 JSC::JSValue fetchRequiredRecord(Zig::GlobalObject*, JSC::JSString* specifier, const WTF::String& key, BunString* referrer, bool& ownRead, std::optional<ResolvedFile>&, HookCallFailure* = nullptr);
 
 // A nonempty result completes the require or binds its JavaScript entry; an acquired decision is never replayed.
-JSC::JSValue requireImportedRecord(Zig::GlobalObject*, JSC::JSModuleLoader*, JSCommonJSModule* target, const WTF::String& key, BunString* referrer);
+JSC::JSValue requireImportedRecord(Zig::GlobalObject*, JSC::JSModuleLoader*, JSCommonJSModule* target, const WTF::String& key, BunString* referrer, JSC::JSValue originalSpecifier);
 
-// For a `require` of `id` that met `answer`, a pending answer of the user's `file` `onLoad` hooks, which may have been
-// asked about another path, the key's resolved file: throws Bun's own TypeError for an async module, which names `id`,
-// the id that the `require` requested, as Bun's own `require` refuses such an answer, and, as Bun's own `require` still
-// does, gives the answer to Bun's own handling of it (handlePendingVirtualModuleResult) under `id`, with `referrer` as
-// Bun's own `require` passes it. Once the answer settles, that handling validates its value and compiles its contents,
-// and runs nothing; a refused value, contents that do not compile or the answer's rejection reject a promise that
-// nothing handles. No table is asked.
-void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF::String& id, BunString* referrer);
+// Delayed validation and compilation keep `id`; the immediate refusal names the written operand's native path/query.
+void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF::String& id, BunString* referrer, JSC::JSValue originalSpecifier = {});
 
 // fetchESMSourceCode: the source of a module under a registered key or of a load's own `node:module` record, or the
 // empty value when `specifier` is neither, or is a key that Bun's own virtual-module path serves (servesVirtualModule;
@@ -387,7 +375,7 @@ void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF:
 // `require` bound the entry without reading it (GlobalObject::requireBinderReads), and gives the entry anything else.
 // An import's fetch gives a record of the key that supersedes it in place of its answer (supersedingRecord).
 template<bool allowPromise>
-JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, JSCommonJSModule* target, JSCommonJSModule* binder, std::optional<ResolvedFile>* = nullptr, HookCallFailure* = nullptr, bool* retiredToVirtual = nullptr, JSC::ScriptFetchParameters::Type rawType = JSC::ScriptFetchParameters::Type::JavaScript);
+JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, JSCommonJSModule* target, JSCommonJSModule* binder, std::optional<ResolvedFile>* = nullptr, HookCallFailure* = nullptr, bool* retiredToVirtual = nullptr, JSC::ScriptFetchParameters::Type rawType = JSC::ScriptFetchParameters::Type::JavaScript, JSC::JSValue originalSpecifier = {});
 
 // fetchKeyedSource, requireLoadRecord and fetchCommonJSModule, as a `require`'s record takes its result from a user
 // hook's decision (on fetchCommonJSModule's route also from a `build.module()` module): stamps `record` with the realm's

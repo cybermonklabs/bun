@@ -759,7 +759,8 @@ JSValue fetchCommonJSModule(
     JSValue specifierValue,
     String specifierWtfString,
     BunString* referrer,
-    BunString* typeAttribute)
+    BunString* typeAttribute,
+    JSValue originalSpecifier)
 {
     void* bunVM = globalObject->bunVM();
     auto& vm = JSC::getVM(globalObject);
@@ -780,7 +781,7 @@ JSValue fetchCommonJSModule(
     // A key that a load made keeps the ES record that an import made: a table's answer could give the `require` another
     // module (BunLoaderKeyedLoad.h requireImportedRecord).
     if (!typeAttribute && !target->moduleGraph() && globalObject->m_loadTables.hasOwnedKeys() && globalObject->m_loadTables.isOwnedKey(specifierWtfString)) {
-        JSValue imported = Bun::requireImportedRecord(globalObject, loader, target, specifierWtfString, referrer);
+        JSValue imported = Bun::requireImportedRecord(globalObject, loader, target, specifierWtfString, referrer, originalSpecifier);
         RETURN_IF_EXCEPTION(scope, {});
         if (imported)
             RELEASE_AND_RETURN(scope, imported);
@@ -789,7 +790,7 @@ JSValue fetchCommonJSModule(
     // A key of a registered load, such as the one the plain table's `record` named for a plain path, is made through
     // the load's table (BunLoaderPlainLoad.h).
     if (!target->moduleGraph() && globalObject->m_loadTables.hasTables()) {
-        JSValue loadRecord = Bun::requireLoadRecord(globalObject, target, specifierWtfString, referrer, typeAttribute);
+        JSValue loadRecord = Bun::requireLoadRecord(globalObject, target, specifierWtfString, referrer, typeAttribute, originalSpecifier);
         RETURN_IF_EXCEPTION(scope, {});
         if (loadRecord)
             RELEASE_AND_RETURN(scope, loadRecord);
@@ -961,7 +962,7 @@ JSValue fetchCommonJSModule(
         }
     }
 
-    return fetchCommonJSModuleNonBuiltin<false>(bunVM, vm, globalObject, &specifier, specifierValue, referrer, typeAttribute, res, target, specifierWtfString, BunLoaderTypeNone, scope);
+    RELEASE_AND_RETURN(scope, fetchCommonJSModuleNonBuiltin<false>(bunVM, vm, globalObject, &specifier, specifierValue, referrer, typeAttribute, res, target, specifierWtfString, BunLoaderTypeNone, scope));
 }
 
 template<bool isExtension>
@@ -1160,7 +1161,8 @@ static JSValue fetchESMSourceCodeBody(
     BunString* typeAttribute,
     ScriptFetchParameters::Type rawType,
     JSCommonJSModule* binder,
-    Zig::GlobalObject::KeyedNewClaimFrame& claim)
+    Zig::GlobalObject::KeyedNewClaimFrame& claim,
+    JSValue originalSpecifier)
 {
     void* bunVM = globalObject->bunVM();
     auto& vm = JSC::getVM(globalObject);
@@ -1230,7 +1232,7 @@ static JSValue fetchESMSourceCodeBody(
     // A module under a registered key is loaded through its load's table (BunLoaderKeyedLoad.h).
     if (!ownRead && globalObject->m_loadTables.hasTables() && !graph) {
         bool retiredToVirtual = false;
-        JSValue keyed = Bun::fetchKeyedSource<allowPromise>(globalObject, specifier, referrer, typeAttribute, nullptr, binder, &file, &callFailure, &retiredToVirtual, rawType);
+        JSValue keyed = Bun::fetchKeyedSource<allowPromise>(globalObject, specifier, referrer, typeAttribute, nullptr, binder, &file, &callFailure, &retiredToVirtual, rawType, originalSpecifier);
         if (retiredToVirtual)
             claim.cleanupEligible = false;
         if (auto* exception = scope.exception()) {
@@ -1535,7 +1537,8 @@ static JSValue fetchESMSourceCode(
     BunString* referrer,
     BunString* typeAttribute,
     ScriptFetchParameters::Type rawType,
-    JSCommonJSModule* binder)
+    JSCommonJSModule* binder,
+    JSValue originalSpecifier)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1564,7 +1567,7 @@ static JSValue fetchESMSourceCode(
     }
     // Registry replacement must not let an optimized build recycle the captured cell before the identity check.
     EnsureStillAliveScope keepEntryAlive(frame.entry);
-    JSValue result = fetchESMSourceCodeBody<allowPromise>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute, rawType, binder, frame);
+    JSValue result = fetchESMSourceCodeBody<allowPromise>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute, rawType, binder, frame, originalSpecifier);
     if (scope.exception() && !vm.hasPendingTerminationException() && frame.cleanupEligible) {
         JSC::Strong<JSC::Exception> originalException(vm, scope.exception());
         JSValue errorValue = originalException->value();
@@ -1598,9 +1601,10 @@ JSValue fetchESMSourceCodeSync(
     BunString* referrer,
     BunString* typeAttribute,
     ScriptFetchParameters::Type rawType,
-    JSCommonJSModule* binder)
+    JSCommonJSModule* binder,
+    JSValue originalSpecifier)
 {
-    return fetchESMSourceCode<false>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute, rawType, binder);
+    return fetchESMSourceCode<false>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute, rawType, binder, originalSpecifier);
 }
 
 JSValue fetchESMSourceCodeAsync(
@@ -1613,7 +1617,7 @@ JSValue fetchESMSourceCodeAsync(
     BunString* typeAttribute,
     ScriptFetchParameters::Type rawType)
 {
-    return fetchESMSourceCode<true>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute, rawType, nullptr);
+    return fetchESMSourceCode<true>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute, rawType, nullptr, {});
 }
 }
 

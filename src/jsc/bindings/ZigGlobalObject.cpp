@@ -992,7 +992,7 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         }
     }
     EnsureStillAliveScope keepCapturedEntry(capturedEntry);
-    Zig::GlobalObject::RequireBinderFrame frame { binderParameters.get(), requireRecord, keyString, globalObject->m_requireBinderFrames, requireReads, hooksUnmatched, claimed, capturedEntry };
+    Zig::GlobalObject::RequireBinderFrame frame { binderParameters.get(), requireRecord, keyString, globalObject->m_requireBinderFrames, requireReads, hooksUnmatched, claimed, capturedEntry, callFrame->argument(3) };
     if (binderParameters)
         globalObject->m_requireBinderFrames = &frame;
     auto removeFrame = WTF::makeScopeExit([&] {
@@ -3128,7 +3128,7 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
         { BuiltinName::k_esmRegistryDelete, 2, functionEsmRegistryDelete },
         { BuiltinName::k_esmRegistryEvaluatedKeys, 1, functionEsmRegistryEvaluatedKeys },
         { BuiltinName::k_esmRegistryHasEvaluated, 2, functionEsmRegistryHasEvaluated },
-        { BuiltinName::k_esmLoadSync, 3, functionEsmLoadSync },
+        { BuiltinName::k_esmLoadSync, 4, functionEsmLoadSync },
         { BuiltinName::k_moduleQueryStart, 1, Bun::jsFunctionModuleQueryStart },
         { BuiltinName::k_beginCommonJSChild, 2, Bun::jsFunctionBeginCommonJSChild },
         { BuiltinName::k_makeErrorWithCode, 2, jsFunctionMakeErrorWithCode },
@@ -3168,7 +3168,7 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
     putDirectNativeFunction(vm, this, builtinNames.resolveSyncPrivateName(), 1, functionImportMeta__resolveSyncPrivate, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
     putDirectNativeFunction(vm, this, builtinNames.createInternalModuleByIdPrivateName(), 1, InternalModuleRegistry::jsCreateInternalModuleById, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
     // A stack taken while a module loads has the frame of one of these two. putDirectNativeFunction names them "anonymous".
-    putDirectNativeFunction(vm, this, builtinNames.requireCommonJSPrivateName(), 5, Bun::jsFunctionRequireCommonJS, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectNativeFunction(vm, this, builtinNames.requireCommonJSPrivateName(), 6, Bun::jsFunctionRequireCommonJS, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
     putDirectNativeFunction(vm, this, builtinNames.requireNativeModulePrivateName(), 1, Bun::jsFunctionRequireNativeModule, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
 
     putDirectNativeFunction(vm, this,
@@ -3988,11 +3988,13 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
         // A require's own fetch of the key whose import entry it binds (functionEsmLoadSync), or that fetch's result
         // where the require made it first.
         Bun::JSCommonJSModule* binder = nullptr;
+        JSValue originalSpecifier;
         for (auto* frame = static_cast<Zig::GlobalObject*>(globalObject)->m_requireBinderFrames; frame && parameters; frame = frame->prev) {
             if (frame->parameters == parameters.get() && frame->key == moduleKey) {
                 if (frame->fetched)
                     return frame->fetched;
                 binder = frame->record;
+                originalSpecifier = frame->originalSpecifier;
                 break;
             }
         }
@@ -4005,7 +4007,8 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
             &source,
             typeAttributeString.isEmpty() ? nullptr : &typeAttribute,
             parameters ? parameters->type() : ScriptFetchParameters::Type::JavaScript,
-            binder);
+            binder,
+            originalSpecifier);
         RETURN_IF_EXCEPTION(scope, rejectedInternalPromise(globalObject, scope.exception()->value()));
         if (auto* promise = dynamicDowncast<JSC::JSPromise>(result))
             return promise;

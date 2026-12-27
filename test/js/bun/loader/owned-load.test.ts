@@ -170,10 +170,11 @@ async function child(cwd: string, entry: string, exe = bunExe()): Promise<Run> {
 }
 
 async function pair(files: Record<string, string>, twin: string, cap: string) {
-  using dir = tempDir("owned-load", { ...FILES, ...files, "h.mjs": HELPER, "twin.mjs": TWIN + twin, "cap.mjs": CAP + cap });
+  using twinDir = tempDir("owned-load-twin", { ...FILES, ...files, "h.mjs": HELPER, "twin.mjs": TWIN + twin });
+  using capDir = tempDir("owned-load-cap", { ...FILES, ...files, "h.mjs": HELPER, "cap.mjs": CAP + cap });
   const [t, c] = await Promise.all([
-    child(String(dir), "twin.mjs", await officialTwinExe()),
-    child(String(dir), "cap.mjs"),
+    child(String(twinDir), "twin.mjs", await officialTwinExe()),
+    child(String(capDir), "cap.mjs"),
   ]);
   return { twin: t, cap: c };
 }

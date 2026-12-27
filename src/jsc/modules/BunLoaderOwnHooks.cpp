@@ -18,10 +18,13 @@ using namespace JSC;
 JSObject* wrapHook(Zig::GlobalObject* globalObject, JSObject* callback, Zig::NativeFunctionPtr call)
 {
     auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
     BunString name = Zig::BunStringEmpty;
     auto* wrapper = Zig::JSWrappingFunction::create(vm, globalObject, &name, call, callback);
+    RETURN_IF_EXCEPTION(scope, nullptr);
     // JSWrappingFunction gives its functions Object.prototype; this one is called like any function.
     wrapper->setPrototypeDirect(vm, globalObject->functionPrototype());
+    RETURN_IF_EXCEPTION(scope, nullptr);
     return wrapper;
 }
 

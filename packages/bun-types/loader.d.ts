@@ -77,6 +77,7 @@ declare module "bun:loader" {
    * its native effects. Every retained selector refuses after its callback exits.
    */
   export interface OwnedLoad {
+    /** Native require of the captured written specifier, including its pending-hook refusal. */
     require(): unknown;
     /**
      * {@link requireUnderKey} for this request, with its parent and arguments. While no live load holds the key's query,
@@ -387,8 +388,9 @@ declare module "bun:loader" {
    * that a `require` meets, or for a `require` any promise. Otherwise the answer's value is not used, and it gets no
    * text number, `compiled` report or table call. A record that is not marked loaded and holds no text, such as one
    * that a `require` of the key has not filled yet, one that a replaced `Module._extensions` handler finished without
-   * running the file, or one that user code marked not loaded, fails an import that a hook decided with Bun's error, and
-   * Bun's require cache keeps the record, so a later `require` gets it. A request with a `type` attribute gets its
+   * running the file, or one that user code marked not loaded, fails an import that a hook decided with Bun's error;
+   * Bun's require cache keeps the record only when Bun's own `require` placed it, so a record user code made leaves the
+   * cache on failure, as in Bun's own import. A request with a `type` attribute gets its
    * asset, as `table.load` says. Once the record is deleted, as from `require.cache`, the next request of the key loads
    * it again, through the table of its query or Bun's own load. Where nothing answered, an import is the exception: when
    * the record is a CommonJS record that Bun's own read of the file gave, through the load's null answer or Bun's own
@@ -432,10 +434,11 @@ declare module "bun:loader" {
     /**
      * What Bun loads for one of `paths`, by `import` or `require`, given the settled decision of the user's `file`
      * hooks for it, unchanged (`user`; null when none matched): Bun runs those hooks first, in registration order, and
-     * the first match decides. Bun serves the answer as it serves a hook's decision, except that its own answer of a
-     * data loader gives a `require` the parsed value as its `module.exports`, or the ES module of the path that the
-     * module loader already fetched, which Bun's own `require` binds without reading the file, so that answer is not
-     * parsed, and an import the data module, as the file would; null loads the file as Bun's own load does. Bun asks
+     * the first match decides. Bun serves the answer as it serves a hook's decision, except that for a `require` of a
+     * path whose ES module the module loader already fetched, its own text answer is neither parsed nor compiled and
+     * Bun's own `require` binds that module, and otherwise its own answer of a data loader gives a `require` the parsed
+     * value as its `module.exports` and an import the data module, as the file would; null loads the file as Bun's own
+     * load does. Bun asks
      * synchronously: an answer that is a promise is refused with a TypeError, and nothing is loaded. Bun does not ask
      * about a path that is the name of a `build.module()` or `mock.module()` module, which that module serves, as in
      * Bun's own load. A table that defines {@link PlainTable.record} is never asked.

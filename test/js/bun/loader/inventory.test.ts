@@ -231,22 +231,19 @@ const rows: Record<string, readonly Case[]> = {
         "an untyped import() and an import() with type json of the path",
       ],
     ).map(([layout, request]) => ["made key whose plain path is a symlink", layout, request, "fails as Bun's own"]),
-    ["key of the load", "build.module() name", "load's own import", "load's record"],
+    ["pre-registered build.module() provider", "resolve answer", "direct key", "without a keyOf claim"],
     ["host's import and require", "build.module() name that ends in the load's query", "load is not asked"],
     [
       "build.module() module with JavaScript source",
       "own import, import() and import.meta.require",
       "neither resolve nor require of the table is asked",
     ],
-    ...[
-      ["key that the live load gives a file of its graph", "the load's one record"],
-      ["names no file of its graph", "the virtual module, one object"],
-    ].flatMap(([key, gets]) =>
+    ...["keyOf would claim the file", "keyOf would return null"].flatMap(claim =>
       ["the load reaches it first", "a user hook answers it first"].map(when => [
-        "build.module() name",
-        key,
+        "pre-registered build.module() provider",
+        claim,
         when,
-        gets,
+        "provider without a table claim",
       ]),
     ),
     ...[
@@ -255,7 +252,7 @@ const rows: Record<string, readonly Case[]> = {
       "no table",
       "no table and a user onLoad hook of its file that answers an object module",
     ].map(after => [
-      "build.module() name",
+      "key made by runText before its first fetch",
       "require of its CommonJS file",
       "table is dropped",
       after,
@@ -272,7 +269,7 @@ const rows: Record<string, readonly Case[]> = {
       "import of the key gets the require's one record",
     ]),
     ...crossed(
-      ["build.module() name", "key that the load's resolve answers"],
+      ["key made by runText before its first fetch", "key that the load's resolve answers"],
       [
         "a new table under the same query whose load answers an object module, and a user onLoad hook of its file that answers one",
         "no table and a user onLoad hook of its file that answers an object module",
@@ -284,15 +281,9 @@ const rows: Record<string, readonly Case[]> = {
       after,
       "require of the key gets the import's one record",
     ]),
-    [
-      "build.module() name",
-      "require of its CommonJS file",
-      "table is dropped",
-      "import of the key with a type attribute gets the file's own text",
-      "load is not asked",
-    ],
+    ["key made by runText", "require", "table is dropped", "typed import", "without asking the replacement table"],
     ...crossed(
-      ["build.module() name", "key that the load's resolve answers"],
+      ["key made by runText before its first fetch", "key that the load's resolve answers"],
       [
         "CommonJS file's body throws, reached first by a require: once the table is dropped, a require of the key runs the body again and throws a new error",
         "CommonJS file's body throws, reached first by an import: once the table is dropped, a require of the key throws the first error again",
@@ -301,7 +292,7 @@ const rows: Record<string, readonly Case[]> = {
       ],
     ).map(([key, sequence]) => [key, sequence, "as Bun's own requests of the file do"]),
     ...crossed(
-      ["build.module() name", "key that the load's resolve answers"],
+      ["key made by runText before its first fetch", "key that the load's resolve answers"],
       refusedAnswers.map(answer => `no table and a user onLoad hook of its file that answers ${answer}`),
     ).flatMap(([key, after]) => [
       [
@@ -785,6 +776,14 @@ const rows: Record<string, readonly Case[]> = {
         ['package of type "module"', "package with no type"],
       ).map(([file, pkg]) => [file, pkg, `record naming K, ${writer}`, outcome]),
     ),
+    ...crossed(["fresh", "imported", "typed-imported"], ["plain", "key"]).map(([state, operand]) => [
+      "pending require diagnostics retain the written", operand, "operand with a", state, "entry",
+    ]),
+    ...crossed(["relative", "file-url"], ["with a query", "without a query"]).map(([form, query]) => [
+      "pending require diagnostics preserve a", form, "operand", query,
+      form === "relative" && query === "with a query" ? "its written query" : "the native plain path",
+    ]),
+    ["plain table's own code answer", "ES module the loader already fetched", "answer is not compiled"],
   ],
   "call-site": [
     ...crossed(

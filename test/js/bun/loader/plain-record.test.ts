@@ -1009,5 +1009,149 @@ for (const { writer, bodies, twin: twinReaches, cap: capReaches, asked, ...rest 
   }
 }
 
+for (const state of ["fresh", "imported", "typed-imported"] as const) {
+  for (const operand of ["plain", "key"] as const) {
+    test.concurrent(`pending require diagnostics retain the written ${operand} operand with a ${state} entry`, async () => {
+      const setup =
+        state === "imported"
+          ? `await import(P);`
+          : state === "typed-imported"
+            ? `await import(P, { with: { type: "text" } });`
+            : "";
+      const hook = `
+        const hooked = [];
+        const answers = [];
+        Bun.plugin({ name: "pending operand", setup(build) {
+          build.onLoad({ filter: /target\\.mjs(?:\\?.*)?$/ }, args => {
+            hooked.push(args.path);
+            const answer = (async () => { await null; return { contents: 'export default "hook";', loader: "js" }; })();
+            answers.push(answer);
+            return answer;
+          });
+        } });
+      `;
+      const request = `
+        const failed = await failure(() => require(${operand === "key" ? "K" : "P"}));
+        await Promise.allSettled(answers);
+        report({ failed, hooked });
+      `;
+      const { twin, cap } = await children(
+        setup + hook + request,
+        `keyedLoad("omp-context=1"); plainTable({ record: () => ({ key: K }) });` + setup + hook + request,
+        false,
+      );
+      const path = `<dir>/target.mjs${operand === "key" ? "?omp-context=1" : ""}`;
+      const failed = {
+        name: "TypeError",
+        message: `require() async module "${path}" is unsupported. use "await import()" instead.`,
+      };
+      expect(twin).toEqual({ failed, hooked: [path] });
+      expect(cap.record).toEqual({ failed, hooked: ["<dir>/target.mjs"] });
+      expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    });
+  }
+}
+
+for (const form of ["relative", "file-url"] as const) {
+  for (const query of ["", "?omp-context=1"] as const) {
+    test.concurrent(`pending require diagnostics preserve a ${form} operand ${query ? "with a query" : "without a query"}: ${query && form === "relative" ? "its written query" : "the native plain path"}`, async () => {
+      const source = `
+        import { pathToFileURL } from "node:url";
+        const specifier = ${form === "relative" ? '"./target.mjs"' : "pathToFileURL(P).href"} + ${JSON.stringify(query)};
+        const answers = [];
+        Bun.plugin({ name: "written query", setup(build) {
+          build.onLoad({ filter: /target\\.mjs(?:\\?.*)?$/ }, () => {
+            const answer = (async () => { await null; return { contents: 'export default "hook";', loader: "js" }; })();
+            answers.push(answer);
+            return answer;
+          });
+        } });
+        const failed = await failure(() => require(specifier));
+        await Promise.allSettled(answers);
+        report({ failed });
+      `;
+      const { twin, cap } = await children(
+        source,
+        `keyedLoad("omp-context=1"); plainTable({ record: () => ({ key: K }) });` + source,
+        false,
+      );
+      const expected = {
+        failed: { name: "TypeError", message: `require() async module "<dir>/target.mjs${form === "relative" ? query : ""}" is unsupported. use "await import()" instead.` },
+      };
+      expect(twin).toEqual(expected);
+      expect(cap.record).toEqual(expected);
+      expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    });
+  }
+}
+
+test.concurrent("a plain table's own code answer for a require of a path whose ES module the loader already fetched: the require binds that module, as Bun's own require does, and the answer is not compiled", async () => {
+  const valid = 'export default { from: "table" };\n';
+  const malformed = "export default {\n";
+  const first = (cap: boolean) => `
+    import { createRequire } from "node:module";
+    import { writeFileSync } from "node:fs";
+    const id = import.meta.dir + "/v.mjs";
+    ${cap ? "" : `writeFileSync(id, ${JSON.stringify(malformed)});`}
+    try {
+      globalThis.stale = { value: createRequire(import.meta.url)(id) };
+    } catch (error) {
+      globalThis.stale = { error: { name: error?.name ?? null, message: error?.message ?? String(error) } };
+    }
+  `;
+  const child = (cap: boolean) => `
+    ${cap ? 'import { setPlainTable } from "bun:loader";' : ""}
+    const dir = import.meta.dir;
+    const loads = [];
+    ${
+      cap
+        ? `setPlainTable({
+      paths: new Set([dir + "/v.mjs"]),
+      load(path, user) {
+        loads.push({ path: path.replaceAll(dir, "<dir>"), user });
+        return { contents: loads.length === 1 ? ${JSON.stringify(valid)} : ${JSON.stringify(malformed)}, loader: "js" };
+      },
+      resolve: () => null,
+    });`
+        : ""
+    }
+    const { ns } = await import("./parent.mjs");
+    const stale = globalThis.stale;
+    console.log(JSON.stringify({
+      imported: ns.default,
+      required: "error" in stale ? stale : { value: { default: stale.value.default } },
+      namespaceIsRequired: stale.value === ns,
+      loads,
+    }));
+  `;
+  const files = (cap: boolean) => ({
+    "v.mjs": valid,
+    "first.mjs": first(cap),
+    "parent.mjs": `import "./first.mjs";\nimport * as ns from "./v.mjs";\nexport { ns };\n`,
+    "child.mjs": child(cap),
+  });
+  using twinDir = tempDir("plain-record-stale-code", files(false));
+  using capDir = tempDir("plain-record-stale-code", files(true));
+  const [twin, cap] = await Promise.all([
+    run(String(twinDir), "child.mjs", await officialTwinExe()),
+    run(String(capDir), "child.mjs"),
+  ]);
+  expect(twin.record).toEqual({
+    imported: { from: "table" },
+    required: { value: { default: { from: "table" } } },
+    namespaceIsRequired: true,
+    loads: [],
+  });
+  expect(cap.record).toEqual({
+    ...twin.record,
+    loads: [
+      { path: "<dir>/v.mjs", user: null },
+      { path: "<dir>/v.mjs", user: null },
+    ],
+  });
+  expect(twin.exitCode).toBe(0);
+  expect(cap.exitCode).toBe(0);
+});
+
 require("./hook-answer-matrix").hookAnswerCells("plain-record");
 require("./hook-answer-matrix").staleDataCells();

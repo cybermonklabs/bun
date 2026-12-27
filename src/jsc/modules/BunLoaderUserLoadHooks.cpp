@@ -155,7 +155,7 @@ struct KeyedCompletion {
     JSValue value;
 };
 
-static KeyedCompletion fillKeyedRecord(Zig::GlobalObject* globalObject, const String& key, JSObject* holder)
+static KeyedCompletion fillKeyedRecord(Zig::GlobalObject* globalObject, const String& key, JSObject* holder, JSValue originalSpecifier = {})
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -163,6 +163,7 @@ static KeyedCompletion fillKeyedRecord(Zig::GlobalObject* globalObject, const St
     roots.append(jsString(vm, key));
     roots.append(holder);
     roots.append(holder);
+    roots.append(originalSpecifier ? originalSpecifier : jsUndefined());
     ASSERT(!roots.hasOverflowed());
     JSValue function = globalObject->get(globalObject, WebCore::clientData(vm)->builtinNames().requireESMPrivateName());
     RETURN_IF_EXCEPTION(scope, {});
@@ -205,7 +206,7 @@ JSValue requireKeyedRecord(Zig::GlobalObject* globalObject, const String& key, J
     RELEASE_AND_RETURN(scope, holder->get(globalObject, WebCore::clientData(vm)->builtinNames().exportsPublicName()));
 }
 
-static KeyedCompletion serveTranspiled(Zig::GlobalObject* globalObject, const String& key, ErrorableResolvedSource& res, uint64_t tableId, unsigned text, JSCommonJSModule* module, bool owned)
+static KeyedCompletion serveTranspiled(Zig::GlobalObject* globalObject, const String& key, ErrorableResolvedSource& res, uint64_t tableId, unsigned text, JSCommonJSModule* module, bool owned, JSValue originalSpecifier)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -246,10 +247,10 @@ static KeyedCompletion serveTranspiled(Zig::GlobalObject* globalObject, const St
     provider->setLoadIdentity(tableId, text);
     provideKeyedSource(globalObject, key, JSSourceCode::create(vm, SourceCode(WTF::move(provider))));
     RETURN_IF_EXCEPTION(scope, {});
-    RELEASE_AND_RETURN(scope, fillKeyedRecord(globalObject, key, module));
+    RELEASE_AND_RETURN(scope, fillKeyedRecord(globalObject, key, module, originalSpecifier));
 }
 
-static KeyedCompletion serveLoader(Zig::GlobalObject* globalObject, const String& key, uint64_t tableId, BunLoaderType loader, JSCommonJSModule* module, const String& referrerString, const String& typeString, bool owned, bool& needsFill)
+static KeyedCompletion serveLoader(Zig::GlobalObject* globalObject, const String& key, uint64_t tableId, BunLoaderType loader, JSCommonJSModule* module, const String& referrerString, const String& typeString, bool owned, bool& needsFill, JSValue originalSpecifier)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -262,7 +263,7 @@ static KeyedCompletion serveLoader(Zig::GlobalObject* globalObject, const String
         BunString keyZ = Bun::toString(key);
         BunLoader__transpileFile(globalObject, &keyZ, &file, &referrer, typeString.isNull() ? nullptr : &type, loader, &res);
         RETURN_IF_EXCEPTION(scope, {});
-        RELEASE_AND_RETURN(scope, serveTranspiled(globalObject, key, res, tableId, 0, module, owned));
+        RELEASE_AND_RETURN(scope, serveTranspiled(globalObject, key, res, tableId, 0, module, owned, originalSpecifier));
     }
     BunString read = Zig::BunStringEmpty;
     ErrorableResolvedSource readError;
@@ -283,12 +284,14 @@ static KeyedCompletion serveLoader(Zig::GlobalObject* globalObject, const String
     transpileKeyedText(globalObject, key, &file, tableId, referrerString, Zig::toEncodedSlice(source.impl()), loader, res, KeyedModuleType::Path, String(), &written);
     RETURN_IF_EXCEPTION(scope, {});
     unsigned text = 0;
-    if (res.success && !res.result.value.isCommonJSModule && KeyedLoad::requireEntryTakes(globalObject, key)) {
+    bool entryTakes = res.success && !res.result.value.isCommonJSModule && KeyedLoad::requireEntryTakes(globalObject, key);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (entryTakes) {
         text = tellCompiled(globalObject, key, tableId, jsString(vm, source), loader);
         RETURN_IF_EXCEPTION(scope, {});
         KeyedLoad::keepWrittenSpecifiers(globalObject, key, tableId, WTF::move(written));
     }
-    RELEASE_AND_RETURN(scope, serveTranspiled(globalObject, key, res, tableId, text, module, owned));
+    RELEASE_AND_RETURN(scope, serveTranspiled(globalObject, key, res, tableId, text, module, owned, originalSpecifier));
 }
 
 // The unbound require builtin is overridable; compose its native resolution and loading steps without calling it.
@@ -527,7 +530,7 @@ JSValue requireUnderKeyImpl(Zig::GlobalObject* globalObject, JSValue keyValue, J
             return read;
         };
         auto fillRecord = [&]() {
-            completion = fillKeyedRecord(globalObject, key, module);
+            completion = fillKeyedRecord(globalObject, key, module, attribution ? attribution->specifier : JSValue());
         };
         auto* entry = globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(vm, key), ScriptFetchParameters::Type::JavaScript);
         bool fetched = entry && entry->status() >= ModuleRegistryEntry::Status::Fetched;
@@ -591,7 +594,7 @@ JSValue requireUnderKeyImpl(Zig::GlobalObject* globalObject, JSValue keyValue, J
             JSC::call(globalObject, callable, JSC::getCallData(callable), jsUndefined(), bodyArguments);
         } else if (!hasDecision) {
             bool needsFill = false;
-            completion = serveLoader(globalObject, key, tableId, loader, module, prelude.referrer, prelude.type, !!attribution, needsFill);
+            completion = serveLoader(globalObject, key, tableId, loader, module, prelude.referrer, prelude.type, !!attribution, needsFill, attribution ? attribution->specifier : JSValue());
             RETURN_IF_EXCEPTION(fillScope, {});
             if (needsFill)
                 fillRecord();

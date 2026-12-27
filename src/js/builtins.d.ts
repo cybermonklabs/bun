@@ -147,7 +147,12 @@ declare function $newPromise<T = unknown>(): Promise<T>;
 declare function $resolvePromiseWithFirstResolvingFunctionCallCheck<T>(promise: Promise<T>, value: NoInfer<T>): void;
 declare function $rejectPromiseWithFirstResolvingFunctionCallCheck(promise: Promise<unknown>, value: unknown): void;
 
-declare function $loadEsmIntoCjs(...args: any[]): TODO;
+declare function $loadEsmIntoCjs(
+  key: string,
+  requirer?: JSCommonJSModule,
+  record?: JSCommonJSModule,
+  originalId?: string,
+): TODO;
 declare function $getProxyInternalField(): TODO;
 // Helper types for the `$isObject` / `$isCallable` / `$isArray` guards. Each guard has two overloads: a
 // generic one that narrows the argument's own type and rejects `any`, and a plain one for `any`. A single generic
@@ -261,7 +266,7 @@ declare function $esmNamespaceForCjs(key: string, requirer?: JSCommonJSModule): 
 declare function $esmRegistryDelete(key: string, requirer?: JSCommonJSModule): boolean;
 declare function $esmRegistryEvaluatedKeys(requirer?: JSCommonJSModule): string[];
 declare function $esmRegistryHasEvaluated(key: string, requirer?: JSCommonJSModule): boolean;
-declare function $esmLoadSync(key: string, requirer?: JSCommonJSModule, record?: JSCommonJSModule): any;
+declare function $esmLoadSync(key: string, requirer?: JSCommonJSModule, record?: JSCommonJSModule, originalId?: string): any;
 declare function $get(): TODO;
 declare function $handleEvent(): TODO;
 declare function $headers(): TODO;
@@ -296,8 +301,9 @@ declare function $requireCommonJS(
   parentFilename: unknown,
   userArgumentCount: number,
   userOptions: unknown,
+  originalId: string,
 ): JSCommonJSModule | -1;
-declare function $requireESM(path: string, requirer?: JSCommonJSModule, record?: JSCommonJSModule): any;
+declare function $requireESM(path: string, requirer?: JSCommonJSModule, record?: JSCommonJSModule, originalId?: string): any;
 declare function $requireResolved(
   this: JSCommonJSModule,
   id: string,

@@ -958,6 +958,7 @@ type Op = {
   op: string;
   s?: string;
   x?: Ref;
+  twinX?: Ref;
   type?: string;
   phase?: Phase;
   tw?: Tw;
@@ -2152,17 +2153,18 @@ for (const [form, route, first] of [
       // With the table dropped a require of K is Bun's own request under the key, whose refusal of a pending answer
       // names the key, so those cells' twin requests the key string, as route 17's does.
       program: record
-        ? cell =>
-            recordProgram(
-              file,
-              cell.variant === "getter-order"
+        ? cell => {
+            const twinKeyString = table === "dropped" && form === "require" && cell.mode === "pending";
+            const cellOps = twinKeyString
+              ? ops.map(op => (op.s === "step[0]" ? { ...op, twinX: `K:${file}` as Ref } : op))
+              : cell.variant === "getter-order"
                 ? [...ops.slice(0, -1), request(form, `K:${file}`, { microtasks: true })]
-                : ops,
-              {
-                twinKeyString: table === "dropped" && form === "require" && cell.mode === "pending",
-                ...(cell.variant === "getter-order" ? { orderLog: true } : {}),
-              },
-            )()
+                : ops;
+            return recordProgram(file, cellOps, {
+              twinKeyString,
+              ...(cell.variant === "getter-order" ? { orderLog: true } : {}),
+            })();
+          }
         : keyedProgram(file, ops, { resolves: { [`./${file}`]: file } }),
     });
     cross(slot, set as SetRef, setAside(slot, form));
@@ -3220,6 +3222,90 @@ for (const cell of cells) {
 /** Every cell, in the design's order; exported for the checks that read the table itself. */
 export const hookAnswerCellList: readonly Cell[] = cells;
 
+const PENDING_REQUEST_GROUPS = [
+  ["K6-typed-import-after-import", ["code-es", "rejection"], "K:v.mjs", "reach[require]"],
+  ["K6-typed-import-json", ["code-json"], "K:data.json", "reach[require]"],
+  ["K6-typed-import", ["code-cjs", "code-es", "code-json", "code-ts", "code-view", "obj-default-getter-throws",
+    "obj-esm-default", "obj", "read-once", "rejection"], "K:v.mjs", "reach[require]"],
+  ["SY6s-typed-json", ["code-es"], "K:data.json", "reach[require]"],
+  ["SY6s-typed-text", ["code-es"], "K:dep.mjs", "reach[require]"],
+  ["M13-require-during-direct-import", ["code-es"], "K:v.mjs", "step[require]"],
+  ["M13-require-during-import", ["code-es", "null", "rejection"], "K:v.mjs", "step[require]"],
+  ["M4-require-live-record", ["bad-loader", "code-es", "null", "obj-esm-default", "rejection", "undefined"],
+    "K:v.mjs", "step[request]"],
+  ["M4-require-replacement-record", ["null"], "K:v.mjs", "step[request]"],
+  ["M5-import", ["code-es", "rejection"], "K:v.mjs", "reach[require]"],
+  ["M9-require", ["code-es", "obj-esm-default", "rejection", "code-bad", "null"], "P:v.cjs", "step[request]"],
+] as const;
+
+function pendingRequestCatalog() {
+  return PENDING_REQUEST_GROUPS.flatMap(([slot, kinds, target, firstStep]) =>
+    kinds.map(kind => ({
+      family: "rv11",
+      id: `${slot}/hook/pending/${kind}`,
+      sourceClass: target[0] === "K" ? "literal-key" : "ordinary-plain-path",
+      target,
+      requested: `<dir>/${target.slice(2)}${target[0] === "K" ? "?omp-context=1" : ""}`,
+      firstStep,
+      caller: firstStep === "reach[require]" ? "HARNESS main: req(T(cell.reach))" : "HARNESS exec require: req(T(x))",
+      sourceDefinition: "PENDING_REQUEST_GROUPS → slot.program → T; cap K is passed byte-for-byte, P remains P",
+      censusSource: "kmcbx-repair/keyed/pending-request-census.json",
+      messageSource: target[0] === "K" ? "message-twin: native require(K)" : "twin: native require(P)",
+      otherFieldsSource: "existing P twin",
+      messageObservation: target[0] === "K" ? "needs separate official-Bun derivative; pendingMessageRecipe(id)" : "existing P twin",
+      cohort: slot === "M9-require" && (kind === "code-bad" || kind === "null")
+        ? "already-failing ordinary-P control" : "persisted 31-row regression census",
+    })),
+  );
+}
+
+function pendingMessageSteps(cell: Cell, program: Program) {
+  const row = pendingRequestCatalog().find(row => row.id === cell.id && row.sourceClass === "literal-key");
+  if (!row) return [];
+  return [
+    ...program.ops.filter(op => op.op === "require" && op.x === row.target && op.s).map(op => op.s!),
+    ...(program.reach === row.target && cell.expected.reaches?.some(reach => reach.form === "require")
+      ? ["reach[require]"] : []),
+  ];
+}
+
+/** A separate native require(K) observation; only its message is an oracle for the cataloged literal-K calls. */
+export function pendingMessageRecipe(id: string): Record<string, string> {
+  const row = pendingRequestCatalog().find(row => row.id === id && row.sourceClass === "literal-key");
+  if (!row) throw new Error(`No literal-K pending-message source: ${id}`);
+  const file = row.target.slice(2);
+  return {
+    [file]: "export {};\n",
+    "cell.json": JSON.stringify({ id, file }),
+    "twin.mjs": String.raw`
+import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
+const config = JSON.parse(readFileSync(import.meta.dir + "/cell.json", "utf8"));
+const requested = import.meta.dir + "/" + config.file + "?omp-context=1";
+const pending = Promise.withResolvers();
+let hookPath = null;
+Bun.plugin({ name: "native pending message", setup(build) {
+  build.onLoad({ filter: /\?omp-context=1$/ }, args => {
+    hookPath = args.path;
+    return pending.promise;
+  });
+} });
+let outcome = "value";
+let error = null;
+try { createRequire(import.meta.url)(requested); }
+catch (caught) {
+  outcome = "throw";
+  error = { class: { constructor: caught.constructor.name, name: caught.name }, message: caught.message };
+}
+pending.resolve({ contents: "export {};\n", loader: "js" });
+await pending.promise;
+console.log(JSON.stringify({ record: { id: config.id, requested, hookPath, outcome, error } },
+  (_, value) => typeof value === "string" ? value.replaceAll(import.meta.dir, "<dir>") : value));
+`,
+  };
+}
+
+
 // ---------- The error observer that every family's child embeds ----------
 
 // `describeError(error)`: the class, name and message of a thrown value, its `code` and `requireStack`, and the request
@@ -3520,6 +3606,7 @@ function produce(call, kind, mode, prefix) {
   const i = prefix === "user" ? ++userCount : ++answerCount;
   call.i = i;
   if (kind === "throw") throw thrown(HookError, "hook throw " + i, i);
+  if (kind === "table-promise-refusal") throw new TypeError("table.load must return contents or null, not a promise");
   if (kind === "rejection") {
     call.pending = true;
     const promise = (async () => {
@@ -3772,6 +3859,11 @@ const order = [];
 const records = new Map();
 const raw = new Map();
 const inflight = new Map();
+const inflightFlags = new Map();
+const plainAttempts = new Map();
+let plainRecord = null;
+let plainActive = !!cell.plainPaths;
+let plainProvenance = "none";
 let host = null;
 function begin(name) {
   state.step = name;
@@ -3785,6 +3877,23 @@ function childrenOf() {
   } catch (error) {
     return "[throws] " + String(error);
   }
+}
+function cacheEntry(cacheId) {
+  if (!(cacheId in cache)) return { present: false, filename: null, loaded: null, exports: null };
+  const entry = cache[cacheId];
+  if (!isObject(entry)) return { present: true, filename: null, loaded: null, exports: describe(entry) };
+  return {
+    present: true,
+    filename: typeof entry.filename === "string" ? entry.filename : null,
+    loaded: typeof entry.loaded === "boolean" ? entry.loaded : null,
+    exports: describe(entry.exports),
+  };
+}
+function loadInFlight(settling) {
+  if (held && held.call.pending) return true;
+  for (const [name, flag] of inflightFlags)
+    if (name !== settling && name !== "step[probe]" && !flag.settled) return true;
+  return false;
 }
 function settleStep(name, outcome, value, error) {
   const record = records.get(name);
@@ -3804,7 +3913,21 @@ function settleStep(name, outcome, value, error) {
     record.error = errorRecord(error);
     label(error, name + ".error");
   }
-  if (cell.cacheKey) record.inCache = { key: T(cell.cacheKey) in cache, path: join(dir, cell.cacheKey.slice(2)) in cache };
+  if (cell.cacheKey) {
+    const keyEntry = cacheEntry(T(cell.cacheKey));
+    const pathEntry = cacheEntry(join(dir, cell.cacheKey.slice(2)));
+    const pathRecord = pathEntry.present ? cache[join(dir, cell.cacheKey.slice(2))] : null;
+    if (pathRecord !== plainRecord) {
+      plainProvenance = "none";
+      const attempt = plainAttempts.get(name);
+      if (pathEntry.present && attempt && attempt.before !== pathRecord && !attempt.inFlight)
+        plainProvenance = "external";
+      if (pathEntry.present && (role !== "cap" || cell.cacheKey[0] === "P"))
+        plainProvenance = "plain-load";
+      plainRecord = pathRecord;
+    }
+    record.inCache = { key: keyEntry, path: pathEntry, inFlight: loadInFlight(name), plainProvenance };
+  }
   if (host) record.children = childrenOf();
   if (!instrumented) console.log(JSON.stringify({ stepLine: name }));
 }
@@ -3870,6 +3993,7 @@ function startImport(name, ref) {
   );
   watched.catch(() => {});
   inflight.set(name, watched);
+  inflightFlags.set(name, flag);
   return flag;
 }
 function make(by, key) {
@@ -3913,6 +4037,9 @@ let dropPlain = null;
 
 async function exec(op) {
   if (op.phase) state.phase = op.phase;
+  const x = role === "cap" ? op.x : op.twinX ?? op.x;
+  if (role === "cap" && cell.cacheKey && op.s && x === "P:" + cell.cacheKey.slice(2) && !(cell.plainRecord && plainActive))
+    plainAttempts.set(op.s, { before: cache[join(dir, cell.cacheKey.slice(2))] ?? null, inFlight: loadInFlight(null) });
   switch (op.op) {
     case "hook":
       return installHook();
@@ -3920,17 +4047,17 @@ async function exec(op) {
       Bun.plugin({ name: "unrelated", setup(build) { build.onLoad({ filter: /\.never-matched$/ }, () => undefined); } });
       return;
     case "import":
-      if (!op.microtasks) return awaitStep(op.s, () => (op.type ? import(T(op.x), { with: { type: op.type } }) : import(T(op.x))));
+      if (!op.microtasks) return awaitStep(op.s, () => (op.type ? import(T(x), { with: { type: op.type } }) : import(T(x))));
       // Microtasks queued just before and just after import() place Bun's getter reads in the log against the
       // importing module's own jobs.
       return awaitStep(op.s, () => {
         queueMicrotask(() => globalThis.log.push("microtask:before"));
-        const imported = import(T(op.x));
+        const imported = import(T(x));
         queueMicrotask(() => globalThis.log.push("microtask:after"));
         return imported;
       });
     case "require":
-      return syncStep(op.s, () => (op.type ? req(T(op.x), { type: op.type }) : req(T(op.x))));
+      return syncStep(op.s, () => (op.type ? req(T(x), { type: op.type }) : req(T(x))));
     case "drop":
       if (role === "cap") dropKeyed();
       return;
@@ -3941,21 +4068,27 @@ async function exec(op) {
       }
       return;
     case "plainDrop":
-      if (role === "cap") dropPlain();
+      if (role === "cap") {
+        dropPlain();
+        plainActive = false;
+      }
       return;
     case "plainReplace":
-      if (role === "cap") dropPlain = L.setPlainTable(plainTable("plain-2", op.holds ? cell.plainPaths : ["other.mjs"]));
+      if (role === "cap") {
+        dropPlain = L.setPlainTable(plainTable("plain-2", op.holds ? cell.plainPaths : ["other.mjs"]));
+        plainActive = !!op.holds;
+      }
       return;
     case "delete": {
-      const remove = () => delete cache[T(op.x)];
+      const remove = () => delete cache[T(x)];
       if (op.s) return syncStep(op.s, remove);
       remove();
       return;
     }
     case "step":
-      return syncStep(op.s, () => (role === "cap" ? L.requireUnderKey(T(op.x), L.requireStep(plainOf(T(op.x)))) : req(T(op.x))));
+      return syncStep(op.s, () => (role === "cap" ? L.requireUnderKey(T(x), L.requireStep(plainOf(T(x)))) : req(T(x))));
     case "underKeyLoader":
-      return awaitStep(op.s, () => (role === "cap" ? L.requireUnderKey(T(op.x), L.requireStep(plainOf(T(op.x)))) : import(T(op.x))));
+      return awaitStep(op.s, () => (role === "cap" ? L.requireUnderKey(T(x), L.requireStep(plainOf(T(x)))) : import(T(x))));
     case "owned":
       return syncStep(op.s, () => {
         const handle = op.owner === "host" ? host.handle : req;
@@ -3966,21 +4099,21 @@ async function exec(op) {
     case "host":
       return syncStep(op.s, () => (host = req("./host.cjs")));
     case "keyOfStep":
-      if (role !== "cap") return syncStep(op.s, () => req(T(op.x)));
+      if (role !== "cap") return syncStep(op.s, () => req(T(x)));
       return;
     case "make":
-      if (role === "cap") make(op.by, T(op.x));
+      if (role === "cap") make(op.by, T(x));
       return;
     case "start":
       begin(op.s);
-      startImport(op.s, op.x);
+      startImport(op.s, x);
       await within(entered.promise, 5000, false);
       return;
     case "held":
     case "direct": {
       begin(op.s);
       if (op.op === "held") writeParent();
-      const flag = startImport(op.s, op.x);
+      const flag = startImport(op.s, x);
       const came = await within(entered.promise, 5000, false);
       setup.hookEntered = came === true;
       setup.parentSettled = flag.settled;
@@ -4138,6 +4271,19 @@ type ErrorRec = {
 /** Every field of an error record, in the order a comparison reports the first unequal one. */
 const ERROR_FIELDS = ["class", "message", "code", "requireStack", "specifier", "referrer", "is"] as const;
 const DIAGNOSTIC_FIELDS = ["stack", "sourceURL", "position"] as const;
+type CacheEntryRec = {
+  present: boolean;
+  filename: string | null;
+  loaded: boolean | null;
+  exports: ValueRec | null;
+};
+type PlainProvenance = "none" | "plain-load" | "external" | "package-dependency";
+type InCacheRec = {
+  key: CacheEntryRec;
+  path: CacheEntryRec;
+  inFlight: boolean;
+  plainProvenance: PlainProvenance;
+};
 type StepRec = {
   name: string;
   phase: string;
@@ -4149,7 +4295,7 @@ type StepRec = {
   hookCalls: HookCall[];
   tableCalls: TableCall[];
   reads: { bun: Record<string, number>; observer: Record<string, number> };
-  inCache?: { key: boolean; path: boolean };
+  inCache?: InCacheRec;
   children?: unknown;
 };
 type PhaseRec = { evaluations: string[]; hookCalls: HookCall[]; tableCalls: TableCall[] };
@@ -4192,7 +4338,8 @@ type ChildRun = {
     };
   };
 };
-type Runs = Record<"twin" | "cap", ChildRun> & Partial<Record<"twin-uninstrumented" | "cap-uninstrumented", ChildRun>>;
+type Runs = Record<"twin" | "cap", ChildRun> &
+  Partial<Record<"twin-uninstrumented" | "cap-uninstrumented" | "message-twin", ChildRun>>;
 
 const Q = "omp-context=1";
 type PathRole = { native: string; keyed: string };
@@ -4248,7 +4395,7 @@ function rv11HookPath(program: Program) {
   return (call: HookCall) =>
     `<dir>/${program.hookFile}${program.keyed && !(call.step ? (liveByStep.get(call.step) ?? live) : live) ? `?${Q}` : ""}`;
 }
-function expectedRv11Twin(cell: Cell, program: Program, twin: ChildRecord): ChildRecord {
+function expectedRv11Twin(cell: Cell, program: Program, twin: ChildRecord, messageTwin?: ChildRun): ChildRecord {
   if (!program.keyed) return structuredClone(twin);
   const keyedFiles = new Set([program.hookFile, "entry.mjs", "host.cjs", ...Object.keys(program.files ?? {})]);
   const roles: PathRole[] = [...keyedFiles].map(file => ({ native: `<dir>/${file}`, keyed: `<dir>/${file}?${Q}` }));
@@ -4278,14 +4425,36 @@ function expectedRv11Twin(cell: Cell, program: Program, twin: ChildRecord): Chil
         keyedChildren.has(child.id) ? { ...child, id: `${child.id}?${Q}` } : child,
       );
   }
+  const messageSteps = pendingMessageSteps(cell, program);
+  if (messageSteps.length) {
+    const row = pendingRequestCatalog().find(row => row.id === cell.id)!;
+    const observed = messageTwin?.record as unknown as {
+      id?: string; requested?: string; hookPath?: string; outcome?: string;
+      error?: { class?: { constructor?: string; name?: string }; message?: string };
+    } | null;
+    same("twin self-check", "message-twin.recorded", !!observed, true, "a separate native require(K) observation");
+    same("twin self-check", "message-twin.exitCode", messageTwin?.exitCode, 0, "a clean official-Bun exit");
+    same("twin self-check", "message-twin.id", observed?.id, cell.id);
+    same("twin self-check", "message-twin.requested", observed?.requested, row.requested);
+    same("twin self-check", "message-twin.hookPath", observed?.hookPath, row.requested);
+    same("twin self-check", "message-twin.outcome", observed?.outcome, "throw");
+    same("twin self-check", "message-twin.error.class", observed?.error?.class,
+      { constructor: "TypeError", name: "TypeError" });
+    same("twin self-check", "message-twin.error.message", typeof observed?.error?.message === "string" &&
+      observed.error.message.length > 0, true, "a recorded native message");
+    for (const name of messageSteps) {
+      const step = stepOf(want, name, "twin self-check");
+      same("twin self-check", `${name}.error (P source)`, !!step.error, true, "the existing P-twin error");
+      step.error!.message = observed!.error!.message!;
+    }
+  }
   return want;
 }
 const refPath = (ref: Ref) => `<dir>/${ref.slice(2)}${ref[0] === "K" ? "?" + Q : ""}`;
 const inFlight = (slot: Slot) => /^(es-entry-no-record|no entry)/.test(slot.state);
 const isDirect = (slot: Slot) => slot.state.startsWith("no entry");
-// observations.md §4: a pending answer, a set-aside cell or an in-flight cell also runs with no listener.
 const uninstrumentedPair = (cell: Cell) =>
-  cell.mode === "pending" || cell.expected.result === "set-aside" || inFlight(cell.slot);
+  cell.mode === "pending" || cell.expected.result === "set-aside" || inFlight(cell.slot) || cell.expected.family === "U2";
 
 function childConfig(cell: Cell, program: Program) {
   const p = cell.producer;
@@ -4330,7 +4499,7 @@ function childConfig(cell: Cell, program: Program) {
       p === "hook" || p === "hook-then-table-null"
         ? producerHook
         : standIn
-          ? { role: "stand-in", kind: cell.kind, mode: "settled", prefix: "answer" }
+          ? { role: "stand-in", kind: cell.expected.family === "U2" ? "table-promise-refusal" : cell.kind, mode: "settled", prefix: "answer" }
           : null,
   };
 }
@@ -4682,6 +4851,55 @@ function compareHooks(where: string, c: StepRec, t: StepRec, hooks: Hooks, progr
       );
   }
 }
+// Spec v71 lines 46 and 48 require K's record without manufacturing a plain-path record on a binding reach.
+function compareInCache(where: string, c: StepRec, t: StepRec, program: Program) {
+  for (const [category, recorded] of [["setup", c.inCache], ["twin self-check", t.inCache]] as const)
+    same(category, `${where}.inCache.recorded`,
+      !!recorded && typeof recorded.inFlight === "boolean" &&
+      ["none", "plain-load", "external", "package-dependency"].includes(recorded.plainProvenance) &&
+      [recorded.key, recorded.path].every(entry => !!entry && typeof entry.present === "boolean" &&
+        ["filename", "loaded", "exports"].every(field => Object.hasOwn(entry, field))),
+      true, "entry summaries, load-flight state and plain-record provenance");
+  const { key: cKey, path: cPath } = c.inCache!;
+  const { key: tKey, path: tPath } = t.inCache!;
+  if (tKey.present && !cKey.present && !cPath.present)
+    throw new Unequal(
+      "cap",
+      `${where}.inCache`,
+      { key: cKey, path: cPath },
+      tKey,
+      "twin (both K and P absent where native has P)",
+    );
+  const keyed = program.reach[0] === "K";
+  const plainTarget = `<dir>/${program.reach.slice(2)}`;
+  const wantFilename =
+    keyed && !program.twinKeyString && tKey.filename === plainTarget ? `${plainTarget}?${Q}` : tKey.filename;
+  same("cap", `${where}.inCache.key.present`, cKey.present, tKey.present);
+  same("cap", `${where}.inCache.key.filename`, cKey.filename, wantFilename);
+  same("cap", `${where}.inCache.key.loaded`, cKey.loaded, tKey.loaded);
+  same("cap", `${where}.inCache.key.exports`, cKey.exports, tKey.exports);
+  same("cap", `${where}.inCache.inFlight`, c.inCache.inFlight, t.inCache.inFlight);
+  if (keyed) {
+    if (cPath.present) {
+      const allowedPlain =
+        c.inCache.plainProvenance === "package-dependency" ||
+        (c.inCache.plainProvenance === "external" && cPath.exports?.kind === "exports" && !c.inCache.inFlight);
+      if (!allowedPlain)
+        throw new Unequal(
+          "cap",
+          `${where}.inCache.path`,
+          { path: cPath, inFlight: c.inCache.inFlight, plainProvenance: c.inCache.plainProvenance },
+          { present: false },
+          "spec v71 lines 46 and 48",
+        );
+    }
+  } else {
+    same("cap", `${where}.inCache.path.present`, cPath.present, tPath.present);
+    same("cap", `${where}.inCache.path.filename`, cPath.filename, tPath.filename);
+    same("cap", `${where}.inCache.path.loaded`, cPath.loaded, tPath.loaded);
+    same("cap", `${where}.inCache.path.exports`, cPath.exports, tPath.exports);
+  }
+}
 function compareStep(where: string, c: StepRec, t: StepRec, hooks: Hooks, program: Program, inCache = true) {
   same("cap", `${where}.outcome`, c.outcome, t.outcome);
   if (c.value || t.value)
@@ -4693,7 +4911,7 @@ function compareStep(where: string, c: StepRec, t: StepRec, hooks: Hooks, progra
   same("cap", `${where}.evaluations`, c.evaluations, t.evaluations);
   compareHooks(where, c, t, hooks, program);
   same("cap", `${where}.reads.bun`, c.reads.bun, t.reads.bun);
-  if (inCache) same("cap", `${where}.inCache`, c.inCache?.key, t.inCache?.key);
+  if (inCache) compareInCache(where, c, t, program);
 }
 function compareRefusal(where: string, c: StepRec, t: StepRec) {
   same("cap", `${where}.outcome`, c.outcome, t.outcome);
@@ -4706,22 +4924,37 @@ function compareErrorDiagnostics(path: string, got: ErrorRec | undefined, want: 
   for (const field of DIAGNOSTIC_FIELDS)
     same("cap", `${path}.${field}`, compared[field], want[field]);
 }
-/**
- * log, unhandled and the uninstrumented run, equal to the twin's (observations.md §3-§4), but for the entries of the
- * next reaches judged by their own rule (`ruled`, with the unhandled rejections that rule leaves the cap), for which
- * the twin's same reach is no oracle. The natural run cannot be split by step, so where such entries exist it is
- * asserted against the cap's own rejections. With `withLog` false the log is left to the cell's own rule, as a
- * set-aside request's evaluations are.
- */
-function compareAftermath(runs: Runs, cap: ChildRecord, twin: ChildRecord, ruled: Map<string, number>, withLog = true) {
+const unhandledOf = (record: ChildRecord, filter: (step: string | null | undefined) => boolean = () => true) =>
+  record.unhandled
+    .filter(entry => filter(entry.step))
+    .map(entry => Object.fromEntries([...ERROR_FIELDS, ...DIAGNOSTIC_FIELDS].map(field => [field, entry[field]])));
+const natural = (run: ChildRun) => ({
+  exitCode: run.exitCode,
+  errorLines: run.errorLines,
+  stepLines: run.stepLines,
+});
+function compareNatural(runs: Runs) {
+  const capU = runs["cap-uninstrumented"];
+  const twinU = runs["twin-uninstrumented"];
+  if (capU && twinU) same("cap", "uninstrumented run", natural(capU), natural(twinU));
+}
+function compareAftermath(
+  runs: Runs,
+  cap: ChildRecord,
+  twin: ChildRecord,
+  ruled: Map<string, number>,
+  withLog = true,
+  sameOperation = true,
+) {
   const kept = (step: string | null | undefined) => !ruled.has(String(step));
   const log = (record: ChildRecord) => record.log.filter((_, n) => kept(record.logAt[n]?.step));
   if (withLog) same("cap", "log", log(cap), log(twin));
-  const unhandled = (record: ChildRecord) =>
-    record.unhandled
-      .filter(entry => kept(entry.step))
-      .map(entry => Object.fromEntries([...ERROR_FIELDS, ...DIAGNOSTIC_FIELDS].map(field => [field, entry[field]])));
-  same("cap", "unhandled", unhandled(cap), unhandled(twin));
+  if (sameOperation) {
+    same("cap", "unhandled", unhandledOf(cap), unhandledOf(twin));
+    compareNatural(runs);
+    return;
+  }
+  same("cap", "unhandled", unhandledOf(cap, kept), unhandledOf(twin, kept));
   for (const [name, rejections] of ruled)
     same(
       "cap",
@@ -4733,14 +4966,9 @@ function compareAftermath(runs: Runs, cap: ChildRecord, twin: ChildRecord, ruled
   const capU = runs["cap-uninstrumented"];
   const twinU = runs["twin-uninstrumented"];
   if (!capU || !twinU) return;
-  if ([cap, twin].every(record => record.unhandled.every(entry => kept(entry.step)))) {
-    const natural = (run: ChildRun) => ({
-      exitCode: run.exitCode,
-      errorLines: run.errorLines,
-      stepLines: run.stepLines,
-    });
+  if ([cap, twin].every(record => record.unhandled.every(entry => kept(entry.step))))
     same("cap", "uninstrumented run", natural(capU), natural(twinU));
-  } else {
+  else {
     const rejected = cap.unhandled.length > 0;
     same(
       "cap",
@@ -4779,11 +5007,64 @@ const newError = (constructor: string, message: string) => ({
   specifier: null,
   referrer: null,
 });
-const U2_ERROR: ErrorRec = {
-  ...newError("TypeError", "table.load must return contents or null, not a promise"),
-  is: [],
-};
 const U3_ERROR: ErrorRec = { ...newError("Error", "Expected module mock to return an object"), is: [] };
+function tablePromiseRefusal(
+  where: string,
+  step: StepRec,
+  outcome: string,
+  category: Unequal["category"],
+) {
+  same(category, `${where}.outcome`, step.outcome, outcome, "the synchronous table-answer refusal contract");
+  same(category, `${where}.value`, step.value, undefined, "nothing loaded");
+  same(category, `${where}.error.class`, step.error?.class,
+    { constructor: "TypeError", name: "TypeError" }, "loader.d.ts:284,442 (9a7a96ee cites prior lines 263,413)");
+  const empty = { present: false, filename: null, loaded: null, exports: null };
+  for (const field of ["key", "path"] as const)
+    same(category, `${where}.inCache.${field}`, step.inCache?.[field], empty, "nothing loaded");
+  same(category, `${where}.inCache.inFlight`, step.inCache?.inFlight, false, "nothing loaded");
+  same(category, `${where}.inCache.plainProvenance`, step.inCache?.plainProvenance, "none", "nothing loaded");
+  same(category, `${where}.evaluations`, step.evaluations, [], "nothing loaded");
+}
+function compareTablePromiseStep(where: string, c: StepRec, t: StepRec, program: Program) {
+  compareStep(where, c, t, { as: "producer-aware" }, program);
+  for (const field of ["name", "phase", "hooked", "children"] as const)
+    same("cap", `${where}.${field}`, c[field], t[field]);
+  same("cap", `${where}.reads.observer`, c.reads.observer, t.reads.observer);
+  if (!program.keyed || !t.inCache?.path.present) {
+    same("cap", `${where}.inCache.path`, c.inCache?.path, t.inCache?.path);
+    same("cap", `${where}.inCache.plainProvenance`, c.inCache?.plainProvenance, t.inCache?.plainProvenance);
+  }
+  for (const field of ["value", "error"] as const)
+    if (!Bun.deepEquals(c[field], t[field]))
+      throw new Unequal("cap", `${where}.${field}`, c[field], t[field], "twin");
+  same("cap", `${where}.hookCalls`, c.hookCalls, [], "table-only protocol");
+  const standIns = t.hookCalls.filter(call => call.role === "stand-in");
+  same("twin self-check", `${where}.hookCalls`, t.hookCalls, standIns, "only the native stand-in");
+  same("twin self-check", `${where}.hookCalls (stage)`,
+    standIns.map(({ path, phase, step }) => ({ path, phase, step })),
+    standIns.map(() => ({ path: `<dir>/${program.hookFile}`, phase: "reach", step: where })), "the same native reach stage");
+  const calls = c.tableCalls.filter(call =>
+    ["load", "compiled"].includes(call.fn) && String(call.key).split("?")[0] === `<dir>/${program.hookFile}`);
+  same("cap", `${where}.tableCalls (table-only protocol)`,
+    calls.map(call => ({ fn: call.fn, key: call.key, user: call.user, text: call.text })),
+    standIns.map(call => ({
+      fn: "load", key: refPath(program.reach), user: null, text: program.keyed ? call.i : null,
+    })), "the native stand-in acquisitions and table protocol");
+}
+function compareTablePromiseAftermath(runs: Runs, cap: ChildRecord, twin: ChildRecord) {
+  same("cap", "log", cap.log, twin.log);
+  if (!Bun.deepEquals(cap.unhandled, twin.unhandled))
+    throw new Unequal("cap", "unhandled", cap.unhandled, twin.unhandled, "twin");
+  same("cap", "settleReads", cap.settleReads, twin.settleReads);
+  for (const field of ["exitCode", "signalCode", "stderr"] as const)
+    same("cap", field, runs.cap[field], runs.twin[field]);
+  const capU = runs["cap-uninstrumented"];
+  const twinU = runs["twin-uninstrumented"];
+  same("setup", "uninstrumented run.recorded", !!capU && !!twinU, true, "both natural runs");
+  same("cap", "uninstrumented run",
+    { ...natural(capU!), signalCode: capU!.signalCode, stderr: capU!.stderr },
+    { ...natural(twinU!), signalCode: twinU!.signalCode, stderr: twinU!.stderr });
+}
 /** A request or reach that fails with a decided refusal: a new error, of the decided class and message. */
 function decidedRefusal(where: string, c: StepRec, want: ErrorRec) {
   same("cap", `${where}.outcome`, c.outcome === "value" ? "value" : "failed", "failed", "expected");
@@ -4819,17 +5100,16 @@ function holds(where: string, step: StepRec, rel: Rel) {
     );
 }
 /**
- * The request's or reach's own answers must not run nor reach the table. Where Bun's own handling fails an answer it
- * reads its __esModule and default as the twin's same step does (`t`); elsewhere no such read counts: an answer whose
- * handling succeeds has no accessor there, and a hit of Bun's require map serves no answer.
+ * The request's or reach's own answers must not run nor reach the table, and Bun's getter reads match the twin.
+ * Table loads of the key have no native counterpart (test limit).
  */
 function nothingServed(
   where: string,
   step: StepRec,
   program: Program,
-  ownAnswers = step.hookCalls,
-  loads = true,
-  t?: StepRec,
+  ownAnswers: HookCall[],
+  loads: boolean,
+  t: StepRec,
 ) {
   const answers = ownAnswers
     .filter(call => call.role === "producer" && call.i !== null)
@@ -4838,13 +5118,7 @@ function nothingServed(
     answers.some(answer => entry === answer || entry.startsWith(answer + ":")),
   );
   same("cap", `${where}.evaluations (of its own answer)`, ran, [], "expected");
-  same(
-    "cap",
-    `${where}.reads.bun (__esModule, default)`,
-    [step.reads.bun.__esModule ?? 0, step.reads.bun.default ?? 0],
-    t ? [t.reads.bun.__esModule ?? 0, t.reads.bun.default ?? 0] : [0, 0],
-    t ? "twin" : "expected",
-  );
+  same("cap", `${where}.reads.bun`, step.reads.bun, t.reads.bun);
   // An in-flight request's step also holds the binder's re-fetch, whose load its phase's table rule asserts.
   if (loads) same("cap", `${where}.load calls of the key`, targetLoads(step, program).length, 0, "expected");
 }
@@ -5085,17 +5359,17 @@ function checkReaches(cell: Cell, program: Program, cap: ChildRecord, twin: Chil
       : cell.expected.hooks;
   const asks = (name: string, c: StepRec, count: number) =>
     same("cap", `${name}.load calls of the key (the route rule)`, targetLoads(c, program).length, count, "expected");
-  const reuse = (name: string, form: string, c: StepRec, t: StepRec, gets: Rel[] | "refusal", hooks: number) => {
+  const reuse = (name: string, form: string, c: StepRec, t: StepRec, gets: Rel[] | "refusal") => {
     if (gets === "refusal") compareRefusal(name, c, t);
     else for (const r of gets) holds(name, c, r);
-    nothingServed(name, c, program, c.hookCalls, true, gets === "refusal" ? t : undefined);
+    nothingServed(name, c, program, c.hookCalls, true, t);
+    compareInCache(name, c, t, program);
     same(
       "cap",
       `${name}.hookCalls (count)`,
       c.hookCalls.filter(call => call.role === "producer").length,
-      // A table's own answer has no hook in the cap; over a hook, the cap's real hook runs where the twin's does.
-      cell.producer === "table-own" ? 0 : cell.producer === "table-own-over-hook" ? t.hookCalls.length : hooks,
-      "expected",
+      cell.producer === "table-own" ? 0 : t.hookCalls.length,
+      cell.producer === "table-own" ? "table-only protocol" : "twin",
     );
     const askedPending =
       form === "require" && cell.mode === "pending" && c.hookCalls.some(call => call.role === "producer");
@@ -5107,6 +5381,8 @@ function checkReaches(cell: Cell, program: Program, cap: ChildRecord, twin: Chil
     const t = stepOf(twin, name);
     switch (reach.expected) {
       case "recorded":
+        if (cell.expected.family === "U2") compareTablePromiseStep(name, c, t, program);
+        else compareStep(name, c, t, nativeHooks, program);
         continue;
       case "keyed-rule":
         // U3: no record was installed, so the reach asks the table again and gets the validator's refusal.
@@ -5116,7 +5392,7 @@ function checkReaches(cell: Cell, program: Program, cap: ChildRecord, twin: Chil
         ruled.set(name, 0);
         continue;
       case "native-twin":
-        compareStep(name, c, t, nativeHooks, program, !isOwned(cell));
+        compareStep(name, c, t, nativeHooks, program);
         if (reach.asks !== undefined) asks(name, c, reach.asks);
         continue;
       case "observed": {
@@ -5125,12 +5401,15 @@ function checkReaches(cell: Cell, program: Program, cap: ChildRecord, twin: Chil
         // rule then applies in full, hook calls included.
         const previous = cap.steps[cap.steps.indexOf(c) - 1];
         const keptError = !!previous && !!c.error?.is.includes(`${previous.name}.error`);
-        if (previous?.inCache?.key || keptError) {
+        if (previous?.inCache?.key.present || keptError) {
           const state: State = keptError
             ? { record: "es-error", label: previous.name, mapped: false }
             : { record: previous.value?.kind === "exports" ? "cjs" : "es", label: previous.name, mapped: true };
           const { entry } = reuseOf(reach.form, state, cell.kind, cell.mode, hookAnswers(cell.producer));
-          if (entry.expected === "record-reuse") reuse(name, reach.form, c, t, entry.gets, entry.hooks);
+          if (entry.expected === "record-reuse") {
+            reuse(name, reach.form, c, t, entry.gets);
+            if (keptError && entry.gets !== "refusal") compareRefusal(name, c, t);
+          }
         } else {
           compareStep(name, c, t, nativeHooks, program);
           if (ownTable) asks(name, c, 1);
@@ -5138,7 +5417,7 @@ function checkReaches(cell: Cell, program: Program, cap: ChildRecord, twin: Chil
         continue;
       }
       case "record-reuse":
-        reuse(name, reach.form, c, t, reach.gets, reach.hooks);
+        reuse(name, reach.form, c, t, reach.gets);
     }
   }
   // Bun refuses a reach's own answer before any table where its validator refuses it (KL:455-462, PL:91-97) or where it
@@ -5256,19 +5535,6 @@ function madeProof(program: Program, capRaw: ChildRecord) {
   const made = program.ops.find(op => op.op === "make" && op.by === "resolve");
   if (made) same("setup", "setup.made", capRaw.setup.made, { asked: [refPath(made.x!)], mapEntry: false }, "expected");
 }
-/** A set-aside request other than a pending require leaves no unhandled rejection: a failure is the request's own. */
-function cleanRun(runs: Runs) {
-  const capU = runs["cap-uninstrumented"];
-  if (capU)
-    same(
-      "cap",
-      "uninstrumented run",
-      { exitCode: capU.exitCode, errorLines: capU.errorLines },
-      { exitCode: 0, errorLines: [] },
-      "expected",
-    );
-}
-
 function checkSetAside(cell: Cell, program: Program, runs: Runs, cap: ChildRecord, twin: ChildRecord) {
   const aside = cell.expected.setAside!;
   const where = program.request;
@@ -5282,10 +5548,11 @@ function checkSetAside(cell: Cell, program: Program, runs: Runs, cap: ChildRecor
     }
     if (!aside.inFlight) compareHooks(where, c, t, { as: "twin" }, program);
     nothingServed(where, c, program, c.hookCalls, true, t);
+    compareInCache(where, c, t, program);
     // A pending require's value goes on to Bun's own handling, so its aftermath is the twin's (compareAftermath).
     if (!aside.pendingRequire) {
-      same("cap", "unhandled", cap.unhandled, [], "expected");
-      cleanRun(runs);
+      same("cap", "unhandled", unhandledOf(cap), unhandledOf(twin));
+      compareNatural(runs);
     }
     if (aside.inFlight)
       compareStep("step[probe]", stepOf(cap, "step[probe]"), stepOf(twin, "step[probe]"), { as: "twin" }, program);
@@ -5317,7 +5584,8 @@ function checkSetAside(cell: Cell, program: Program, runs: Runs, cap: ChildRecor
       [1, 0, 0],
       "expected",
     );
-    nothingServed(where, c, program, own ? [own] : [], false);
+    nothingServed(where, c, program, own ? [own] : [], false, t);
+    compareInCache(where, c, t, program);
     // The lazy-import witness: R's later() gives Bun's own node:fs namespace, as the twin's does.
     if (program.ops.some(op => op.op === "later")) {
       const [later, twinLater] = [stepOf(cap, "step[later]"), stepOf(twin, "step[later]")];
@@ -5330,12 +5598,13 @@ function checkSetAside(cell: Cell, program: Program, runs: Runs, cap: ChildRecor
     if (cell.slot.form === "import" && cell.slot.fetch !== "sync-dependency")
       same("cap", `${where}.value.kind`, c.value?.kind, "namespace", "expected");
     compareHooks(where, c, t, { as: "twin" }, program);
-    nothingServed(where, c, program);
+    nothingServed(where, c, program, c.hookCalls, true, t);
+    compareInCache(where, c, t, program);
   }
   // Where the twin's first fetch is superseded too, the rejections are the twin's (judge, compareAftermath).
   if (cell.expected.superseded === "twin") return;
-  same("cap", "unhandled", cap.unhandled, [], "expected");
-  cleanRun(runs);
+  same("cap", "unhandled", unhandledOf(cap), unhandledOf(twin));
+  compareNatural(runs);
 }
 
 const OWN_KEYS: Record<string, Ref[]> = {
@@ -5344,33 +5613,17 @@ const OWN_KEYS: Record<string, Ref[]> = {
   "O19-owned-cycle-own-module/no-hook/settled/no-hook": ["K:a.cjs", "K:b.cjs", "K:a.cjs"],
   "O19-owned-cycle-own-module-throw/no-hook/settled/no-hook": ["K:a.cjs", "K:b.cjs", "K:a.cjs", "K:a.cjs"],
 };
-/**
- * The steps after which the requiring module's children are compared with the twin's (observations.md §2). In the
- * cycle cells that is every step from step[host] on: the owned route's first load adds the edges that Bun's own require
- * adds, also in the cycle whose body throws, as the twin's records give them step by step.
- */
-const CHILDREN_AFTER: Record<string, string[] | "every"> = {
-  "O19-owned-first-again/hook/settled/code-es": ["step[again]"],
-  "O19-owned-first-again/hook/settled/obj-esm-default": ["step[again]"],
-  "O19-owned-cycle/no-hook/settled/no-hook": "every",
-  "O19-owned-cycle-own-module/no-hook/settled/no-hook": "every",
-  "O19-owned-cycle-own-module-throw/no-hook/settled/no-hook": "every",
-};
 
-function checkWitness(cell: Cell, cap: ChildRecord, twin: ChildRecord, capRaw: ChildRecord) {
+function checkWitness(cell: Cell, capRaw: ChildRecord) {
   const keys = OWN_KEYS[cell.id];
   if (keys) same("cap", "loadKey calls", capRaw.loadKeyCalls, keys.map(refPath), "expected");
-  const after = CHILDREN_AFTER[cell.id] ?? [];
-  const names =
-    after === "every" ? twin.steps.filter(step => step.children !== undefined).map(step => step.name) : after;
-  for (const name of names) same("cap", `${name}.children`, stepOf(cap, name).children, stepOf(twin, name).children);
 }
 
 function judge(cell: Cell, program: Program, runs: Runs) {
   const missing = noRecord({ twin: runs.twin, cap: runs.cap });
   if (missing) throw missing;
   twinSelfChecks(cell, program, runs.twin);
-  const twin = expectedRv11Twin(cell, program, runs.twin.record!);
+  const twin = expectedRv11Twin(cell, program, runs.twin.record!, runs["message-twin"]);
   setupProof(cell, program, twin, "setup");
   const capRaw = runs.cap.record!;
   const cap = structuredClone(capRaw);
@@ -5382,7 +5635,7 @@ function judge(cell: Cell, program: Program, runs: Runs) {
   const e = cell.expected;
   const names = stepNames(program, cell).filter(name => !name.startsWith("reach["));
   const request = () => [stepOf(cap, program.request), stepOf(twin, program.request)] as const;
-  const allSteps = (inCache = !isOwned(cell)) => {
+  const allSteps = (inCache = true) => {
     for (const name of names) compareStep(name, stepOf(cap, name), stepOf(twin, name), e.hooks, program, inCache);
   };
   const refusedU4 = cell.kind !== "no-hook" && (cell.mode === "pending" || !accepted(cell.kind));
@@ -5395,11 +5648,26 @@ function judge(cell: Cell, program: Program, runs: Runs) {
       allSteps();
       checkPhases(cell, program, cap, twin);
       break;
-    case "U2":
+    case "U2": {
+      const [c, t] = request();
+      const outcome = program.ops.find(op => op.s === program.request)?.op === "import" ? "rejection" : "throw";
+      tablePromiseRefusal(program.request, c, outcome, "cap");
+      tablePromiseRefusal(program.request, t, outcome, "twin self-check");
+      same("twin self-check", `${program.request}.hookCalls (count)`, t.hookCalls.length, 1,
+        "a synchronous native stand-in throw at the same request stage");
+      compareHooks(program.request, c, t, { as: "producer-aware" }, program);
+      same("twin self-check", `${program.request}.hookCalls (stage)`,
+        t.hookCalls.map(({ path, role, phase, step }) => ({ path, role, phase, step })),
+        [{ path: `<dir>/${program.hookFile}`, role: "stand-in", phase: "request", step: program.request }],
+        "a synchronous native stand-in at the same request stage");
+      same("cap", `${program.request}.hookCalls`, c.hookCalls, [], "table-only protocol");
+      same("cap", `${program.request}.reads`, c.reads, t.reads);
+      break;
+    }
     case "U3": {
       aftermath = false;
       const [c] = request();
-      decidedRefusal(program.request, c, e.family === "U2" ? U2_ERROR : U3_ERROR);
+      decidedRefusal(program.request, c, U3_ERROR);
       same(
         "cap",
         "log (no text of the answer evaluated)",
@@ -5416,6 +5684,7 @@ function judge(cell: Cell, program: Program, runs: Runs) {
         const [c, t] = request();
         compareRefusal(program.request, c, t);
         compareHooks(program.request, c, t, e.hooks, program);
+        compareInCache(program.request, c, t, program);
       } else allSteps();
       break;
     case "step-refusal": {
@@ -5423,6 +5692,7 @@ function judge(cell: Cell, program: Program, runs: Runs) {
       const [c, t] = request();
       compareRefusal(program.request, c, t);
       compareHooks(program.request, c, t, { as: "twin" }, program);
+      compareInCache(program.request, c, t, program);
       checkPhases(cell, program, cap, twin);
       if (inFlight(cell.slot))
         compareStep("step[probe]", stepOf(cap, "step[probe]"), stepOf(twin, "step[probe]"), { as: "twin" }, program);
@@ -5448,9 +5718,11 @@ function judge(cell: Cell, program: Program, runs: Runs) {
       // A late answer that Bun's handling fails, at the fetch or when its object module evaluates, fails the import as
       // the twin's fails, so no record is taken.
       const imported = stepOf(cap, "step[import]");
-      if (LATE_FAILS_CJS.has(program.first ?? "code-es"))
-        compareRefusal("step[import]", imported, stepOf(twin, "step[import]"));
+      const twinImported = stepOf(twin, "step[import]");
+      const lateFails = LATE_FAILS_CJS.has(program.first ?? "code-es");
+      if (lateFails) compareRefusal("step[import]", imported, twinImported);
       else holds("step[import]", imported, rel("step[require].value", "value.defaultIs"));
+      compareInCache("step[import]", imported, twinImported, program);
       const secondObject = cap.steps.filter(step =>
         step.value?.is.some(name => name === `answer[${call1}]` || name === `answer[${call1}].default`),
       );
@@ -5468,20 +5740,26 @@ function judge(cell: Cell, program: Program, runs: Runs) {
         [],
         "expected",
       );
-      same("cap", "unhandled", cap.unhandled, [], "expected");
-      cleanRun(runs);
+      same("cap", "unhandled", unhandledOf(cap), unhandledOf(twin));
+      compareNatural(runs);
       break;
     }
     case "witness":
       allSteps();
-      checkWitness(cell, cap, twin, capRaw);
+      checkWitness(cell, capRaw);
       break;
   }
   checkTables(cell, program, capRaw);
   const ruled = checkReaches(cell, program, cap, twin);
+  if (isOwned(cell))
+    for (const step of twin.steps)
+      if (step.children !== undefined)
+        same("cap", `${step.name}.children`, stepOf(cap, step.name).children, step.children);
   if (e.superseded) compareSettlement(cell, cap, twin);
-  if (aftermath) compareAftermath(runs, cap, twin, ruled);
-  else if (e.superseded === "twin") compareAftermath(runs, cap, twin, ruled, false);
+  const sameOperation = cell.producer !== "table-own" && e.family !== "U2" && e.family !== "U3";
+  if (e.family === "U2") compareTablePromiseAftermath(runs, cap, twin);
+  else if (aftermath) compareAftermath(runs, cap, twin, ruled, true, sameOperation);
+  else if (e.superseded === "twin") compareAftermath(runs, cap, twin, ruled, false, sameOperation);
 }
 
 function writeRecord(dir: string, cell: Cell, name: string, content: unknown) {
@@ -5498,6 +5776,8 @@ async function runCell(cell: Cell) {
     ["twin", () => runChild(twinExe, childFiles(program, "twin", config), "twin", false)],
     ["cap", () => runChild(harness().bunExe(), childFiles(program, "cap", config), "cap", false)],
   ];
+  if (pendingMessageSteps(cell, program).length)
+    jobs.push(["message-twin", () => runChild(twinExe, pendingMessageRecipe(cell.id), "twin", false)]);
   if (uninstrumentedPair(cell))
     jobs.push(
       ["twin-uninstrumented", () => runChild(twinExe, childFiles(program, "twin", config), "twin", true)],
@@ -5540,7 +5820,6 @@ export function hookAnswerCells(capability: string) {
 
 /** The decided errors and each cell's twin hook, for the check that compares this module with the design. */
 export const hookAnswerRules = {
-  U2_ERROR,
   U3_ERROR,
   twinRole: (cell: Cell) => childConfig(cell, cell.slot.program(cell)).twinHook?.role ?? null,
 };
@@ -6026,7 +6305,7 @@ function recordConfig(cell: RecordCell, role: "cap" | "twin") {
   const twinFails = !cap && !!fails;
   const filled = scenario.state === "filled";
   const queriedId = cap || (scenario.family === "own" && scenario.route === "R13" &&
-    scenario.table === "live" && refusedDecision(scenario.decision));
+    (scenario.table === "live" || scenario.table === "dropped") && refusedDecision(scenario.decision));
   const later: HookStep["answer"] =
     scenario.decision === "hook-pending" ? (scenario.family === "meet" ? "decided-later" : "pending") : "rejected";
   const plan: HookStep[] = [];
@@ -6545,9 +6824,9 @@ function reuseIdentity(reach: { value?: unknown; error?: unknown }, twin: Identi
 
 function recordWant(cell: RecordCell, twin: Record<string, unknown>, cap: Record<string, unknown>) {
   const { calls: _, ...want } = twin;
-  // A throw of `load` or `compiled` has as its twin a throw of the next user hook call, so its hook calls have no
-  // native equal; record reuse answers the reach from the record, not on the native path.
-  if (cell.label === "record-reuse" || (cell.family !== "native" && cell.error !== "none")) delete want.hooks;
+  // A throw of `load` or `compiled` uses a throwing twin hook in its place, so its hook calls have no native equal.
+  if ((cell.label === "record-reuse" && cell.family === "meet") || (cell.family !== "native" && cell.error !== "none"))
+    delete want.hooks;
   if (cell.label !== "record-reuse") return want;
   const cache = want.cache as { exports: unknown } | null;
   // The mock wrote its exports before the import bound the record; a handler still running then writes its own.
@@ -6601,18 +6880,38 @@ function recordPendingMessage(cell: RecordCell, message: unknown) {
   const input = recordConfig(cell, "twin").queriedId ? `${plain}?${Q}` : plain;
   const native = `require() async module "${input}" is unsupported. use "await import()" instead.`;
   same("twin self-check", "request.error.message", message, native, "the native requested-id diagnostic stage");
-  return recordDroppedR13(cell)
-    ? `require() async module "${plain}?${Q}" is unsupported. use "await import()" instead.`
-    : native;
+  return native;
 }
+function recordHarnessFrames(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(recordHarnessFrames);
+  if (!value || typeof value !== "object") return value;
+  const record = value as Record<string, unknown>;
+  const error = "class" in record && "requireStack" in record;
+  return Object.fromEntries(Object.entries(record).map(([key, item]) => [
+    key,
+    error && key === "stack" && typeof item === "string"
+      ? item.split("\n").map(line => line.replace(
+        /^(\s+at (?:.* \()?<dir>\/)(?:cap|twin)(\.mjs:\d+:\d+\)?)$/,
+        "$1harness$2",
+      )).join("\n")
+      : ["value", "payload", "exports"].includes(key) ? item : recordHarnessFrames(item),
+  ]));
+}
+
 function recordJudge(cell: RecordCell, twin: ChildRun, cap: ChildRun) {
   const twinRecord = structuredClone(twin.record) as unknown as Record<string, unknown>;
   const capRecord = structuredClone(cap.record) as unknown as Record<string, unknown>;
+  if (recordDroppedR13(cell)) {
+    Object.assign(twinRecord, recordHarnessFrames(twinRecord));
+    Object.assign(capRecord, recordHarnessFrames(capRecord));
+  }
   const got = capRecord;
-  const mappedTwin = expectedRecordFields(twinRecord, `<dir>/${cell.file}`, cell.family !== "native");
+  const twinQueried = recordConfig(cell, "twin").queriedId;
+  const mappedTwin = expectedRecordFields(twinRecord, `<dir>/${cell.file}`, cell.family !== "native" && !twinQueried);
   if (cell.family !== "native" && Array.isArray(mappedTwin.hooks)) {
     const config = recordConfig(cell, "cap");
     const liveR13 = recordLiveR13(cell);
+    const droppedR13 = recordDroppedR13(cell);
     let live = true;
     let requestStarted = false;
     mappedTwin.hooks = mappedTwin.hooks.map((call: { phase: string; path: string }, n: number) => {
@@ -6621,8 +6920,9 @@ function recordJudge(cell: RecordCell, twin: ChildRun, cap: ChildRun) {
         if (config.dropBefore) live = false;
       }
       const plain = `<dir>/${cell.file}`;
-      const expected = liveR13 && call.path === `${plain}?${Q}` ? { ...call, path: plain }
-        : !live && call.path === plain ? { ...call, path: `${plain}?${Q}` } : call;
+      // Under spec line 62, onLoad sees plain P while the table is live; post-drop K comes from the K twin natively.
+      const expected = (liveR13 || (droppedR13 && live)) && call.path === `${plain}?${Q}` ? { ...call, path: plain }
+        : !live && !twinQueried && call.path === plain ? { ...call, path: `${plain}?${Q}` } : call;
       if (config.plan[Math.min(n, config.plan.length - 1)]?.drop) live = false;
       if (config.loadDrops && call.phase === "request") live = false;
       return expected;
@@ -8478,6 +8778,10 @@ for (const [name, launch] of [
 ] as const)
   rsCells.push({ id: `named/carrier/consumed/${name}`, route: null, placer: null, moment: null,
     kind: null, loaded: null, named: `carrier/consumed/${name}`, launch });
+rsCells.push({
+  id: "named/metadata/body-paths", named: "metadata/body-paths",
+  route: null, placer: null, moment: null, kind: null, loaded: null,
+});
 
 export const rsReplayAliases: Readonly<Record<string, string>> = {
   "named/carrier/entry-replaced-during-binder": "named/carrier/entry-removed-before-binder-selection",
@@ -9184,12 +9488,10 @@ async function consumedRequire(mode, lifetime = null) {
     };
   if (mode === "fetching-pending/compiled-builtin") {
     S.extra.compiled = globalThis.rsCompiled.premise;
-    if (c.cap) {
-      const resolveFilename = Module._resolveFilename;
-      Module._resolveFilename = function(specifier, ...args) {
-        return specifier === id ? id : resolveFilename.call(this, specifier, ...args);
-      };
-    }
+    const resolveFilename = Module._resolveFilename;
+    Module._resolveFilename = function(specifier, ...args) {
+      return specifier === id ? id : resolveFilename.call(this, specifier, ...args);
+    };
   }
   if (mode.startsWith("provider/")) {
     const claims = mode !== "provider/keyof-not-claimed";
@@ -9356,7 +9658,7 @@ async function consumedRequire(mode, lifetime = null) {
         refetchProbe = { hookOrd: ord, hookCall: calls };
       }
       // Bun refuses a matched hook's undefined return; no decision requires no matching registration.
-      if (noMatchRefetch || (mode === "fetching-pending/file-read" && c.cap)) {
+      if (noMatchRefetch || mode === "fetching-pending/file-read") {
         Bun.plugin.clearAll();
         refetchProbe = { hookOrd: ord, hookCall: calls };
       }
@@ -9450,7 +9752,7 @@ async function consumedRequire(mode, lifetime = null) {
   syncRequire = true;
   innerRequire();
   syncRequire = false;
-  if (noMatchRefetch || (c.cap && (tableAnswer || mode === "fetching-pending/file-read")))
+  if (noMatchRefetch || mode === "fetching-pending/file-read" || (c.cap && tableAnswer))
     for (const install of installers) install();
   if (fileReadControl) refetchProbe = { ...refetchProbe, returnedOrd: ord, hooksAtReturn: calls,
     evaluations: globalThis.evaluations, cacheAbsent: require.cache[id] === undefined };
@@ -10283,19 +10585,10 @@ function rsPlain(cell: RsCell, native: Record<string, unknown>): Record<string, 
   const want = expectedDiagnostics(structuredClone(native), [...roles, ...roleFiles]);
   if (cell.launch === "compiled-commonjs") {
     const hooks = want.hookCalls as { path: string }[];
-    want.hookCalls = hooks.flatMap((call, n) => n === 2 ? [] : [{
+    want.hookCalls = hooks.map((call, n) => ({
       ...call, path: call.path === "<dir>/r.js"
         ? `<embedded>/r.js${n < 2 ? "" : `?${Q}`}` : call.path,
-    }]);
-    const extra = want.extra as { stages: { at: string; call?: number }[] };
-    extra.stages = extra.stages.flatMap(stage => stage.at !== "hook" ? [stage] :
-      stage.call === 3 ? [] : [{ ...stage, call: stage.call! > 3 ? stage.call! - 1 : stage.call }]);
-  }
-  if (cell.named === "carrier/consumed/fetching-pending/file-read") {
-    want.hookCalls = (want.hookCalls as unknown[]).filter((_, n) => n !== 2);
-    const extra = want.extra as { stages: { at: string; call?: number }[] };
-    extra.stages = extra.stages.flatMap(stage => stage.at !== "hook" ? [stage] :
-      stage.call === 3 ? [] : [{ ...stage, call: stage.call! > 3 ? stage.call! - 1 : stage.call }]);
+    }));
   }
   const moduleRoles = ["cache", "cacheAtEnd", "modules.A", "modules.B"];
   for (const path of moduleRoles) {
@@ -10378,8 +10671,38 @@ test("warm CommonJS source provider", () => {
 });
 `;
 
+const RS_BODY_PATH_CHILD = String.raw`
+import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
+const config = JSON.parse(readFileSync(import.meta.dir + "/cell.json", "utf8"));
+const require = createRequire(import.meta.url);
+const plain = import.meta.dir + "/body.cjs";
+const key = plain + "?omp-context=1";
+if (config.cap) {
+  const L = await import("bun:loader");
+  L.registerLoad({
+    queries: ["omp-context=1"], boundModule: {}, resolve: () => null, load: () => null,
+    require: () => createRequire(plain), compiled() {}, keyOf: () => null, builtin: () => false,
+  });
+  L.runText(key, 1);
+}
+const requested = config.physical ? plain : key;
+const value = require(requested);
+const cached = require.cache[requested];
+console.log(JSON.stringify({ record: {
+  request: { value },
+  cache: { id: cached.id, filename: cached.filename, loaded: cached.loaded, exportsIsRequest: cached.exports === value },
+} }, (_, value) => typeof value === "string" ? value.replaceAll(import.meta.dir, "<dir>") : value));
+`;
+
 const RS_ENTRY = 'import * as ns from "./r.js";\nexport { ns };\n';
-function rsFiles(cell: RsCell, cap: boolean): Record<string, string> {
+function rsFiles(cell: RsCell, cap: boolean, physical = false): Record<string, string> {
+  if (cell.named === "metadata/body-paths")
+    return {
+      "body.cjs": "module.exports = { __filename, __dirname, moduleId: module.id, moduleFilename: module.filename };\n",
+      "cell.json": JSON.stringify({ cap, physical }),
+      [`${cap ? "cap" : "twin"}.mjs`]: RS_BODY_PATH_CHILD,
+    };
   const files: Record<string, string> = {
     "package.json": "{}",
     "r.js": RS_R,
@@ -10413,7 +10736,10 @@ test("observe CommonJS cached-provider refetch", async () => {
 export function rsRecipe(id: string) {
   const cell = rsCells.find(cell => cell.id === (rsReplayAliases[id] ?? id));
   if (!cell) throw new Error(`Unknown rs cell: ${id}`);
-  return { cap: rsFiles(cell, true), twin: rsFiles(cell, false), userHooks: RS_USER_HOOKS };
+  return {
+    cap: rsFiles(cell, true), twin: rsFiles(cell, false), userHooks: RS_USER_HOOKS,
+    ...(cell.named === "metadata/body-paths" ? { physicalTwin: rsFiles(cell, false, true) } : {}),
+  };
 }
 
 const RS_CARRIER_CONTRACT =
@@ -11103,7 +11429,12 @@ function rsConsumedPremise(cell: RsCell, record: Record<string, unknown>, catego
     }, "an actual embedded CommonJS import and native unread-record binding/removal");
   }
 }
-function rsFileReadControl(cell: RsCell, record: Record<string, unknown>, category: Unequal["category"]) {
+function rsFileReadControl(
+  cell: RsCell,
+  record: Record<string, unknown>,
+  category: Unequal["category"],
+  native?: Record<string, unknown>,
+) {
   const mode = cell.named?.replace("carrier/consumed/", "");
   const noMatchRefetch = RS_REFETCH_NO_MATCH.includes(mode ?? "");
   if (!noMatchRefetch && mode !== "fetching-pending/file-read" && mode !== "fetching-pending/compiled-builtin") return;
@@ -11170,8 +11501,8 @@ function rsFileReadControl(cell: RsCell, record: Record<string, unknown>, catego
       (!recordedHook || stages[probe!.hookCall! - 1]?.requiring === true), true,
       "each hook records whether require invoked it, including any referenced fallback");
     const fallbackHooks = stages.slice(0, hooksAtReturn).flatMap((stage, n) =>
-      stage.requiring && (n + 1 > 2 || noMatchRefetch || (category === "setup" &&
-        (mode === "fetching-pending/compiled-builtin" || mode === "fetching-pending/file-read")))
+      stage.requiring && (n + 1 > 2 || noMatchRefetch || mode === "fetching-pending/file-read" ||
+        (category === "setup" && mode === "fetching-pending/compiled-builtin"))
         ? [n + 1] : []);
     same(category, "refetchProbe.hookReached", recordedHook, fallbackHooks.length > 0,
       "hook-reference presence agrees with the callbacks that assign it in the actual trace");
@@ -11183,21 +11514,17 @@ function rsFileReadControl(cell: RsCell, record: Record<string, unknown>, catego
       "the probe preserves the actual require-return snapshot");
     same(category, "refetchProbe.returnStage", extra.stages[requireReturn]?.cacheAbsent,
       probe?.cacheAbsent, "the recorded return stage and probe agree");
-    if (category === "twin self-check") {
-      same(category, "refetchProbe.hookCall", probe?.hookCall, noMatchRefetch ? 2 : 3, "native's final synchronous acquisition");
-      same(category, "refetchProbe.hooksAtReturn", probe?.hooksAtReturn, noMatchRefetch ? 2 : 3, "native's acquisitions before require returned");
-      same(category, "refetchProbe.evaluations", probe?.evaluations, 0, "native's unread record body does not execute");
-      same(category, "refetchProbe.cacheAbsent", probe?.cacheAbsent, true, "native's failed CommonJS generation removes A");
-    }
     return;
   }
-  const expectedHooks = 2;
+  const twinProbe = native?.refetchProbe as typeof probe;
   const recordedCalls = record.tableCalls as { fn: string; key: string; ord: number }[];
   const calls = probe!.hookOrd === undefined ? [] :
     recordedCalls.filter(call => call.ord > probe!.hookOrd! && call.ord <= probe!.returnedOrd!);
   const checks: [string, unknown, unknown, string][] = [
-    ["refetchProbe.hookCall", probe?.hookCall, expectedHooks, "the contract's final synchronous fallback hook"],
-    ["refetchProbe.hooksAtReturn", probe?.hooksAtReturn, expectedHooks, "the contract's acquisitions before require returned"],
+    ["refetchProbe.hookCall", probe?.hookCall, twinProbe?.hookCall, "twin"],
+    ["refetchProbe.hooksAtReturn", probe?.hooksAtReturn, twinProbe?.hooksAtReturn, "twin"],
+    ["refetchProbe.evaluations", probe?.evaluations, twinProbe?.evaluations, "twin"],
+    ["refetchProbe.cacheAbsent", probe?.cacheAbsent, twinProbe?.cacheAbsent, "twin"],
   ];
   if (mode === "fetching-pending/file-read")
     checks.push(["tableCalls.refetch.load", calls.filter(call => call.fn === "load").map(call => call.key),
@@ -11214,7 +11541,33 @@ function rsFileReadControl(cell: RsCell, record: Record<string, unknown>, catego
   return unequal;
 }
 
-function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun) {
+function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: ChildRun) {
+  if (cell.named === "metadata/body-paths") {
+    same("twin self-check", "exit code", twin.exitCode, 0, "a clean native K exit");
+    same("setup", "cap exit code", cap.exitCode, 0, "a clean cap exit");
+    same("twin self-check", "physical twin recorded", physicalTwin?.record !== undefined && physicalTwin?.record !== null,
+      true, "a separate native plain-path observation");
+    same("twin self-check", "physical twin exit code", physicalTwin!.exitCode, 0, "a clean native P exit");
+    const keyed = twin.record as unknown as { request: { value: Record<string, unknown> } };
+    const plain = physicalTwin!.record as unknown as typeof keyed;
+    for (const [field, expected] of [["__filename", "<dir>/body.cjs"], ["__dirname", "<dir>"]])
+      same("twin self-check", `physical.request.value.${field}`, plain.request?.value?.[field], expected,
+        "native plain-path body, spec v71 line 46");
+    for (const field of ["moduleId", "moduleFilename"])
+      same("twin self-check", `request.value.${field}`, keyed.request?.value?.[field],
+        "<dir>/body.cjs?omp-context=1", "native K metadata, spec v71 line 62");
+    same("cap", "record", cap.record, {
+      ...twin.record,
+      request: { ...keyed.request, value: {
+        ...keyed.request.value,
+        __filename: plain.request.value.__filename,
+        __dirname: plain.request.value.__dirname,
+      } },
+    });
+    same("cap", "stderr", cap.stderr, twin.stderr);
+    same("cap", "signalCode", cap.signalCode, twin.signalCode);
+    return;
+  }
   same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
   const t = twin.record as unknown as Record<string, unknown>;
   const k = cap.record as unknown as Record<string, unknown>;
@@ -11335,7 +11688,7 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun) {
     if (!Bun.deepEquals(gotLoads, wantLoads))
       unequal["tableCalls.r.loads"] = { cap: gotLoads, want: wantLoads };
   }
-  Object.assign(unequal, rsFileReadControl(cell, k, "cap"));
+  Object.assign(unequal, rsFileReadControl(cell, k, "cap", t));
   const wrongCalls = rsTableContract(k.tableCalls as { fn: string; key?: string; text?: number }[]);
   if (wrongCalls.length)
     unequal.tableCalls = { cap: wrongCalls, want: "loads of the cell's keys, numbered from 1 per key" };
@@ -11416,6 +11769,7 @@ function rsNeedsArchitect(id: string, runs: Record<string, ChildRun>) {
 function diagnosticsMatch(family: string, id: string) {
   if (family === "rv11") {
     const cell = cells.find(cell => cell.id === id);
+    if (cell?.expected.family === "U2") return true;
     return cell?.producer !== "table-own" && cell?.producer !== "table-own-over-hook";
   }
   if (["meet", "own", "native", ""].includes(family)) {
@@ -11455,7 +11809,8 @@ function matrixNeedsArchitect(family: string, id: string, runs: Record<string, C
 /** Rejudges saved runs without writing records or starting a child runtime. Unknown cells are rejected. */
 export function replayMatrixCell(family: string, id: string, input: Record<string, unknown>) {
   const runs = Object.fromEntries(
-    Object.entries(input).filter(([name]) => ["twin", "cap", "twinAlone", "capAlone", "twin-uninstrumented", "cap-uninstrumented"].includes(name))
+    Object.entries(input).filter(([name]) =>
+      ["twin", "cap", "twinAlone", "capAlone", "twin-uninstrumented", "cap-uninstrumented", "message-twin", "physical-twin"].includes(name))
       .map(([name, run]) => [name, structuredClone(run)]),
   ) as Record<string, ChildRun>;
   let judgement: () => void;
@@ -11463,10 +11818,10 @@ export function replayMatrixCell(family: string, id: string, input: Record<strin
   if (family === "rs") {
     const cell = rsCells.find(cell => cell.id === (rsReplayAliases[id] ?? id));
     if (!cell) throw new Error(`Unknown rs cell: ${id}`);
-    judgement = () => rsJudge(cell, runs.twin, runs.cap);
+    judgement = () => rsJudge(cell, runs.twin, runs.cap, runs["physical-twin"]);
     selfCheck = () => {
       same("twin self-check", "exitCode", runs.twin.exitCode, 0);
-      same("twin self-check", "tableCalls", runs.twin.record?.tableCalls, []);
+      if (cell.named !== "metadata/body-paths") same("twin self-check", "tableCalls", runs.twin.record?.tableCalls, []);
     };
   } else if (family === "rf") {
     const cell = rfCells.find(cell => cell.id === id);
@@ -11581,14 +11936,17 @@ async function runRsCell(cell: RsCell) {
       runChild(harness().bunExe(), rsFiles(cell, true), "cap", false, [], cell.launch),
     ]);
   }
+  const physicalTwin = cell.named === "metadata/body-paths"
+    ? await runChild(twinExe, rsFiles(cell, false, true), "twin", false) : undefined;
   if (cap.record && (cell.named === "carrier/abandonment-without-take" || rsConsumedLifecycle(cell) === "unreferenced"))
     writeCellRecords("rs", cell.id, {
       sizeAssertion: { id: cell.id, ...rsSizeVerdict(cell, cap.record as unknown as Record<string, unknown>) },
     });
-  judgeRecorded("rs", cell.id, { twin, cap }, () => rsJudge(cell, twin, cap), () => {
-    same("twin self-check", "exitCode", twin.exitCode, 0);
-    same("twin self-check", "tableCalls", twin.record?.tableCalls, []);
-  });
+  judgeRecorded("rs", cell.id, { twin, cap, ...(physicalTwin ? { "physical-twin": physicalTwin } : {}) },
+    () => rsJudge(cell, twin, cap, physicalTwin), () => {
+      same("twin self-check", "exitCode", twin.exitCode, 0);
+      if (cell.named !== "metadata/body-paths") same("twin self-check", "tableCalls", twin.record?.tableCalls, []);
+    });
 }
 
 const RS_CATALOG_NEW: Record<string, true> = {
@@ -11613,12 +11971,34 @@ export function oracleCatalog() {
   const contractReason = RS_CARRIER_CONTRACT;
   const rsCatalog = rsCells.map(cell => {
     const name = cell.named ?? "";
+    if (name === "metadata/body-paths")
+      return {
+        id: cell.id, class: "native-twin", newFixture: true,
+        provenance: "Spec v71 line 46: __filename/__dirname are physical; line 62: module.id/module.filename retain K.",
+        expectedRecord: null,
+        fieldRules: [
+          { field: "request.value.__filename", mode: "physical-twin", reason: "Only this field uses native require(P), spec v71 line 46." },
+          { field: "request.value.__dirname", mode: "physical-twin", reason: "Only this field uses native require(P), spec v71 line 46." },
+          { field: "request.value.moduleId", mode: "native-twin", reason: "Native require(K), spec v71 line 62." },
+          { field: "request.value.moduleFilename", mode: "native-twin", reason: "Native require(K), spec v71 line 62." },
+          { field: "cache", mode: "native-twin", reason: "Native require(K), with strict exports identity." },
+          { field: "exitCode", mode: "native-twin", reason: "Both native observations and cap must exit cleanly." },
+          { field: "signalCode", mode: "native-twin", reason: "Compared with the K twin." },
+          { field: "stderr", mode: "native-twin", reason: "Compared with the K twin." },
+        ],
+        retainedAssertions: ["complete keyed record except the two physical body paths", "exitCode", "signalCode", "stderr"],
+        unmatchedStageExclusions: [],
+        changedObservation: {
+          reason: "Independent body-path fixture records native K and plain P separately without changing existing RS fixtures.",
+          newObservationRequirements: ["cap, twin (K), physical-twin (P), including both body paths, module.id/module.filename and cache identity."],
+        },
+      };
     const lifecycle = rsConsumedLifecycle(cell);
     const registeredProvider = name === "carrier/consumed/provider/keyof-claimed";
     const nativeReason = lifecycle
       ? "carrier-v8 sections 3,4,6: the same consumedRequire post-provide removal/A-restoration recipe reaches a new pending hook on both sides. rsConsumedLifecycleGuard checks serialized refusal/cache stages before Worker termination or release of every test-owned handle; no private claimed bit is asserted. Each refusal prefix's whole stack comes from that same prefix in rsPlain(native), with only exact twin.mjs-to-cap.mjs frame-location roles mapped. Position and sourceURL remain contract literals."
       : cell.launch === "compiled-commonjs"
-        ? "N's embedded unread-probe import derives builtin bind-existing-without-text, failure/removal and zero body. The native disk pending/require/refetch gives the remaining observer fields. ModuleLoader.cpp:1248 precedes :1332, so cap omits only native refetch hook call 3; later native hook counts shift by one. rsPlain applies that source-ordered field mapping."
+        ? "N's embedded unread-probe import derives builtin bind-existing-without-text, failure/removal and zero body. Observed test limit: official Bun 1.4.5 cannot resolve <embedded>/r.js?omp-context=1 natively from disk e.mjs (ResolveMessage: Cannot find module '<embedded>/r.js?omp-context=1' imported from <dir>/e.mjs?omp-context=1), so the twin keeps its disk <dir>/r.js subject; S.drop() is table-only and remains cap-only while Module._resolveFilename runs in both roles. rsPlain drops no native hook call."
       : registeredProvider
         ? "2d1e0cff; official Bun 1.4.5+a7733435c parent-virtual-provider-keyed-native/provider-keyed-native.json: complete same-K provider request/cache/later/import/identity/body/hooks/stages record, including both cache filenames. Spec v71 line 62 maps only live hookCalls[0].path from e2 K to P. Native has no table, so keyOf and derived callback expectations are separately stated protocol test limits."
       : name.startsWith("carrier/consumed/")
@@ -11743,18 +12123,14 @@ export function oracleCatalog() {
     }
     if (RS_REFETCH_NO_MATCH.some(mode => name === `carrier/consumed/${mode}`) ||
         name === "carrier/consumed/fetching-pending/file-read" || name === "carrier/consumed/fetching-pending/compiled-builtin") {
-      const count = 2;
-      const integrity = "rsFileReadControl treats cap probe integrity as setup and twin integrity as a native self-check. Actual numbered hook stages before the unique return stage determine whether a callback assigned hookCall/hookOrd: requiring calls after 2, call 2 for both roles of the no-match controls, or a cap compiled-builtin or file-read requiring call. Both reference fields must be present exactly when such a callback ran and identify its last event. Table events must be load/compiled with a string key or keyOf with a string path. Hooks and table events have safe positive ordered ordinals whose merged sequence is the observer's complete shared counter; arbitrary interleaving is allowed. Event shapes and identities are validated before window filtering. The return boundary, hook count and cache/evaluation snapshot must agree with that trace.";
-      const behavior = "Cap behavior, not setup: two synchronous acquisitions stay fixed even when a well-recorded callback is absent and hookCall/hookOrd are absent. File-read and the no-match controls clear registrations in decided call 2, so every later synchronous ask finds no callback; the no-match controls apply the same change to the native twin. Compiled builtin precedes native ask 3. Count mismatches are collected beside all other cap differences.";
+      const integrity = "rsFileReadControl treats cap probe integrity as setup and twin integrity as a native self-check. Actual numbered hook stages before the unique return stage determine whether a callback assigned hookCall/hookOrd: requiring calls after 2, call 2 for both roles of file-read and the no-match controls, or a cap compiled-builtin requiring call. Both reference fields must be present exactly when such a callback ran and identify its last event. Table events must be load/compiled with a string key or keyOf with a string path. Hooks and table events have safe positive ordered ordinals whose merged sequence is the observer's complete shared counter; arbitrary interleaving is allowed. Event shapes and identities are validated before window filtering. The return boundary, hook count and cache/evaluation snapshot must agree with that trace.";
       rule("refetchProbe", "excluded-unmatched-stage", `Raw probe and hook/table ordinals are retained and judged by the leaf rules and relational guard, not whole-native ordinal equality. ${integrity}`);
-      rule("refetchProbe.hookCall", "contract-literal", behavior, count);
-      rule("refetchProbe.hooksAtReturn", "contract-literal", behavior, count);
+      rule("refetchProbe.hookCall", "native-twin", `${nativeReason} ${integrity}`);
+      rule("refetchProbe.hooksAtReturn", "native-twin", `${nativeReason} ${integrity}`);
       rule("refetchProbe.hookOrd", "excluded-unmatched-stage", integrity);
       rule("refetchProbe.returnedOrd", "excluded-unmatched-stage", integrity);
       rule("refetchProbe.evaluations", "native-twin", `${nativeReason} ${integrity}`);
       rule("refetchProbe.cacheAbsent", "native-twin", `${nativeReason} ${integrity}`);
-      rsCatalogSet(expectedRecord, "refetchProbe.hookCall", count);
-      rsCatalogSet(expectedRecord, "refetchProbe.hooksAtReturn", count);
       if (name.endsWith("/file-read")) {
         rule("tableCalls.refetch.load", "contract-literal",
           "Derived view: load keys with hookOrd < ord <= returnedOrd after validating all table ordinals against the shared hook/table counter. An absent fallback has no hook ordinal and an empty derived window. The required keyed null-table load remains cap behavior; absence is collected as a cap failure.",
@@ -11780,7 +12156,9 @@ export function oracleCatalog() {
         : name.startsWith("carrier/consumed/fetching-pending/") && RS_CROSS_STAGE[name]
           ? "Changed fixture: the cap's synchronous require meets no user hook, so its table answers undecided; retained records measure a matched hook's refused undefined answer."
         : name === "carrier/consumed/fetching-pending/file-read"
-          ? "Changed fixture: the cap's refetch after the require's decided hook call meets no user hook, so the null table reads the file; retained records measure a matched hook's refused undefined answer."
+          ? "Changed fixture in both roles: clear hooks inside decided call 2 and reinstall after require; rsPlain drops no native hook call and refetchProbe native fields compare with the twin."
+        : name === "carrier/consumed/fetching-pending/compiled-builtin"
+          ? "Changed fixture: Module._resolveFilename runs in both roles; S.drop() remains cap-only (table-only test limit); official Bun 1.4.5 cannot resolve <embedded>/r.js?omp-context=1 natively from disk e.mjs (observed test limit), so the twin keeps its disk subject; rsPlain drops no native hook call and refetchProbe native fields compare with the twin."
         : RS_REFETCH_NO_MATCH.some(mode => name === `carrier/consumed/${mode}`)
           ? "Changed fixture in both roles: clear hooks inside decided call 2 and reinstall after require; the refetch meets no callback. Historical refused-answer records do not establish either corrected post-ask route. Only hook-dependent fields change; every non-hook native comparison remains."
         : newFixture ? "New fixture/control: no retained observation exists." :
@@ -11899,23 +12277,33 @@ export function oracleCatalog() {
         newObservationRequirements: ["calls hook path, result/error, tableServed, exit and stderr under --preserve-symlinks."],
         provenance: "repair-v6 section 2.6 loader selection at a symlinked path, flag-specific twins." });
   }
+  for (const cell of cells)
+    if (cell.slot.id === "M4-require-dropped-record" && cell.mode === "pending")
+      changedNonRsCells.push({ family: "rv11", id: cell.id,
+        reason: "Twin setup step[0] imports K, matching cap's plain-table record redirect. Later record-reuse hook counts come from the twin, not a literal one.",
+        newObservationRequirements: ["Complete twin and cap records (instrumented and uninstrumented), including the setup namespace, all four outcomes, later namespace identities and each hook count. Corrected code-bad/null rows observed four value outcomes and zero hooks on both roles."],
+        provenance: "1128960b setup alignment; 9a7a96ee: targeted-old-binary-records-01/dropped-m4-setup-final-kmcbx-01 code-bad/null saved replays establish zero hooks on both roles." });
+  for (const cell of cells.filter(cell => cell.expected.family === "U2"))
+    changedNonRsCells.push({ family: "rv11", id: cell.id,
+      reason: "Separate table-only promise control: the native onLoad stand-in throws TypeError synchronously instead of returning an accepted Promise. Cap operations are unchanged.",
+      newObservationRequirements: [
+        "Fresh native stand-in and cap records, instrumented and uninstrumented. The request fails with TypeError and no key or plain-path cache entry; every later step, error diagnostic, cache field, hook acquisition, getter read, unhandled error and natural-run field uses the corrected native record.",
+        "Retained successful native Promise answers from targeted-old-binary-records-01/cache-reaches-final-kmcbx-01 do not qualify. Frame, sourceURL and position differences remain failures; no stand-in diagnostic limit is authorized.",
+      ],
+      provenance: "9a7a96ee-f0ff-4151-9c15-83024e7f535f; loader.d.ts:263,413 in the ruling, current source :284,442." });
   for (const cell of recordCells) {
     const scenario = cell.of ?? cell;
-    if (scenario.family === "own" && scenario.route === "R13" && scenario.table === "live" &&
-        refusedDecision(scenario.decision))
+    if (scenario.family === "own" && scenario.route === "R13" &&
+        (scenario.table === "live" || scenario.table === "dropped") && refusedDecision(scenario.decision))
       changedNonRsCells.push({ family: cell.family, id: cell.id.replace(new RegExp(`^${cell.family}/`), ""),
-        reason: "Live own/R13 refused-hook twin requests K for the complete record; only exact subject K hook paths map to P under the live table.",
+        reason: scenario.table === "dropped"
+          ? "Dropped own/R13 refused-hook twin requests K. Only live setup hook paths map K-to-P; stack-frame filenames <dir>/cap.mjs and <dir>/twin.mjs map to <dir>/harness.mjs because they are the fixture's two launch roles. Function, line, column, every other frame and every other field remain compared (69bbdc78)."
+          : "Live own/R13 refused-hook twin requests K for the complete record; only exact subject K hook paths map to P under the live table.",
         newObservationRequirements: [
-          "Official Bun 1.4.5 K twin retains complete request, inflight, cache, children, bodies, hooks, identity, unhandled, exit, signal and stderr; sixteen pairs are recorded in member19-own-r13-corrected-native-pairs-json.",
-          "0fbbd4db authorizes only hooks[*].path K-to-P for live own/R13 refused hooks (spec v71 line 62). Message and stack first line stay native K (line 46); dropped rows keep their existing K expectation (line 84). Retained P-input twins do not qualify.",
+          "Official Bun 1.4.5 K twin retains complete request, inflight, cache, children, bodies, hooks, identity, unhandled, exit, signal and stderr.",
+          "0fbbd4db authorizes only hooks[*].path K-to-P while the table is live (spec v71 line 62). Message, stack first line and post-drop hook paths stay native K (lines 46 and 84). Retained P-input twins do not qualify.",
         ],
-        provenance: "aa9d91c9 corrected K twins; 0fbbd4db per-field ruling, spec v71 lines 46, 62 and 84." });
-    if (cell.family === "native" && scenario.family === "own" && scenario.route === "R13" &&
-        scenario.table === "dropped" && refusedDecision(scenario.decision))
-      changedNonRsCells.push({ family: "native", id: cell.id.replace(/^native\//, ""),
-        reason: "New native control ID: corrected live K twins no longer deduplicate with the unchanged dropped P twin program.",
-        newObservationRequirements: ["The dropped recipe's behavior is unchanged; the new native control ID needs its own record binding, with no overwrite or relabeling of historical live-control records."],
-        provenance: "aa9d91c9 live own/R13 K twin correction; existing native-program deduplication." });
+        provenance: "aa9d91c9, 0fbbd4db, 6a43051f A9, cb648884 H7; spec v71 lines 46, 62 and 84." });
   }
   const comparatorOnly: Record<string, unknown>[] = [];
   for (const cell of recordCells)
@@ -11925,9 +12313,9 @@ export function oracleCatalog() {
         provenance: "0fbbd4db; spec v71 line 62 live graph-file onLoad path; line 46 native requested-id message/stack; line 84 preserves post-drop K." });
   for (const cell of recordCells)
     if (recordDroppedR13(cell))
-      comparatorOnly.push({ family: "own", id: cell.id.replace(/^own\//, ""), fields: ["request.error.message"],
-        reason: "Dropped-table R13 post-drop require(K) names K; its retained plain-input twin mapping is unchanged.",
-        provenance: "repair-v6 section 2.7 dropped-R13 diagnostics; 3fd5091c." });
+      comparatorOnly.push({ family: "own", id: cell.id.replace(/^own\//, ""), fields: ["hooks[0].path"],
+        reason: "Only the live-table setup onLoad hook path maps K-to-P under spec line 62; post-drop hook paths and request.error.message come natively from the K twin.",
+        provenance: "0fbbd4db, 6a43051f A9, cb648884 H7; spec v71 lines 46, 62 and 84." });
   for (const cell of mfCells) {
     const config = cell.shape.programs.cap.config;
     if (cell.id.startsWith("R14/") && config.table &&
@@ -11951,6 +12339,28 @@ export function oracleCatalog() {
       : "repair-v6 sections 2.1 and 2.7 comparator controls." }));
   return {
     schemaVersion: 1,
+    pendingRequests: pendingRequestCatalog(),
+    pendingMessageRoutes: [
+      {
+        family: "missing-file",
+        ids: ["R14/present/none/onload-pending/one/none", "R14/absent/none/onload-pending/one/none"],
+        sourceClass: "literal-key", caller: "MF_CHILD req(ref(op.x, op.same), { type: op.type }); same:true",
+        target: "K:sub/d.json", messageSource: "existing K twin", otherFieldsSource: "existing twin",
+      },
+      {
+        family: "own", ids: recordCells.filter(cell => cell.family === "own" && cell.route === "R13" &&
+          cell.decision === "hook-pending").map(cell => cell.id),
+        sourceClass: "literal-key", caller: "RECORD_CHILD requirer.load(id); requirer.cjs require(id)",
+        messageSource: "existing K twin", otherFieldsSource: "existing twin",
+      },
+      {
+        family: "real-consumer", sourceClass: "ordinary-specifier",
+        caller: "CommonJS require('./v.mjs') of a TLA module with no plain-table record remap",
+        messageSource: "existing P twin",
+        distinction: "Already names P on kmcbx; unlike the five M9 PlainTable.record remap cells.",
+        provenance: "818a7707-379d-45e4-a89b-827763eeb096",
+      },
+    ],
     replayAliases: Object.entries(rsReplayAliases).map(([fromId, toId]) => ({ family: "rs", fromId, toId,
       reason: "Renamed scenario accurately: entry removed before binder selection; original retained ID preserved." })),
     allFamilyIds: {
@@ -11971,6 +12381,49 @@ export function oracleCatalog() {
     },
     rsCells: rsCatalog,
     rsDropped,
+    tablePromiseControls: cells.filter(cell => cell.expected.family === "U2").map(cell => ({
+      family: "rv11", id: cell.id,
+      request: {
+        class: { constructor: "TypeError", name: "TypeError" },
+        cache: "key and plain-path entries absent; no load in flight",
+        reason: "9a7a96ee cites loader.d.ts:263 and 413; current source lines 284 and 442 require synchronous refusal with TypeError and nothing loaded. Request message wording is fork API text, not a native comparison.",
+      },
+      nativeStandIn: {
+        kind: "table-promise-refusal", mode: "settled", errorClass: "TypeError",
+        message: "table.load must return contents or null, not a promise",
+        reason: "Independently authored onLoad TypeError text isolates later behavior; it is not an oracle for the request's API wording. No message or stack headline is rewritten from either role.",
+      },
+      laterReaches: {
+        source: "corrected runtime native stand-in record",
+        fields: ["complete step", "error", "inCache", "hook acquisitions", "getter reads", "unhandled", "uninstrumented run"],
+      },
+      diagnostics: "compared without exclusions",
+      provenance: "9a7a96ee-f0ff-4151-9c15-83024e7f535f",
+    })),
+    harnessTestLimits: [
+      {
+        family: "rv11", fields: ["*.load calls of the key"],
+        reason: "nothingServed requires zero table loads of the key; native Bun has no table callback (C1/C6 item 4).",
+      },
+      {
+        family: "rv11",
+        ids: cells.filter(cell => cell.expected.family === "U2").map(cell => cell.id),
+        fields: ["request.error.message", "request.error.code", "request.error.requireStack", "request.error.specifier",
+          "request.error.referrer", "request.error.is", "request.error.stack", "request.error.sourceURL", "request.error.position"],
+        reason: "9a7a96ee: the request is a table-only contract control for TypeError and nothing loaded (loader.d.ts:263,413 in the ruling; current source :284,442). Fork API wording and the validator's other request-error fields have no native table counterpart. Later error fields, including the native stack headline and frames, remain compared.",
+      },
+      {
+        family: "rv11",
+        ids: cells.filter(cell => cell.expected.family === "U2").map(cell => cell.id),
+        fields: ["tableCalls", "hookCalls", "logAt[*].ord"],
+        reason: "Native has no table callback. Cap has no user hook; each load acquisition is compared with a native stand-in onLoad at the same step. Request table calls retain their existing exact rule; later fn/key/user/text follow the table protocol and native stand-in acquisition index. Native hook role/n/ord/sync/pendingAtEnd and event ordinals do not equal table events; hook path, phase and step select the matched acquisition.",
+      },
+      {
+        family: "rs", id: "named/carrier/consumed/fetching-pending/compiled-builtin",
+        fields: ["subject", "S.drop", "refetchProbe.hookOrd", "refetchProbe.returnedOrd", "tableCalls"],
+        reason: "Official Bun 1.4.5 cannot resolve <embedded>/r.js?omp-context=1 from disk e.mjs; the existing disk subject remains. Dropping a load table and table callbacks have no native operation; raw event ordinals compare relationally, not numerically.",
+      },
+    ],
     changedNonRsCells,
     comparatorOnly,
     offlineControls,
@@ -12648,10 +13101,9 @@ export function overlapMatrixCells() {
 // with its importer's other imports, and a module that runs before it requires the path; the table answers that
 // `require` with text that does not parse. Its twin overwrites the file with that text before the `require`: Bun's own
 // `require` binds the ES module that the loader already fetched, without reading the file, so it gets that module's
-// namespace. The table is still asked for the `require`, and its data answer gives way to that ES module
-// before it is parsed. Bun's validator accepts no jsonc or text loader in an answer; xml is a data
-// loader in official Bun 1.4.5, whose import of an XML file gives its parsed value. `code` is the control: a code answer
-// keeps Bun's handling of a hook's answer for the `require`, so the `require` throws its compile error.
+// namespace. The table is still asked for the `require`, and its answer gives way to that ES module before it is
+// parsed, for data loaders and `code` alike. Bun's validator accepts no jsonc or text loader in an answer; xml is a
+// data loader in official Bun 1.4.5, whose import of an XML file gives its parsed value.
 
 const STALE_DATA: Record<string, { file: string; loader: string; valid: string; malformed: string }> = {
   json: { file: "v.json", loader: "json", valid: '{ "from": "table" }\n', malformed: '{ "from": \n' },
@@ -12729,12 +13181,7 @@ function staleDataJudge(name: string, twin: ChildRun, cap: ChildRun) {
       { path: `<dir>/${spec.file}`, user: null },
       { path: `<dir>/${spec.file}`, user: null },
     ];
-    if (name !== "code") {
-      same("cap", "record", cap.record, { ...t, loads });
-      return;
-    }
-    const compileError = { error: newError("BuildMessage", "Expected identifier but found end of file") };
-    same("cap", "record", cap.record, { ...t, required: compileError, identity: {}, loads }, "the rulings");
+    same("cap", "record", cap.record, { ...t, loads });
 }
 
 /** Registers one test per stale-data cell, named `stale data [<loader>]`. */
@@ -12825,7 +13272,7 @@ function queryCorruptionControl(id: string) {
       cell.decision === "hook-pending" && !!recordConfig(cell, "cap").dropBefore === dropped)!;
     const plain = 'require() async module "<dir>/subject.cjs" is unsupported. use "await import()" instead.';
     const keyed = `require() async module "<dir>/subject.cjs?${Q}" is unsupported. use "await import()" instead.`;
-    const want = { request: { error: { message: recordPendingMessage(cell, dropped ? plain : keyed) } } };
+    const want = { request: { error: { message: recordPendingMessage(cell, keyed) } } };
     same("cap", "requested-id message", want.request.error.message, keyed);
     const wrong = { request: { error: { message: plain } } };
     same("cap", "unequal fields", differences(wrong, want), ["request.error.message"]);

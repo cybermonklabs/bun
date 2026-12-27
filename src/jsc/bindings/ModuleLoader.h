@@ -127,7 +127,8 @@ JSValue fetchESMSourceCodeSync(
     BunString* referrer,
     BunString* typeAttribute,
     JSC::ScriptFetchParameters::Type rawType,
-    JSCommonJSModule* binder);
+    JSCommonJSModule* binder,
+    JSValue originalSpecifier = {});
 
 JSValue fetchESMSourceCodeAsync(
     Zig::GlobalObject* globalObject,
@@ -145,7 +146,8 @@ JSValue fetchCommonJSModule(
     JSValue specifierValue,
     String specifier,
     BunString* referrer,
-    BunString* typeAttribute);
+    BunString* typeAttribute,
+    JSValue originalSpecifier);
 
 void evaluateCommonJSCustomExtension(Zig::GlobalObject*, JSCommonJSModule*, WTF::String filename, JSC::JSValue filenameValue, JSC::JSValue extension);
 

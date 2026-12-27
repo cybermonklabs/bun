@@ -230,6 +230,24 @@ bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObject, JS
         moduleObject->hasBody = true;
     };
 
+    JSValue bodyFilename = filename;
+    JSString* bodyDirname = dirname;
+    auto& tables = globalObject->m_loadTables;
+    if (tables.hasOwnedKeys() && filename.isString()) {
+        String key = asString(filename)->value(globalObject);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (tables.isOwnedKey(key)) {
+            String path = tables.plainPathOfKey(key);
+            bodyFilename = jsString(vm, path);
+            size_t dirnameEnd = key.reverseFind(PLATFORM_SEP);
+            if (dirnameEnd != notFound && dirnameEnd >= path.length()) {
+                size_t physicalDirnameEnd = path.reverseFind(PLATFORM_SEP);
+                bodyDirname = physicalDirnameEnd != notFound ? JSC::jsSubstring(globalObject, asString(bodyFilename), 0, physicalDirnameEnd) : jsEmptyString(vm);
+                RETURN_IF_EXCEPTION(scope, false);
+            }
+        }
+    }
+
     if (Bun__VM__specifierIsEvalEntryPoint(globalObject->bunVM(), JSValue::encode(filename))) [[unlikely]] {
         initializeModuleObject();
         scope.assertNoExceptionExceptTermination();
@@ -241,8 +259,8 @@ bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObject, JS
         globalObject->putDirect(vm, builtinNames(vm).exportsPublicName(), exports, 0);
         globalObject->putDirect(vm, builtinNames(vm).requirePublicName(), requireFunction, 0);
         Bun::putDirectNamed(vm, globalObject, "module"_s, moduleObject);
-        Bun::putDirectNamed(vm, globalObject, "__filename"_s, filename);
-        Bun::putDirectNamed(vm, globalObject, "__dirname"_s, dirname);
+        Bun::putDirectNamed(vm, globalObject, "__filename"_s, bodyFilename);
+        Bun::putDirectNamed(vm, globalObject, "__dirname"_s, bodyDirname);
 
         // The 3-arg JSC::evaluate overload catches the exception into a
         // discarded NakedPtr (Completion.h), so a require() failure or any
@@ -301,8 +319,8 @@ bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObject, JS
     args.append(exports); // exports
     args.append(requireFunction); // require
     args.append(moduleObject); // module
-    args.append(filename); // filename
-    args.append(dirname); // dirname
+    args.append(bodyFilename);
+    args.append(bodyDirname);
 
     if (auto* jsFunction = dynamicDowncast<JSC::JSFunction>(fn)) {
         if (jsFunction->jsExecutable()->parameterCount() > 5) {
@@ -1478,13 +1496,12 @@ JSCommonJSModule* fileReadBinder(Zig::GlobalObject* globalObject, JSCommonJSModu
     if (throwScope.exception()) [[unlikely]] \
     return finishRequireWithError(globalObject, child, throwScope, specifierValue)
 
-// $requireCommonJS(resolvedId, newModule, parentFilename, userArgumentCount, userOptions)
 JSC_DEFINE_HOST_FUNCTION(jsFunctionRequireCommonJS, (JSGlobalObject * lexicalGlobalObject, CallFrame* callframe))
 {
     auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
     auto& vm = JSC::getVM(globalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
-    ASSERT(callframe->argumentCount() == 5);
+    ASSERT(callframe->argumentCount() == 6);
     // This is always a new JSCommonJSModule in its parent's Bun.ModuleGraph, so the cast cannot fail: the one that
     // CommonJS.ts requireResolved made and placed in the require map for this require.
     JSCommonJSModule* child = uncheckedDowncast<JSCommonJSModule>(callframe->uncheckedArgument(1));
@@ -1507,7 +1524,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionRequireCommonJS, (JSGlobalObject * lexicalGlo
         &referrerStr,
         prelude.type.isEmpty()
             ? nullptr
-            : &typeAttributeStr);
+            : &typeAttributeStr,
+        callframe->uncheckedArgument(5));
     REQUIRE_CJS_RETURN_IF_EXCEPTION;
     RELEASE_AND_RETURN(throwScope, JSValue::encode(fetchResult));
 }
@@ -1788,10 +1806,7 @@ JSC::JSSourceCode* createCommonJSAnswerModule(Zig::GlobalObject* globalObject, J
 // The module is the entry for the record's key in the require cache of the loader that fetched
 // it: `graph`'s, or the global object's. `answerExports`, an object answer's exports, is read first, as the object
 // answer's own module reads it when its record is made, so that a getter's error fails the making of this record.
-// `reused`: record reuse made this source (requiredCommonJSModuleSource). A record there that has neither run a body
-// nor got a text is one whose import a hook decided, as with no hook the import reads the file for itself
-// (fetchRequiredRecord); the failed import leaves it in the require cache, as Bun's own import, which gets the hook's
-// module, leaves it.
+// A failed import keeps a reused bodyless record only when Bun's own require placed it.
 static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph* graph, JSC::JSObject* answerExports, bool reused)
 {
     return JSC::SourceCode(
@@ -1826,7 +1841,7 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                 if (entry) {
                     if (auto* moduleObject = dynamicDowncast<JSCommonJSModule>(entry)) {
                         if (!moduleObject->hasEvaluated) {
-                            bool keep = reused && moduleObject->sourceCode.isNull();
+                            bool keep = reused && moduleObject->placedByRequire && moduleObject->sourceCode.isNull();
                             JSValue keyedRequire = Bun::keyedTextRequire(globalObject, moduleObject);
                             if (!scope.exception()) {
                                 evaluateCommonJSModuleOnce(

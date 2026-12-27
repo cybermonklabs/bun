@@ -1283,12 +1283,8 @@ describe.concurrent("a user onResolve hook of namespace file whose filter matche
   }
 });
 
-// A user registered both keys as build.module() names before the load answered. A resolve answer of v's key resolves
-// to that name, as Bun's own import of the name does, so the module serves it and keyOf is never asked to claim it; the
-// twin imports that name. The host's own import of w's key, which no resolve answered, still asks keyOf, which gives
-// the load's file of its graph; the twin imports w.mjs at the key's plain path, which the load reads.
 test.concurrent(
-  "a key that a user also registered as a build.module() name: a resolve answer of it gets the module, as Bun's own import of the name does, and keyOf is not asked to claim it; the host's own import of a key that keyOf gives gets the load's record",
+  "a pre-registered build.module() provider serves both a resolve answer and a direct key without a keyOf claim",
   async () => {
     const virtual = `
       Bun.plugin({
@@ -1307,7 +1303,7 @@ test.concurrent(
         import { report } from "./observe.mjs";
         ${virtual}
         const { default: v } = await import(import.meta.dir + "/v.mjs?omp-context=1");
-        const { default: w } = await import(import.meta.dir + "/w.mjs");
+        const { default: w } = await import(import.meta.dir + "/w.mjs?omp-context=1");
         report({ v, w });
       `,
       "cap.mjs": `${capPrelude}
@@ -1323,13 +1319,13 @@ test.concurrent(
       `,
     });
     const twin = result.twin();
-    expect(twin.record).toEqual({ v: "virtual module", w: "w file://<dir>/w.mjs" });
+    expect(twin.record).toEqual({ v: "virtual module", w: "virtual module" });
     const cap = result.cap();
     expect(cap.record).toEqual({
       v: "virtual module",
-      w: `w file://<dir>/w.mjs?${Q}`,
-      loads: [`<dir>/m.mjs?${Q}`, `<dir>/w.mjs?${Q}`],
-      keyOf: ["<dir>/w.mjs"],
+      w: "virtual module",
+      loads: [`<dir>/m.mjs?${Q}`],
+      keyOf: [],
     });
     expect(cap.exitCode).toBe(0);
   },
@@ -1549,26 +1545,16 @@ const orderSetup = `
     return got;
   }
 `;
-for (const [name, keyOf, from, gets] of [
-  [
-    "a key that the live load gives a file of its graph",
-    `path => path + "?omp-context=1"`,
-    "load",
-    "the load's one record",
-  ],
-  [
-    "a name that ends in the live load's query and names no file of its graph",
-    `() => null`,
-    "virtual",
-    "the virtual module, one object, and load is not asked",
-  ],
+for (const [name, keyOf] of [
+  ["keyOf would claim the file", `path => path + "?omp-context=1"`],
+  ["keyOf would return null", `() => null`],
 ] as const) {
   for (const [when, order] of [
     ["the load reaches it first", ["load", "hook require", "hook import"]],
     ["a user hook answers it first", ["hook require", "hook import", "load"]],
   ] as const) {
     test.concurrent(
-      `a build.module() name that is ${name}, where ${when}: every import and require of it gets ${gets}`,
+      `a pre-registered build.module() provider where ${name} and ${when}: every request gets the provider without a table claim`,
       async () => {
         const result = await pair({
           "v.mjs": `export default { from: "disk" };\n`,
@@ -1591,8 +1577,8 @@ for (const [name, keyOf, from, gets] of [
         expect(twin.record).toEqual({ got: order.map(step => ({ step, from: "virtual", same: true })) });
         const cap = result.cap();
         expect(cap.record).toEqual({
-          got: order.map(step => ({ step, from, same: true })),
-          loads: from === "load" ? [`<dir>/v.mjs?${Q}`] : [],
+          got: order.map(step => ({ step, from: "virtual", same: true })),
+          loads: [],
         });
         expect(cap.exitCode).toBe(0);
       },
@@ -1600,14 +1586,6 @@ for (const [name, keyOf, from, gets] of [
   }
 }
 
-// A key that a load made, as its table's answer or as the key its keyOf gives a file of its graph, is the load's for
-// the realm, and the record that a request of it made keeps the key for as long as JSC and Bun's require cache keep
-// it, also once the load's table is dropped: every later untyped request of the key gets that record, no table is
-// asked about it, and a user onLoad hook runs where Bun's own load would run it, its answer handled for its errors
-// alone. A case's key is either a build.module() name that the load's keyOf gives ("virtual") or the answer of the
-// load's resolve for a request ("resolved"). Once the table is dropped, `setup` registers a new table under the same
-// query, installs a user onLoad hook, both or neither. The twin reaches the key's file by its plain path in the same
-// order, with the same hook, whose answer Bun's own load serves.
 const V_CJS = `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\nmodule.exports = { from: "disk" };\n`;
 const V_MJS = `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\nexport default { from: "disk" };\n`;
 const keyOfNullTable = `registerLoad(makeTable({ name: "second", keyOf: () => null }));`;
@@ -1630,9 +1608,9 @@ const hookAnswering = (answer: string) => `
           });`;
 const lateHook = hookAnswering(`{ exports: { __esModule: true, default: { from: "hook" } }, loader: "object" }`);
 const keyKinds = {
-  virtual: {
-    name: "a key of the load that is a build.module() name",
-    table: `keyOf: path => path + "?omp-context=1"`,
+  numbered: {
+    name: "a key made by runText before its first fetch",
+    table: `keyOf: () => null`,
     requireFirst: "const required = require(key);",
     importFirst: "const imported = await import(key);",
   },
@@ -1645,9 +1623,9 @@ const keyKinds = {
 } as const;
 /** What the tables are asked when each kind's key is first reached. */
 const firstAsks = {
-  "virtual v.cjs": ["first keyOf <dir>/v.cjs", `first load <dir>/v.cjs?${Q}`],
+  "numbered v.cjs": [`first load <dir>/v.cjs?${Q}`],
   "resolved v.cjs": ["first resolve ./v.cjs", `first load <dir>/v.cjs?${Q}`],
-  "virtual v.mjs": ["first keyOf <dir>/v.mjs", `first load <dir>/v.mjs?${Q}`],
+  "numbered v.mjs": [`first load <dir>/v.mjs?${Q}`],
   "resolved v.mjs": [`first load <dir>/m.mjs?${Q}`, "first resolve ./v.mjs", `first load <dir>/v.mjs?${Q}`],
 } as const;
 /**
@@ -1665,13 +1643,13 @@ function droppedCap(
   fields: string,
 ) {
   return `
-          import { registerLoad, requireWithOwner } from "bun:loader";
+          import { registerLoad, requireWithOwner, runText } from "bun:loader";
           import { createRequire } from "node:module";
           import { calls, makeTable, report } from "./observe.mjs";
           const key = import.meta.dir + "/${file}?omp-context=1";
           const hooked = [];
-          ${kind === "virtual" ? `Bun.plugin({ name: "virtual key", setup(build) { build.module(key, () => ({ exports: { default: { from: "virtual" } }, loader: "object" })); } });` : ""}
           const drop = registerLoad(makeTable({ name: "first", ${keyKinds[kind].table} }));
+          ${kind === "numbered" ? `if (runText(key, 1) !== null) throw new Error("text existed before the first fetch");` : ""}
           ${first}
           drop();
           ${setup}
@@ -1697,14 +1675,14 @@ function droppedTwin(file: string, first: string, hook: string, next: string, fi
 // The first request is a require of the CommonJS file v.cjs under the key, and an import of the key follows. The twin
 // requires and then imports v.cjs, which Bun's require map keeps as one record unless the hook answers the import.
 for (const [kind, after, setup, table, hook] of [
-  ["virtual", "a new table under the same query whose keyOf gives null", keyOfNullTable, true, false],
-  ["virtual", "a new table under the same query whose load answers an object module", objectTable, true, false],
-  ["virtual", "no table", "", false, false],
-  ["virtual", "no table and a user onLoad hook of its file that answers an object module", lateHook, false, true],
+  ["numbered", "a new table under the same query whose keyOf gives null", keyOfNullTable, true, false],
+  ["numbered", "a new table under the same query whose load answers an object module", objectTable, true, false],
+  ["numbered", "no table", "", false, false],
+  ["numbered", "no table and a user onLoad hook of its file that answers an object module", lateHook, false, true],
   ["resolved", "a new table under the same query whose load answers an object module", objectTable, true, false],
   ["resolved", "no table and a user onLoad hook of its file that answers an object module", lateHook, false, true],
 ] as const) {
-  const reached = kind === "virtual" ? "a require" : "an owned require";
+  const reached = kind === "numbered" ? "a require" : "an owned require";
   test.concurrent(
     `${keyKinds[kind].name}, reached first by ${reached} of its CommonJS file: once the table is dropped, with ${after}, an import of the key gets the require's one record`,
     async () => {
@@ -1751,12 +1729,12 @@ for (const [kind, after, setup, table, hook] of [
 // unless the hook answers the require.
 for (const [kind, after, setup, table] of [
   [
-    "virtual",
+    "numbered",
     "a new table under the same query whose load answers an object module, and a user onLoad hook of its file that answers one",
     objectTable + lateHook,
     true,
   ],
-  ["virtual", "no table and a user onLoad hook of its file that answers an object module", lateHook, false],
+  ["numbered", "no table and a user onLoad hook of its file that answers an object module", lateHook, false],
   [
     "resolved",
     "a new table under the same query whose load answers an object module, and a user onLoad hook of its file that answers one",
@@ -1804,7 +1782,7 @@ for (const [kind, after, setup, table] of [
 // A request of the key with a type attribute is no untyped request: it gets the file's own asset, as Bun's own import
 // of the plain path with that type gives it, and load is not asked about it.
 test.concurrent(
-  "a key of the load that is a build.module() name, reached first by a require of its CommonJS file: once the table is dropped, with a new table under the same query whose load answers an object module, an import of the key with a type attribute gets the file's own text, and load is not asked",
+  "a key made by runText, reached first by require: after its table is dropped, a typed import gets the file's text without asking the replacement table",
   async () => {
     const fields = `exports: required, text`;
     const typed = `const { default: text } = await import(KEY, { with: { type: "text" } });`;
@@ -1818,8 +1796,8 @@ test.concurrent(
       `,
       "cap.mjs": droppedCap(
         "v.cjs",
-        "virtual",
-        keyKinds.virtual.requireFirst,
+        "numbered",
+        keyKinds.numbered.requireFirst,
         objectTable,
         typed.replace("KEY", "key"),
         fields,
@@ -1831,7 +1809,7 @@ test.concurrent(
     const { evaluations, asked, hooked, ...got } = cap.record;
     expect(got).toEqual({ exports: { from: "disk" }, text: V_CJS });
     expect(evaluations).toBe(1);
-    expect(asked).toEqual(firstAsks["virtual v.cjs"]);
+    expect(asked).toEqual(firstAsks["numbered v.cjs"]);
     expect(hooked).toEqual([]);
     expect(cap.exitCode).toBe(0);
   },
@@ -1869,7 +1847,7 @@ const attempted = (request: "require" | "import", target: string) =>
 const firstError = { threw: "BodyError", message: "body run 1", sameError: true, sameClass: true };
 const secondError = { threw: "BodyError", message: "body run 2", sameError: false, sameClass: false };
 const requestNames = { require: "a require", import: "an import" } as const;
-for (const kind of ["virtual", "resolved"] as const) {
+for (const kind of ["numbered", "resolved"] as const) {
   for (const [file, first, next, again] of [
     ["v.cjs", "require", "require", true],
     ["v.cjs", "import", "require", false],
@@ -1880,7 +1858,7 @@ for (const kind of ["virtual", "resolved"] as const) {
     // The first request of a key that the load's resolve answers comes from a module under the key: an owned require of
     // the file, or an import of m.mjs, which imports it.
     const capFirst =
-      kind === "virtual"
+      kind === "numbered"
         ? attempted(first, "key")
         : first === "require"
           ? `await attempt(async () => requireWithOwner(import.meta.dir + "/cap.mjs?omp-context=1", createRequire(import.meta.dir + "/cap.mjs"), "./${file}", (made, load) => load.require()));`
@@ -1982,10 +1960,10 @@ function requireRefusal(path: string, { pending, refusal }: Refused) {
 function requireUnhandled({ pending, refusal }: Refused) {
   return pending ? { exitCode: 1, rejections: [refusal.message] } : { exitCode: 0, rejections: [] };
 }
-for (const kind of ["virtual", "resolved"] as const) {
+for (const kind of ["numbered", "resolved"] as const) {
   for (const refused of refusedAnswers) {
     const hook = hookAnswering(refused.answer);
-    const reached = kind === "virtual" ? "a require" : "an owned require";
+    const reached = kind === "numbered" ? "a require" : "an owned require";
     test.concurrent(
       `${keyKinds[kind].name}, reached first by ${reached} of its CommonJS file: once the table is dropped, with no table and a user onLoad hook of its file that answers ${refused.answered}, an import of the key fails as Bun's own import of the file fails`,
       async () => {
@@ -6341,7 +6319,68 @@ describe.concurrent("keyed exceptional fetch cleanup", () => {
     expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
   });
 
-  for (const callback of ["keyOf", "boundModule"] as const) {
+  test("a saved builtin's keyOf callback can throw and retry before any text is installed", async () => {
+    const result = await pair({
+      "main.js": `module.exports = "main";\n`,
+      "other.js": `module.exports = globalThis.value;\n`,
+      "twin.mjs": `
+        import Module from "node:module";
+        import { report } from "./observe.mjs";
+        const original = new Error("key callback");
+        const value = globalThis.value = { answer: 42 };
+        const record = new Module(import.meta.dir + "/main.js");
+        const compile = record._compile;
+        let attempts = 0;
+        record._compile = function(source, filename) {
+          if (++attempts === 1) throw original;
+          return compile.call(this, source, filename);
+        };
+        const own = Module._extensions[".js"];
+        let first;
+        try { own(record, import.meta.dir + "/other.js"); }
+        catch (error) { first = { original: error === original, message: error.message }; }
+        own(record, import.meta.dir + "/other.js");
+        report({ first, same: record.exports === value });
+      `,
+      "cap.mjs": `
+        import Module from "node:module";
+        import { makeModuleRecord, registerLoad } from "bun:loader";
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        const original = new Error("key callback");
+        const value = globalThis.value = { answer: 42 };
+        const other = import.meta.dir + "/other.js";
+        let attempts = 0;
+        registerLoad(makeTable({ keyOf(path) {
+          if (path !== other) throw new Error("wrong graph path");
+          if (++attempts === 1) throw original;
+          return other + "?omp-context=1";
+        } }));
+        const record = makeModuleRecord(import.meta.dir + "/main.js?omp-context=1", null);
+        const own = Module._extensions[".js"];
+        let first;
+        try { own(record, other); } catch (error) { first = { original: error === original, message: error.message }; }
+        const before = callsOf("compiled").length;
+        own(record, other);
+        report({ first, same: record.exports === value, attempts, before,
+          keys: callsOf("keyOf").map(call => call.path),
+          compiled: callsOf("compiled").map(call => ({ key: call.key, text: call.text })),
+          loads: callsOf("load") });
+      `,
+    });
+    expect(result.twin().record).toEqual({ first: { original: true, message: "key callback" }, same: true });
+    expect(result.cap().record).toEqual({
+      ...result.twin().record,
+      attempts: 2,
+      before: 0,
+      keys: ["<dir>/other.js", "<dir>/other.js"],
+      compiled: [{ key: `<dir>/other.js?${Q}`, text: 1 }],
+      loads: [],
+    });
+    expect({ stderr: result.twin().stderr, exitCode: result.twin().exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect({ stderr: result.cap().stderr, exitCode: result.cap().exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  });
+
+  for (const callback of ["boundModule"] as const) {
     for (const mode of ["import", "require"] as const) {
       test(`pre-KeyedFetch ${callback} ${mode}: callback rejection or throw revisits without asking a stale entry`, async () => {
         const script = (cap: boolean) => `
@@ -6358,7 +6397,7 @@ describe.concurrent("keyed exceptional fetch cleanup", () => {
           function callback() {
             events.push("callback:" + phase);
             if (phase === 1) throw original;
-            return ${callback === "keyOf" ? "id" : "{ default: value }"};
+            return { default: value };
           }
           ${
             cap
@@ -6370,17 +6409,11 @@ describe.concurrent("keyed exceptional fetch cleanup", () => {
                 return { key: import.meta.dir + specifier.slice(1) + "?${Q}" };
               return null;
             },
-            keyOf: ${callback === "keyOf" ? "callback" : "() => null"},
+            keyOf: () => null,
           });
-          ${callback === "boundModule" ? `Object.defineProperty(table, "boundModule", { get: callback });` : ""}
+          Object.defineProperty(table, "boundModule", { get: callback });
           registerLoad(table);
-          ${
-            callback === "keyOf"
-              ? `Bun.plugin({ name: "pre-fetch provider", setup(build) {
-                  build.module(id, () => { throw new Error("keyOf failed to claim the file"); });
-                } });`
-              : ""
-          }`
+          `
               : ""
           }
           Bun.plugin({
@@ -6412,13 +6445,13 @@ describe.concurrent("keyed exceptional fetch cleanup", () => {
               return { error: { name: error.name, message: error.message }, original: error === original };
             }
           }
-          const first = await request("/e1.mjs${cap && callback === "boundModule" ? "?" + Q : ""}");
+          const first = await request("/e1.mjs${cap ? "?" + Q : ""}");
           phase = 2;
-          const second = await request("/e2.mjs${cap && callback === "boundModule" ? "?" + Q : ""}");
+          const second = await request("/e2.mjs${cap ? "?" + Q : ""}");
           report({ first, second, events });
         `;
         const importer = (cap: boolean, n: number) => {
-          const target = JSON.stringify(cap && callback === "boundModule" ? "node:module" : `./subject.mjs${cap ? "?" + Q : ""}`);
+          const target = JSON.stringify(cap ? "node:module" : "./subject.mjs");
           const later = `import later from "./later${n}.txt" with { type: "text" };\n`;
           return mode === "import" && n === 2
             ? later + `const { default: value } = await import(${target});\nexport { value, later };\n`
@@ -6667,7 +6700,7 @@ describe.concurrent("keyed exceptional fetch cleanup", () => {
       loads: [],
     });
     const cap = result.cap();
-    expect(cap.record).toEqual({ ...twin.record, keyOf: [{ path: "<dir>/subject.mjs" }] });
+    expect(cap.record).toEqual(twin.record);
     expect({ stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
   });

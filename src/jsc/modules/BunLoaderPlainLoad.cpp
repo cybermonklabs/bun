@@ -234,12 +234,6 @@ static JSValue requireOfPath(Zig::GlobalObject* globalObject, const String& path
     return jsString(vm, key.isNull() ? path : key);
 }
 
-// The loaders of a table's answer whose text Bun's transpile makes a data value (isDataModule).
-static bool isDataLoader(BunLoaderType loader)
-{
-    return loader == BunLoaderTypeJSON || loader == BunLoaderTypeTOML || loader == BunLoaderTypeYAML || loader == BunLoaderTypeXML;
-}
-
 } // namespace PlainLoad
 
 template<bool allowPromise>
@@ -259,8 +253,10 @@ JSValue fetchPlainSource(Zig::GlobalObject* globalObject, BunString* specifier, 
         auto* continuation = JSNativeStdFunction::create(vm, globalObject, 1, String(), [fetch = WTF::move(fetch)](JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame) -> EncodedJSValue {
             return JSValue::encode(PlainLoad::loadPlainSettled(defaultGlobalObject(lexicalGlobalObject), fetch, callFrame->argument(0)));
         });
+        RETURN_IF_EXCEPTION(scope, {});
         Strong<JSObject> keptContinuation(vm, continuation);
         auto* publicContinuation = wrapHook(globalObject, continuation, callLoadContinuation);
+        RETURN_IF_EXCEPTION(scope, {});
         Strong<JSObject> keptPublicContinuation(vm, publicContinuation);
         JSObject* loaded = uncheckedDowncast<JSPromise>(user.promise)->then(globalObject, publicContinuation, jsUndefined());
         RETURN_IF_EXCEPTION(scope, {});
@@ -288,11 +284,9 @@ bool plainRequireDecision(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     }
     answer.served = PlainLoad::askPlainTable(globalObject, path, answer.user ? &*answer.user : nullptr, answer.table);
     RETURN_IF_EXCEPTION(scope, false);
-    // A table's own data answer stands for a file holding its text, which Bun's own `require` does not read where the
-    // module loader already fetched an ES module of the path: none is served, so the answer is not parsed, and Bun's own
-    // registry check binds that module (fetchCommonJSModule).
+    // A table's text stands for a file, which require does not read again after the ES loader fetched it.
     const CheckedAnswer* served = answer.served;
-    if (served && served->checked.fromTable && served->checked.type == OnLoadResultTypeCode && PlainLoad::isDataLoader(served->checked.value.sourceText.loader)) {
+    if (served && served->checked.fromTable && served->checked.type == OnLoadResultTypeCode) {
         auto* entry = globalObject->moduleLoader()->registryEntry(Identifier::fromString(globalObject->vm(), path));
         if (entry && entry->status() >= ModuleRegistryEntry::Status::Fetched)
             answer.served = nullptr;
@@ -300,7 +294,7 @@ bool plainRequireDecision(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     return true;
 }
 
-JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* target, const String& key, BunString* referrer, BunString* typeAttribute)
+JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* target, const String& key, BunString* referrer, BunString* typeAttribute, JSValue originalSpecifier)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -319,7 +313,7 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
         entry = nullptr;
     auto loadOwn = [&]() -> JSValue {
         BunString keyZ = Bun::toString(key);
-        JSValue source = fetchKeyedSource<true>(globalObject, &keyZ, referrer, typeAttribute, target, nullptr, &file);
+        JSValue source = fetchKeyedSource<true>(globalObject, &keyZ, referrer, typeAttribute, target, nullptr, &file, nullptr, nullptr, ScriptFetchParameters::Type::JavaScript, originalSpecifier);
         RETURN_IF_EXCEPTION(scope, {});
         // The require is done: `target` holds what Bun's own `require` gives (requireTranspiledSource), or -1 binds an
         // ES module that the module loader took.
@@ -341,7 +335,7 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     RETURN_IF_EXCEPTION(scope, {});
     if (user.state == UserHooksAnswer::State::Pending) {
         scope.release();
-        refusePendingRequire(globalObject, uncheckedDowncast<JSPromise>(user.promise), key, referrer);
+        refusePendingRequire(globalObject, uncheckedDowncast<JSPromise>(user.promise), key, referrer, originalSpecifier);
         return {};
     }
     if (user.settled) {

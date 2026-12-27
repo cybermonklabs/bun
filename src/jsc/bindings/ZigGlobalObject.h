@@ -825,6 +825,8 @@ public:
         bool hooksUnmatched;
         bool claimed;
         JSC::ModuleRegistryEntry* capturedEntry;
+        // Rooted by functionEsmLoadSync's fourth argument for the frame's synchronous lifetime.
+        JSC::JSValue originalSpecifier;
         // Native CommonJS completion; only an answer take also notifies the captured entry's fetch leases.
         bool tookResult { false };
         // That fetch's result, where functionEsmLoadSync made the fetch before the loader asked for it: the loader's

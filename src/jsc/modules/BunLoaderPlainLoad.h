@@ -104,7 +104,7 @@ bool plainRequireDecision(Zig::GlobalObject*, JSCommonJSModule* target, const WT
 // second ask of the hooks (JSCommonJSModule::hooksUnmatched). A typed `require` (`typeAttribute`) goes to the key's
 // typed route whatever the module loader holds (fetchKeyedSource): the user's hooks run first, and with no decision a
 // module the module loader fetched for the key gives -1, as Bun's own typed `require` of the plain path does.
-JSC::JSValue requireLoadRecord(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& key, BunString* referrer, BunString* typeAttribute);
+JSC::JSValue requireLoadRecord(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& key, BunString* referrer, BunString* typeAttribute, JSC::JSValue originalSpecifier);
 
 // `$resolveSync` for an unowned `require` once Bun's own resolution gave `resolved`, a build.module() or mock.module()
 // name among them: the key that `table.record` names when the plain table holds `resolved`, which the `require` loads

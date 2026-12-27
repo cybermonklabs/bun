@@ -184,15 +184,18 @@ BoundBuiltinLoad builtinLoaderUnderLoad(Zig::GlobalObject* globalObject, JSCommo
     // The text takes a number, is reported and keeps what its imports wrote only once an entry takes it, before it runs
     // (loader.d.ts, compiled): the key's ES entry while it is New, or the record while it takes a text (takesText).
     auto takeText = [&]() -> unsigned {
+        auto takeScope = DECLARE_THROW_SCOPE(vm);
         unsigned text = globalObject->m_loadTables.nextText(tableId, key);
         callCompiled(globalObject, table, key, text, jsString(vm, source), "require"_s, loader);
-        if (!scope.exception())
-            KeyedLoad::keepWrittenSpecifiers(globalObject, key, tableId, WTF::move(written));
+        RETURN_IF_EXCEPTION(takeScope, 0);
+        KeyedLoad::keepWrittenSpecifiers(globalObject, key, tableId, WTF::move(written));
         return text;
     };
 
     if (!resolved.isCommonJSModule) {
-        if (KeyedLoad::requireEntryTakes(globalObject, key)) {
+        bool entryTakes = KeyedLoad::requireEntryTakes(globalObject, key);
+        RETURN_IF_EXCEPTION(scope, BoundBuiltinLoad::Served);
+        if (entryTakes) {
             unsigned text = takeText();
             RETURN_IF_EXCEPTION(scope, BoundBuiltinLoad::Served);
             auto provider = Zig::SourceProvider::create(globalObject, resolved);

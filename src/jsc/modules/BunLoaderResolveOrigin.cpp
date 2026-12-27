@@ -329,7 +329,9 @@ JSValue resolveOwnedRequire(Zig::GlobalObject* globalObject, OwnedRequire& owned
         if (!answer.isUndefinedOrNull()) {
             String key = KeyedLoad::keyOfResolveAnswer(globalObject, owned.tableId, answer);
             RETURN_IF_EXCEPTION(scope, {});
-            if (paths && isAnsweredFileKey(globalObject, key, owned.queries.span())) {
+            bool answeredFileKey = paths && isAnsweredFileKey(globalObject, key, owned.queries.span());
+            RETURN_IF_EXCEPTION(scope, {});
+            if (answeredFileKey) {
                 auto target = resolveRequireUnderPaths(globalObject, key, resolving, from, user, *paths);
                 RETURN_IF_EXCEPTION(scope, {});
                 if (!target)
