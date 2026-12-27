@@ -13196,6 +13196,14 @@ function rsCleanRun(cap: ChildRun) {
   same("cap", "stderr", cap.stderr, "", "a clean run");
   same("cap", "signalCode", cap.signalCode, null, "a recorded absence of a signal");
 }
+// The table calls of binder/deleted-entry-keeps-handed-names: two loads, then the compile of Bun's own read of r.js
+// under load's first text number, once load(2) answered null. That read takes Bun's default loader for `.js`, `jsx`
+// (src/bundler/options.rs:639, DEFAULT_LOADERS); no native record holds it, since official Bun has no table.
+const RS_DELETED_ENTRY_CALLS = [
+  { fn: "load", key: `<dir>/r.js?${Q}`, text: 1, user: null },
+  { fn: "load", key: `<dir>/r.js?${Q}`, text: 2, user: null },
+  { fn: "compiled", key: `<dir>/r.js?${Q}`, text: 1, by: "import", loader: "jsx" },
+];
 function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: ChildRun, messageTwin?: ChildRun) {
   if (cell.launch === "compiled-commonjs") {
     rsCleanRun(cap);
@@ -13374,11 +13382,7 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
   }
   if (cell.named === "binder/deleted-entry-keeps-handed-names") {
     const gotCalls = rsCallbackView(k.tableCalls as Record<string, unknown>[]);
-    const wantCalls = [
-      { fn: "load", key: `<dir>/r.js?${Q}`, text: 1, user: null },
-      { fn: "load", key: `<dir>/r.js?${Q}`, text: 2, user: null },
-      { fn: "compiled", key: `<dir>/r.js?${Q}`, text: 1, by: "import", loader: "js" },
-    ];
+    const wantCalls = RS_DELETED_ENTRY_CALLS;
     if (!Bun.deepEquals(gotCalls, wantCalls))
       unequal["tableCalls.r"] = { cap: gotCalls, want: wantCalls };
   }
@@ -13935,11 +13939,7 @@ export function oracleCatalog() {
       if (prior >= 0) fieldRules.splice(prior, 1);
       const priorExclusion = exclusions.findIndex(entry => entry.field === "tableCalls");
       if (priorExclusion >= 0) exclusions.splice(priorExclusion, 1);
-      const wantCalls = [
-        { fn: "load", key: `<dir>/r.js?${Q}`, text: 1, user: null },
-        { fn: "load", key: `<dir>/r.js?${Q}`, text: 2, user: null },
-        { fn: "compiled", key: `<dir>/r.js?${Q}`, text: 1, by: "import", loader: "js" },
-      ];
+      const wantCalls = RS_DELETED_ENTRY_CALLS;
       rule("tableCalls", "contract-literal",
         "Own keyed file read after a qualifying take empties require.cache reports compiled under load's text number without asking load again.",
         wantCalls);
