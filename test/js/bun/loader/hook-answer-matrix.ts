@@ -12223,9 +12223,8 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
     stages: [{ at: "sync-outer-load", user: null, cacheIsB: true, loaded: false }],
     pendingStatic: 1, cacheBeforeSyncFetch: true, old: result(through(ns)),
   };
-  const hookCount = refetch || dropped || never ? 3 :
-    stale || beside ? 4 : two ? 3 :
-      tableTake ? 3 : noTake || sync ? 1 : 2;
+  const hookCount =
+    refetch || dropped || never ? 3 : stale || beside ? 4 : two ? 3 : tableTake ? 3 : noTake || sync ? 1 : 2;
   // The cap's require makes a CommonJS record, so the held import waits for its hook, as an undecided native require
   // leaves it (71bcf038, loader.d.ts:180-183): the hook's rejection fails it.
   const hookError = {
@@ -12312,9 +12311,13 @@ function rsCarrierExpectedCalls(cell: RsCell): Record<string, unknown>[] | undef
   else if (name === "carrier/sync-no-hook-read-for-itself")
     want = [...entry("e.mjs"), load(1, null), load(2, null)];
   else if (name === "carrier/abandoned-rejected") want = [...entry("e.mjs"), load(1, null)];
-  else if (name?.endsWith("/no-take") || name === "carrier/static-beside-dynamic-root" ||
-    name === "carrier/static-and-sync-refetch" || name === "carrier/drop-while-pending" ||
-    name === "carrier/never-settles-continuation-collected")
+  else if (
+    name?.endsWith("/no-take") ||
+    name === "carrier/static-beside-dynamic-root" ||
+    name === "carrier/static-and-sync-refetch" ||
+    name === "carrier/drop-while-pending" ||
+    name === "carrier/never-settles-continuation-collected"
+  )
     want = [...entry("e.mjs"), load(1)];
   else want = [...entry("e.mjs"), load(1), load(2)];
   return want as Record<string, unknown>[];
@@ -12817,10 +12820,14 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
   };
   const got = strip(k);
   // An error's stack is compared by its graph-file frames (GRAPH_FRAME_RULING), as the twin's are.
-  const graphStackField = cell.named === "carrier/consumed/fetching-pending/lazy-cjs-throw" ? "inner"
-    : cell.named === "carrier/abandoned-rejected" ? "request" : null;
+  const graphStackField =
+    cell.named === "carrier/consumed/fetching-pending/lazy-cjs-throw"
+      ? "inner"
+      : cell.named === "carrier/abandoned-rejected"
+        ? "request"
+        : null;
   const graphStack = (record: Record<string, unknown>) => {
-    const outcome = graphStackField ? record[graphStackField] as { error?: Record<string, unknown> } | null : null;
+    const outcome = graphStackField ? (record[graphStackField] as { error?: Record<string, unknown> } | null) : null;
     if (outcome?.error)
       record[graphStackField!] = { ...outcome, error: { ...outcome.error, stack: graphFramesOf(outcome.error.stack) } };
   };
