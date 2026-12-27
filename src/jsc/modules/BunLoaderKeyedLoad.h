@@ -198,12 +198,13 @@ public:
     bool hasOwnedKeys() const { return !m_ownedKeys.isEmpty(); }
     bool isOwnedKey(const WTF::String& key) const { return m_ownedKeys.contains(key); }
     // The load's current own CommonJS module of `key`: the latest module that Bun published for the key, the record
-    // of the key's latest untyped `require` that no hook decided, before anything fills it, or a `require` target that
-    // the table's own answer filled. A module adopted from the cache, made or moved there by user code, filled by a
-    // user hook's answer, or returned by makeModuleRecord never becomes one, and a later own module replaces it;
-    // deleting it from the cache and putting it back keeps it. A producer with a table's provenance records before the
-    // key is made, as serveAnswer fills a module before loadUnderTable records the key; one without it records only
-    // for a made key. A module that failed and left the require cache stops being own.
+    // of the key's latest untyped `require` that no hook decided, before anything fills it, or an untyped `require`
+    // target that the table's own answer or a user hook's answer filled once a load had made the key, `requireUnderKey`
+    // included, which makes it as it starts. A module adopted from the cache, made or moved there by user code, filled
+    // by a user hook's answer while no load had made the key, or returned by makeModuleRecord never becomes one, and a
+    // later own module replaces it; deleting it from the cache and putting it back keeps it. A producer with a table's
+    // provenance records before the key is made, as serveAnswer fills a module before loadUnderTable records the key;
+    // one without it records only for a made key. A module that failed and left the require cache stops being own.
     void recordOwnModule(const WTF::String& key, JSCommonJSModule*);
     void clearOwnModuleIf(const WTF::String& key, const JSCommonJSModule*);
     // fetchRequiredRecord's and supersedingRecord's one identity test: whether `record`, a module that Bun's require
@@ -432,9 +433,11 @@ JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunStrin
 
 // fetchKeyedSource, requireLoadRecord and fetchCommonJSModule, as a `require`'s record takes its result from a user
 // hook's decision (on fetchCommonJSModule's route also from a `build.module()` module): stamps `record` with the realm's
-// next order (JSCommonJSModule::decidedUnmadeAt) when no load has made `key` by then. answer-boundary.test.ts refuses
-// that read in fetchKeyedSource and requireLoadRecord, so that no fetch carries a snapshot of it, and allows it here.
-void markDecidedUnmade(Zig::GlobalObject*, JSCommonJSModule* record, const WTF::String& key);
+// next order (JSCommonJSModule::decidedUnmadeAt) when no load has made `key` by then, and otherwise, for an `untyped`
+// request, records it as the load's current own module of `key` (LoadTables::recordOwnModule). answer-boundary.test.ts
+// refuses that read in fetchKeyedSource and requireLoadRecord, so that no fetch carries a snapshot of it, and allows it
+// here.
+void markDecidedUnmade(Zig::GlobalObject*, JSCommonJSModule* record, const WTF::String& key, bool untyped);
 
 // Whether `source` is a data value that Bun's transpile gave: JSON, or the exports object or default export that a
 // loader of another kind than JavaScript made.

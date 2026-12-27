@@ -320,7 +320,7 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
         if (!source || source == JSValue(target) || source.isNumber())
             return source;
         ASSERT(source.inherits<JSSourceCode>());
-        return deliverRequireDecision(globalObject, target, key, source);
+        return deliverRequireDecision(globalObject, target, key, source, !typeAttribute);
     };
     if (!entry)
         RELEASE_AND_RETURN(scope, loadOwn());
@@ -344,7 +344,7 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
         RETURN_IF_EXCEPTION(scope, {});
         JSValue result = requireResultOf(globalObject, served, target);
         RETURN_IF_EXCEPTION(scope, {});
-        RELEASE_AND_RETURN(scope, deliverRequireDecision(globalObject, target, key, result));
+        RELEASE_AND_RETURN(scope, deliverRequireDecision(globalObject, target, key, result, true));
     }
     // A JavaScript entry still New, whose first fetch, a static import's, is the one running now, has no fetch that the
     // `require` could make its own: the module loader marks it Fetching only once that fetch returns

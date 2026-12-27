@@ -980,10 +980,6 @@ static JSValue loadUnderTable(Zig::GlobalObject* globalObject, const KeyedFetch&
         auto* entry = globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(vm, fetch.key), ScriptFetchParameters::Type::JavaScript);
         globalObject->m_keyedFetchIndex->took(entry, fetch.key, order);
     }
-    // The table's own answer filled the target of a `require` that a user hook decided, which fetchKeyedSource did not
-    // record; without a decision that record already stands, and a nested require may have made a newer own module.
-    if (decision && target && served != decision && result == JSValue(target))
-        globalObject->m_loadTables.recordOwnModule(fetch.key, target);
     // A table's own answer installs the key's record, which every later request meets as a made key's; an answer
     // that Bun refuses or that does not compile installs none.
     auto* promise = result ? dynamicDowncast<JSPromise>(result) : nullptr;
@@ -1016,11 +1012,13 @@ static JSValue loadSettled(Zig::GlobalObject* globalObject, const KeyedFetch& fe
 
 using namespace KeyedLoad;
 
-void markDecidedUnmade(Zig::GlobalObject* globalObject, JSCommonJSModule* record, const String& key)
+void markDecidedUnmade(Zig::GlobalObject* globalObject, JSCommonJSModule* record, const String& key, bool untyped)
 {
     auto& tables = globalObject->m_loadTables;
     if (!tables.isOwnedKey(key))
         record->decidedUnmadeAt = tables.nextOrder();
+    else if (untyped)
+        tables.recordOwnModule(key, record);
 }
 
 void transpileKeyedText(Zig::GlobalObject* globalObject, const String& key, const ResolvedFile* file, uint64_t tableId, const String& referrer, const EncodedSlice& source, BunLoaderType loader, ErrorableResolvedSource& res, KeyedModuleType moduleType, const String& typeAttribute, String* written)
@@ -1458,7 +1456,7 @@ JSValue requireImportedRecord(Zig::GlobalObject* globalObject, JSModuleLoader* l
         RETURN_IF_EXCEPTION(scope, {});
         Strong<Unknown> kept(vm, served);
         if (loader->getRegisteredMayBeNull(identifier, ScriptFetchParameters::Type::JavaScript) != captured.get())
-            RELEASE_AND_RETURN(scope, deliverRequireDecision(globalObject, target, key, kept.get()));
+            RELEASE_AND_RETURN(scope, deliverRequireDecision(globalObject, target, key, kept.get(), true));
         target->decisionConsumed = true;
         target->bindsUnread = false;
         target->hooksUnmatched = false;
@@ -2013,7 +2011,7 @@ JSValue serveForLiveRecord(Zig::GlobalObject* globalObject, const CheckedAnswer&
     RELEASE_AND_RETURN(scope, requireResultOf(globalObject, served, record));
 }
 
-JSValue deliverRequireDecision(Zig::GlobalObject* globalObject, JSCommonJSModule* target, const String& key, JSValue served)
+JSValue deliverRequireDecision(Zig::GlobalObject* globalObject, JSCommonJSModule* target, const String& key, JSValue served, bool untyped)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -2024,7 +2022,7 @@ JSValue deliverRequireDecision(Zig::GlobalObject* globalObject, JSCommonJSModule
             target->setExportsObject(record->getDirect(vm, WebCore::clientData(vm)->builtinNames().exportsPublicName()));
             target->hasEvaluated = true;
         }
-        markDecidedUnmade(globalObject, target, key);
+        markDecidedUnmade(globalObject, target, key, untyped);
         return target;
     }
     ASSERT(served.inherits<JSSourceCode>());
@@ -2156,7 +2154,7 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
     // stays unmade holds the user's hooks' decision.
     auto noteDecided = [&](JSValue served) {
         if (target && decision && served == JSValue(target))
-            markDecidedUnmade(globalObject, target, key);
+            markDecidedUnmade(globalObject, target, key, fetch.type.isNull());
     };
     if (!table || (fetch.placedBeforeFetch && decision)) {
         if (!decision) {

@@ -439,10 +439,11 @@ declare module "bun:loader" {
    * keeps the key's record, or Bun's require cache holds the load's current own CommonJS record for the key, every
    * later request without a `type` attribute gets that record, and no table is asked about it: neither the table that
    * made it, nor a later table of the same query. The current own CommonJS record is the latest record Bun published
-   * for the key, the fresh target of its no-decision require, or a `require` target that the table's own answer
-   * filled. It excludes a module merely adopted from the cache, one that user code made or moved there, and a record
-   * that `makeModuleRecord` returned. A second genuine run replaces the current own record. Replacing that earlier
-   * record afterward does not restore current own identity.
+   * for the key, the fresh target of its no-decision require, or a `require` target that the table's own answer or a
+   * user hook's answer filled, where a load had made the key by the time that answer filled it. It excludes a module
+   * merely adopted from the cache, one that user code made or moved there, a record that `makeModuleRecord` returned,
+   * and a record that a user hook's answer filled while no load had made the key. A second genuine run replaces the
+   * current own record. Replacing that earlier record afterward does not restore current own identity.
    * The made-key selection rule is stated above in {@link TableAnswer}. A user's `file` `onLoad`
    * hooks still run where Bun's own load would run them, about the native resolved file while a live load holds its
    * query and about the key itself with none. The native symlink flag applies. Their answer goes through Bun's own
@@ -469,10 +470,10 @@ declare module "bun:loader" {
    * wins without asking the table and leaves the placed module unchanged, and with no matching hook the placed module
    * binds or fails without asking the table where Bun's own read of the file gives CommonJS, while any other file goes
    * on to the table as if nothing were placed and leaves the placed module unchanged; a plain object in
-   * `require.cache` is ignored by `import`. A load's answer
-   * that made the record, and a later writer of it, such as `module._compile()`, leave the import that record; a record
-   * that a hook's answer made follows Bun's own read of the file, as above. After `mock.module()` of the key, the
-   * import gets the mock's module, as above.
+   * `require.cache` is ignored by `import`. An answer that made the load's current own record, a load's or a user
+   * hook's, and a later writer of it, such as `module._compile()`, leave the import that record; a record that a user
+   * hook's answer filled while no load had made the key follows Bun's own read of the file, as above. After
+   * `mock.module()` of the key, the import gets the mock's module, as above.
    */
   export function registerLoad(table: LoadTable): () => void;
 

@@ -832,7 +832,7 @@ JSValue fetchCommonJSModule(
             if (promiseOrCommonJSModule == target) {
                 // A plain table's own answer and a mock.module() module are no user hook's decision.
                 if (!wasModuleMock && (!planned || plain.servesDecision()))
-                    Bun::markDecidedUnmade(globalObject, target, specifierWtfString);
+                    Bun::markDecidedUnmade(globalObject, target, specifierWtfString, !typeAttribute && !target->moduleGraph());
                 RELEASE_AND_RETURN(scope, target);
             }
             JSPromise* promise = uncheckedDowncast<JSPromise>(promiseOrCommonJSModule);
@@ -911,7 +911,7 @@ JSValue fetchCommonJSModule(
             if (promiseOrCommonJSModule == target) {
                 // A plain table's own answer and a mock.module() module are no user hook's decision.
                 if (!wasModuleMock && (!planned || plain.servesDecision()))
-                    Bun::markDecidedUnmade(globalObject, target, specifierWtfString);
+                    Bun::markDecidedUnmade(globalObject, target, specifierWtfString, !typeAttribute && !target->moduleGraph());
                 RELEASE_AND_RETURN(scope, target);
             }
             JSPromise* promise = uncheckedDowncast<JSPromise>(promiseOrCommonJSModule);

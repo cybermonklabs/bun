@@ -131,7 +131,7 @@ public:
     bool hooksUnmatched { false };
     bool decisionConsumed { false };
     // Where, in its realm's order of fetch starts and decisions (LoadTables::nextOrder), a user hook's decision filled
-    // the record for its `require` while no load had made the key (requireUnderKey, markDecidedUnmade); 0 for none.
+    // the record for its `require` while no load had made the key (markDecidedUnmade); 0 for none.
     // Bun's own `require` fills such a record apart from an import of the file already loading, so an import of the key
     // that began before the decision keeps its own module, also once the key is made, unless another import of the key
     // already bound the key's module entry, whose module it then shares (supersedingRecord). A later import binds the

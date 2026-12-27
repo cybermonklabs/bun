@@ -129,7 +129,7 @@ JSC::JSValue requireResultOf(Zig::GlobalObject*, JSC::JSValue served, JSCommonJS
 
 // Serves once for native validation and interop; require mode returns the served record or source.
 JSC::JSValue serveForLiveRecord(Zig::GlobalObject*, const CheckedAnswer& answer, const WTF::String& key, BunString* referrer, bool require);
-JSC::JSValue deliverRequireDecision(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& key, JSC::JSValue servedResult);
+JSC::JSValue deliverRequireDecision(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& key, JSC::JSValue servedResult, bool untyped);
 
 // The reads that fetchCommonJSModule's frame owns for a `require` of a path of the plain table (plainRequireDecision),
 // and the one it serves: `user` or `table`, or null for Bun's own load of the file.

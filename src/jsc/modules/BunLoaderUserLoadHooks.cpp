@@ -568,8 +568,8 @@ JSValue requireUnderKeyImpl(Zig::GlobalObject* globalObject, JSValue keyValue, J
                 JSValue result = requireResultOf(globalObject, served, module);
                 RETURN_IF_EXCEPTION(fillScope, {});
                 completed = result == JSValue(module);
-                if (completed && !made)
-                    module->decidedUnmadeAt = globalObject->m_loadTables.nextOrder();
+                if (completed)
+                    globalObject->m_loadTables.recordOwnModule(key, module);
             }
             if (!completed)
                 fillRecord();
@@ -612,8 +612,7 @@ JSValue requireUnderKeyImpl(Zig::GlobalObject* globalObject, JSValue keyValue, J
             RETURN_IF_EXCEPTION(fillScope, {});
             roots.append(result);
             if (result == JSValue(module)) {
-                if (!made)
-                    module->decidedUnmadeAt = globalObject->m_loadTables.nextOrder();
+                globalObject->m_loadTables.recordOwnModule(key, module);
             } else {
                 provideKeyedSource(globalObject, key, uncheckedDowncast<JSSourceCode>(result));
                 RETURN_IF_EXCEPTION(fillScope, {});
