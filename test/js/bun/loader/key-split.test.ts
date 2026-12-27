@@ -418,7 +418,7 @@ describe.concurrent(
       const cap = result.cap();
       expect(cap.record.commonJS).toEqual({
         cacheKeys: [key("<dir>/q?x/deep/c.cjs")],
-        filename: key("<dir>/q?x/deep/c.cjs"),
+        filename: "<dir>/q?x/deep/c.cjs",
         dirname: "<dir>/q?x/deep",
         at: key("<dir>/q?x/deep/c.cjs"),
       });
@@ -1240,3 +1240,187 @@ test.concurrent(
     expect(cap.exitCode).not.toBe(0);
   },
 );
+
+for (const route of ["none", "vanish", "in-hook", "canonical"] as const) {
+  test.concurrent(`a saved JSON reader keeps the resolved ? path for an owned require (${route})`, async () => {
+    const from = route === "canonical" ? "canonical" : "file";
+    const program = (cap: boolean) => `
+      import Module, { createRequire } from "node:module";
+      import { existsSync, rmSync, writeFileSync } from "node:fs";
+      import { Q, callsOf, makeTable, report, thrown } from "./observe.mjs";
+      ${cap ? `import * as L from "bun:loader";` : ""}
+      const dir = import.meta.dir;
+      const path = dir + "/${cap ? "q?x" : "qx"}/d.json";
+      const link = dir + "/${cap ? "cap-sub" : "twin-sub"}/d.json";
+      const owner = dir + "/${cap ? "cap-owner" : "twin-owner"}.cjs";
+      const written = ${route === "vanish" ? '"./alias/d.json"' : `"./${cap ? "cap-sub" : "twin-sub"}/d.json"`};
+      const native = createRequire(owner);
+      const parent = native(owner);
+      const handlers = [];
+      const hooks = [];
+      const changes = [];
+      ${cap || route === "canonical" ? `
+        const saved = Module._extensions[".json"];
+        Module._extensions[".json"] = function(module, filename) {
+          handlers.push(filename);
+          return saved.call(this, module, filename);
+        };
+      ` : ""}
+      ${route === "vanish" ? `
+        Bun.resolveSync(link, dir);
+        rmSync(link);
+      ` : ""}
+      ${route === "in-hook" ? `
+        let changing = false;
+        Bun.plugin({
+          name: "resolve before removing the JSON link",
+          setup(build) {
+            build.onResolve({ filter: /(?:cap-sub|twin-sub)\\/d\\.json$/ }, args => {
+              hooks.push(args.path === written ? "written" : args.path === link ? "absolute" : args.path);
+              if (changing) return;
+              changing = true;
+              try {
+                Bun.resolveSync(link, dir);
+                if (existsSync(link)) {
+                  rmSync(link);
+                  changes.push("deleted");
+                } else {
+                  writeFileSync(link, '{"from":"file"}');
+                  changes.push("created");
+                }
+                return { path: link };
+              } finally {
+                changing = false;
+              }
+            });
+          },
+        });
+      ` : ""}
+      ${cap ? `
+        const key = ${route === "canonical" ? "path" : "link"} + "?" + Q;
+        L.registerLoad({
+          ...makeTable(),
+          resolve: specifier => specifier === written ? { key } : null,
+        });
+      ` : ""}
+      let value = null;
+      let error = null;
+      ${!cap && route !== "canonical" ? `parent.require.resolve(${route === "vanish" ? "link" : "written"});` : ""}
+      try {
+        value = ${cap
+          ? `L.requireWithOwner(owner + "?" + Q, parent.require, written, (key, load) => ${
+              route === "canonical"
+                ? `load.requireUnderKey(key, () => L.requireStep(path))`
+                : "load.require()"
+            })`
+          : route === "canonical"
+            ? "parent.require(path)"
+            : `parent.require(link + "?" + Q)`};
+      } catch (caught) {
+        error = thrown(caught);
+      }
+      report({
+        value, error, hooks, changes,
+        ${cap ? `handlers, compiled: callsOf("compiled"),` : ""}
+        children: parent.module.children.filter(child => child.id.includes("d.json")).map(child => child.id),
+      });
+    `;
+    const result = await children(
+      {
+        ...trees({ "d.json": JSON.stringify({ from }) + "\n" }),
+        "cap-sub/package.json": "{}",
+        "twin-sub/package.json": "{}",
+        "cap-owner.cjs": "module.exports = { require, module };\n",
+        "twin-owner.cjs": "module.exports = { require, module };\n",
+        "twin.mjs": program(false),
+        "cap.mjs": program(true),
+      },
+      { "cap-sub/d.json": "q?x/d.json", "twin-sub/d.json": "qx/d.json" },
+    );
+    const twin = result.twin();
+    expect(twin.record).toEqual({
+      value: { from },
+      error: null,
+      hooks: route === "in-hook" ? ["written", "absolute"] : [],
+      changes: route === "in-hook" ? ["deleted"] : [],
+      children: [`<dir>/qx/d.json${route === "canonical" ? "" : "?" + Q}`],
+    });
+    expect(twin.stderr).toBe("");
+    expect(twin.exitCode).toBe(0);
+    const cap = result.cap();
+    expect(cap.record).toEqual({
+      ...twin.record,
+      handlers: ["<dir>/q?x/d.json"],
+      compiled: [],
+      children: [key(route === "canonical" ? "<dir>/q?x/d.json" : "<dir>/cap-sub/d.json")],
+    });
+    expect(cap.stderr).toBe("");
+    expect(cap.exitCode).toBe(0);
+  });
+}
+
+test.concurrent("a keyed JSON builtin keeps native parsing and keyOf rules without recording a physical filename", async () => {
+  const program = (cap: boolean) => `
+    import Module, { createRequire } from "node:module";
+    import { Q, callsOf, makeTable, report, thrown } from "./observe.mjs";
+    ${cap ? `import * as L from "bun:loader";` : ""}
+    const dir = import.meta.dir;
+    const tree = dir + "/${cap ? "q?x" : "qx"}";
+    const keys = [];
+    ${cap ? `
+      L.registerLoad({
+        ...makeTable(),
+        keyOf(path) {
+          keys.push(path);
+          return path.startsWith(tree + "/") ? path + "?" + Q : null;
+        },
+      });
+    ` : ""}
+    const outside = dir + "/outside.json";
+    const saved = Module._extensions[".json"];
+    const outcomes = {};
+    for (const mode of ["own", "redirected", "outside"]) {
+      for (const file of mode === "outside" ? ["outside.json"] : ["ok.json", "bom.json", "bad.json"]) {
+        const path = mode === "outside" ? outside : tree + "/" + file;
+        const record = ${cap
+          ? `L.makeModuleRecord((mode === "own" ? path : tree + "/record.json") + "?" + Q, null)`
+          : `new Module(mode === "own" ? path : tree + "/record.json")`};
+        try {
+          const result = saved.call(record, record, path);
+          outcomes[mode + "/" + file] = { value: record.exports, returned: typeof result };
+        } catch (error) {
+          outcomes[mode + "/" + file] = { error: thrown(error) };
+        }
+      }
+    }
+    const guard = createRequire(import.meta.url)(dir + "/q?x/ok.json").default;
+    report({ outcomes, guard, ${cap ? `keys, compiled: callsOf("compiled"),` : ""} });
+  `;
+  const result = await children({
+    ...trees({ "ok.json": '{"from":"file"}\n', "bom.json": '\uFEFF{"from":"BOM"}\n', "bad.json": '{"from":' }),
+    "outside.json": '{"from":"outside"}\n',
+    q: 'export default "first question mark";\n',
+    "twin.mjs": program(false),
+    "cap.mjs": program(true),
+  });
+  const twin = result.twin();
+  expect(twin.record).toMatchObject({
+    outcomes: {
+      "own/ok.json": { value: { from: "file" }, returned: "undefined" },
+      "redirected/ok.json": { value: { from: "file" }, returned: "undefined" },
+      "own/bad.json": { error: { name: "SyntaxError" } },
+      "redirected/bad.json": { error: { name: "SyntaxError" } },
+    },
+    guard: "first question mark",
+  });
+  expect(twin.stderr).toBe("");
+  expect(twin.exitCode).toBe(0);
+  const cap = result.cap();
+  expect(cap.record).toEqual({
+    ...asQuestion(twin.record),
+    keys: ["<dir>/q?x/ok.json", "<dir>/q?x/bom.json", "<dir>/q?x/bad.json", "<dir>/outside.json"],
+    compiled: [],
+  });
+  expect(cap.stderr).toBe("");
+  expect(cap.exitCode).toBe(0);
+});

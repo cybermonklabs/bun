@@ -365,6 +365,8 @@ struct KeyedFetch {
     // never comes here and gets Bun's own outcome.
     uint64_t began;
     RefPtr<KeyedFetchLease> lease;
+    // A non-require-placed JSCommonJSModule was already in require.cache before an untyped import asked user hooks.
+    bool placedBeforeFetch { false };
 };
 
 // Keeps what BunLoader__transpileKeyed's second pass found in the key's text (`linked`, NUL, `written`, NUL, `site`,
@@ -757,6 +759,11 @@ static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject,
         RETURN_IF_EXCEPTION(scope, std::nullopt);
         if (required && required->decidedUnmadeAt <= fetch.began && ((decision && !ownDecision) || !readsFileForItself(required)))
             superseding = JSValue(JSSourceCode::create(vm, requiredCommonJSModuleSource(fetch.key)));
+    } else if (!commonJSAnswer && !fetch.refetchOwned && fetch.type.isNull() && !decision && fetch.placedBeforeFetch && !globalObject->m_loadTables.isOwnedKey(fetch.key)) {
+        auto* required = requiredCommonJSModule(globalObject, jsString(vm, fetch.key));
+        RETURN_IF_EXCEPTION(scope, std::nullopt);
+        if (required && !required->placedByRequire)
+            superseding = JSValue(JSSourceCode::create(vm, requiredCommonJSModuleSource(fetch.key)));
     }
     if (!superseding || !decision)
         return superseding;
@@ -835,7 +842,7 @@ static JSValue loadSettled(Zig::GlobalObject* globalObject, const KeyedFetch& fe
     RETURN_IF_EXCEPTION(scope, {});
     if (superseding)
         return *superseding;
-    if (auto* table = ownDecision ? nullptr : globalObject->m_loadTables.tableOfId(fetch.tableId)) {
+    if (auto* table = (ownDecision || fetch.placedBeforeFetch) ? nullptr : globalObject->m_loadTables.tableOfId(fetch.tableId)) {
         if (!fetch.type.isNull())
             RELEASE_AND_RETURN(scope, serveTypedRequest<false>(globalObject, fetch, table, &decision, nullptr));
         RELEASE_AND_RETURN(scope, loadUnderTable<false>(globalObject, fetch, table, &decision, nullptr));
@@ -1272,7 +1279,7 @@ bool isAnsweredFileKey(Zig::GlobalObject* globalObject, const String& key, std::
     return tables.isFileKey(key, resolvingQueries) && !tables.isVirtualKey(key) && !registeredNameOfAnswer(globalObject, key);
 }
 
-void rejectMissingFileKey(Zig::GlobalObject* globalObject, const String& key, std::span<const String> resolvingQueries, const String& specifier, const String& importer, const String& user, bool require, RequirePaths paths, std::optional<NativeResolution>& request)
+void rejectMissingFileKey(Zig::GlobalObject* globalObject, const String& key, std::span<const String> resolvingQueries, const String& specifier, const String& importer, const String& user, bool require, RequirePaths paths, std::optional<NativeResolution>& request, std::optional<ResolvedFile>* resolved)
 {
     if (!isAnsweredFileKey(globalObject, key, resolvingQueries))
         return;
@@ -1282,8 +1289,11 @@ void rejectMissingFileKey(Zig::GlobalObject* globalObject, const String& key, st
     EncodedJSValue failure {};
     FileResolution resolution = BunLoader__resolveFile(globalObject, &keyZ, require, &file, &failure);
     RETURN_IF_EXCEPTION(scope, );
-    if (resolution != FileResolution::NotResolved)
+    if (resolution != FileResolution::NotResolved) {
+        if (resolved && resolution == FileResolution::Resolved)
+            resolved->emplace(WTF::move(file));
         return;
+    }
     request.emplace(resolvePathAfterUserHooks(globalObject, specifier, importer, user, require, paths));
     RETURN_IF_EXCEPTION(scope, );
     if (request->failure)
@@ -1366,7 +1376,7 @@ static std::optional<Identifier> sharedAnswer(Zig::GlobalObject* globalObject, c
     return Identifier::fromString(vm, request->query.isEmpty() ? request->path : makeString(request->path, request->query));
 }
 
-std::optional<NativeResolution> resolveRequireUnderPaths(Zig::GlobalObject* globalObject, const String& key, const String& specifier, const String& importer, const String& user, std::span<const BunString> paths)
+std::optional<NativeResolution> resolveRequireUnderPaths(Zig::GlobalObject* globalObject, const String& key, const String& specifier, const String& importer, const String& user, std::span<const BunString> paths, std::optional<ResolvedFile>* resolved)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     NativeResolution request = resolvePathAfterUserHooks(globalObject, specifier, importer, user, true, paths);
@@ -1377,8 +1387,11 @@ std::optional<NativeResolution> resolveRequireUnderPaths(Zig::GlobalObject* glob
     }
     ResolvedFile file = resolveFile(globalObject, key, true);
     RETURN_IF_EXCEPTION(scope, std::nullopt);
-    if (isAbsolutePath(request.path) && realPathOf(request.path) == realPathOf(file.path.toWTFString()))
+    if (isAbsolutePath(request.path) && realPathOf(request.path) == realPathOf(file.path.toWTFString())) {
+        if (resolved)
+            resolved->emplace(WTF::move(file));
         return std::nullopt;
+    }
     return WTF::move(request);
 }
 
@@ -1631,7 +1644,7 @@ bool requireBinderTakes(Zig::GlobalObject* globalObject, JSCommonJSModule* binde
     auto scope = DECLARE_THROW_SCOPE(vm);
     requireTranspiledSource<false>(globalObject->bunVM(), vm, globalObject, globalObject->moduleLoader(), &res, binder, key, jsString(vm, key), nullptr, identity, scope, file);
     RETURN_IF_EXCEPTION(scope, false);
-    globalObject->requireBinderTookResult(binder);
+    globalObject->requireBinderTookResult(binder, identity && !identity->ownRead ? Zig::GlobalObject::RequireBinderTake::TableTextOrData : Zig::GlobalObject::RequireBinderTake::FileRead);
     return true;
 }
 
@@ -1825,6 +1838,11 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
         began,
         WTF::move(lease),
     };
+    if (!target && !binder && fetch.type.isNull()) {
+        auto* held = requiredCommonJSModule(globalObject, jsString(vm, fetch.key));
+        RETURN_IF_EXCEPTION(scope, {});
+        fetch.placedBeforeFetch = held && !held->placedByRequire;
+    }
 
     // The own fetch of a `require` whose own ask of the user's hooks none matched (requireBinderAsksNoHooks) does not
     // ask them again: Bun's own `require` asks them once before it reads the file. Where one of them decided, the fetch
@@ -1882,7 +1900,7 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
         if (target && decision && served == JSValue(target))
             markDecidedUnmade(globalObject, target, key);
     };
-    if (!table) {
+    if (!table || (fetch.placedBeforeFetch && decision)) {
         if (!decision) {
             if (capturedFile)
                 capturedFile->emplace(WTF::move(fetch.file));

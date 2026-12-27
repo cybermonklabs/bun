@@ -2670,7 +2670,7 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
           { op: "release", phase: "settlement" },
           { op: "settle" },
         ],
-        { policy: "held-after", request: "step[require]", parent: "K:v.mjs", keyOfStep: "K:v.mjs" },
+        { policy: "held-after", request: "step[require]", parent: "K:v.mjs", keyOfStep: "K:v.mjs", resolves: { "v.mjs": "K:entry.mjs" } },
       )(),
   });
   add(slot, "hook", "settled", "obj-esm-default", {
@@ -3222,58 +3222,56 @@ for (const cell of cells) {
 /** Every cell, in the design's order; exported for the checks that read the table itself. */
 export const hookAnswerCellList: readonly Cell[] = cells;
 
-const PENDING_REQUEST_GROUPS = [
-  ["K6-typed-import-after-import", ["code-es", "rejection"], "K:v.mjs", "reach[require]"],
-  ["K6-typed-import-json", ["code-json"], "K:data.json", "reach[require]"],
-  ["K6-typed-import", ["code-cjs", "code-es", "code-json", "code-ts", "code-view", "obj-default-getter-throws",
-    "obj-esm-default", "obj", "read-once", "rejection"], "K:v.mjs", "reach[require]"],
-  ["SY6s-typed-json", ["code-es"], "K:data.json", "reach[require]"],
-  ["SY6s-typed-text", ["code-es"], "K:dep.mjs", "reach[require]"],
-  ["M13-require-during-direct-import", ["code-es"], "K:v.mjs", "step[require]"],
-  ["M13-require-during-import", ["code-es", "null", "rejection"], "K:v.mjs", "step[require]"],
-  ["M4-require-live-record", ["bad-loader", "code-es", "null", "obj-esm-default", "rejection", "undefined"],
-    "K:v.mjs", "step[request]"],
-  ["M4-require-replacement-record", ["null"], "K:v.mjs", "step[request]"],
-  ["M5-import", ["code-es", "rejection"], "K:v.mjs", "reach[require]"],
-  ["M9-require", ["code-es", "obj-esm-default", "rejection", "code-bad", "null"], "P:v.cjs", "step[request]"],
-] as const;
+function rv11PendingRequireSteps(cell: Cell, program: Program) {
+  if (cell.mode !== "pending" || !program.keyed || program.twinKeyString) return [];
+  const hookedFile = program.hookFile;
+  const steps: { step: string; target: Ref; caller: string }[] = [
+    ...program.ops
+      .filter(op => op.op === "require" && op.s && op.x?.slice(2) === hookedFile)
+      .map(op => ({ step: op.s!, target: op.x!, caller: "HARNESS exec require: req(T(x))" })),
+  ];
+  if (program.reach.slice(2) === hookedFile && cell.expected.reaches?.some(reach => reach.form === "require"))
+    steps.push({ step: "reach[require]", target: program.reach, caller: "HARNESS main: req(T(cell.reach))" });
+  return steps;
+}
 
 function pendingRequestCatalog() {
-  return PENDING_REQUEST_GROUPS.flatMap(([slot, kinds, target, firstStep]) =>
-    kinds.map(kind => ({
+  return cells.flatMap(cell => {
+    const program = cell.slot.program(cell);
+    return rv11PendingRequireSteps(cell, program).map(({ step, target, caller }) => ({
       family: "rv11",
-      id: `${slot}/hook/pending/${kind}`,
+      id: cell.id,
+      step,
+      firstStep: step,
       sourceClass: target[0] === "K" ? "literal-key" : "ordinary-plain-path",
       target,
-      requested: `<dir>/${target.slice(2)}${target[0] === "K" ? "?omp-context=1" : ""}`,
-      firstStep,
-      caller: firstStep === "reach[require]" ? "HARNESS main: req(T(cell.reach))" : "HARNESS exec require: req(T(x))",
-      sourceDefinition: "PENDING_REQUEST_GROUPS → slot.program → T; cap K is passed byte-for-byte, P remains P",
-      censusSource: "kmcbx-repair/keyed/pending-request-census.json",
+      requested: `<dir>/${target.slice(2)}${target[0] === "K" ? `?${Q}` : ""}`,
+      caller,
+      sourceDefinition: "slot.program → op.x / program.reach → T; cap K is passed byte-for-byte, P remains P (8c2b2a89)",
       messageSource: target[0] === "K" ? "message-twin: native require(K)" : "twin: native require(P)",
       otherFieldsSource: "existing P twin",
-      messageObservation: target[0] === "K" ? "needs separate official-Bun derivative; pendingMessageRecipe(id)" : "existing P twin",
-      cohort: slot === "M9-require" && (kind === "code-bad" || kind === "null")
-        ? "already-failing ordinary-P control" : "persisted 31-row regression census",
-    })),
-  );
+      messageObservation: target[0] === "K" ? "separate official-Bun require(K) observation; pendingMessageRecipe(id)" : "existing P twin",
+    }));
+  });
 }
 
-function pendingMessageSteps(cell: Cell, program: Program) {
-  const row = pendingRequestCatalog().find(row => row.id === cell.id && row.sourceClass === "literal-key");
-  if (!row) return [];
-  return [
-    ...program.ops.filter(op => op.op === "require" && op.x === row.target && op.s).map(op => op.s!),
-    ...(program.reach === row.target && cell.expected.reaches?.some(reach => reach.form === "require")
-      ? ["reach[require]"] : []),
-  ];
+function pendingAsyncPlainMessage(target: Ref) {
+  return `require() async module "<dir>/${target.slice(2)}" is unsupported. use "await import()" instead.`;
 }
 
-/** A separate native require(K) observation; only its message is an oracle for the cataloged literal-K calls. */
-export function pendingMessageRecipe(id: string): Record<string, string> {
-  const row = pendingRequestCatalog().find(row => row.id === id && row.sourceClass === "literal-key");
-  if (!row) throw new Error(`No literal-K pending-message source: ${id}`);
-  const file = row.target.slice(2);
+function pendingMessageSteps(cell: Cell, program: Program, twin?: ChildRecord | null) {
+  const literal = rv11PendingRequireSteps(cell, program).filter(entry => entry.target[0] === "K");
+  if (!literal.length) return [];
+  if (!twin) return literal.map(entry => entry.step);
+  return literal
+    .filter(entry => {
+      const step = twin.steps.find(s => s.name === entry.step);
+      return step?.error?.message === pendingAsyncPlainMessage(entry.target);
+    })
+    .map(entry => entry.step);
+}
+
+function nativePendingMessageRecipe(id: string, file: string): Record<string, string> {
   return {
     [file]: "export {};\n",
     "cell.json": JSON.stringify({ id, file }),
@@ -3305,6 +3303,23 @@ console.log(JSON.stringify({ record: { id: config.id, requested, hookPath, outco
   };
 }
 
+/** A separate native require(K) observation; only its message is an oracle for literal-K pending require calls. */
+export function pendingMessageRecipe(id: string): Record<string, string> {
+  const cell = cells.find(entry => entry.id === id);
+  const literal = cell ? rv11PendingRequireSteps(cell, cell.slot.program(cell)).filter(entry => entry.target[0] === "K") : [];
+  if (!literal.length) throw new Error(`No literal-K pending-message source: ${id}`);
+  return nativePendingMessageRecipe(id, literal[0].target.slice(2));
+}
+
+function rsPendingLaterMessage(record: unknown): boolean {
+  const later = (record as { later?: { error?: { message?: unknown } } } | null | undefined)?.later;
+  return later?.error?.message === 'require() async module "<dir>/r.js" is unsupported. use "await import()" instead.';
+}
+
+export function rsPendingMessageRecipe(id: string): Record<string, string> {
+  return nativePendingMessageRecipe(id, "r.js");
+}
+
 
 // ---------- The error observer that every family's child embeds ----------
 
@@ -3312,7 +3327,7 @@ console.log(JSON.stringify({ record: { id: config.id, requested, hookPath, outco
 // it names (`specifier`, `referrer`), as a ResolveMessage carries them. Accessors on the error's prototype chain are
 // read through a guard; a field the error lacks is null and one it holds as undefined is "[undefined]". Paths stay
 // raw: each child replaces its directory when it prints.
-const OBSERVER = String.raw`
+const OBSERVER = String.raw`if (process.env.HOOK_MATRIX_STACK_TRACE_LIMIT) Error.stackTraceLimit = Number(process.env.HOOK_MATRIX_STACK_TRACE_LIMIT); console.log(JSON.stringify({ stackTraceLimit: Error.stackTraceLimit }));
 function describeError(error) {
   const shown = value =>
     value === undefined ? "[undefined]" : typeof value === "bigint" || typeof value === "symbol" ? String(value) : value;
@@ -3352,6 +3367,33 @@ function describeError(error) {
   };
 }
 `;
+
+/** Reads membership without materializing an evaluated ES module's CommonJS wrapper. */
+export function observeCachePresence(cache: object, key: string, path: string) {
+  return { key: { present: key in cache }, path: { present: path in cache } };
+}
+/** A new plain entry is external only when this step began an untagged load outside the tagging flight. */
+export function observePlainProvenance(
+  pathPresent: boolean,
+  prevPresent: boolean,
+  prevProvenance: string,
+  plainOwned: boolean,
+  attempt?: { before: boolean; inFlight: boolean },
+) {
+  if (!pathPresent) return "none";
+  if (plainOwned) return "plain-load";
+  if (!prevPresent) return attempt && !attempt.before && !attempt.inFlight ? "external" : "none";
+  return prevProvenance;
+}
+/** A cache value read here would change the require map before the requested operation. */
+export function observePlainAttemptBefore(cache: object, plainPath: string, inFlight: boolean) {
+  return { before: plainPath in cache, inFlight };
+}
+
+/** An RS probe records membership until its selected stop or identity child reads the entry. */
+export function observeRsMembership(cache: object, key: string) {
+  return key in cache;
+}
 
 // ---------- The child harness (observations.md §1-§4), shared by the cap and the twin ----------
 
@@ -3618,7 +3660,8 @@ function produce(call, kind, mode, prefix) {
     if (call.sync) pendingRequires.push(call);
     return promise;
   }
-  const answer = makeAnswer(kind, i, prefix);
+  const effectiveKind = role === "twin" && cell.stateTwinMode === "no-esm-on-sync" && call.sync && kind === "obj-esm-default" ? "obj" : kind;
+  const answer = makeAnswer(effectiveKind, i, prefix);
   if (mode !== "pending") return answer;
   if (call.sync) pendingRequires.push(call);
   call.pending = true;
@@ -3861,9 +3904,11 @@ const raw = new Map();
 const inflight = new Map();
 const inflightFlags = new Map();
 const plainAttempts = new Map();
-let plainRecord = null;
+let plainPresent = false;
 let plainActive = !!cell.plainPaths;
 let plainProvenance = "none";
+let stopped = false;
+let stopSnapshot = null;
 let host = null;
 function begin(name) {
   state.step = name;
@@ -3876,6 +3921,24 @@ function childrenOf() {
     return host.record.children.map(child => ({ id: child.id, exportsIs: isOf(child.exports) }));
   } catch (error) {
     return "[throws] " + String(error);
+  }
+}
+${observeCachePresence.toString()}
+${observePlainProvenance.toString()}
+${observePlainAttemptBefore.toString()}
+function captureCacheSnapshot(settling, provenance) {
+  const prevStep = state.step;
+  state.step = "terminal";
+  try {
+    const keyId = T(cell.cacheKey);
+    const plainId = join(dir, cell.cacheKey.slice(2));
+    const key = cacheEntry(keyId);
+    const path = keyId === plainId ? key : cacheEntry(plainId);
+    const plainOwned = role !== "cap" || cell.cacheKey[0] === "P";
+    const terminalProvenance = !path.present ? "none" : plainOwned ? "plain-load" : provenance;
+    return { key, path, inFlight: loadInFlight(settling), plainProvenance: terminalProvenance };
+  } finally {
+    state.step = prevStep;
   }
 }
 function cacheEntry(cacheId) {
@@ -3914,19 +3977,23 @@ function settleStep(name, outcome, value, error) {
     label(error, name + ".error");
   }
   if (cell.cacheKey) {
-    const keyEntry = cacheEntry(T(cell.cacheKey));
-    const pathEntry = cacheEntry(join(dir, cell.cacheKey.slice(2)));
-    const pathRecord = pathEntry.present ? cache[join(dir, cell.cacheKey.slice(2))] : null;
-    if (pathRecord !== plainRecord) {
-      plainProvenance = "none";
-      const attempt = plainAttempts.get(name);
-      if (pathEntry.present && attempt && attempt.before !== pathRecord && !attempt.inFlight)
-        plainProvenance = "external";
-      if (pathEntry.present && (role !== "cap" || cell.cacheKey[0] === "P"))
-        plainProvenance = "plain-load";
-      plainRecord = pathRecord;
+    const presence = observeCachePresence(cache, T(cell.cacheKey), join(dir, cell.cacheKey.slice(2)));
+    plainProvenance = observePlainProvenance(
+      presence.path.present,
+      plainPresent,
+      plainProvenance,
+      role !== "cap" || cell.cacheKey[0] === "P",
+      plainAttempts.get(name),
+    );
+    plainPresent = presence.path.present;
+    record.inCache = { ...presence, inFlight: loadInFlight(name), plainProvenance };
+    if (cell.stopAt === name) {
+      if (host) record.children = childrenOf();
+      stopSnapshot = captureCacheSnapshot(name, plainProvenance);
+      stopped = true;
+      emitRecord(stopSnapshot);
+      process.exit(0);
     }
-    record.inCache = { key: keyEntry, path: pathEntry, inFlight: loadInFlight(name), plainProvenance };
   }
   if (host) record.children = childrenOf();
   if (!instrumented) console.log(JSON.stringify({ stepLine: name }));
@@ -4039,9 +4106,12 @@ async function exec(op) {
   if (op.phase) state.phase = op.phase;
   const x = role === "cap" ? op.x : op.twinX ?? op.x;
   if (role === "cap" && cell.cacheKey && op.s && x === "P:" + cell.cacheKey.slice(2) && !(cell.plainRecord && plainActive))
-    plainAttempts.set(op.s, { before: cache[join(dir, cell.cacheKey.slice(2))] ?? null, inFlight: loadInFlight(null) });
+    plainAttempts.set(op.s, observePlainAttemptBefore(cache, join(dir, cell.cacheKey.slice(2)), loadInFlight(null)));
+  if (role === "twin" && cell.stateTwinMode === "clear-before" && op.s && op.s === cell.stateTwinClearBefore)
+    Bun.plugin.clearAll();
   switch (op.op) {
     case "hook":
+      if (role === "twin" && (cell.stateTwinMode === "no-hook" || cell.stateTwinMode === "require-first-no-hook")) return;
       return installHook();
     case "plugin":
       Bun.plugin({ name: "unrelated", setup(build) { build.onLoad({ filter: /\.never-matched$/ }, () => undefined); } });
@@ -4088,7 +4158,7 @@ async function exec(op) {
     case "step":
       return syncStep(op.s, () => (role === "cap" ? L.requireUnderKey(T(x), L.requireStep(plainOf(T(x)))) : req(T(x))));
     case "underKeyLoader":
-      return awaitStep(op.s, () => (role === "cap" ? L.requireUnderKey(T(x), L.requireStep(plainOf(T(x)))) : import(T(x))));
+      return awaitStep(op.s, () => (role === "cap" ? L.requireUnderKey(T(x), L.requireStep(plainOf(T(x)))) : req(T(x))));
     case "owned":
       return syncStep(op.s, () => {
         const handle = op.owner === "host" ? host.handle : req;
@@ -4100,6 +4170,7 @@ async function exec(op) {
       return syncStep(op.s, () => (host = req("./host.cjs")));
     case "keyOfStep":
       if (role !== "cap") return syncStep(op.s, () => req(T(x)));
+      L.requireWithOwner(entryPath + "?" + Q, req, plainOf(T(x)).slice(dir.length + 1), () => undefined, { paths: [dir] });
       return;
     case "make":
       if (role === "cap") make(op.by, T(x));
@@ -4142,9 +4213,11 @@ async function exec(op) {
     case "settle":
       state.step = "settle";
       if (held) await held.released.promise;
-      for (const name of ["step[parent]", "step[import]", "step[probe]"])
+      for (const name of ["step[parent]", "step[import]", "step[probe]"]) {
+        if (stopped) break;
         if (inflight.has(name)) settleFrom(name, await outcomeOf(inflight.get(name)));
-      await sleep(0);
+      }
+      if (!stopped) await sleep(0);
       state.step = "settle";
       return;
     case "finish":
@@ -4178,41 +4251,14 @@ function phaseOf(phase) {
     tableCalls: tableCalls.filter(call => call.phase === phase),
   };
 }
-
-export async function main(asRole, loader, uninstrumented) {
-  role = asRole;
-  L = loader;
-  instrumented = !uninstrumented;
-  hook = role === "cap" ? cell.capHook : cell.twinHook;
-  if (instrumented)
-    process.on("unhandledRejection", reason => unhandled.push({ ...errorRecord(reason), step: causeOf(reason), at: state.step, phase: state.phase }));
-  if (role === "cap") {
-    if (cell.keyed) dropKeyed = L.registerLoad(keyedTable("keyed"));
-    if (cell.keyOfStep)
-      Bun.plugin({
-        name: "matrix virtual module",
-        setup(build) {
-          build.module(T(cell.keyOfStep), () => ({ exports: { virtual: true }, loader: "object" }));
-        },
-      });
-    if (cell.plainPaths) dropPlain = L.setPlainTable(plainTable("plain", cell.plainPaths));
-    if (cell.ownedRequire === "require")
-      globalThis.ownedRequire = module => spec => L.requireWithOwner(module.id, createRequire(plainOf(module.id)), spec, loadKeyOf("require"));
-  }
-  for (const op of cell.ops) await exec(op);
-  for (const form of cell.reaches) {
-    state.phase = "reach";
-    const name = "reach[" + form + "]";
-    if (form === "import") await awaitStep(name, () => import(T(cell.reach)));
-    else syncStep(name, () => req(T(cell.reach)));
-  }
-  await Promise.allSettled(answerPromises);
-  await sleep(0);
-  await sleep(0);
+function emitRecord(terminalCache) {
   const record = {
     role,
     done: true,
+    ...(cell.stopAt ? { stopAt: cell.stopAt } : {}),
     steps: order.map(name => finish(records.get(name))),
+    terminalCache,
+    terminalCacheSource: cell.stopAt ? "stop-child" : "after-last-step",
     phases: { setup: phaseOf("setup"), request: phaseOf("request"), settlement: phaseOf("settlement") },
     settleReads: reads.settle ?? { bun: {}, observer: {} },
     setup,
@@ -4225,8 +4271,53 @@ export async function main(asRole, loader, uninstrumented) {
   };
   const url = pathToFileURL(dir).href;
   console.log(
-    JSON.stringify({ record }, (_, value) => (typeof value === "string" ? value.replaceAll(url, "file://<dir>").replaceAll(dir, "<dir>") : value)),
+    JSON.stringify({ record, debug: Bun.version.includes("debug") }, (_, value) =>
+      typeof value === "string" ? value.replaceAll(url, "file://<dir>").replaceAll(dir, "<dir>") : value),
   );
+}
+
+export async function main(asRole, loader, uninstrumented) {
+  role = asRole;
+  L = loader;
+  instrumented = !uninstrumented;
+  hook = role === "cap" ? cell.capHook : cell.twinHook;
+  if (instrumented)
+    process.on("unhandledRejection", reason => unhandled.push({ ...errorRecord(reason), step: causeOf(reason), at: state.step, phase: state.phase }));
+  if (role === "cap") {
+    if (cell.keyed) dropKeyed = L.registerLoad(keyedTable("keyed"));
+    if (cell.plainPaths) dropPlain = L.setPlainTable(plainTable("plain", cell.plainPaths));
+    if (cell.ownedRequire === "require")
+      globalThis.ownedRequire = module => spec => L.requireWithOwner(module.id, createRequire(plainOf(module.id)), spec, loadKeyOf("require"));
+  }
+  if (role === "twin" && cell.stateTwinMode === "require-first-no-hook") {
+    const reqOp = cell.ops.find(op => op.op === "require");
+    const dirOp = cell.ops.find(op => op.op === "direct");
+    if (reqOp && !stopped) await exec(reqOp);
+    if (dirOp && !stopped) await awaitStep(dirOp.s, () => import(T(dirOp.x)));
+  } else {
+    for (const op of cell.ops) {
+      if (stopped) break;
+      await exec(op);
+    }
+  }
+  for (const form of cell.reaches) {
+    if (stopped) break;
+    state.phase = "reach";
+    const name = "reach[" + form + "]";
+    if (role === "twin" && cell.stateTwinMode === "clear-before" && name === cell.stateTwinClearBefore)
+      Bun.plugin.clearAll();
+    if (form === "import") await awaitStep(name, () => import(T(cell.reach)));
+    else syncStep(name, () => req(T(cell.reach)));
+  }
+  if (!stopped) {
+    await Promise.allSettled(answerPromises);
+    await sleep(0);
+    await sleep(0);
+  }
+  const terminalCache = cell.cacheKey
+    ? (stopSnapshot ?? captureCacheSnapshot(null, plainProvenance))
+    : undefined;
+  emitRecord(terminalCache);
 }
 `;
 const CAP_ENTRY = `import * as loader from "bun:loader";\nimport { main } from "./harness.mjs";\nawait main("cap", loader, process.argv[2] === "uninstrumented");\n`;
@@ -4271,6 +4362,63 @@ type ErrorRec = {
 /** Every field of an error record, in the order a comparison reports the first unequal one. */
 const ERROR_FIELDS = ["class", "message", "code", "requireStack", "specifier", "referrer", "is"] as const;
 const DIAGNOSTIC_FIELDS = ["stack", "sourceURL", "position"] as const;
+// Spec line 62 and 802d68ae: in these cells a stack's compared part is the frames that run code of a graph file, each
+// its file (with the line 46 key), line, column and function name, in order. Loader, Bun and harness frames are recorded
+// and not compared; a graph frame that turns into `(unknown)` or a harness file drops out of the list and so fails.
+const HARNESS_FILES = ["harness.mjs", "main.mjs", "cap.mjs", "twin.mjs"];
+type GraphFrame = { fn: string | null; file: string; line: number; column: number };
+export function graphFramesOf(stack: unknown): GraphFrame[] | unknown {
+  if (isStackPair(stack)) return { full: graphFramesOf(stack.full), default: graphFramesOf(stack.default) };
+  if (typeof stack !== "string") return stack;
+  return stack.split("\n").slice(1).flatMap(line => {
+    const frame = /^\s+at (?:(.*) \()?(<dir>\/.+?):(\d+):(\d+)\)?$/.exec(line);
+    if (!frame || HARNESS_FILES.includes(frame[2].slice("<dir>/".length).split("?")[0])) return [];
+    return [{ fn: frame[1] ?? null, file: frame[2], line: Number(frame[3]), column: Number(frame[4]) }];
+  });
+}
+/** e0cf289c: raised-limit graph frames match native exactly; default-limit frames are an exact prefix reaching at least as far. */
+export function compareCutGraphFrames(
+  fullCapStack: unknown,
+  fullTwinStack: unknown,
+  defaultCapStack: unknown,
+  defaultTwinStack: unknown,
+) {
+  const fullCap = graphFramesOf(fullCapStack);
+  const fullTwin = graphFramesOf(fullTwinStack);
+  same("cap", "stack.full", fullCap, fullTwin);
+  const cutCap = graphFramesOf(defaultCapStack);
+  const cutTwin = graphFramesOf(defaultTwinStack);
+  if (!Array.isArray(fullTwin) || !Array.isArray(cutCap) || !Array.isArray(cutTwin)) {
+    same("cap", "stack.default", cutCap, cutTwin);
+    return;
+  }
+  same("twin self-check", "stack.default.prefix", cutTwin, fullTwin.slice(0, cutTwin.length), "prefix of full native frames");
+  if (cutCap.length < cutTwin.length)
+    throw new Unequal("cap", "stack.default", cutCap, cutTwin, "at least native's graph-file frames");
+  same("cap", "stack.default", cutCap, fullTwin.slice(0, cutCap.length), "prefix of full native frames");
+}
+function stackHeadline(stack: string) {
+  const newline = stack.indexOf("\n");
+  return newline < 0 ? stack : stack.slice(0, newline);
+}
+/** Whether the cap's first stack frame is one of debug Bun's `(native:...)` frames. */
+export function topFrameIsNative(stack: unknown): boolean {
+  if (isStackPair(stack)) return topFrameIsNative(stack.default);
+  if (typeof stack !== "string") return false;
+  const firstFrame = stack.split("\n").slice(1).find(line => line.trim().length > 0);
+  return !!firstFrame && /\(native:[^)]+\)\s*$/.test(firstFrame);
+}
+const GRAPH_FRAME_CELLS: Record<string, true> = {
+  "O19-owned-cycle-own-module-throw/no-hook/settled/no-hook": true,
+  ...Object.fromEntries(["R1", "R2", "R3", "R7", "R8", "R10", "R11-js", "R11-json"]
+    .map(route => [`${route}/present/none/load-throws/one/none`, true])),
+  "K11/load-throws-admitted": true, "K11/loadKey-throws-admitted": true, "row8/resolve-throws": true,
+  "row4/published/throw": true,
+  ...Object.fromEntries(["drop-between", "hook-drops", "resolve-drops"]
+    .map(user => [`R10/present/none/${user}/one/none`, true])),
+};
+const GRAPH_FRAME_RULING =
+  "802d68ae: spec line 62 asks native positions only \"for each frame that runs code of a graph file, its position and function name in a stack\", and Verification says \"Compare only the frames that run code of the graph file\" and \"Frames that run the loader's or the harness's own code are recorded and not compared.\" The native twin's graph-file frames are the expected list (file with the line 46 key, line, column, function name, order); the cap must hold exactly that list. The withdrawn release-3 item 1 and 04a6375c section 2 Bun-frame comparison no longer apply; stack headline and loader, Bun and harness frames are recorded only.";
 type CacheEntryRec = {
   present: boolean;
   filename: string | null;
@@ -4279,11 +4427,12 @@ type CacheEntryRec = {
 };
 type PlainProvenance = "none" | "plain-load" | "external" | "package-dependency";
 type InCacheRec = {
-  key: CacheEntryRec;
-  path: CacheEntryRec;
+  key: { present: boolean };
+  path: { present: boolean };
   inFlight: boolean;
   plainProvenance: PlainProvenance;
 };
+type TerminalCacheRec = Omit<InCacheRec, "key" | "path"> & { key: CacheEntryRec; path: CacheEntryRec };
 type StepRec = {
   name: string;
   phase: string;
@@ -4302,7 +4451,10 @@ type PhaseRec = { evaluations: string[]; hookCalls: HookCall[]; tableCalls: Tabl
 type ChildRecord = {
   role: string;
   done: boolean;
+  stopAt?: string;
   steps: StepRec[];
+  terminalCache?: TerminalCacheRec;
+  terminalCacheSource?: string;
   phases: Record<"setup" | "request" | "settlement", PhaseRec>;
   /** The accessor reads made while an in-flight fixture's first fetch settles (the `settle` op), as a step's `reads`. */
   settleReads: StepRec["reads"];
@@ -4324,6 +4476,10 @@ type ChildRun = {
   stderr: string;
   stepLines: number;
   errorLines: string[];
+  debug?: boolean;
+  stackTraceLimit?: number;
+  stackCompanion?: ChildRun;
+  rsObservationStatus?: Record<string, unknown>[];
   launch?: {
     mode: "test-isolate" | "compiled-commonjs";
     argv: string[];
@@ -4338,8 +4494,80 @@ type ChildRun = {
     };
   };
 };
+const DEFAULT_STACK_TRACE_LIMIT = 10;
+const FULL_STACK_TRACE_LIMIT = 1000;
+const stackReruns = new WeakMap<ChildRun, () => Promise<ChildRun>>();
+type StackPair = { full: unknown; default: unknown };
+const isStackPair = (value: unknown): value is StackPair =>
+  !!value && typeof value === "object" && "full" in value && "default" in value;
+function mapStack(stack: unknown, map: (stack: string) => string): unknown {
+  if (typeof stack === "string") return map(stack);
+  if (isStackPair(stack)) return { full: mapStack(stack.full, map), default: mapStack(stack.default, map) };
+  return stack;
+}
+function errorRecords(value: unknown, path = ""): [string, Record<string, unknown>][] {
+  if (!value || typeof value !== "object") return [];
+  if (Array.isArray(value))
+    return value.flatMap((item, n) => errorRecords(item, `${path}[${n}]`));
+  const record = value as Record<string, unknown>;
+  if ("class" in record && "requireStack" in record) return [[path, record]];
+  return Object.entries(record).flatMap(([key, item]) =>
+    ["value", "payload", "exports"].includes(key) ? [] : errorRecords(item, path ? `${path}.${key}` : key));
+}
+const stackFrameCount = (stack: unknown) =>
+  typeof stack === "string" ? stack.split("\n").filter(line => /^\s+at\s/.test(line)).length : 0;
+function cutStackPaths(runs: Record<string, ChildRun>): Set<string> {
+  return new Set(Object.values(runs).flatMap(run => errorRecords(run.record)
+    .filter(([, error]) => stackFrameCount(error.stack) >= (run.stackTraceLimit ?? DEFAULT_STACK_TRACE_LIMIT))
+    .map(([path]) => path)));
+}
+async function observeFullStacks(runs: Record<string, ChildRun>) {
+  const paths = cutStackPaths(runs);
+  for (const run of Object.values(runs)) {
+    if (run.stackCompanion || !errorRecords(run.record).some(([path]) => paths.has(path))) continue;
+    const rerun = stackReruns.get(run);
+    if (rerun) run.stackCompanion = await rerun();
+  }
+}
+function prepareFullStacks(runs: Record<string, ChildRun>): () => void {
+  const paths = cutStackPaths(runs);
+  const originals = Object.values(runs).map(run => [run, run.record] as const);
+  try {
+    for (const [name, run] of Object.entries(runs)) {
+      const errors = errorRecords(run.record).filter(([path]) => paths.has(path));
+      if (!errors.length) continue;
+      const category = name.toLowerCase().includes("twin") ? "twin self-check" : "setup";
+      const companion = run.stackCompanion;
+      same(category, `${name}.stackCompanion.recorded`, !!companion?.record, true, "a raised-limit run of the same child");
+      same(category, `${name}.stackCompanion.stackTraceLimit`, companion!.stackTraceLimit, FULL_STACK_TRACE_LIMIT,
+        "the raised limit applied before errors were created");
+      same(category, `${name}.stackCompanion.exitCode`, companion!.exitCode, run.exitCode, "the same child's default run");
+      same(category, `${name}.stackCompanion.signalCode`, companion!.signalCode ?? null, run.signalCode ?? null,
+        "the same child's default run");
+      const full = new Map(errorRecords(companion!.record));
+      run.record = structuredClone(run.record);
+      for (const [path, error] of errorRecords(run.record).filter(([path]) => paths.has(path))) {
+        const fullError = full.get(path);
+        same(category, `${name}.stackCompanion.${path}.recorded`, !!fullError, true, "the same error path");
+        for (const field of ERROR_FIELDS)
+          same(category, `${name}.stackCompanion.${path}.${field}`, fullError![field], error[field],
+            "the same error in the default run");
+        same(category, `${name}.stackCompanion.${path}.stack.full`,
+          typeof fullError!.stack === "string" && stackFrameCount(fullError!.stack) < FULL_STACK_TRACE_LIMIT,
+          true, "an uncut raised-limit stack");
+        error.stack = { full: fullError!.stack, default: error.stack };
+      }
+    }
+  } catch (error) {
+    for (const [run, record] of originals) run.record = record;
+    throw error;
+  }
+  return () => { for (const [run, record] of originals) run.record = record; };
+}
 type Runs = Record<"twin" | "cap", ChildRun> &
-  Partial<Record<"twin-uninstrumented" | "cap-uninstrumented" | "message-twin", ChildRun>>;
+  Partial<Record<"twin-uninstrumented" | "cap-uninstrumented" | "message-twin" | "state-twin", ChildRun>> & {
+    stops?: Record<string, { twin: ChildRun; cap: ChildRun; stateTwin?: ChildRun }>;
+  };
 
 const Q = "omp-context=1";
 type PathRole = { native: string; keyed: string };
@@ -4348,12 +4576,11 @@ function expectedError<T extends Record<string, unknown>>(error: T, roles: reado
   for (const role of roles) {
     out = withForkReferrer(out, role.native, role.keyed);
     if (out.sourceURL === role.native) out.sourceURL = role.keyed;
-    if (typeof out.stack === "string")
-      out.stack = out.stack.split("\n").map((line, n) =>
-        n === 0
-          ? withForkReferrer({ message: line }, role.native, role.keyed).message
-          : line.replaceAll(`${role.native}:`, `${role.keyed}:`),
-      ).join("\n");
+    out.stack = mapStack(out.stack, stack => stack.split("\n").map((line, n) =>
+      n === 0
+        ? withForkReferrer({ message: line }, role.native, role.keyed).message as string
+        : line.replaceAll(`${role.native}:`, `${role.keyed}:`),
+    ).join("\n"));
     const position = out.position;
     const errorClass = out.class;
     if (errorClass && typeof errorClass === "object" && "name" in errorClass && errorClass.name === "BuildMessage" &&
@@ -4425,9 +4652,10 @@ function expectedRv11Twin(cell: Cell, program: Program, twin: ChildRecord, messa
         keyedChildren.has(child.id) ? { ...child, id: `${child.id}?${Q}` } : child,
       );
   }
-  const messageSteps = pendingMessageSteps(cell, program);
+  const messageSteps = pendingMessageSteps(cell, program, twin);
   if (messageSteps.length) {
-    const row = pendingRequestCatalog().find(row => row.id === cell.id)!;
+    const target = rv11PendingRequireSteps(cell, program).find(entry => entry.step === messageSteps[0])!.target;
+    const requested = `<dir>/${target.slice(2)}?${Q}`;
     const observed = messageTwin?.record as unknown as {
       id?: string; requested?: string; hookPath?: string; outcome?: string;
       error?: { class?: { constructor?: string; name?: string }; message?: string };
@@ -4435,8 +4663,8 @@ function expectedRv11Twin(cell: Cell, program: Program, twin: ChildRecord, messa
     same("twin self-check", "message-twin.recorded", !!observed, true, "a separate native require(K) observation");
     same("twin self-check", "message-twin.exitCode", messageTwin?.exitCode, 0, "a clean official-Bun exit");
     same("twin self-check", "message-twin.id", observed?.id, cell.id);
-    same("twin self-check", "message-twin.requested", observed?.requested, row.requested);
-    same("twin self-check", "message-twin.hookPath", observed?.hookPath, row.requested);
+    same("twin self-check", "message-twin.requested", observed?.requested, requested);
+    same("twin self-check", "message-twin.hookPath", observed?.hookPath, requested);
     same("twin self-check", "message-twin.outcome", observed?.outcome, "throw");
     same("twin self-check", "message-twin.error.class", observed?.error?.class,
       { constructor: "TypeError", name: "TypeError" });
@@ -4445,7 +4673,16 @@ function expectedRv11Twin(cell: Cell, program: Program, twin: ChildRecord, messa
     for (const name of messageSteps) {
       const step = stepOf(want, name, "twin self-check");
       same("twin self-check", `${name}.error (P source)`, !!step.error, true, "the existing P-twin error");
-      step.error!.message = observed!.error!.message!;
+      const priorMessage = step.error!.message;
+      const nextMessage = observed!.error!.message!;
+      step.error!.message = nextMessage;
+      if (typeof priorMessage === "string")
+        step.error!.stack = mapStack(step.error!.stack, stack => {
+          const lines = stack.split("\n");
+          const errorName = (step.error!.class as { name?: string } | undefined)?.name;
+          if (errorName && lines[0] === `${errorName}: ${priorMessage}`) lines[0] = `${errorName}: ${nextMessage}`;
+          return lines.join("\n");
+        });
     }
   }
   return want;
@@ -4456,6 +4693,63 @@ const isDirect = (slot: Slot) => slot.state.startsWith("no entry");
 const uninstrumentedPair = (cell: Cell) =>
   cell.mode === "pending" || cell.expected.result === "set-aside" || inFlight(cell.slot) || cell.expected.family === "U2";
 
+type R1StateTwinSpec =
+  | { row: "es-require"; mode: "no-esm-on-sync" }
+  | { row: "cjs-import"; mode: "no-hook" | "clear-before" | "require-first-no-hook"; clearBefore?: string };
+
+function r1StateTwin(cell: Cell): R1StateTwinSpec | null {
+  if (cell.slot.key === "plain") return null;
+  // ab8e2a93 Group 3 row 1: require over a standing ES record with obj-esm-default.
+  if (cell.kind === "obj-esm-default" && cell.mode === "settled") {
+    if (cell.expected.family === "set-aside" && cell.slot.form !== "import" && cell.slot.state.startsWith("es-"))
+      return { row: "es-require", mode: "no-esm-on-sync" };
+    if (cell.expected.reaches?.some(r => r.form === "require" && r.expected === "record-reuse") &&
+        (cell.slot.form === "import" || cell.slot.id.startsWith("M5-") || cell.slot.id.startsWith("M17-")))
+      return { row: "es-require", mode: "no-esm-on-sync" };
+  }
+  // ab8e2a93 Group 3 row 2: import over a standing CommonJS record (M3, M13, O19).
+  if (cell.expected.family === "set-aside" && cell.slot.form === "import" && cell.slot.state.startsWith("cjs-record"))
+    return cell.slot.hookAtFirstReach
+      ? { row: "cjs-import", mode: "clear-before", clearBefore: "step[request]" }
+      : { row: "cjs-import", mode: "no-hook" };
+  if (cell.expected.family === "set-aside-direct")
+    return { row: "cjs-import", mode: "require-first-no-hook" };
+  if (cell.slot.id === "O19-owned-require-then-import-made-after" && cell.kind === "obj-esm-default" && cell.mode === "settled")
+    return { row: "cjs-import", mode: "clear-before", clearBefore: "step[parent]" };
+  if (cell.slot.id === "O19-owned-first-again" && cell.kind === "obj-esm-default" && cell.mode === "settled")
+    return { row: "cjs-import", mode: "clear-before", clearBefore: "reach[import]" };
+  return null;
+}
+
+function compareRequireFirstCache(
+  where: string,
+  capCache: TerminalCacheRec | undefined,
+  stateCache: TerminalCacheRec | undefined,
+  requireStep: StepRec,
+  program: Program,
+) {
+  const stripAnswers = (labels: string[]) => labels.filter(label => !label.startsWith("answer["));
+  const normalize = (cache: TerminalCacheRec | undefined): TerminalCacheRec | undefined => {
+    if (!cache) return cache;
+    const exp = cache.key.exports;
+    return {
+      ...cache,
+      key: {
+        ...cache.key,
+        exports: exp ? { ...exp, is: stripAnswers(exp.is), defaultIs: stripAnswers(exp.defaultIs), payload: null } : null,
+      },
+    };
+  };
+  compareFullCache(where, normalize(capCache), normalize(stateCache), program, new Set());
+  if (capCache?.key.exports) {
+    same("cap", `${where}.key.exports.payload`, capCache.key.exports.payload, requireStep.value?.payload,
+      "the load's own CommonJS record from step[require]");
+    same("cap", `${where}.key.exports.answerLabels`,
+      capCache.key.exports.is.filter(label => label.startsWith("answer[")),
+      (requireStep.value?.is ?? []).filter(label => label.startsWith("answer[")),
+      "identity with step[require]'s own answer, never the set-aside import hook answer");
+  }
+}
 function childConfig(cell: Cell, program: Program) {
   const p = cell.producer;
   const hookKind = program.answerKind ?? cell.kind;
@@ -4514,6 +4808,17 @@ function childFiles(program: Program, role: "cap" | "twin", config: object): Rec
   return files;
 }
 
+/** Child files and stop points for the same hook-answer program; this function starts no runtime. */
+export function hookAnswerRecipe(id: string, stopAt?: string) {
+  const cell = cells.find(cell => cell.id === id);
+  if (!cell) throw new Error(`Unknown hook-answer cell: ${id}`);
+  const program = cell.slot.program(cell);
+  const stops = rv11StopSteps(cell, program);
+  if (stopAt && !stops.includes(stopAt)) throw new Error(`Unknown hook-answer stop: ${id}/${stopAt}`);
+  const config = { ...childConfig(cell, program), ...(stopAt ? { stopAt } : {}) };
+  return { cap: childFiles(program, "cap", config), twin: childFiles(program, "twin", config), stops };
+}
+
 type ChildLaunch = "script" | "test-isolate" | "compiled-commonjs";
 
 async function compiledFileIdentity(path: string, recordedPath = path): Promise<BuildFileIdentity> {
@@ -4533,11 +4838,14 @@ async function runChild(
   uninstrumented: boolean,
   flags: readonly string[] = [],
   launch: ChildLaunch = "script",
+  stackTraceLimit?: number,
 ): Promise<ChildRun> {
   using dir = harness().tempDir("hook-answer", files);
   const cwd = String(dir);
   const clean = (text: string) => text.replaceAll(cwd, "<dir>");
   const env = { ...harness().bunEnv };
+  if (stackTraceLimit === undefined) delete env.HOOK_MATRIX_STACK_TRACE_LIMIT;
+  else env.HOOK_MATRIX_STACK_TRACE_LIMIT = String(stackTraceLimit);
   if (launch === "test-isolate") delete env.BUN_FEATURE_FLAG_DISABLE_ISOLATION_SOURCE_CACHE;
   let build: NonNullable<ChildRun["launch"]>["build"];
   if (launch === "compiled-commonjs") {
@@ -4579,18 +4887,28 @@ async function runChild(
   const [stdout, stderrRaw, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   const stderr = stderrRaw.replaceAll(cwd, "<dir>");
   let record: ChildRecord | null = null;
+  let debug: boolean | undefined;
+  let observedStackLimit: number | undefined;
   let stepLines = 0;
   for (const line of stdout.split("\n")) {
     if (!line.startsWith("{")) continue;
     const parsed = JSON.parse(line);
-    if (parsed.record) record = parsed.record;
-    else if (parsed.stepLine) stepLines++;
+    if (typeof parsed.stackTraceLimit === "number") observedStackLimit = parsed.stackTraceLimit;
+    if (parsed.record) {
+      record = parsed.record;
+      if (typeof parsed.debug === "boolean") debug = parsed.debug;
+    } else if (parsed.stepLine) stepLines++;
   }
   // Bun prints an uncaught error as `error: <message>`, or `<name>: <message>` for an error of another name.
   const errorLines = stderr.split("\n").filter(line => /^(error|[A-Z][A-Za-z]*(Error|Message)): /.test(line));
-  return { record, exitCode, signalCode: proc.signalCode, stderr, stepLines, errorLines,
+  const run: ChildRun = { record, exitCode, signalCode: proc.signalCode, stderr, stepLines, errorLines,
+    ...(debug !== undefined ? { debug } : {}),
+    ...(observedStackLimit !== undefined ? { stackTraceLimit: observedStackLimit } : {}),
     ...(launch === "script" ? {} : { launch: { mode: launch, argv: argv.map(clean), stdout: clean(stdout),
       ...(build ? { build } : {}) } }) };
+  if (stackTraceLimit === undefined)
+    stackReruns.set(run, () => runChild(exe, files, role, uninstrumented, flags, launch, FULL_STACK_TRACE_LIMIT));
+  return run;
 }
 
 /** A cell's verdict fails on its first unequal field, named with both values. */
@@ -4613,6 +4931,42 @@ const show = (value: unknown) => {
 };
 let diagnosticGaps: Set<string> | undefined;
 let diagnosticStagesMatch = true;
+let comparisonExactStack = false;
+let comparisonDebug = false;
+let comparisonReleaseDiagnosticsPassed = false;
+let releaseDiagnosticsCache: { file: string; passed: Set<string> } | undefined;
+function releaseDiagnosticsPassedFor(family: string, id: string): boolean {
+  const file = process.env.BUN_LOADER_RELEASE_DIAGNOSTICS_FILE;
+  if (!file) return false;
+  if (!releaseDiagnosticsCache || releaseDiagnosticsCache.file !== file) {
+    try {
+      const raw = JSON.parse(require("node:fs").readFileSync(file, "utf8")) as unknown;
+      const passed = new Set<string>();
+      if (Array.isArray(raw)) {
+        for (const entry of raw) if (typeof entry === "string") passed.add(entry);
+      } else if (raw && typeof raw === "object") {
+        for (const [k, v] of Object.entries(raw as Record<string, unknown>)) if (v === true) passed.add(k);
+      }
+      releaseDiagnosticsCache = { file, passed };
+    } catch (error) {
+      throw new Error(`Cannot read release diagnostic evidence ${JSON.stringify(file)}`, { cause: error });
+    }
+  }
+  return releaseDiagnosticsCache.passed.has(`${family}:${id}`);
+}
+function debugDiagnosticsExempt(observed: Record<string, unknown>): boolean {
+  return comparisonDebug && comparisonReleaseDiagnosticsPassed && topFrameIsNative(observed.stack);
+}
+function normalizeSourceURL(value: unknown, expected: unknown): unknown {
+  return value === "<dir>/cap.mjs" && expected === "<dir>/twin.mjs" ? expected : value;
+}
+function stacksMatchUnderRule(observedStack: string, expectedStack: string): boolean {
+  if (comparisonExactStack) return observedStack === expectedStack;
+  const observedHeadline = stackHeadline(observedStack);
+  const expectedHeadline = stackHeadline(expectedStack);
+  return observedHeadline === expectedHeadline &&
+    Bun.deepEquals(graphFramesOf(observedStack), graphFramesOf(expectedStack));
+}
 function comparisonValue(got: unknown, want: unknown, path: string): unknown {
   if (!got || !want || typeof got !== "object" || typeof want !== "object" || Array.isArray(got) !== Array.isArray(want))
     return got;
@@ -4621,6 +4975,7 @@ function comparisonValue(got: unknown, want: unknown, path: string): unknown {
   const observed = got as Record<string, unknown>;
   const expected = want as Record<string, unknown>;
   const error = "class" in observed && "requireStack" in observed && "class" in expected;
+  const debugExempt = error && debugDiagnosticsExempt(observed);
   const out: Record<string, unknown> = {};
   const keys = new Set(Object.keys(observed));
   if (error)
@@ -4632,6 +4987,37 @@ function comparisonValue(got: unknown, want: unknown, path: string): unknown {
         (!diagnosticStagesMatch || !Object.hasOwn(expected, key) || !Object.hasOwn(observed, key))) {
       if (value !== undefined || expected[key] !== undefined) diagnosticGaps?.add(`${path}.${key}`);
       if (Object.hasOwn(expected, key)) out[key] = expected[key];
+      continue;
+    }
+    if (debugExempt && (key === "stack" || key === "sourceURL")) {
+      if (Object.hasOwn(expected, key)) out[key] = expected[key];
+      continue;
+    }
+    if (error && key === "sourceURL") {
+      out[key] = normalizeSourceURL(value, expected[key]);
+      continue;
+    }
+    if (error && key === "stack" && isStackPair(value) && isStackPair(expected[key])) {
+      const observedStacks = value;
+      const expectedStacks = expected[key] as StackPair;
+      try {
+        if (comparisonExactStack) same("cap", "stack", observedStacks, expectedStacks);
+        else {
+          if (typeof observedStacks.default === "string" && typeof expectedStacks.default === "string")
+            same("cap", "stack.headline", stackHeadline(observedStacks.default), stackHeadline(expectedStacks.default));
+          if (typeof observedStacks.full === "string" && typeof expectedStacks.full === "string")
+            same("cap", "stack.full.headline", stackHeadline(observedStacks.full), stackHeadline(expectedStacks.full));
+          compareCutGraphFrames(observedStacks.full, expectedStacks.full, observedStacks.default, expectedStacks.default);
+        }
+        out[key] = expected[key];
+      } catch (error) {
+        if (!(error instanceof Unequal)) throw error;
+        out[key] = value;
+      }
+      continue;
+    }
+    if (error && key === "stack" && typeof value === "string" && typeof expected[key] === "string") {
+      out[key] = stacksMatchUnderRule(value, expected[key] as string) ? expected[key] : value;
       continue;
     }
     out[key] = ["value", "payload", "exports"].includes(key) ? value
@@ -4682,18 +5068,32 @@ function writeCellRecords(family: string, id: string, content: Record<string, un
     writeFileSync(file, JSON.stringify(value, null, 1) + "\n");
   }
 }
+type ComparisonOptions = {
+  exactStack?: boolean;
+  debug?: boolean;
+  releaseDiagnosticsPassed?: boolean;
+};
 function recordedFailure(
-  runs: Record<string, { record: unknown; exitCode: number | null; signalCode?: string | number | null; stderr: string }>,
+  runs: Record<string, ChildRun>,
   judgement: () => void,
   twinSelfCheck?: () => void,
   matchingDiagnostics = true,
+  options: ComparisonOptions = {},
 ) {
   const previousGaps = diagnosticGaps;
   const previousStagesMatch = diagnosticStagesMatch;
+  const previousExactStack = comparisonExactStack;
+  const previousDebug = comparisonDebug;
+  const previousReleasePassed = comparisonReleaseDiagnosticsPassed;
   diagnosticStagesMatch = matchingDiagnostics;
+  comparisonExactStack = !!options.exactStack;
+  comparisonDebug = options.debug ?? runs.cap?.debug ?? false;
+  comparisonReleaseDiagnosticsPassed = !!options.releaseDiagnosticsPassed;
   diagnosticGaps = new Set<string>();
+  let restoreStacks: (() => void) | undefined;
   try {
-    let failure = noRecord(runs);
+    let failure = noRecord(Object.fromEntries(Object.entries(runs).filter(([name]) =>
+      !name.startsWith("observer.") && !name.startsWith("stop.") && !name.endsWith("-uninstrumented"))));
     if (failure && runs.cap?.record == null && runs.twin?.record != null &&
         (fatalDiagnostic(runs.cap.stderr) || (runs.cap.signalCode != null && runs.cap.signalCode !== 0))) {
       try {
@@ -4711,6 +5111,7 @@ function recordedFailure(
     }
     if (!failure)
       try {
+        restoreStacks = prepareFullStacks(runs);
         judgement();
       } catch (error) {
         if (!(error instanceof Unequal)) throw error;
@@ -4718,18 +5119,34 @@ function recordedFailure(
       }
     return { failure, diagnostics: [...diagnosticGaps].sort() };
   } finally {
+    restoreStacks?.();
     diagnosticGaps = previousGaps;
     diagnosticStagesMatch = previousStagesMatch;
+    comparisonExactStack = previousExactStack;
+    comparisonDebug = previousDebug;
+    comparisonReleaseDiagnosticsPassed = previousReleasePassed;
   }
 }
-function judgeRecorded(
+function exactStackCell(family: string, id: string): boolean {
+  if (family === "rv11") return cells.find(cell => cell.id === id)?.expected.family === "U2";
+  if (family === "own") {
+    const cell = recordCells.find(c => c.id === `own/${id}` || c.id === id);
+    return !!cell && recordDroppedR13(cell);
+  }
+  return false;
+}
+async function judgeRecorded(
   family: string,
   id: string,
   runs: Record<string, ChildRun>,
   judgement: () => void,
   twinSelfCheck?: () => void,
 ) {
-  const { failure, diagnostics } = recordedFailure(runs, judgement, twinSelfCheck, diagnosticsMatch(family, id));
+  await observeFullStacks(runs);
+  const { failure, diagnostics } = recordedFailure(runs, judgement, twinSelfCheck, diagnosticsMatch(family, id, runs), {
+    exactStack: exactStackCell(family, id),
+    releaseDiagnosticsPassed: releaseDiagnosticsPassedFor(family, id),
+  });
   const needsArchitect = matrixNeedsArchitect(family, id, runs, diagnostics);
   writeCellRecords(family, id, { ...runs, verdict: { ...verdictOf(id, failure), ...(needsArchitect ? { needsArchitect } : {}) } });
   if (failure) throw failure;
@@ -4851,54 +5268,142 @@ function compareHooks(where: string, c: StepRec, t: StepRec, hooks: Hooks, progr
       );
   }
 }
-// Spec v71 lines 46 and 48 require K's record without manufacturing a plain-path record on a binding reach.
+function cachePresenceRecorded(where: string, recorded: InCacheRec | undefined, category: Unequal["category"]) {
+  same(category, `${where}.recorded`,
+    !!recorded && typeof recorded.inFlight === "boolean" &&
+    ["none", "plain-load", "external", "package-dependency"].includes(recorded.plainProvenance) &&
+    [recorded.key, recorded.path].every(entry => !!entry && typeof entry.present === "boolean" &&
+      Object.keys(entry).length === 1),
+    true, "membership-only observations and load-flight state; values belong to stop children and terminalCache");
+}
+function filterReplacedLabels(labels: string[], replaced: ReadonlySet<string>) {
+  return labels.filter(label => ![...replaced].some(name => label.startsWith(`${name}.`)));
+}
+function stripPayloadAliases(value: unknown, replaced: ReadonlySet<string>): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  return Object.fromEntries(Object.entries(value).map(([prop, entry]) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [prop, entry];
+    const record = entry as Record<string, unknown>;
+    return [prop, {
+      ...record,
+      ...(Array.isArray(record.is) ? { is: filterReplacedLabels(record.is as string[], replaced) } : {}),
+      ...(record.payload !== undefined ? { payload: stripPayloadAliases(record.payload, replaced) } : {}),
+    }];
+  }));
+}
+function stripExportAliases(exports: ValueRec | null, replaced: ReadonlySet<string>): ValueRec | null {
+  if (!exports || !replaced.size) return exports;
+  return {
+    ...exports,
+    is: filterReplacedLabels(exports.is, replaced),
+    defaultIs: filterReplacedLabels(exports.defaultIs, replaced),
+    payload: stripPayloadAliases(exports.payload, replaced),
+  };
+}
+// Spec v71 lines 46 and 48 (88df0a40): mid-run steps check presence only; full values come from stop children or terminalCache.
+function compareCachePresence(where: string, c: InCacheRec, t: InCacheRec, program: Program, terminal = false) {
+  const { key: cKey, path: cPath } = c;
+  const { key: tKey, path: tPath } = t;
+  if (tKey.present && !cKey.present && !cPath.present)
+    throw new Unequal("cap", where, { key: cKey, path: cPath }, tKey, "twin (both K and P absent where native has P)");
+  same("cap", `${where}.key.present`, cKey.present, tKey.present);
+  same("cap", `${where}.inFlight`, c.inFlight, t.inFlight);
+  if (program.reach[0] === "K") {
+    if (cPath.present) {
+      const allowedPlain = c.plainProvenance === "package-dependency" ||
+        (c.plainProvenance === "external" && !c.inFlight &&
+          (!terminal || (c as TerminalCacheRec).path.exports?.kind === "exports"));
+      if (!allowedPlain)
+        throw new Unequal("cap", `${where}.path`,
+          { path: cPath, inFlight: c.inFlight, plainProvenance: c.plainProvenance },
+          { present: false }, "spec v71 lines 46 and 48");
+    }
+  } else {
+    same("cap", `${where}.path.present`, cPath.present, tPath.present);
+  }
+}
 function compareInCache(where: string, c: StepRec, t: StepRec, program: Program) {
-  for (const [category, recorded] of [["setup", c.inCache], ["twin self-check", t.inCache]] as const)
-    same(category, `${where}.inCache.recorded`,
+  cachePresenceRecorded(`${where}.inCache`, c.inCache, "setup");
+  cachePresenceRecorded(`${where}.inCache`, t.inCache, "twin self-check");
+  compareCachePresence(`${where}.inCache`, c.inCache!, t.inCache!, program, false);
+}
+function compareFullCache(
+  where: string,
+  capCache: TerminalCacheRec | undefined,
+  twinCache: TerminalCacheRec | undefined,
+  program: Program,
+  replaced: ReadonlySet<string>,
+) {
+  for (const [category, recorded] of [["setup", capCache], ["twin self-check", twinCache]] as const)
+    same(category, `${where}.recorded`,
       !!recorded && typeof recorded.inFlight === "boolean" &&
       ["none", "plain-load", "external", "package-dependency"].includes(recorded.plainProvenance) &&
       [recorded.key, recorded.path].every(entry => !!entry && typeof entry.present === "boolean" &&
         ["filename", "loaded", "exports"].every(field => Object.hasOwn(entry, field))),
-      true, "entry summaries, load-flight state and plain-record provenance");
-  const { key: cKey, path: cPath } = c.inCache!;
-  const { key: tKey, path: tPath } = t.inCache!;
+      true, "full cache entry summaries from a stop child or post-last-step snapshot");
+  const c = capCache!;
+  const t = twinCache!;
+  const { key: cKey, path: cPath } = c;
+  const { key: tKey, path: tPath } = t;
   if (tKey.present && !cKey.present && !cPath.present)
-    throw new Unequal(
-      "cap",
-      `${where}.inCache`,
-      { key: cKey, path: cPath },
-      tKey,
-      "twin (both K and P absent where native has P)",
-    );
+    throw new Unequal("cap", where, { key: cKey, path: cPath }, tKey, "twin (both K and P absent where native has P)");
   const keyed = program.reach[0] === "K";
   const plainTarget = `<dir>/${program.reach.slice(2)}`;
   const wantFilename =
     keyed && !program.twinKeyString && tKey.filename === plainTarget ? `${plainTarget}?${Q}` : tKey.filename;
-  same("cap", `${where}.inCache.key.present`, cKey.present, tKey.present);
-  same("cap", `${where}.inCache.key.filename`, cKey.filename, wantFilename);
-  same("cap", `${where}.inCache.key.loaded`, cKey.loaded, tKey.loaded);
-  same("cap", `${where}.inCache.key.exports`, cKey.exports, tKey.exports);
-  same("cap", `${where}.inCache.inFlight`, c.inCache.inFlight, t.inCache.inFlight);
+  same("cap", `${where}.key.present`, cKey.present, tKey.present);
+  same("cap", `${where}.key.filename`, cKey.filename, wantFilename);
+  same("cap", `${where}.key.loaded`, cKey.loaded, tKey.loaded);
+  same("cap", `${where}.key.exports`, stripExportAliases(cKey.exports, replaced), stripExportAliases(tKey.exports, replaced));
+  same("cap", `${where}.inFlight`, c.inFlight, t.inFlight);
   if (keyed) {
     if (cPath.present) {
       const allowedPlain =
-        c.inCache.plainProvenance === "package-dependency" ||
-        (c.inCache.plainProvenance === "external" && cPath.exports?.kind === "exports" && !c.inCache.inFlight);
+        c.plainProvenance === "package-dependency" ||
+        (c.plainProvenance === "external" && cPath.exports?.kind === "exports" && !c.inFlight);
       if (!allowedPlain)
-        throw new Unequal(
-          "cap",
-          `${where}.inCache.path`,
-          { path: cPath, inFlight: c.inCache.inFlight, plainProvenance: c.inCache.plainProvenance },
-          { present: false },
-          "spec v71 lines 46 and 48",
-        );
+        throw new Unequal("cap", `${where}.path`,
+          { path: cPath, inFlight: c.inFlight, plainProvenance: c.plainProvenance },
+          { present: false }, "spec v71 lines 46 and 48");
     }
   } else {
-    same("cap", `${where}.inCache.path.present`, cPath.present, tPath.present);
-    same("cap", `${where}.inCache.path.filename`, cPath.filename, tPath.filename);
-    same("cap", `${where}.inCache.path.loaded`, cPath.loaded, tPath.loaded);
-    same("cap", `${where}.inCache.path.exports`, cPath.exports, tPath.exports);
+    same("cap", `${where}.path.present`, cPath.present, tPath.present);
+    same("cap", `${where}.path.filename`, cPath.filename, tPath.filename);
+    same("cap", `${where}.path.loaded`, cPath.loaded, tPath.loaded);
+    same("cap", `${where}.path.exports`, stripExportAliases(cPath.exports, replaced), stripExportAliases(tPath.exports, replaced));
   }
+}
+function rv11StopSteps(cell: Cell, program: Program): string[] {
+  const e = cell.expected;
+  if (e.family === "U3") return [];
+  const all = stepNames(program, cell);
+  if (all.length <= 1) return [];
+  const reaches = (e.reaches ?? []).map(reach => `reach[${reach.form}]`);
+  const refusedU4 = cell.kind !== "no-hook" && (cell.mode === "pending" || !accepted(cell.kind));
+  let compared: string[];
+  switch (e.family) {
+    case "U4":
+    case "M2":
+      compared = refusedU4 ? [program.request, ...reaches] : all;
+      break;
+    case "step-refusal":
+      compared = [program.request, ...(inFlight(cell.slot) ? ["step[probe]"] : []), ...reaches];
+      break;
+    case "set-aside":
+      compared = [program.request, ...(e.setAside?.refused && e.setAside.inFlight ? ["step[probe]"] : []), ...reaches];
+      break;
+    case "map-first":
+      compared = ["step[0]", program.request, ...reaches];
+      break;
+    case "set-aside-direct":
+      compared = ["step[require]", "step[import]", ...reaches];
+      break;
+    default:
+      compared = all;
+      break;
+  }
+  const last = all.at(-1);
+  return compared.filter((name, n) => name !== last && compared.indexOf(name) === n);
 }
 function compareStep(where: string, c: StepRec, t: StepRec, hooks: Hooks, program: Program, inCache = true) {
   same("cap", `${where}.outcome`, c.outcome, t.outcome);
@@ -5018,25 +5523,54 @@ function tablePromiseRefusal(
   same(category, `${where}.value`, step.value, undefined, "nothing loaded");
   same(category, `${where}.error.class`, step.error?.class,
     { constructor: "TypeError", name: "TypeError" }, "loader.d.ts:284,442 (9a7a96ee cites prior lines 263,413)");
-  const empty = { present: false, filename: null, loaded: null, exports: null };
+  cachePresenceRecorded(`${where}.inCache`, step.inCache, category);
   for (const field of ["key", "path"] as const)
-    same(category, `${where}.inCache.${field}`, step.inCache?.[field], empty, "nothing loaded");
+    same(category, `${where}.inCache.${field}`, step.inCache?.[field], { present: false }, "nothing loaded");
   same(category, `${where}.inCache.inFlight`, step.inCache?.inFlight, false, "nothing loaded");
   same(category, `${where}.inCache.plainProvenance`, step.inCache?.plainProvenance, "none", "nothing loaded");
   same(category, `${where}.evaluations`, step.evaluations, [], "nothing loaded");
 }
+const TABLE_PROMISE_PRODUCE_FRAME = (() => {
+  const lines = HARNESS.split("\n");
+  const line = lines.findIndex(text => text.includes('if (kind === "table-promise-refusal") throw new TypeError('));
+  if (line < 0) throw new Error("HARNESS is missing the table-promise stand-in throw site");
+  const column = lines[line].indexOf("TypeError(") + 1;
+  return `    at produce (<dir>/harness.mjs:${line + 1}:${column})`;
+})();
+function mapTablePromiseTwinStep(where: string, c: StepRec, t: StepRec): StepRec {
+  if (!t.error) return t;
+  const mappedStack = mapStack(t.error.stack, stack => {
+    const lines = stack.split("\n");
+    same("twin self-check", `${where}.error.stack`, lines[1], TABLE_PROMISE_PRODUCE_FRAME,
+      "first stack frame naming produce in harness.mjs at the stand-in throw site");
+    return [lines[0], ...lines.slice(2)].join("\n");
+  });
+  same("twin self-check", `${where}.error.stack.recorded`,
+    typeof t.error.stack === "string" || isStackPair(t.error.stack), true, "the native stand-in stack");
+  mapStack(c.error?.stack, stack => {
+    if (stack.split("\n").slice(1).some(line => /^\s*at\s+(?:async\s+)?produce(?:\s|\(|$)/.test(line)))
+      throw new Unequal("cap", `${where}.error.stack`, c.error!.stack, mappedStack, "no produce frame in cap stack");
+    return stack;
+  });
+  return { ...t, error: { ...t.error, stack: mappedStack } };
+}
 function compareTablePromiseStep(where: string, c: StepRec, t: StepRec, program: Program) {
-  compareStep(where, c, t, { as: "producer-aware" }, program);
+  const mapped = mapTablePromiseTwinStep(where, c, t);
+  compareStep(where, c, mapped, { as: "producer-aware" }, program);
   for (const field of ["name", "phase", "hooked", "children"] as const)
-    same("cap", `${where}.${field}`, c[field], t[field]);
-  same("cap", `${where}.reads.observer`, c.reads.observer, t.reads.observer);
-  if (!program.keyed || !t.inCache?.path.present) {
-    same("cap", `${where}.inCache.path`, c.inCache?.path, t.inCache?.path);
-    same("cap", `${where}.inCache.plainProvenance`, c.inCache?.plainProvenance, t.inCache?.plainProvenance);
+    same("cap", `${where}.${field}`, c[field], mapped[field]);
+  same("cap", `${where}.reads.observer`, c.reads.observer, mapped.reads.observer);
+  if (!program.keyed || !mapped.inCache?.path.present) {
+    same("cap", `${where}.inCache.path`, c.inCache?.path, mapped.inCache?.path);
+    same("cap", `${where}.inCache.plainProvenance`, c.inCache?.plainProvenance, mapped.inCache?.plainProvenance);
   }
-  for (const field of ["value", "error"] as const)
-    if (!Bun.deepEquals(c[field], t[field]))
-      throw new Unequal("cap", `${where}.${field}`, c[field], t[field], "twin");
+  for (const field of ["value", "error"] as const) {
+    if (field === "error" && c.error && mapped.error &&
+        ["stack", "sourceURL", "position"].some(key => !Object.hasOwn(c.error!, key) || !Object.hasOwn(mapped.error!, key)))
+      throw new Unequal("cap", `${where}.${field}`, c[field], mapped[field], "twin");
+    if (!Bun.deepEquals(comparisonValue(c[field], mapped[field], `${where}.${field}`), mapped[field]))
+      throw new Unequal("cap", `${where}.${field}`, c[field], mapped[field], "twin");
+  }
   same("cap", `${where}.hookCalls`, c.hookCalls, [], "table-only protocol");
   const standIns = t.hookCalls.filter(call => call.role === "stand-in");
   same("twin self-check", `${where}.hookCalls`, t.hookCalls, standIns, "only the native stand-in");
@@ -5345,8 +5879,14 @@ function reachTables(cell: Cell): Calls[] {
  * on to Bun's own handling, as natively, so a refused value, a rejection or code that does not parse leaves
  * one and other contents none (§3).
  */
-function checkReaches(cell: Cell, program: Program, cap: ChildRecord, twin: ChildRecord): Map<string, number> {
+function checkReaches(
+  cell: Cell,
+  program: Program,
+  cap: ChildRecord,
+  twin: ChildRecord,
+): { ruled: Map<string, number>; replaced: Set<string> } {
   const ruled = new Map<string, number>();
+  const replaced = new Set<string>();
   // A keyed table's own answer: a reach's table calls follow the route rule, not the twin's stand-in.
   const ownTable =
     cell.slot.key !== "plain" && (cell.producer === "table-own" || cell.producer === "table-own-over-hook");
@@ -5359,9 +5899,10 @@ function checkReaches(cell: Cell, program: Program, cap: ChildRecord, twin: Chil
       : cell.expected.hooks;
   const asks = (name: string, c: StepRec, count: number) =>
     same("cap", `${name}.load calls of the key (the route rule)`, targetLoads(c, program).length, count, "expected");
-  const reuse = (name: string, form: string, c: StepRec, t: StepRec, gets: Rel[] | "refusal") => {
+  const reuse = (name: string, form: string, c: StepRec, t: StepRec, gets: Rel[] | "refusal", replacesValue: boolean) => {
     if (gets === "refusal") compareRefusal(name, c, t);
     else for (const r of gets) holds(name, c, r);
+    if (replacesValue) replaced.add(name);
     nothingServed(name, c, program, c.hookCalls, true, t);
     compareInCache(name, c, t, program);
     same(
@@ -5407,7 +5948,8 @@ function checkReaches(cell: Cell, program: Program, cap: ChildRecord, twin: Chil
             : { record: previous.value?.kind === "exports" ? "cjs" : "es", label: previous.name, mapped: true };
           const { entry } = reuseOf(reach.form, state, cell.kind, cell.mode, hookAnswers(cell.producer));
           if (entry.expected === "record-reuse") {
-            reuse(name, reach.form, c, t, entry.gets);
+            const replacesValue = entry.gets !== "refusal" && !keptError && entry.hooks === 1;
+            reuse(name, reach.form, c, t, entry.gets, replacesValue);
             if (keptError && entry.gets !== "refusal") compareRefusal(name, c, t);
           }
         } else {
@@ -5416,8 +5958,10 @@ function checkReaches(cell: Cell, program: Program, cap: ChildRecord, twin: Chil
         }
         continue;
       }
-      case "record-reuse":
-        reuse(name, reach.form, c, t, reach.gets);
+      case "record-reuse": {
+        const replacesValue = reach.gets !== "refusal" && reach.hooks === 1;
+        reuse(name, reach.form, c, t, reach.gets, replacesValue);
+      }
     }
   }
   // Bun refuses a reach's own answer before any table where its validator refuses it (KL:455-462, PL:91-97) or where it
@@ -5441,7 +5985,7 @@ function checkReaches(cell: Cell, program: Program, cap: ChildRecord, twin: Chil
         "expected",
       );
     }
-  return ruled;
+  return { ruled, replaced };
 }
 const isOwned = (cell: Cell) => cell.slot.form === "requireWithOwner";
 
@@ -5627,6 +6171,10 @@ function judge(cell: Cell, program: Program, runs: Runs) {
   setupProof(cell, program, twin, "setup");
   const capRaw = runs.cap.record!;
   const cap = structuredClone(capRaw);
+  if (GRAPH_FRAME_CELLS[cell.id])
+    for (const record of [twin, cap])
+      for (const step of record.steps)
+        if (step.error) step.error = { ...step.error, stack: graphFramesOf(step.error.stack) };
   // Each step's table calls are the ones it owns, so a reach's rules count a pending answer's calls where it was asked.
   const owner = ownerOf(cell, cap);
   for (const step of cap.steps) step.tableCalls = cap.tableCalls.filter(call => owner(call) === step.name);
@@ -5750,11 +6298,79 @@ function judge(cell: Cell, program: Program, runs: Runs) {
       break;
   }
   checkTables(cell, program, capRaw);
-  const ruled = checkReaches(cell, program, cap, twin);
-  if (isOwned(cell))
-    for (const step of twin.steps)
+  const { ruled, replaced } = checkReaches(cell, program, cap, twin);
+  const stateSpec = r1StateTwin(cell);
+  let stateTwin: ChildRecord | undefined;
+  if (stateSpec) {
+    const stateRun = runs["state-twin"];
+    same("twin self-check", "state-twin.recorded", !!stateRun?.record, true, "official Bun Group 3 state twin (ab8e2a93)");
+    same("twin self-check", "state-twin.exitCode", stateRun?.exitCode, 0, "a clean official Bun state-twin exit");
+    stateTwin = expectedRv11Twin(cell, program, stateRun!.record!);
+    if (stateSpec.row === "es-require") {
+      same("twin self-check", "state-twin.terminalCache.key.loaded", stateTwin.terminalCache?.key.loaded, false,
+        "official Bun leaves loaded: false on require over an ES record");
+      same("twin self-check", "state-twin.terminalCache.key.exports.kind", stateTwin.terminalCache?.key.exports?.kind, "namespace",
+        "official Bun keeps the ES namespace on require without __esModule");
+    } else {
+      same("twin self-check", "state-twin.terminalCache.key.loaded", stateTwin.terminalCache?.key.loaded, true,
+        "official Bun leaves loaded: true on import over a CommonJS record");
+      same("twin self-check", "state-twin.terminalCache.key.exports.kind", stateTwin.terminalCache?.key.exports?.kind, "exports",
+        "official Bun keeps the CommonJS exports on import with no hook");
+    }
+  }
+  if (e.family !== "U3") {
+    const orderedSteps = stepNames(program, cell);
+    const replacedUpTo = (stepName: string) => {
+      const index = orderedSteps.indexOf(stepName);
+      return new Set([...replaced].filter(name => {
+        const at = orderedSteps.indexOf(name);
+        return at >= 0 && at <= index;
+      }));
+    };
+    const compareCache = (where: string, cCache: TerminalCacheRec | undefined, tCache: TerminalCacheRec | undefined, rep: ReadonlySet<string>) => {
+      if (stateSpec?.mode === "require-first-no-hook")
+        compareRequireFirstCache(where, cCache, tCache, stepOf(cap, "step[require]"), program);
+      else compareFullCache(where, cCache, tCache, program, stateSpec ? new Set() : rep);
+    };
+    for (const stopStep of rv11StopSteps(cell, program)) {
+      const pair = runs.stops?.[stopStep];
+      const twinStop = stateSpec ? pair?.stateTwin : pair?.twin;
+      same("setup", `${stopStep}.stopChild.recorded`, !!pair?.cap?.record, true, "a cap stop child for this earlier step");
+      same("twin self-check", `${stopStep}.stopChild.recorded`, !!twinStop?.record, true, "a twin stop child for this earlier step");
+      same("setup", `${stopStep}.stopChild.exitCode`, pair!.cap.exitCode, 0, "the cap stopped cleanly");
+      same("twin self-check", `${stopStep}.stopChild.exitCode`, twinStop!.exitCode, 0, "the twin stopped cleanly");
+      same("setup", `${stopStep}.stopChild.stopAt`, pair!.cap.record!.stopAt, stopStep, "the requested stop step");
+      same("twin self-check", `${stopStep}.stopChild.stopAt`, twinStop!.record!.stopAt, stopStep, "the requested stop step");
+      const stopCap = pair!.cap.record!.terminalCache;
+      const stopTwin = twinStop!.record!.terminalCache;
+      compareCache(`${stopStep}.inCache`, stopCap, stopTwin, replacedUpTo(stopStep));
+      if (e.family === "U2" && (!program.keyed || !stopTwin?.path.present)) {
+        same("cap", `${stopStep}.inCache.path`, stopCap?.path, stopTwin?.path);
+        same("cap", `${stopStep}.inCache.plainProvenance`, stopCap?.plainProvenance, stopTwin?.plainProvenance);
+      }
+      const mainCap = stepOf(cap, stopStep).inCache!;
+      const mainTwin = stepOf(stateTwin ?? twin, stopStep).inCache!;
+      same("setup", `${stopStep}.stopChild.presence`,
+        { key: stopCap!.key.present, path: stopCap!.path.present, inFlight: stopCap!.inFlight },
+        { key: mainCap.key.present, path: mainCap.path.present, inFlight: mainCap.inFlight },
+        "main run presence observation");
+      same("twin self-check", `${stopStep}.stopChild.presence`,
+        { key: stopTwin!.key.present, path: stopTwin!.path.present, inFlight: stopTwin!.inFlight },
+        { key: mainTwin.key.present, path: mainTwin.path.present, inFlight: mainTwin.inFlight },
+        "main run presence observation");
+    }
+    compareCache("terminalCache", cap.terminalCache, (stateTwin ?? twin).terminalCache, replaced);
+    if (e.family === "U2" && (!program.keyed || !twin.terminalCache?.path.present)) {
+      same("cap", "terminalCache.path", cap.terminalCache?.path, twin.terminalCache?.path);
+      same("cap", "terminalCache.plainProvenance", cap.terminalCache?.plainProvenance, twin.terminalCache?.plainProvenance);
+    }
+  }
+  if (isOwned(cell)) {
+    const childrenTwin = stateTwin ?? twin;
+    for (const step of childrenTwin.steps)
       if (step.children !== undefined)
         same("cap", `${step.name}.children`, stepOf(cap, step.name).children, step.children);
+  }
   if (e.superseded) compareSettlement(cell, cap, twin);
   const sameOperation = cell.producer !== "table-own" && e.family !== "U2" && e.family !== "U3";
   if (e.family === "U2") compareTablePromiseAftermath(runs, cap, twin);
@@ -5772,29 +6388,69 @@ async function runCell(cell: Cell) {
   const program = cell.slot.program(cell);
   const config = childConfig(cell, program);
   const twinExe = await officialTwinExe();
-  const jobs: [keyof Runs, () => Promise<ChildRun>][] = [
+  const jobs: [string, () => Promise<ChildRun>][] = [
     ["twin", () => runChild(twinExe, childFiles(program, "twin", config), "twin", false)],
     ["cap", () => runChild(harness().bunExe(), childFiles(program, "cap", config), "cap", false)],
   ];
-  if (pendingMessageSteps(cell, program).length)
-    jobs.push(["message-twin", () => runChild(twinExe, pendingMessageRecipe(cell.id), "twin", false)]);
+  // `message-twin` runs after `twin` finishes, only when a literal-K require step actually hit the pending refusal.
+  const stateSpec = r1StateTwin(cell);
+  const stateConfig = stateSpec
+    ? { ...config, stateTwinMode: stateSpec.mode, stateTwinClearBefore: "clearBefore" in stateSpec ? (stateSpec.clearBefore ?? null) : null }
+    : null;
+  if (stateConfig)
+    jobs.push(["state-twin", () => runChild(twinExe, childFiles(program, "twin", stateConfig), "twin", false)]);
   if (uninstrumentedPair(cell))
     jobs.push(
       ["twin-uninstrumented", () => runChild(twinExe, childFiles(program, "twin", config), "twin", true)],
       ["cap-uninstrumented", () => runChild(harness().bunExe(), childFiles(program, "cap", config), "cap", true)],
     );
-  const runs = {} as Runs;
-  if (process.env.HOOK_MATRIX_SERIAL) for (const [name, job] of jobs) runs[name] = await job();
-  else (await Promise.all(jobs.map(([, job]) => job()))).forEach((run, n) => (runs[jobs[n][0]] = run));
-  const records = process.env.HOOK_MATRIX_RECORDS;
-  if (records) for (const [name] of jobs) writeRecord(records, cell, name, runs[name]);
-  let failure: Unequal | null = null;
-  try {
-    judge(cell, program, runs);
-  } catch (error) {
-    if (!(error instanceof Unequal)) throw error;
-    failure = error;
+  const stopSteps = rv11StopSteps(cell, program);
+  for (const stopAt of stopSteps) {
+    const stopConfig = { ...config, stopAt };
+    jobs.push(
+      [`stop.${stopAt}.twin`, () => runChild(twinExe, childFiles(program, "twin", stopConfig), "twin", false)],
+      [`stop.${stopAt}.cap`, () => runChild(harness().bunExe(), childFiles(program, "cap", stopConfig), "cap", false)],
+    );
+    if (stateConfig)
+      jobs.push([`stop.${stopAt}.state-twin`, () => runChild(twinExe, childFiles(program, "twin", { ...stateConfig, stopAt }), "twin", false)]);
   }
+  const results: Record<string, ChildRun> = {};
+  if (process.env.HOOK_MATRIX_SERIAL) for (const [name, job] of jobs) results[name] = await job();
+  else (await Promise.all(jobs.map(([, job]) => job()))).forEach((run, n) => (results[jobs[n][0]] = run));
+  if (pendingMessageSteps(cell, program, results.twin?.record ?? undefined).length) {
+    results["message-twin"] = await runChild(twinExe, pendingMessageRecipe(cell.id), "twin", false);
+    jobs.push(["message-twin", async () => results["message-twin"]]);
+  }
+  await observeFullStacks(results);
+  const runs: Runs = {
+    twin: results.twin,
+    cap: results.cap,
+    ...(results["message-twin"] ? { "message-twin": results["message-twin"] } : {}),
+    ...(results["state-twin"] ? { "state-twin": results["state-twin"] } : {}),
+    ...(results["twin-uninstrumented"] ? { "twin-uninstrumented": results["twin-uninstrumented"] } : {}),
+    ...(results["cap-uninstrumented"] ? { "cap-uninstrumented": results["cap-uninstrumented"] } : {}),
+    ...(stopSteps.length
+      ? {
+          stops: Object.fromEntries(stopSteps.map(stepName => [
+            stepName,
+            {
+              twin: results[`stop.${stepName}.twin`],
+              cap: results[`stop.${stepName}.cap`],
+              ...(results[`stop.${stepName}.state-twin`] ? { stateTwin: results[`stop.${stepName}.state-twin`] } : {}),
+            },
+          ])),
+        }
+      : {}),
+  };
+  const records = process.env.HOOK_MATRIX_RECORDS;
+  if (records) for (const [name] of jobs) writeRecord(records, cell, name, results[name]);
+  const { failure } = recordedFailure(
+    results,
+    () => judge(cell, program, runs),
+    () => twinSelfChecks(cell, program, runs.twin),
+    diagnosticsMatch("rv11", cell.id, { twin: runs.twin, cap: runs.cap }),
+    { exactStack: exactStackCell("rv11", cell.id), releaseDiagnosticsPassed: releaseDiagnosticsPassedFor("rv11", cell.id) },
+  );
   if (records)
     writeRecord(records, cell, "verdict", {
       id: cell.id,
@@ -6054,9 +6710,8 @@ for (const key of ["made", "unmade"] as const)
         file,
       });
 
-// mock.module() gives a record that a handler left with no body its exports, so an import of a key that a load made,
-// which no hook decides, gets that record, as Bun's own import gets the mock. A key that no load made is not asked
-// about: Bun's own virtual-module path serves the mock there, and no record is met.
+// mock.module() of a key that a load made, while a replaced handler runs or once it finished, then an import of the key
+// that no hook decides. The child's import is outside every load, so every field is native's: the twin's.
 for (const state of ["waiting-mocked", "finished-mocked"] as const)
   for (const file of ["subject.json", "subject.cjs"])
     addRecordCell({
@@ -6232,19 +6887,14 @@ function madeByAnswer(cell: RecordCell) {
  * that a load made that a hook decides the record that Bun's require cache holds, in place of the hook's module, and a
  * record that neither ran a body nor got a text fails it (6bb35775 (1)); a `require`'s own fetch gives its record what
  * Bun's own `require` gives it, and an import in flight of a key that a load made by the time that import is answered
- * binds that record (6c1fb7b9, 86e50f5a). A table's own answer makes the key; a null answer does not. mock.module()
- * never serves a key that a load made, so an import of it that no hook decides gets the record whose exports the mock
- * wrote, as R1's one record answers a later untyped reach of the key while it lives (e00cc024).
+ * binds that record (6c1fb7b9, 86e50f5a). A table's own answer makes the key; a null answer does not.
  */
 function recordLabel(cell: RecordCell): RecordCell["label"] {
   if (cell.family === "meet")
     return cell.route === "import" &&
       cell.key === "made" &&
       cell.state !== "none" &&
-      (cell.decision === "hook-settled" ||
-        cell.decision === "hook-pending" ||
-        cell.state.endsWith("-mocked") ||
-        cell.state.startsWith("user-"))
+      (cell.decision === "hook-settled" || cell.decision === "hook-pending" || cell.state.startsWith("user-"))
       ? "record-reuse"
       : null;
   if (cell.family !== "own") return null;
@@ -6829,11 +7479,9 @@ function recordWant(cell: RecordCell, twin: Record<string, unknown>, cap: Record
     delete want.hooks;
   if (cell.label !== "record-reuse") return want;
   const cache = want.cache as { exports: unknown } | null;
-  // The mock wrote its exports before the import bound the record; a handler still running then writes its own.
+  // A handler still running when the import binds the record writes its own exports.
   if (cell.family === "meet") {
-    want.request = bodyless(cell.state)
-      ? RECORD_FAILED
-      : { value: cell.state === "waiting-mocked" ? { mocked: true } : (cache?.exports ?? null) };
+    want.request = bodyless(cell.state) ? RECORD_FAILED : { value: cache?.exports ?? null };
     // The import binds the record that user code filled and evaluates nothing, where Bun's own import of a file whose
     // kind its syntax leaves open runs it again: the bodies are the ones that user code ran.
     if (cell.state.startsWith("user-filled")) want.bodies = cell.file === "reexport.js" ? 2 : 1;
@@ -6859,7 +7507,7 @@ async function runRecordCell(cell: RecordCell) {
     runChild(twinExe, recordFiles(cell, "twin"), "twin", false),
     runChild(harness().bunExe(), recordFiles(cell, "cap"), "cap", false),
   ]);
-  judgeRecorded("", cell.id, { twin, cap }, () => recordJudge(cell, twin, cap));
+  await judgeRecorded("", cell.id, { twin, cap }, () => recordJudge(cell, twin, cap));
 }
 function recordLiveR13(cell: RecordCell) {
   return cell.family === "own" && cell.route === "R13" && cell.table === "live" &&
@@ -6889,11 +7537,11 @@ function recordHarnessFrames(value: unknown): unknown {
   const error = "class" in record && "requireStack" in record;
   return Object.fromEntries(Object.entries(record).map(([key, item]) => [
     key,
-    error && key === "stack" && typeof item === "string"
-      ? item.split("\n").map(line => line.replace(
+    error && key === "stack"
+      ? mapStack(item, stack => stack.split("\n").map(line => line.replace(
         /^(\s+at (?:.* \()?<dir>\/)(?:cap|twin)(\.mjs:\d+:\d+\)?)$/,
         "$1harness$2",
-      )).join("\n")
+      )).join("\n"))
       : ["value", "payload", "exports"].includes(key) ? item : recordHarnessFrames(item),
   ]));
 }
@@ -7472,7 +8120,7 @@ async function runReentryCell(cell: ReentryCell) {
     runChild(twinExe, reentryFiles(cell, "twin"), "twin", false),
     runChild(harness().bunExe(), reentryFiles(cell, "cap"), "cap", false),
   ]);
-  judgeRecorded("re-entry", cell.id, { twin, cap }, () => reentryJudge(cell, twin, cap));
+  await judgeRecorded("re-entry", cell.id, { twin, cap }, () => reentryJudge(cell, twin, cap));
 }
 function reentryJudge(cell: ReentryCell, twin: ChildRun, cap: ChildRun) {
   same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
@@ -7634,7 +8282,7 @@ export async function main() {
 }
 `;
 
-async function runProvenanceChild(exe: string, cell: ProvenanceCell, role: "cap" | "twin") {
+async function runProvenanceChild(exe: string, cell: ProvenanceCell, role: "cap" | "twin", stackTraceLimit?: number): Promise<ChildRun> {
   const bunTest = cell.branch === "bun-test";
   const name = bunTest ? `${role}.test.mjs` : `${role}.mjs`;
   using dir = harness().tempDir("provenance", {
@@ -7648,21 +8296,27 @@ async function runProvenanceChild(exe: string, cell: ProvenanceCell, role: "cap"
   await using proc = Bun.spawn({
     cmd: bunTest ? [exe, "test", `./${name}`] : [exe, name],
     cwd: String(dir),
-    env: harness().bunEnv,
+    env: { ...harness().bunEnv, HOOK_MATRIX_STACK_TRACE_LIMIT: stackTraceLimit === undefined ? undefined : String(stackTraceLimit) },
     stdout: "pipe",
     stderr: "pipe",
     timeout: 50_000,
   });
   const [stdout, stderrRaw, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   const line = stdout.split("\n").find(text => text.startsWith('{"record"'));
-  return {
+  const observedStackLimit = stdout.split("\n").filter(text => text.startsWith('{"stackTraceLimit"'))
+    .map(text => JSON.parse(text).stackTraceLimit).at(-1) as number | undefined;
+  const run: ChildRun = {
     record: line ? (JSON.parse(line).record as ChildRecord) : null,
     exitCode,
     signalCode: proc.signalCode,
     stderr: stderrRaw.replaceAll(String(dir), "<dir>"),
     stepLines: 0,
     errorLines: [],
+    ...(observedStackLimit !== undefined ? { stackTraceLimit: observedStackLimit } : {}),
   };
+  if (stackTraceLimit === undefined)
+    stackReruns.set(run, () => runProvenanceChild(exe, cell, role, FULL_STACK_TRACE_LIMIT));
+  return run;
 }
 
 async function runProvenanceCell(cell: ProvenanceCell) {
@@ -7670,7 +8324,7 @@ async function runProvenanceCell(cell: ProvenanceCell) {
     runProvenanceChild(await officialTwinExe(), cell, "twin"),
     runProvenanceChild(harness().bunExe(), cell, "cap"),
   ]);
-  judgeRecorded("provenance", cell.id, { twin, cap }, () => provenanceJudge(cell, twin, cap));
+  await judgeRecorded("provenance", cell.id, { twin, cap }, () => provenanceJudge(cell, twin, cap));
 }
 function provenanceJudge(cell: ProvenanceCell, twin: ChildRun, cap: ChildRun) {
     same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
@@ -7893,7 +8547,7 @@ async function runWindowEdge(scenario: string) {
     runChild(await officialTwinExe(), files("twin"), "twin", false),
     runChild(harness().bunExe(), files("cap"), "cap", false),
   ]);
-  judgeRecorded("window", scenario, { twin, cap }, () => windowJudge(scenario, twin, cap));
+  await judgeRecorded("window", scenario, { twin, cap }, () => windowJudge(scenario, twin, cap));
 }
 function windowJudge(scenario: string, twin: ChildRun, cap: ChildRun) {
     same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
@@ -8165,7 +8819,7 @@ async function runSupersedeEdge(scenario: keyof typeof SUPERSEDE_EDGES, extra: "
     runChild(await officialTwinExe(), files("twin"), "twin", false),
     runChild(harness().bunExe(), files("cap"), "cap", false),
   ]);
-  judgeRecorded("supersede", extra ? `${scenario}/control-${extra}` : scenario, { twin, cap }, () => supersedeJudge(scenario, twin, cap));
+  await judgeRecorded("supersede", extra ? `${scenario}/control-${extra}` : scenario, { twin, cap }, () => supersedeJudge(scenario, twin, cap));
 }
 function supersedeJudge(scenario: keyof typeof SUPERSEDE_EDGES, twin: ChildRun, cap: ChildRun) {
     same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
@@ -8515,7 +9169,7 @@ async function runOverlapCell(cell: OverlapCell) {
     runChild(harness().bunExe(), files(true, cell.making), "cap", false),
     runChild(harness().bunExe(), files(true, "none"), "cap", false),
   ]);
-  judgeRecorded("overlap", cell.id, { twin, twinAlone, cap, capAlone }, () => overlapJudge(cell, twin, twinAlone, cap, capAlone));
+  await judgeRecorded("overlap", cell.id, { twin, twinAlone, cap, capAlone }, () => overlapJudge(cell, twin, twinAlone, cap, capAlone));
 }
 function overlapJudge(cell: OverlapCell, twin: ChildRun, twinAlone: ChildRun, cap: ChildRun, capAlone: ChildRun) {
   const makings = (cap.record as { calls?: { phase: string; fn: string; key?: string }[] } | null)?.calls ?? [];
@@ -8583,14 +9237,13 @@ async function runOverlapLabelControl(cell: OverlapCell, makings: unknown[]) {
 // Cells named `rs matrix [<route>/<placer>/<moment>/<kind>/<loaded>]`, generated, and `rs matrix [named/<name>]`. A
 // request of r.js (CommonJS, in a package with no type) runs under a live table whose `load` answers commonjs, while a
 // placer puts a module under the key in Bun's require map at a moment. The twin, on official Bun 1.4.5, runs the same
-// user code at the native point of each cap point: the cap's `load` of the key stands for r.js's body, which Bun's own
-// load runs, so what `load` does runs in the twin's body before it sets module.exports, the answer's exports are what
-// the body sets, a nested `load` is r2.js's body, and a getter on the answer is a getter on module.exports. A user
-// onLoad hook whose text the cap's table replaces, and a module that the loader publishes before the request with
-// other exports, run in the twin's body, as the kept cells of those cases compare them; a module that the loader filled
-// with the answer before the request is the twin's require of the file before it (as the commonjs-answer cell of a
-// published answered value has it). On the import route, a `require` in progress while `load` runs is the twin's
-// require of the file between `import()` and its await, the native order of the binder case. Each child records the
+// user code at the native point of each cap point. Placement before the request stays before the request, after the
+// user's onLoad hook and before any table is asked. Unloaded published records whose filename is the plain path are
+// observed natively under K, because a plain-path request cannot retain an entry under K after filename-based failure
+// removal. The cap's `load` stands for the file's body, a nested `load` for r2.js's body, and an answer getter for a
+// getter on module.exports. Bun's own body supplies the during-load published twin's exports, while its loaded flag
+// follows the answer-adoption contract separately. On the import route, a `require` in progress while `load` runs is
+// the twin's require between `import()` and its await. Each child records the
 // request's outcome, the require's return, the cache entry, a later require, the import's names and values, `loaded`
 // and `children`, the identity pairs and the body count; the cap's record, its keys made plain except in an error's
 // own text, must equal the twin's whole. The table calls have no native equal: the cap's `load` calls are held to
@@ -8683,6 +9336,7 @@ const RS_NAMED = [
   "carrier/sync-no-hook-read-for-itself",
   "carrier/static-and-sync-refetch",
   "carrier/reentry-while-new",
+  "carrier/reentry-record-first",
   "carrier/drop-while-pending",
   "carrier/abandoned-rejected",
   "carrier/abandoned-removed",
@@ -8793,11 +9447,11 @@ export const rsReplayAliases: Readonly<Record<string, string>> = {
 export const rsMovedCells: Record<string, { from: string; check: Record<string, unknown> }> = {
   "import/publish/before-load/namespace/loaded": {
     from: "a module that the loader published under the key before the import, whose exports is another value: …",
-    check: { "identity.B~entry": true, "identity.later~answered": false, evaluations: 1 },
+    check: { "identity.B~entry": true, "identity.later~answered": null, "identity.default~B:exports": true, evaluations: 0 },
   },
   "import/publish/before-load/namespace/not-loaded": {
     from: "a module that the loader published under the key before the import, not loaded, whose exports is another value: …",
-    check: { "identity.B~entry": true, "identity.later~answered": false, "cache.loaded": false },
+    check: { "identity.B~entry": true, "identity.later~answered": null, "cache.loaded": false, "cacheAtEnd.loaded": false, evaluations: 0 },
   },
   "import/hook/before-load/other/loaded": {
     from: "a user onLoad hook of the file puts a module of its own under the key before load is asked, marked loaded, …",
@@ -8860,7 +9514,7 @@ export const rsMovedCells: Record<string, { from: string; check: Record<string, 
   },
   "named/moved/published-then-load-puts-B": {
     from: "a module that the loader published under the key before the import, which load replaces with a module of its own: …",
-    check: { "cache.is": "B" },
+    check: { cache: null, cacheAtEnd: null, evaluations: 0 },
   },
   "named/moved/load-puts-B-handed-names-loaded": {
     from: "load puts a module of its own under the key, marked loaded; the answer hands names: …",
@@ -8912,7 +9566,13 @@ const hookStandsInLabel = (file: string, ruling: string): RsLabel => ({
   },
 });
 const BODY_TWIN = "5d02aad6: the twin of a hook whose text the table replaces is the body";
+// 131f155b: no loader answers over a hook's text, so in these cells the hook answers with ES module text and still
+// places B, the table forwards that answer as Oh My Pi's loadForLoad does, and the twin runs the same hook.
+function rsHookEsTwin(cell: RsCell): boolean {
+  return cell.route === "require" && cell.placer === "hook" && cell.moment === "before-load";
+}
 function rsLabelOf(cell: RsCell): RsLabel | null {
+  if (rsHookEsTwin(cell)) return null;
   if (cell.placer === "hook") return hookStandsInLabel(cell.moment === "nested" ? "r2.js" : "r.js", BODY_TWIN);
   if (cell.named === "moved/require-hook-puts-nothing") return hookStandsInLabel("r.js", BODY_TWIN);
   // The cap's dynamic import fetches within its import() call, so the require that comes before its load runs in the
@@ -8960,6 +9620,7 @@ import Module, { createRequire } from "node:module";
 import { readFileSync, writeFileSync } from "node:fs";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 ${OBSERVER}
+${observeRsMembership.toString()}
 const c = workerData?.consumedLifecycle
   ? workerData.cell
   : JSON.parse(readFileSync(import.meta.dir + "/cell.json", "utf8"));
@@ -8973,7 +9634,7 @@ const embeddedRoot = c.launch === "compiled-commonjs" ? globalThis.rsCompiled.ro
 const plainRoute = c.named === "carrier/consumed/fetching-pending/plain-table" ||
   c.named === "carrier/consumed/fetching-pending/no-loader" ||
   c.named === "carrier/consumed/fetching-pending/isolation-cache";
-const keyed = (c.cap || c.named === "carrier/consumed/provider/keyof-claimed") && !plainRoute;
+const keyed = (c.cap || c.nativeKey || c.nativeKeyedCache || c.named === "carrier/consumed/provider/keyof-claimed") && !plainRoute;
 const id = keyed ? path + "?" + Q : path;
 const id2 = keyed ? path2 + "?" + Q : path2;
 const entryId = dir + "/e.mjs" + (keyed ? "?" + Q : "");
@@ -9023,6 +9684,56 @@ const S = {
   def: undefined, req: undefined, outerRequiring: 0, innerRequiring: 0, hookCalls: [], tableCalls: [], extra: {},
   load: null, keyOf: null, drop: () => {}, pending: [], pendingCount: 0, hookSync: false, skipImportAgain: false,
 };
+const operandA = (!c.named && c.placer === "require" && c.kind === "placed" && c.route === "require") ||
+  c.named === "carrier/entry-captured-before-removal" ||
+  c.named === "carrier/pending-take-cache-absent-at-settle" ||
+  c.named?.startsWith("carrier/replaced-by-module-") || c.named?.startsWith("carrier/persistent-provider-") ||
+  (c.named?.startsWith("carrier/consumed/") && /restored|\/new$|\/remove-in-|\/replace-in-|\/claimed-pending\//.test(c.named));
+const prebodyOperand = c.named?.startsWith("carrier/consumed/") ||
+  c.named?.startsWith("carrier/replaced-by-module-") || c.named?.startsWith("carrier/persistent-provider-");
+const rsObservations = [];
+const rsRealm = isMainThread ? "main" : "worker";
+let capturedA = false;
+let priorObserved = false;
+let harnessFault;
+const rsMarker = key => ({ $rsObservation: key });
+const rsPrefix = () => rel({
+  request: S.request, inner: S.inner, nested: S.nested, extra: S.extra,
+  evaluations: globalThis.evaluations, hookCalls: S.hookCalls, tableCalls: S.tableCalls,
+});
+function rsStop(observation, value, entry) {
+  const record = { rsStop: { ...observation, value, modules: { A: moduleOf(S.A), B: moduleOf(S.B) },
+    identity: { "A~entry": pairIdentity(S.A, entry), "B~entry": pairIdentity(S.B, entry),
+      "prior~entry": pairIdentity(S.prior, entry) }, observations: rsObservations } };
+  if (!isMainThread) parentPort.postMessage({ rsObserverStop: rel(record) });
+  else console.log(JSON.stringify({ record: rel(record), debug: Bun.version.includes("debug") }));
+  process.exit(0);
+}
+function observeRsCache(site, read, dependency = null) {
+  const index = rsObservations.length;
+  const key = rsRealm + ":" + index;
+  const observation = { index, key, site, dependency, present: observeRsMembership(require.cache, id), prefix: rsPrefix() };
+  rsObservations.push(observation);
+  if (c.rsIdentityRead === key) {
+    const entry = require.cache[id];
+    if (dependency === "capture-A") S.A = entry ?? null;
+    else if (dependency === "capture-prior") S.prior = entry ?? null;
+    else S.observedEntry = entry;
+  }
+  if (c.rsStopAt === key) { const entry = require.cache[id]; rsStop(observation, read(entry), entry); }
+  return rsMarker(key);
+}
+const observedIdentity = (name, fallback) => ({ $rsIdentity: name, realm: rsRealm, fallback });
+const pairIdentity = (a, b) => a == null || b == null ? null : a === b;
+function rsHasMarker(value) {
+  return !!value && typeof value === "object" && ("$rsObservation" in value ||
+    Object.values(value).some(rsHasMarker));
+}
+let bodyCallback;
+function atBody(module) { captureA(module); return bodyCallback?.(module); }
+Object.defineProperty(globalThis, "atBody", {
+  configurable: true, get: () => atBody, set: callback => { bodyCallback = callback; },
+});
 let refetchProbe;
 globalThis.evaluations = 0;
 globalThis.captureA = () => captureA();
@@ -9057,7 +9768,7 @@ const text = file => readFileSync(embeddedRoot && file === path ? dir + "/r.js" 
 function placeB(loaded = true, exports = { stale: true }, filename = id) {
   if (S.B) return S.B;
   captureA();
-  S.prior = require.cache[id] ?? null;
+  if (!priorObserved) { priorObserved = true; observeRsCache("prior-before-B", entryOf, "capture-prior"); }
   const m = new Module(id);
   m.filename = filename;
   m.loaded = loaded;
@@ -9069,7 +9780,7 @@ function placeB(loaded = true, exports = { stale: true }, filename = id) {
 function placeP(loaded = true, exports = { published: true }) {
   if (S.B) return S.B;
   captureA();
-  S.prior = require.cache[id] ?? null;
+  if (!priorObserved) { priorObserved = true; observeRsCache("prior-before-P", entryOf, "capture-prior"); }
   const m = new Module(id);
   m.filename = path;
   m.id = path;
@@ -9083,8 +9794,21 @@ function runFile(file, module) {
   new Function("module", "exports", text(file))(module, module.exports);
   return module.exports;
 }
-function captureA() {
-  if ((S.innerRequiring || S.outerRequiring) && !S.A) S.A = require.cache[id] ?? null;
+function captureA(module) {
+  if (capturedA || !(S.innerRequiring || S.outerRequiring)) return;
+  if (!operandA) {
+    if (!(id in require.cache)) return;
+    capturedA = true;
+    observeRsCache("capture-A", moduleOf, "capture-A");
+    return;
+  }
+  if (!c.cap && !module && !prebodyOperand) return;
+  capturedA = true;
+  S.A = c.cap || !module ? require.cache[id] : module;
+  if (!S.A) {
+    harnessFault = "active require of " + id + " supplied no fixture module";
+    throw new Error("RS harness: " + harnessFault);
+  }
 }
 function innerRequire() {
   S.innerRequiring++;
@@ -9169,6 +9893,7 @@ function requestRequire() {
 
 async function generated() {
   const { route, placer, moment, kind, loaded } = c;
+  const hookEs = route === "require" && placer === "hook" && moment === "before-load";
   function late(ex) {
     if (S.lateDone) return;
     S.lateDone = true;
@@ -9205,10 +9930,9 @@ async function generated() {
       else if (placer === "require" && (route === "require" || c.cap)) innerRequire();
     } else if (moment === "before-load" && !c.cap) {
       if (placer === "hook") placeB(loaded);
-      else if (placer === "publish" && kind !== "placed") placeP(loaded);
+      else if (placer === "publish" && kind !== "placed" && route !== "import") placeP(loaded);
     }
   }
-  // The twin of a module that the loader published and ran the body into is the module Bun's own load placed.
   globalThis.atBody = module => {
     captureA();
     if (!c.cap && placer === "publish" && kind === "placed" && moment === "during-load" && !S.B) S.B = module;
@@ -9223,6 +9947,7 @@ async function generated() {
   S.load = (key, user, n) => {
     if (key === id2) return answerOf(runFile(path2, { exports: {} }));
     if (key !== id) return null;
+    if (hookEs && user !== null) return user;
     if (S.innerRequiring) {
       captureA();
       return answerOf(runFile(path, { exports: {} }));
@@ -9239,17 +9964,18 @@ async function generated() {
   };
   if (moment === "before-load") {
     if (placer === "user") placeB(loaded);
-    else if (placer === "publish" && c.cap) {
+    else if (placer === "publish" && (c.cap || route === "import" || kind === "placed")) {
       const P = placeP(loaded, kind === "placed" ? {} : undefined);
       if (kind === "placed") {
         runFile(path, P);
         S.filled = true;
       }
-    } else if (placer === "publish" && kind === "placed") {
-      require(path);
-      S.B = require.cache[path];
-      if (!loaded) S.B.loaded = false;
-    } else if (placer === "hook" && c.cap)
+    } else if (hookEs)
+      hook(/\/r\.js$/, () => {
+        placeB(loaded);
+        return { contents: "globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\nexport const answer = true;\n", loader: "js" };
+      });
+    else if (placer === "hook" && c.cap)
       hook(/\/r\.js$/, () => {
         placeB(loaded);
         return { contents: text(path), loader: "js" };
@@ -9301,7 +10027,7 @@ function binderTwin({ swap = false, loadedB = true } = {}) {
   const original = Module._extensions[".js"];
   Module._extensions[".js"] = function (module, filename) {
     if (filename === path) {
-      captureA();
+      captureA(module);
       if (swap) placeB(loadedB);
     }
     return original(module, filename);
@@ -9366,9 +10092,9 @@ async function carrierTakeAtTable(getter = false, take = true) {
     S.load = (key, user, n) => {
       if (key !== id) return null;
       if (S.innerRequiring) return freshLoad(key, user, n);
-      S.extra.stages.push({ at: "outer-load", cacheAbsent: require.cache[id] === undefined, user: user?.loader ?? null });
+      S.extra.stages.push({ at: "outer-load", cacheAbsent: !(id in require.cache), user: user?.loader ?? null });
       const act = () => {
-        S.extra.stages.push({ at: getter ? "answer-loader-getter" : "inside-load", cacheAbsent: require.cache[id] === undefined });
+        S.extra.stages.push({ at: getter ? "answer-loader-getter" : "inside-load", cacheAbsent: !(id in require.cache) });
         if (take) innerRequire();
         else placeB(true, { answer: true });
       };
@@ -9380,7 +10106,7 @@ async function carrierTakeAtTable(getter = false, take = true) {
   await requestImport(async () => {
     await nextTask();
     S.extra.pendingStatic = S.pendingCount;
-    S.extra.cacheBeforeSettle = require.cache[id] === undefined;
+    S.extra.cacheBeforeSettle = !(id in require.cache);
     if (!c.cap) {
       if (take) innerRequire();
       else placeB(true, { answer: true });
@@ -9399,13 +10125,13 @@ async function carrierPendingTake(remove = false, take = true) {
         captureA();
         if (remove) {
           removeEntry(id);
-          S.extra.stages.push({ at: "binder-load-after-removal", cacheAbsent: require.cache[id] === undefined });
+          S.extra.stages.push({ at: "binder-load-after-removal", cacheAbsent: !(id in require.cache) });
         }
         return freshLoad(key, user, n);
       }
-      S.extra.stages.push({ at: ++outerLoads === 1 ? "old-outer-load" : "replacement-outer-load", cacheAbsent: require.cache[id] === undefined, user: user?.loader ?? null });
+      S.extra.stages.push({ at: ++outerLoads === 1 ? "old-outer-load" : "replacement-outer-load", cacheAbsent: !(id in require.cache), user: user?.loader ?? null });
       require.cache[id] = take ? S.A : S.B;
-      S.extra.stages.push({ at: "restore-cache", isA: require.cache[id] === S.A });
+      S.extra.stages.push({ at: "restore-cache", isA: observeRsCache("restore-cache", entry => entry === S.A, "A") });
       return answerOf({ outer: true });
     };
   await requestImport(async () => {
@@ -9413,9 +10139,9 @@ async function carrierPendingTake(remove = false, take = true) {
     S.extra.pendingStatic = S.pendingCount;
     if (take) innerRequire();
     else placeB(true, { answer: true });
-    S.extra.cacheAfterTake = require.cache[id] === S.A;
+    S.extra.cacheAfterTake = observeRsCache("after-take", entry => entry === S.A, "A");
     delete require.cache[id];
-    S.extra.cacheBeforeSettle = require.cache[id] === undefined;
+    S.extra.cacheBeforeSettle = !(id in require.cache);
     releaseAll();
   }, entryId);
   if (remove) {
@@ -9424,7 +10150,7 @@ async function carrierPendingTake(remove = false, take = true) {
     const replacement = import(entry2Id);
     await nextTask();
     S.extra.replacementPending = S.pendingCount;
-    S.extra.cacheBeforeReplacementSettle = require.cache[id] === undefined;
+    S.extra.cacheBeforeReplacementSettle = !(id in require.cache);
     releaseAll();
     const o = await settled(replacement);
     S.extra.replacement = o.out;
@@ -9442,7 +10168,8 @@ async function carrierSyncReadForItself() {
     }
     if (refetching) {
       placeB(false, { readForItself: true });
-      S.extra.stages.push({ at: "unanswered-sync-hook", loaded: S.B.loaded, cacheIsB: require.cache[id] === S.B });
+      S.extra.stages.push({ at: "unanswered-sync-hook", loaded: S.B.loaded,
+        cacheIsB: observeRsCache("unanswered-sync-hook", entry => entry === S.B) });
       return;
     }
     const p = Promise.withResolvers();
@@ -9454,7 +10181,8 @@ async function carrierSyncReadForItself() {
     S.load = (key, user, n) => {
       if (key !== id) return null;
       if (S.innerRequiring) return freshLoad(key, user, n);
-      S.extra.stages.push({ at: "sync-outer-load", user: user?.loader ?? null, cacheIsB: require.cache[id] === S.B, loaded: S.B?.loaded });
+      S.extra.stages.push({ at: "sync-outer-load", user: user?.loader ?? null,
+        cacheIsB: observeRsCache("sync-outer-load", entry => entry === S.B), loaded: S.B?.loaded });
       delete require.cache[id];
       innerRequire();
       return answerOf({ outer: true });
@@ -9462,7 +10190,7 @@ async function carrierSyncReadForItself() {
   const old = import(entryId);
   await nextTask();
   S.extra.pendingStatic = S.pendingCount;
-  S.extra.cacheBeforeSyncFetch = require.cache[id] === undefined;
+  S.extra.cacheBeforeSyncFetch = !(id in require.cache);
   writeFileSync(dir + "/e2.mjs", "import * as ns from " + JSON.stringify(id) + ";\nexport { ns };\n");
   refetching = true;
   const o = outcome(() => require(dir + "/e2.mjs"));
@@ -9484,7 +10212,7 @@ async function consumedRequire(mode, lifetime = null) {
       warm: JSON.parse(readFileSync(dir + "/isolation-warm.json", "utf8")),
       warmGlobalAbsent: globalThis.rsWarmGlobal === undefined,
       cacheBefore: globalThis.rsIsolationCacheSourceType(path),
-      requireCacheAbsent: require.cache[id] === undefined,
+      requireCacheAbsent: !(id in require.cache),
     };
   if (mode === "fetching-pending/compiled-builtin") {
     S.extra.compiled = globalThis.rsCompiled.premise;
@@ -9551,7 +10279,7 @@ async function consumedRequire(mode, lifetime = null) {
     mutated = true;
     captureA();
     removeEntry(id);
-    const absent = require.cache[id] === undefined;
+    const absent = !(id in require.cache);
     const restore = mode.includes("restored") || mode.endsWith("/new") ||
       mode.startsWith("remove-in-") || mode.startsWith("replace-in-") || pendingClaim;
     if (restore && S.A) require.cache[id] = S.A;
@@ -9562,8 +10290,10 @@ async function consumedRequire(mode, lifetime = null) {
       stages.push({ at: "replacement-root-requested" });
     }
     if (mode.endsWith("/replaced")) placeB(true, { intervening: true });
-    stages.push({ at: where, removed: absent, restoredA: require.cache[id] === S.A,
-      cacheIsB: !!S.B && require.cache[id] === S.B });
+    const cacheIdentity = observeRsCache("mutate-" + where, entry => ({
+      restoredA: entry === S.A, cacheIsB: !!S.B && entry === S.B,
+    }), "A");
+    stages.push({ at: where, removed: absent, $rsSpread: cacheIdentity });
     if (mode.endsWith("/new") && where === "post-provide-export-getter") {
       nestedNew = true;
       S.extra.newEntry = outcome(() => require(dir + "/new-entry.mjs")).out;
@@ -9605,7 +10335,8 @@ async function consumedRequire(mode, lifetime = null) {
   };
   hook(/\/r\.js$/, () => {
     calls++;
-    stages.push({ at: "hook", call: calls, requiring: !!S.innerRequiring, cacheIsA: !!S.A && require.cache[id] === S.A });
+    stages.push({ at: "hook", call: calls, requiring: !!S.innerRequiring,
+      cacheIsA: observeRsCache("hook-" + calls, entry => !!S.A && entry === S.A, "A") });
     if (nestedNew) {
       stages.push({ at: "nested-New-hook-threw" });
       throw new Error("consumed New hook");
@@ -9755,12 +10486,12 @@ async function consumedRequire(mode, lifetime = null) {
   if (noMatchRefetch || mode === "fetching-pending/file-read" || (c.cap && tableAnswer))
     for (const install of installers) install();
   if (fileReadControl) refetchProbe = { ...refetchProbe, returnedOrd: ord, hooksAtReturn: calls,
-    evaluations: globalThis.evaluations, cacheAbsent: require.cache[id] === undefined };
-  stages.push({ at: "require-returned", cacheAbsent: require.cache[id] === undefined });
+    evaluations: globalThis.evaluations, cacheAbsent: !(id in require.cache) };
+  stages.push({ at: "require-returned", cacheAbsent: !(id in require.cache) });
   S.extra.requireReturned = {
     evaluations: globalThis.evaluations,
-    cacheAbsent: require.cache[id] === undefined,
-    cacheIsA: !!S.A && require.cache[id] === S.A,
+    cacheAbsent: !(id in require.cache),
+    cacheIsA: observeRsCache("require-returned", entry => !!S.A && entry === S.A, "A"),
   };
   if (pendingClaim) {
     S.extra.synchronous = S.inner;
@@ -9770,7 +10501,7 @@ async function consumedRequire(mode, lifetime = null) {
         getters: { ...S.extra.getters },
         synchronous: S.extra.synchronous,
         requireReturned: { ...S.extra.requireReturned },
-        cache: moduleOf(require.cache[id]),
+        cache: observeRsCache("claimed-pending-cache", entry => moduleOf(entry)),
         modules: { A: moduleOf(S.A), B: moduleOf(S.B) },
         hookCalls: [...S.hookCalls],
         tableCalls: [...S.tableCalls],
@@ -9783,7 +10514,7 @@ async function consumedRequire(mode, lifetime = null) {
         S.extra.lifecycle = { pending };
         removeEntry(id);
         removeEntry(entryId);
-        stages.push({ at: "claimed-entry-removed-for-gc", cacheAbsent: require.cache[id] === undefined });
+        stages.push({ at: "claimed-entry-removed-for-gc", cacheAbsent: !(id in require.cache) });
         Bun.plugin.clearAll();
         installers.length = 0;
         S.pending.length = 0;
@@ -9796,12 +10527,14 @@ async function consumedRequire(mode, lifetime = null) {
         S.request = { pending: lifetime.originalState };
         return;
       }
-      const post = pending.stages.findIndex(stage => stage.at === "post-provide-export-getter" && stage.removed && stage.restoredA);
+      const post = pending.stages.findIndex(stage => stage.at === "post-provide-export-getter" && stage.removed &&
+        (stage.restoredA || rsHasMarker(stage)));
       const hook = pending.stages.findIndex(stage => stage.at === "claimed-pending-hook");
       const refused = pending.stages.findIndex(stage => stage.at === "require-returned" && stage.cacheAbsent);
       const reached = post >= 0 && hook > post && refused > hook &&
-        pending.synchronous?.error?.class?.name === "TypeError" && pending.cache === null;
-      parentPort.postMessage(rel({ ...(reached ? { reached: "claimed-pending-refused" } : { failed: "claimed-pending-premise" }), lifecycle: pending }));
+        pending.synchronous?.error?.class?.name === "TypeError" && !(id in require.cache);
+      parentPort.postMessage(rel({ ...(reached ? { reached: "claimed-pending-refused" } : { failed: "claimed-pending-premise" }),
+        lifecycle: pending, rsObserver: { version: 1, realm: rsRealm, observations: rsObservations, operandA, harnessFault } }));
       const stopped = Promise.withResolvers();
       parentPort.addEventListener("message", stopped.resolve, { once: true });
       await stopped.promise;
@@ -9817,7 +10550,7 @@ async function consumedRequire(mode, lifetime = null) {
     }
     if (mode.endsWith("/cache-deleted")) {
       delete require.cache[id];
-      stages.push({ at: "claimed-cache-deleted", absent: require.cache[id] === undefined });
+      stages.push({ at: "claimed-cache-deleted", absent: !(id in require.cache) });
     }
     if (mode.endsWith("/realm-teardown")) {
       S.extra.unsettledAtTeardown = true;
@@ -9928,7 +10661,7 @@ const NAMED = {
       const original = Module._extensions[".js"];
       Module._extensions[".js"] = function (module, filename) {
         if (filename !== path) return original(module, filename);
-        captureA();
+        captureA(module);
         module.exports = { data: 1 };
       };
     }
@@ -9938,7 +10671,7 @@ const NAMED = {
     const original = Module._extensions[".js"];
     Module._extensions[".js"] = function (module, filename) {
       if (filename !== path) return original(module, filename);
-      captureA();
+      captureA(module);
       module.exports = { fromHandler: true };
     };
     if (c.cap)
@@ -10082,25 +10815,31 @@ const NAMED = {
     releaseAll();
     S.extra.refetch = refetch ? await outcomeOf(refetch) : null;
   },
+  // Both cells' twins are an onLoad hook doing exactly what the cap's table load does, answering its exports (fdc48ccf).
   async "carrier/reentry-while-new"() {
-    if (c.cap)
-      S.load = (key, user, n) => {
-        if (key !== id) return null;
-        captureA();
-        if (!S.innerRequiring && !S.reentered) {
-          S.reentered = true;
-          innerRequire();
-        }
-        return answerOf(runFile(path, { exports: {} }));
-      };
-    else
-      globalThis.atBody = () => {
-        captureA();
-        if (!S.reentered) {
-          S.reentered = true;
-          innerRequire();
-        }
-      };
+    const load = () => {
+      captureA();
+      if (!S.innerRequiring && !S.reentered) {
+        S.reentered = true;
+        innerRequire();
+      }
+      return runFile(path, { exports: {} });
+    };
+    if (c.cap) S.load = (key, user, n) => (key === id ? answerOf(load()) : null);
+    else hook(/\/r\.js$/, () => ({ exports: load(), loader: "object" }));
+    await requestImport(null, entryId);
+  },
+  // Oh My Pi's evaluateGraphCommonJs order: a loaded module goes under the key before the body runs into it, so the
+  // body's own require of the key returns that module's exports.
+  async "carrier/reentry-record-first"() {
+    globalThis.atBody = () => {
+      if (S.reentered) return;
+      S.reentered = true;
+      innerRequire();
+    };
+    const load = () => runFile(path, placeP(true, {}));
+    if (c.cap) S.load = (key, user, n) => (key === id ? answerOf(load()) : null);
+    else hook(/\/r\.js$/, () => ({ exports: load(), loader: "object" }));
     await requestImport(null, entryId);
   },
   "carrier/drop-while-pending": () =>
@@ -10249,19 +10988,16 @@ const NAMED = {
   "moved/require-load-puts-B-filename-not-key-loaded": () => requireFilenameNotKey(true),
   "moved/require-load-puts-B-filename-not-key-not-loaded": () => requireFilenameNotKey(false),
   async "moved/published-then-load-puts-B"() {
+    const published = new Module(id);
+    published.filename = id;
+    require.cache[id] = published;
+    S.extra.published = true;
     if (c.cap) {
-      const published = new Module(id);
-      published.filename = id;
-      require.cache[id] = published;
-      S.extra.published = true;
       S.load = (key, user, n) => {
         if (key !== id) return null;
         placeB(true);
         return answerOf(runFile(path, { exports: {} }));
       };
-    } else {
-      S.extra.published = true;
-      globalThis.atBody = () => placeB(true);
     }
     await requestImport();
   },
@@ -10278,16 +11014,16 @@ async function persistentProvider(kept) {
   S.extra.providerReach = {
     settled: !S.request?.pending && !S.extra.replacement?.pending,
     callsBefore: [...S.extra.providerCalls],
-    cacheBeforeDelete: moduleOf(require.cache[id]),
+    cacheBeforeDelete: observeRsCache("provider-before-delete", entry => moduleOf(entry)),
   };
   S.hookSync = true;
   delete require.cache[id];
-  S.extra.providerReach.cacheDeleted = require.cache[id] === undefined;
+  S.extra.providerReach.cacheDeleted = !(id in require.cache);
   const reached = await settled(import(id));
   S.extra.providerReach.request = reached.out;
   S.extra.providerReach.callsAfter = [...S.extra.providerCalls];
   S.extra.providerReach.defaultIsInner = reached.raw?.default === S.innerValue;
-  S.extra.providerReach.cache = moduleOf(require.cache[id]);
+  S.extra.providerReach.cache = observeRsCache("provider-after-reach", entry => moduleOf(entry));
 }
 async function replacedByModule(kept, persistent = false) {
   let build = null;
@@ -10314,7 +11050,7 @@ async function replacedByModule(kept, persistent = false) {
           given.module(id, provider);
         },
       });
-    S.extra.cacheAfterModule = require.cache[id] === undefined;
+    S.extra.cacheAfterModule = !(id in require.cache);
     if (!persistent) {
       Bun.plugin.clearAll();
       for (const install of installers) install();
@@ -10344,6 +11080,10 @@ async function inWorker(mode) {
   const reported = Promise.withResolvers();
   const closed = Promise.withResolvers();
   worker.addEventListener("message", event => {
+    if (event.data?.rsObserverStop) {
+      console.log(JSON.stringify({ record: event.data.rsObserverStop, debug: Bun.version.includes("debug") }));
+      process.exit(0);
+    }
     messages.push(event.data);
     if (claimed) events.push("message:" + (event.data?.reached ?? event.data?.failed ?? "unknown"));
     (event.data?.reached || event.data?.failed ? reachedHook : reported).resolve();
@@ -10430,7 +11170,7 @@ else if (c.named?.startsWith("carrier/consumed/")) await consumedRequire(c.named
 else if (c.named) await NAMED[c.named]();
 else await generated();
 
-const entry = require.cache[id];
+const cache = observeRsCache("before-later", entryOf, "is");
 function moduleOf(m) {
   if (!m || typeof m !== "object") return m === undefined ? null : describe(m);
   return {
@@ -10440,8 +11180,7 @@ function moduleOf(m) {
     exports: describe(m.exports),
   };
 }
-const entryOf = e => (e ? { is: e === S.A ? "A" : e === S.B ? "B" : e === S.prior ? "prior" : "other", ...moduleOf(e) } : null);
-const cache = entryOf(entry);
+function entryOf(e) { return e ? { is: e === S.A ? "A" : e === S.B ? "B" : e === S.prior ? "prior" : "other", ...moduleOf(e) } : null; }
 const laterO = outcome(() => require(id));
 let importedAgain = { skipped: true };
 let again;
@@ -10450,30 +11189,34 @@ if (!S.skipImportAgain) {
   importedAgain = o.out;
   again = o.raw;
 }
+const terminalEntry = require.cache[id];
+const entry = c.rsIdentityRead === rsObservations.find(observation => observation.site === "before-later")?.key
+  ? S.observedEntry : terminalEntry;
 if (c.route === "require") S.def = again?.default;
 const req = c.route === "require" || c.named?.startsWith("moved/require") ? S.req : S.innerValue;
 const later = laterO.raw;
 const pair = (a, b) => (a === undefined || a === null || b === undefined || b === null ? null : a === b);
 const identity = {
-  "A~B": pair(S.A, S.B),
-  "A~entry": pair(S.A, entry),
-  "B~entry": pair(S.B, entry),
-  "req~A:exports": pair(req, S.A?.exports),
+  "A~B": observedIdentity("identity.A~B", pair(S.A, S.B)),
+  "A~entry": observedIdentity("identity.A~entry", pair(S.A, entry)),
+  "B~entry": observedIdentity("identity.B~entry", pair(S.B, entry)),
+  "req~A:exports": observedIdentity("identity.req~A:exports", pair(req, S.A?.exports)),
   "req~B:exports": pair(req, S.B?.exports),
   "default~req": pair(S.def, req),
-  "default~A:exports": pair(S.def, S.A?.exports),
+  "default~A:exports": observedIdentity("identity.default~A:exports", pair(S.def, S.A?.exports)),
   "default~B:exports": pair(S.def, S.B?.exports),
-  "default~entry:exports": pair(S.def, entry?.exports),
+  "default~entry:exports": observedIdentity("identity.default~entry:exports", pair(S.def, entry?.exports)),
   "default~answered": pair(S.def, globalThis.answered),
   "B:exports~answered": pair(S.B?.exports, globalThis.answered),
   "later~req": pair(later, req),
-  "later~entry:exports": pair(later, entry?.exports),
+  "later~entry:exports": observedIdentity("identity.later~entry:exports", pair(later, entry?.exports)),
   "later~B:exports": pair(later, S.B?.exports),
   "later~answered": pair(later, globalThis.answered),
   "namespace~namespaceAgain": c.route === "require" ? null : pair(S.ns, again),
 };
 console.log(
   JSON.stringify({
+    debug: Bun.version.includes("debug"),
     record: rel({
       request: S.request,
       inner: S.inner,
@@ -10481,8 +11224,8 @@ console.log(
       cache,
       later: laterO.out,
       importedAgain,
-      cacheAtEnd: entryOf(require.cache[id]),
-      modules: { A: moduleOf(S.A), B: moduleOf(S.B) },
+      cacheAtEnd: terminalEntry ? { ...entryOf(terminalEntry), is: observedIdentity("cacheAtEnd.is", entryOf(terminalEntry).is) } : null,
+      modules: { A: observedIdentity("modules.A", moduleOf(S.A)), B: moduleOf(S.B) },
       identity,
       evaluations: globalThis.evaluations,
       hookCalls: S.hookCalls,
@@ -10490,6 +11233,17 @@ console.log(
       extra: S.extra,
       ...(refetchProbe ? { refetchProbe } : {}),
       ...(S.sizeAssertion ? { sizeAssertion: S.sizeAssertion } : {}),
+      rsObserver: {
+        version: 1, realm: rsRealm, observations: rsObservations, operandA,
+        harnessFault,
+        identityRead: c.rsIdentityRead ?? null, stopAt: c.rsStopAt ?? null,
+        identity: {
+          "modules.A": moduleOf(S.A),
+          ...Object.fromEntries(Object.entries(identity).map(([name, value]) =>
+            ["identity." + name, value && typeof value === "object" && "$rsIdentity" in value ? value.fallback : value])),
+          "cacheAtEnd.is": entryOf(terminalEntry)?.is ?? null,
+        },
+      },
     }),
   }),
 );
@@ -10573,35 +11327,33 @@ function rsPlain(cell: RsCell, native: Record<string, unknown>): Record<string, 
     .some(mode => cell.id === `named/carrier/consumed/fetching-pending/${mode}`) ||
     ["default-error", "hook-error", "validator-error"].some(mode => cell.id === `named/carrier/consumed/${mode}`) ||
     cell.id === "named/carrier/consumed/claimed-pending/worker-terminated" ||
-    cell.id === "named/carrier/consumed/claimed-pending/unreferenced-continuation"
+    cell.id === "named/carrier/consumed/claimed-pending/unreferenced-continuation" ||
+    cell.id === "named/carrier/abandoned-removed" || cell.id === "named/carrier/abandoned-removed/load-null"
     ? [{ native: "<dir>/twin.mjs", keyed: "<dir>/cap.mjs" }] : [];
   if (cell.named === "carrier/consumed/fetching-pending/plain-table" ||
       cell.named === "carrier/consumed/fetching-pending/no-loader" ||
       cell.named === "carrier/consumed/fetching-pending/isolation-cache")
     return expectedDiagnostics(structuredClone(native), roleFiles);
   const roles = ["r.js", "r2.js", "e.mjs", "e2.mjs", "e3.mjs"].map(file => ({
-    native: `<dir>/${file}`, keyed: `${cell.launch === "compiled-commonjs" && file === "r.js" ? "<embedded>" : "<dir>"}/${file}?${Q}`,
+    native: `<dir>/${file}`, keyed: `<dir>/${file}?${Q}`,
   }));
   const want = expectedDiagnostics(structuredClone(native), [...roles, ...roleFiles]);
-  if (cell.launch === "compiled-commonjs") {
-    const hooks = want.hookCalls as { path: string }[];
-    want.hookCalls = hooks.map((call, n) => ({
-      ...call, path: call.path === "<dir>/r.js"
-        ? `<embedded>/r.js${n < 2 ? "" : `?${Q}`}` : call.path,
-    }));
-  }
-  const moduleRoles = ["cache", "cacheAtEnd", "modules.A", "modules.B"];
+  const moduleRoles = ["cache", "cacheAtEnd", "modules.A", "modules.B",
+    "extra.providerReach.cacheBeforeDelete", "extra.providerReach.cache"];
   for (const path of moduleRoles) {
-    const [head, tail] = path.split(".");
-    const parent = tail ? want[head] as Record<string, unknown> : want;
-    const module = parent?.[tail ?? head] as Record<string, unknown> | null;
+    const parts = path.split(".");
+    const parent = parts.slice(0, -1).reduce<unknown>((at, part) => (at as Record<string, unknown> | undefined)?.[part], want) as Record<string, unknown> | undefined;
+    const tail = parts.at(-1)!;
+    const module = parent?.[tail] as Record<string, unknown> | null;
     if (!module) continue;
     const published = cell.placer === "publish" && (tail === "B" || module.is === "B");
-    if (!published && module.filename === "<dir>/r.js")
-      module.filename = `${cell.launch === "compiled-commonjs" ? "<embedded>" : "<dir>"}/r.js?${Q}`;
+    if (!published && module.filename === "<dir>/r.js") module.filename = `<dir>/r.js?${Q}`;
     if (Array.isArray(module.children))
       module.children = module.children.map(child => roles.find(role => role.native === child)?.keyed ?? child);
   }
+  if (cell.id === "import/publish/during-load/placed/not-loaded")
+    for (const path of ["cache.loaded", "cacheAtEnd.loaded", "modules.B.loaded"])
+      rsCatalogSet(want, path, false);
   return want;
 }
 // loader.d.ts's numbering of `load` calls: each key's texts counted from 1 in call order, for the keys the cell names.
@@ -10622,6 +11374,7 @@ const RS_COMPILED_ENTRY = String.raw`
 const Module = require("node:module");
 const { dirname } = require("node:path");
 const { pathToFileURL } = require("node:url");
+if (process.env.HOOK_MATRIX_STACK_TRACE_LIMIT) Error.stackTraceLimit = Number(process.env.HOOK_MATRIX_STACK_TRACE_LIMIT);
 (async () => {
   const root = dirname(Bun.main).replaceAll("\\", "/");
   const suffix = "?omp-context=1";
@@ -10696,7 +11449,7 @@ console.log(JSON.stringify({ record: {
 `;
 
 const RS_ENTRY = 'import * as ns from "./r.js";\nexport { ns };\n';
-function rsFiles(cell: RsCell, cap: boolean, physical = false): Record<string, string> {
+function rsFiles(cell: RsCell, cap: boolean, physical = false, nativeKey = false): Record<string, string> {
   if (cell.named === "metadata/body-paths")
     return {
       "body.cjs": "module.exports = { __filename, __dirname, moduleId: module.id, moduleFilename: module.filename };\n",
@@ -10707,11 +11460,14 @@ function rsFiles(cell: RsCell, cap: boolean, physical = false): Record<string, s
     "package.json": "{}",
     "r.js": RS_R,
     "r2.js": RS_R2,
-    "e.mjs": RS_ENTRY,
+    "e.mjs": nativeKey ? `import * as ns from "./r.js?${Q}";\nexport { ns };\n` : RS_ENTRY,
     "e2.mjs": RS_ENTRY,
     "e3.mjs": 'import * as ns from "./r2.js";\nexport { ns };\n',
     "realm.mjs": RS_REALM,
-    "cell.json": JSON.stringify({ ...cell, cap, sizeBatches: RS_SIZE_BATCHES, sizeFetches: RS_SIZE_FETCHES }),
+    "cell.json": JSON.stringify({ ...cell, cap, nativeKey,
+      nativeKeyedCache: !cap && cell.placer === "publish" && cell.moment === "before-load" && cell.loaded === false &&
+        (cell.route === "import" || cell.kind === "placed"),
+      sizeBatches: RS_SIZE_BATCHES, sizeFetches: RS_SIZE_FETCHES }),
     [`${cap ? "cap" : "twin"}.mjs`]: RS_CHILD,
   };
   if (cell.launch === "compiled-commonjs") {
@@ -10739,17 +11495,240 @@ export function rsRecipe(id: string) {
   return {
     cap: rsFiles(cell, true), twin: rsFiles(cell, false), userHooks: RS_USER_HOOKS,
     ...(cell.named === "metadata/body-paths" ? { physicalTwin: rsFiles(cell, false, true) } : {}),
+    ...(RS_HOOK_TWINS[cell.named ?? ""] ? { namesTwin: rsFiles(cell, false, false, true) } : {}),
   };
+}
+type RsObservation = {
+  index: number; key: string; site: string; dependency: string | null; present: boolean; prefix: unknown;
+};
+type RsObserverState = {
+  version: number; realm: string; observations: RsObservation[]; operandA: boolean; harnessFault?: string;
+  identity?: Record<string, unknown>;
+};
+type RsStopRecord = RsObservation & {
+  value: unknown; modules: Record<string, unknown>; identity: Record<string, unknown>; observations: RsObservation[];
+};
+function rsObserverStates(value: unknown): RsObserverState[] {
+  if (!value || typeof value !== "object") return [];
+  if (Array.isArray(value)) return value.flatMap(rsObserverStates);
+  const record = value as Record<string, unknown>;
+  return [
+    ...(record.rsObserver ? [record.rsObserver as RsObserverState] : []),
+    ...Object.entries(record).flatMap(([key, item]) =>
+      ["rsObserver", "value", "payload", "exports"].includes(key) ? [] : rsObserverStates(item)),
+  ];
+}
+function rsIdentityFields(dependency: string | null): string[] {
+  if (dependency === "capture-A") return ["modules.A", "identity.A~B", "identity.A~entry",
+    "identity.req~A:exports", "identity.default~A:exports", "cacheAtEnd.is"];
+  if (dependency === "capture-prior") return ["cacheAtEnd.is"];
+  return ["identity.A~entry", "identity.B~entry", "identity.default~entry:exports", "identity.later~entry:exports"];
+}
+function rsObserverComparable(value: unknown, dependency: string | null, path = ""): unknown {
+  if (!value || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((item, n) => rsObserverComparable(item, dependency, `${path}[${n}]`));
+  const record = value as Record<string, unknown>;
+  if ("$rsIdentity" in record && rsIdentityFields(dependency).includes(String(record.$rsIdentity))) {
+    const fallback = record.$rsIdentity === "cacheAtEnd.is"
+      ? record.fallback === (dependency === "capture-A" ? "A" : "prior") ? "other" : record.fallback
+      : null;
+    return { $rsIdentity: record.$rsIdentity, realm: record.realm, fallback };
+  }
+  return Object.fromEntries(Object.entries(record).filter(([field]) =>
+    !(path.endsWith("rsObserver") && ["identity", "identityRead", "stopAt"].includes(field)),
+  ).map(([field, item]) => [field, rsObserverComparable(item, dependency, path ? `${path}.${field}` : field)]));
+}
+function rsStopComparable(stop: RsStopRecord, dependency: string | null, target: string | null) {
+  const out = structuredClone(stop);
+  if (dependency === "capture-A") {
+    delete out.modules.A;
+    delete out.identity["A~entry"];
+    if (target === "A") {
+      if (out.value && typeof out.value === "object") {
+        const value = out.value as Record<string, unknown>;
+        delete value.restoredA;
+      } else out.value = null;
+    }
+  } else delete out.identity["prior~entry"];
+  if (target === "is" && out.value && typeof out.value === "object") {
+    const value = out.value as Record<string, unknown>;
+    if (value.is === (dependency === "capture-A" ? "A" : "prior")) value.is = "other";
+  }
+  return rsObserverComparable(out, dependency);
+}
+const rsProbeName = (role: string, stop: string | null, read: string | null = null) =>
+  `observer.${role}.${stop === null ? "identity" : `stop.${stop}`}${read === null ? "" : `.read.${read}`}`;
+function rsProbeFiles(files: Record<string, string>, stop: string | null, read: string | null) {
+  return { ...files, "cell.json": JSON.stringify({
+    ...JSON.parse(files["cell.json"]), ...(stop === null ? {} : { rsStopAt: stop }),
+    ...(read === null ? {} : { rsIdentityRead: read }),
+  }) };
+}
+function rsObservationKeys(value: unknown): string[] {
+  if (!value || typeof value !== "object") return [];
+  if (Array.isArray(value)) return value.flatMap(rsObservationKeys);
+  const record = value as Record<string, unknown>;
+  if ("$rsObservation" in record) return [String(record.$rsObservation)];
+  return Object.entries(record).flatMap(([key, item]) => key === "rsObserver" ? [] : rsObservationKeys(item));
+}
+async function runRsObservers(
+  runs: Record<string, ChildRun>, role: string, exe: string, files: Record<string, string>, launch?: ChildLaunch,
+) {
+  const used = new Set(rsObservationKeys(runs[role].record));
+  const run = (stop: string | null, read: string | null) =>
+    runChild(exe, rsProbeFiles(files, stop, read), role === "cap" ? "cap" : "twin", false, [], launch);
+  for (const state of rsObserverStates(runs[role].record)) {
+    for (const observation of state.observations) {
+      if (used.has(observation.key)) {
+        runs[rsProbeName(role, observation.key)] = await run(observation.key, null);
+        for (const earlier of state.observations.filter(earlier => earlier.index < observation.index &&
+          (earlier.dependency === "capture-A" || earlier.dependency === "capture-prior")))
+            runs[rsProbeName(role, observation.key, earlier.key)] = await run(observation.key, earlier.key);
+      }
+      if (["capture-A", "capture-prior", "is"].includes(observation.dependency ?? ""))
+        runs[rsProbeName(role, null, observation.key)] = await run(null, observation.key);
+    }
+  }
+}
+/** Resolves stop values and accepts an earlier identity only when its child changes no other compared field. */
+export function resolveRsObservations(role: string, run: ChildRun, probes: Record<string, ChildRun>): ChildRun {
+  const states = rsObserverStates(run.record);
+  if (!states.length) return run;
+  const category = role === "cap" ? "setup" : "twin self-check";
+  const used = new Set(rsObservationKeys(run.record));
+  const values = new Map<string, unknown>();
+  const identities = new Map<string, Record<string, unknown>>();
+  const status: Record<string, unknown>[] = [];
+  const checkedProbe = (name: string) => {
+    const probe = probes[name];
+    same(category, `${name}.recorded`, !!probe?.record, true, "the exact observation child");
+    same(category, `${name}.exitCode`, probe!.exitCode, 0, "a clean observation child");
+    same(category, `${name}.signalCode`, probe!.signalCode ?? null, null, "no signal");
+    return probe!;
+  };
+  for (const state of states) {
+    same(category, `${role}.rsObserver.version`, state.version, 1, "the observation schema");
+    same(category, `${role}.rsObserver.harnessFault`, state.harnessFault ?? null, null, "a module for every live operand read");
+    const whole = new Map<string, ChildRun>();
+    for (const observation of state.observations) {
+      if (!["capture-A", "capture-prior", "is"].includes(observation.dependency ?? "")) continue;
+      const child = probes[rsProbeName(role, null, observation.key)];
+      let harmless = !!child?.record && child.exitCode === run.exitCode &&
+        (child.signalCode ?? null) === (run.signalCode ?? null) &&
+        Bun.deepEquals(rsObserverComparable(child.record, observation.dependency),
+          rsObserverComparable(run.record, observation.dependency));
+      const stderr = (result: ChildRun) => result.launch?.mode === "test-isolate"
+        ? result.stderr.replace(/ \[[\d.]+\s?m?s\]/gm, "").replace(/^bun test v[^\n]*$/gm, "bun test <version>") : result.stderr;
+      harmless &&= !!child && stderr(child) === stderr(run);
+      for (const later of state.observations.filter(later => used.has(later.key) && later.index > observation.index)) {
+        const baseRun = checkedProbe(rsProbeName(role, later.key));
+        const candidateRun = probes[rsProbeName(role, later.key, observation.key)];
+        const baseRecord = baseRun.record as unknown as { rsStop: RsStopRecord };
+        const candidateRecord = candidateRun?.record as unknown as { rsStop?: RsStopRecord } | undefined;
+        harmless &&= !!candidateRecord?.rsStop && candidateRun?.exitCode === 0 &&
+          (candidateRun.signalCode ?? null) === null &&
+          Bun.deepEquals(rsStopComparable(baseRecord.rsStop, observation.dependency, later.dependency),
+            rsStopComparable(candidateRecord.rsStop, observation.dependency, later.dependency));
+      }
+      status.push({ read: observation.key, scope: "whole", accepted: harmless,
+        ...(harmless ? {} : { reason: "no-earlier-CommonJS-identity", fallback: "terminal-entry" }) });
+      if (harmless) whole.set(observation.key, child!);
+    }
+    let beforeIdentity: Record<string, unknown> | undefined;
+    for (const observation of state.observations.filter(observation => used.has(observation.key))) {
+      const name = rsProbeName(role, observation.key);
+      const plain = checkedProbe(name);
+      const stopRecord = plain.record as unknown as { rsStop?: RsStopRecord };
+      const stop = stopRecord.rsStop;
+      same(category, `${name}.site`, stop?.site, observation.site, "the same source site");
+      same(category, `${name}.present`, stop?.present, observation.present, "main-run membership");
+      same(category, `${name}.prefix`, stop?.prefix, observation.prefix, "every main-prefix field");
+      same(category, `${name}.observations`, stop?.observations, state.observations.slice(0, observation.index + 1),
+        "the complete main observation prefix");
+      let value = structuredClone(stop!.value);
+      const stopIdentities = { ...stop!.identity };
+      for (const earlier of state.observations.filter(earlier => earlier.index < observation.index &&
+        (earlier.dependency === "capture-A" || earlier.dependency === "capture-prior"))) {
+          const child = probes[rsProbeName(role, observation.key, earlier.key)];
+          const childRecord = child?.record as unknown as { rsStop?: RsStopRecord } | undefined;
+          const candidate = childRecord?.rsStop;
+          const harmless = !!candidate && child?.exitCode === 0 && (child.signalCode ?? null) === null &&
+            Bun.deepEquals(rsStopComparable(candidate, earlier.dependency, observation.dependency),
+              rsStopComparable(stop!, earlier.dependency, observation.dependency));
+          status.push({ read: earlier.key, scope: observation.key, accepted: harmless,
+            ...(harmless ? {} : { reason: "no-earlier-CommonJS-identity", fallback: "terminal-entry" }) });
+          if (!harmless || (observation.dependency !== "A" && observation.dependency !== "is")) continue;
+          if (earlier.dependency === "capture-A") {
+            if (observation.dependency === "A") value = candidate!.value;
+            stopIdentities["A~entry"] = candidate!.identity["A~entry"];
+            if (value && typeof value === "object" && candidate!.value && typeof candidate!.value === "object" &&
+              "is" in candidate!.value && candidate!.value.is === "A") {
+              const entry = value as Record<string, unknown>;
+              entry.is = "A";
+            }
+          } else if (value && typeof value === "object" && "is" in value && value.is === "other" &&
+            candidate!.identity["prior~entry"] === true) value.is = "prior";
+        }
+      values.set(observation.key, value);
+      if (observation.site === "before-later") beforeIdentity = stopIdentities;
+    }
+    const resolved = { ...state.identity };
+    const a = state.observations.find(observation => observation.dependency === "capture-A");
+    const prior = state.observations.find(observation => observation.dependency === "capture-prior");
+    const entry = state.observations.find(observation => observation.site === "before-later");
+    for (const [observation, fields] of [
+      [a, ["modules.A", "identity.A~B", "identity.req~A:exports", "identity.default~A:exports"]],
+      [entry, ["identity.later~entry:exports", "identity.default~entry:exports"]],
+    ] as const) {
+      if (!observation || !whole.has(observation.key)) continue;
+      const childState = rsObserverStates(whole.get(observation.key)!.record).find(child => child.realm === state.realm)!;
+      for (const field of fields) resolved[field] = childState.identity?.[field];
+    }
+    if (beforeIdentity) {
+      resolved["identity.A~entry"] = beforeIdentity["A~entry"];
+      resolved["identity.B~entry"] = beforeIdentity["B~entry"];
+    }
+    if (resolved["cacheAtEnd.is"] === "other")
+      for (const [observation, wanted] of [[a, "A"], [prior, "prior"]] as const) {
+        if (!observation || !whole.has(observation.key)) continue;
+        const childState = rsObserverStates(whole.get(observation.key)!.record).find(child => child.realm === state.realm)!;
+        if (resolved["cacheAtEnd.is"] === "other" && childState.identity?.["cacheAtEnd.is"] === wanted)
+          resolved["cacheAtEnd.is"] = wanted;
+      }
+    identities.set(state.realm, resolved);
+  }
+  const resolve = (value: unknown): unknown => {
+    if (!value || typeof value !== "object") return value;
+    if (Array.isArray(value)) return value.map(resolve);
+    const record = value as Record<string, unknown>;
+    if ("$rsObservation" in record) {
+      same(category, `${role}.observation.${record.$rsObservation}`, values.has(String(record.$rsObservation)), true,
+        "a checked stop value");
+      return structuredClone(values.get(String(record.$rsObservation)));
+    }
+    if ("$rsIdentity" in record) {
+      const fields = identities.get(String(record.realm));
+      return fields && Object.hasOwn(fields, String(record.$rsIdentity)) ? fields[String(record.$rsIdentity)] : record.fallback;
+    }
+    const spread = record.$rsSpread ? resolve(record.$rsSpread) as Record<string, unknown> : {};
+    return { ...Object.fromEntries(Object.entries(record).filter(([key]) => key !== "rsObserver" && key !== "$rsSpread")
+      .map(([key, item]) => [key, resolve(item)])), ...spread };
+  };
+  return { ...run, record: resolve(run.record) as ChildRecord, rsObservationStatus: status };
 }
 
 const RS_CARRIER_CONTRACT =
   "repair v6 section 2.5; d6c2d5d8 and cfc3fb2b: ordinary pre-table reuse; exact captured-entry CommonJS take selects post-table reuse even with an empty cache; 956f7990: consume each acquired require decision once, preserving native refetch";
+const RS_N2_RULE =
+  "67f8ba29: repair-plan lines 246 and 250 (the Pending table-data case completes E1 through the lazy bridge; a table's own data or CommonJS answer has no whole-record native twin, its table-specific fields follow the existing contract, while matching require, error and settlement stages retain native comparisons). loader.d.ts:160-161 in the ruling's copy (current source :164-165): CommonJS text, data and handler takes do not qualify as CommonJS-answer takes, so this take sends no lease notification.";
+const rsN2OtherOperation = (run: string, native: string) =>
+  `Same-K native run ${run} is another operation: there the onLoad hook stays registered and answers hook text on call 3 (${native}); here the cap calls Bun.plugin.clearAll() before innerRequire and the table answers.`;
 const RS_CROSS_STAGE: Record<string, string> = {
   "carrier/replaced-by-module-from-setup": "RS_CHILD replacedByModule(false): carrier-v8 section 1 supplies acquired hook text to E2 once. N ModuleLoader.cpp:408-415,1263-1298 supplies removed E1 its own hook text as Module source: its namespace is empty and distinct from E2. W JSMicrotask.cpp:1024-1031 calls makeModule for E1, unlike the root-only record bypass (:1183-1193); wrapping E2's record via JSModuleLoader.cpp:1467-1474 is a product mismatch, not an approved default-export oracle. CommonJS.ts:132-176 leaves A unloaded with E2's empty namespace.",
   "carrier/replaced-by-module-through-kept-build": "RS_CHILD replacedByModule(true): the retained builder uses BunPlugin.cpp module()'s same cache/registry removal. Carrier-v8 section 1 supplies acquired text to E2 once; N ModuleLoader.cpp:408-415,1263-1298 and W JSMicrotask.cpp:1024-1031 independently make removed E1 from its hook source, with no exports or body run. CommonJS.ts:132-176 assigns E2's distinct empty namespace to unloaded A. Returning E2's module-loader record for removed E1 is not native-equivalent.",
-  "carrier/consumed/fetching-pending/table-data": "RS_CHILD consumedRequire/table-data: carrier-v8 sections 2.1 and 5; W JSModuleLoader.cpp:400-425,370-383 completes E1 from the loader refetch. BunLoaderKeyedLoad.cpp:1521-1531 fills A with parsed data and returns its bridge; JSCommonJSModule.cpp:1816-1852 and populateESMExports:1077-1257 give answer/default and exact A identities without a body.",
-  "carrier/consumed/fetching-pending/lazy-cjs-text": "RS_CHILD consumedRequire/lazy-cjs-text: carrier-v8 sections 2.2 and 5 preserve the table-owned take; BunLoaderKeyedLoad.cpp:1534-1560 and JSCommonJSModule.cpp:1692-1730 install its text into A. The bridge at :1816-1852 runs that text once and W fetchSynchronously completes E1 before originalRelease.",
-  "carrier/consumed/fetching-pending/lazy-cjs-throw": "RS_CHILD consumedRequire/lazy-cjs-throw: carrier-v8 sections 2.2 and 5; JSCommonJSModule.cpp:201-230 marks A loaded before its one body throws, :1830-1843 removes A and preserves that error. W JSMicrotask.cpp:1065-1068 and ModuleRegistryEntry.cpp:154-175,214-221 retain EvaluationFailed, so later require/import reject without rerunning. Exact rendered stack frames require the keyed compiler's generated source-map and stack formatter output; no native hook-text stack is substituted.",
+  "carrier/consumed/fetching-pending/table-data": `RS_CHILD consumedRequire/table-data: ${RS_N2_RULE} carrier-v8 sections 2.1 and 5; W JSModuleLoader.cpp:400-425,370-383 completes E1 from the loader refetch. BunLoaderKeyedLoad.cpp:1521-1531 fills A with parsed data and returns its bridge; JSCommonJSModule.cpp:1816-1852 and populateESMExports:1077-1257 give answer/default and exact A identities without a body. ${rsN2OtherOperation("0578c22d62e26121", "native compiles hook JSON text as code and rejects with SyntaxError")}`,
+  "carrier/consumed/fetching-pending/lazy-cjs-text": `RS_CHILD consumedRequire/lazy-cjs-text: ${RS_N2_RULE} carrier-v8 sections 2.2 and 5 preserve the table-owned take; BunLoaderKeyedLoad.cpp:1534-1560 and JSCommonJSModule.cpp:1692-1730 install its text into A. The bridge at :1816-1852 runs that text once and W fetchSynchronously completes E1 before originalRelease. ${rsN2OtherOperation("cae9f4b6ef082a47", "native compiles hook CommonJS text as one ES record whose body does not run")}`,
+  "carrier/consumed/fetching-pending/lazy-cjs-throw": `RS_CHILD consumedRequire/lazy-cjs-throw: ${RS_N2_RULE} carrier-v8 sections 2.2 and 5; JSCommonJSModule.cpp:201-230 marks A loaded before its one body throws, :1830-1843 removes A and preserves that error. W JSMicrotask.cpp:1065-1068 and ModuleRegistryEntry.cpp:154-175,214-221 retain EvaluationFailed, so later require/import reject without rerunning. Exact rendered stack frames require the keyed compiler's generated source-map and stack formatter output; no native hook-text stack is substituted, and the four .error.stack leaves stay pending to gate 2 under plan line 283 (a8edeed7). ${rsN2OtherOperation("143da787e4e5bc8f", "native compiles hook CommonJS text as one ES record, so the throwing body never runs")}`,
   "carrier/consumed/provider/keyof-claimed": "2d1e0cff: a name registered at answer time serves its provider, with no later keyOf claim. Official Bun 1.4.5+a7733435c parent-virtual-provider-keyed-native/provider-keyed-native.json supplies the complete same-K provider record, including cache.filename and cacheAtEnd.filename. Spec v71 line 62 maps only the live e2 onLoad path from K to P. Native has no table: extra.keyOfPaths=[], extra.keyOfAsked=false, e2 load/compiled callbacks only, and callback order [hook:e2.mjs] are fork table-protocol test limits, not native callback observations or saved-branch literals.",
   "carrier/consumed/provider/keyof-not-claimed": "RS_CHILD provider/keyof-not-claimed: BunLoaderKeyedLoad.cpp:982-1014 records a virtual key after keyOf returns null; BunPlugin.cpp:1121-1179 invokes the provider once. ObjectModule.cpp:24-40 exports only provider; CommonJS.ts:289-299 materializes the loaded namespace-backed cache wrapper on the observer's cache read.",
   "carrier/consumed/provider/owned-excluded": "RS_CHILD provider/owned-excluded: the initial table resolution records ownership (BunLoaderKeyedLoad.cpp:210-221,790-799), which survives cache deletion. servesVirtualModule:982-1014 skips keyOf and BunPlugin.cpp:1132-1134 skips the provider. Two freshLoad bodies produce distinct original/final exports; the final namespace and cache share only the second.",
@@ -10758,6 +11737,19 @@ const RS_CROSS_STAGE: Record<string, string> = {
   "carrier/consumed/claimed-pending/worker-terminated": "RS_CHILD inWorker('claimed-pending'): carrier-v8 sections 1,3,4 supplies the object once, removes/restores A in hook and export getter, refuses the new pending fetch and removes A. ObjectModule.cpp:24-40 reads acquired once; CommonJS.ts:132-140 preserves the TypeError. The serialized snapshot has three hooks, no K table call, zero bodies and pending original import. The parent realm independently loads K once with freshLoad after termination. Worker close code is the separately guarded domain {0,1}, not equality.",
   "carrier/consumed/claimed-pending/unreferenced-continuation": "RS_CHILD consumedUnreferenced: carrier-v8 sections 1,3,4 supplies one object/export getter, then refuses the new pending source and removes A without running a body. The snapshot is captured before removeEntry and every owning handle is cleared. After its frame returns and GC, both hook WeakRefs must be dead, original import still pending, and the independent index must return to baseline where exported. A fresh e2.mjs import executes RS_R once; its namespace/default/cache share only that new exports object.",
 };
+const RS_REMOVED_BINDER_NATIVE =
+  "22d329db: official Bun 1.4.5+a7733435c native-removed-binder/run-01 (member19-native-removed-binder-evidence-tar-gz@v1), P and K at five instrumentation levels, all exit 0 with empty stderr; P-L0 equals the saved P twin. Under keepsOwnDecision the removed captured entry E1 keeps its own hook answer, no fetch reaches the table's CommonJS-answer branch, and the cell makes native's operation, as its /load-null cell does: every record field comes from rsPlain(native P twin), including evaluations 0, two hook calls, empty r.js namespaces and the cache entry's exports identical to the require's return. Repair-plan line 239 (retained alias named/carrier/entry-replaced-during-binder) is rederived from these runs; line 240 (named/carrier/late-fulfill-after-replacement) stays held and unchanged.";
+const RS_REMOVED_BINDER_LIMIT =
+  "22d329db fields with no native counterpart: native has no table, so tableCalls and derived.tableCallsByKey (e.mjs and e2.mjs load and compiled, no r.js call) come from keepsOwnDecision's source walk (loadSettled skips the table for an own-decision fetch, the require serves the hook text through deliverRequireDecision, E2 gets provided text), not from a native run; sizeAssertion (keyedFetchIndexSize) is cap only; hook ord values are observation metadata, and only the count, paths and order of hook calls are compared; the hook path <dir>/r.js while the table is live is spec S62h, compared with the P twin through rsPlain, not a native K observation (native K shows the queried path).";
+const RS_COMPILED_BUILTIN_LIMIT =
+  "2dd97805 and bccf00c8 (Condition 1): no field is compared. The cell must run to its end with no crash and no hang: the cap prints its record with exitCode 0, empty stderr and signalCode null, and no twin runs. Native forms no such state under either naming: (1) native-embedded-single-subject-01 (member19-native-embedded-plain-records-tar-gz@v1): with plain naming, e.mjs and the require both name <embedded>/r.js; native asks no hook, runs the compiled body once and settles the import before the require, so no pending import is refetched. (2) 89ea0ded (member19-native-embedded-query-named-evidence-tar-gz@v1): with query naming, out-query-named-01's literal import fails bun build --compile (Could not resolve \"/$bunfs/root/r.js?omp-context=1\"), and out-query-named-runtime-01's runtime import rejects with ResolveMessage ERR_MODULE_NOT_FOUND and 0 hook calls. (3) diag-check-01 and diag-check-02 in the same archive isolate that: the query-named import succeeds without plugins and fails ERR_MODULE_NOT_FOUND with ANY onLoad plugin registered, even one filtering /\\.never$/. Oh My Pi's loader cannot reach the state, by its code, not its comments (cybermonklabs/oh-my-pi 6733353aab67404f3e68d10fc9608701de69ce89, packages/coding-agent/src/extensibility/plugins/legacy-pi-compat.ts, as read in member19-omp-canonical-query-routing-md@v1): resolveForLoad:6268-6291 and resolveRequireInLoad:6374-6384 answer a load key only when the load's own graph holds the target; unownedRequireAnswer:6393-6395 returns null for a target outside the graph, so Bun resolves it; and a graph holds only an extension's files on disk, which the walk reads at collectExtensionModules:7137 -> ExtensionGraphSources.read:4222-4238 (Bun.file(modulePath).text()). So the table answers no key for an embedded file.";
+const RS_HOOK_TWINS: Record<string, true> = { "carrier/reentry-while-new": true, "carrier/reentry-record-first": true };
+const RS_REENTRY_NATIVE =
+  "fdc48ccf: official Bun 1.4.5 (reentry-load-hook-probe-md@v1) runs a self-requiring CommonJS body twice and asks the hook twice when an onLoad hook runs it with nothing in require.cache, as this cell's table load does, and the inner require gets other exports; so evaluations 2 is native. The P twin is an onLoad hook doing exactly the table load's runFile and answering its exports with loader object; behaviour comes from that P run and names (module filenames and children) from its K form (f97092c8). Every record field is compared; the twin's onLoad asks stand where the cap's r.js loads run and compare by count.";
+const RS_RECORD_FIRST_NATIVE =
+  "fdc48ccf item 4 and dc4e56fe: Oh My Pi's order. evaluateGraphCommonJs (cybermonklabs/oh-my-pi 6733353aab67404f3e68d10fc9608701de69ce89, packages/coding-agent/src/extensibility/plugins/legacy-pi-compat.ts) puts the module in require.cache[K] (:5606-5610), marks it loaded (:5615) and caches it in its context (:5616) before the body runs (:5628, :5631); a re-entrant require returns that module's exports (cached.exports :5582-5583; BunLoaderResolveOrigin.cpp:449-452, CommonJS.ts:60-84). That is why extensions see the probe's third row: one body run and the same exports inside. The twin is the onLoad hook doing the same, behaviour from its P form and names from its K form (f97092c8); every record field is compared.";
+const RS_HOOK_TWIN_LIMIT =
+  "6a43051f section 3 and fdc48ccf: only the table has its own calls. The cap has no user hook, so its hookCalls is []; the twin's onLoad stand-in is asked where the cap's table load runs, so the count of the cap's <dir>/r.js?omp-context=1 load calls is compared with the count of the P twin's onLoad calls. Load numbering follows rsTableContract; keyedFetchIndexSize is cap only.";
 function rsPendingAssertions(cell: RsCell): { native: Record<string, true>; literal: Record<string, unknown> } {
   const expected = rsCarrierWant(cell);
   if (!expected) return { native: {}, literal: {} };
@@ -10914,7 +11906,7 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
   }
   const removedByModule = name?.startsWith("carrier/replaced-by-module-");
   const persistent = name?.startsWith("carrier/persistent-provider-");
-  if ((removedByModule && !cell.nullLoad) || persistent) {
+  if ((removedByModule || persistent) && !cell.nullLoad) {
     const finalCommonJS = persistent && !cell.nullLoad;
     const oldNamespace = empty;
     const finalNamespace = finalCommonJS ? ns : empty;
@@ -10978,8 +11970,7 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
       } },
     };
   }
-  const anchors = ["carrier/pending-hook-commonjs", "carrier/two-dynamic-roots",
-    "carrier/entry-removed-before-binder-selection", "carrier/late-fulfill-after-replacement",
+  const anchors = ["carrier/pending-hook-commonjs", "carrier/two-dynamic-roots", "carrier/late-fulfill-after-replacement",
     "carrier/stale-earlier-import-binder", "carrier/removed-and-collected",
     "carrier/static-beside-dynamic-root", "carrier/static-and-sync-refetch", "carrier/drop-while-pending",
     "carrier/never-settles-continuation-collected", "carrier/abandoned-rejected", "carrier/late-reject-after-replacement",
@@ -10994,7 +11985,6 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
     return undefined;
   const carrierModule = module(value);
   const outer = { namespace: [["default", { json: { outer: true } }], ["outer", true]] };
-  const beforeSelection = name === "carrier/entry-removed-before-binder-selection";
   const late = name === "carrier/late-fulfill-after-replacement";
   const two = name === "carrier/two-dynamic-roots";
   const stale = name === "carrier/stale-earlier-import-binder" || name === "carrier/removed-and-collected";
@@ -11006,8 +11996,8 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
   const lateRejected = name === "carrier/late-reject-after-replacement";
   const abandoned = name === "carrier/abandoned-removed";
   const noTake = tableNoTake || pendingNoTake;
-  const staticRequest = beforeSelection || late || lateRejected || tableTake || noTake || pendingTake || removed || sync || stale || refetch || dropped;
-  const cacheName = beforeSelection || stale ? "other" : noTake ? "B" : "A";
+  const staticRequest = late || lateRejected || tableTake || noTake || pendingTake || removed || sync || stale || refetch || dropped;
+  const cacheName = stale ? "other" : noTake ? "B" : "A";
   const identity: Record<string, boolean | null> = {
     "A~B": null, "A~entry": true, "B~entry": null,
     "req~A:exports": true, "req~B:exports": null,
@@ -11016,10 +12006,6 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
     "later~req": true, "later~entry:exports": true, "later~B:exports": null,
     "later~answered": true, "namespace~namespaceAgain": true,
   };
-  if (beforeSelection) Object.assign(identity, {
-    "A~entry": false, "default~req": false, "default~A:exports": false,
-    "later~req": false, "namespace~namespaceAgain": false,
-  });
   if (stale) Object.assign(identity, {
     "A~entry": false, "default~req": false, "default~A:exports": false, "later~req": false,
   });
@@ -11044,7 +12030,6 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
   });
   let extra: Record<string, unknown> = {};
   if (two) extra = { second: result(ns), "second~first": true };
-  if (beforeSelection) extra = { replacement: result(through(ns)) };
   if (late) extra = { old: result(through(ns)) };
   if (stale) extra = { first: result(through(ns)) };
   if (beside) extra = { static: result(through(ns)), "static~root": true };
@@ -11080,13 +12065,13 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
     ],
     pendingStatic: 1, cacheBeforeSyncFetch: true, old: result(through(ns)),
   };
-  const hookCount = abandoned ? 5 : beforeSelection || sync || refetch || dropped || never ? 3 :
+  const hookCount = abandoned ? 5 : sync || refetch || dropped || never ? 3 :
     late || lateRejected || removed || stale || beside || rejected ? 4 : two ? 3 :
       tableTake || pendingTake ? 3 : noTake ? 1 : 2;
   return {
     request: abandoned ? result(through({ namespace: [] })) : never ? { pending: "pending" } :
       rejected ? native?.request : result(staticRequest ? through(noTake ? outer : ns) : ns),
-    inner: noTake ? null : result(beforeSelection ? ns : value),
+    inner: noTake ? null : result(value),
     nested: null,
     cache: abandoned ? null : { is: cacheName, ...carrierModule },
     later: abandoned ? native?.later : result(value),
@@ -11094,7 +12079,7 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
       result(removed || noTake ? outer : ns),
     cacheAtEnd: abandoned ? null : { is: cacheName, ...carrierModule },
     modules: {
-      A: noTake ? null : beforeSelection ? { ...carrierModule, loaded: false, exports: ns } : carrierModule,
+      A: noTake ? null : carrierModule,
       B: noTake ? carrierModule : sync ? { ...carrierModule, loaded: false, exports: { json: { readForItself: true } } } : null,
     },
     identity, evaluations: noTake ? 0 : stale || abandoned ? 2 : 1,
@@ -11103,7 +12088,6 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
   };
 }
 function rsCarrierExpectedCalls(cell: RsCell): Record<string, unknown>[] | undefined {
-  if ((cell.nullLoad && !cell.named?.startsWith("carrier/persistent-provider-")) || !rsCarrierWant(cell)) return undefined;
   const name = cell.named;
   const key = `<dir>/r.js?${Q}`;
   const entry = (file: string) => [
@@ -11111,6 +12095,11 @@ function rsCarrierExpectedCalls(cell: RsCell): Record<string, unknown>[] | undef
     { fn: "compiled", key: `<dir>/${file}?${Q}`, text: 1 },
   ];
   const load = (text: number, user: string | null = "js") => ({ fn: "load", key, text, user });
+  // The removed captured entry keeps its own hook answer (keepsOwnDecision), the require serves that text and E2 gets
+  // it as provided text, so no fetch asks `load` for r.js; this call expectation outlives the cell's record literal.
+  if (name === "carrier/entry-removed-before-binder-selection" && !cell.nullLoad)
+    return [...entry("e.mjs"), ...entry("e2.mjs")];
+  if (cell.nullLoad || !rsCarrierWant(cell)) return undefined;
   let want: unknown[];
   if (name === "carrier/consumed/claimed-pending/worker-terminated") return [load(1, null)];
   if (name === "carrier/consumed/claimed-pending/unreferenced-continuation")
@@ -11132,8 +12121,7 @@ function rsCarrierExpectedCalls(cell: RsCell): Record<string, unknown>[] | undef
   if (name?.startsWith("carrier/consumed/fetching-pending/"))
     return [...entry("e.mjs"), load(1, null)];
   if (name === "carrier/pending-hook-commonjs" || name === "carrier/two-dynamic-roots") want = [load(1)];
-  else if (name === "carrier/entry-removed-before-binder-selection" ||
-    name === "carrier/late-fulfill-after-replacement" || name === "carrier/late-reject-after-replacement")
+  else if (name === "carrier/late-fulfill-after-replacement" || name === "carrier/late-reject-after-replacement")
     want = [...entry("e.mjs"), ...entry("e2.mjs"), load(1)];
   else if (name === "carrier/entry-captured-before-removal")
     want = [...entry("e.mjs"), load(1), load(2), ...entry("e2.mjs"), load(3)];
@@ -11167,8 +12155,8 @@ function rsCarrierOrder(cell: RsCell): string[] | undefined {
     return ["hook:e2.mjs", ...(name.endsWith("/keyof-not-claimed") ? ["keyOf"] : [])];
   }
   if (name.startsWith("carrier/replaced-by-module-") && !cell.nullLoad) return ["hook:r.js", "hook:r.js"];
-  if (name.startsWith("carrier/persistent-provider-"))
-    return ["hook:r.js", "hook:r.js", "hook:r.js", "load:1", ...(cell.nullLoad ? ["compiled:1"] : [])];
+  if (name.startsWith("carrier/persistent-provider-") && !cell.nullLoad)
+    return ["hook:r.js", "hook:r.js", "hook:r.js", "load:1"];
   if (["carrier/consumed/fetching-pending/table-data", "carrier/consumed/fetching-pending/lazy-cjs-text",
     "carrier/consumed/fetching-pending/lazy-cjs-throw"].includes(name))
     return ["hook:r.js", "load:1", ...(name.endsWith("/lazy-cjs-throw") ? ["hook:r.js"] : [])];
@@ -11346,13 +12334,15 @@ function rsConsumedLifecycleGuard(
       : ["inner.error", "extra.synchronous.error", "extra.lifecycle.pending.synchronous.error"]) {
       const stack = (prefix.match(/[^.[\]]+/g) ?? []).reduce<unknown>((at, part) =>
         (at as Record<string, unknown> | undefined)?.[part], record) as { stack?: unknown } | undefined;
-      same(category, `${prefix}.stack.recorded`, typeof stack?.stack === "string" && stack.stack.length > 0, true,
+      same(category, `${prefix}.stack.recorded`, !!stack &&
+        (typeof stack.stack === "string" ? stack.stack.length > 0 :
+          isStackPair(stack.stack) && typeof stack.stack.full === "string" && stack.stack.full.length > 0), true,
         "a complete stack from this matching native refusal prefix");
     }
 }
 function rsConsumedPremise(cell: RsCell, record: Record<string, unknown>, category: Unequal["category"]) {
   if (!cell.named?.startsWith("carrier/consumed/")) return;
-  if (rsConsumedLifecycle(cell)) return;
+  if (rsConsumedLifecycle(cell) || cell.launch === "compiled-commonjs") return;
   const mode = cell.named.slice("carrier/consumed/".length);
   if (mode.startsWith("provider/")) {
     const extra = record.extra as {
@@ -11421,13 +12411,6 @@ function rsConsumedPremise(cell: RsCell, record: Record<string, unknown>, catego
       warmGlobalAbsent: true, cacheBefore: "Program", requireCacheAbsent: true,
     }, "a fresh isolated global reusing the preceding global's CommonJS Program provider");
   }
-  if (cell.launch === "compiled-commonjs") {
-    same(category, "extra.compiled", observedExtra.compiled, {
-      embeddedRoot: true, probe: { embedded: true }, defaultIsRequire: true,
-      unreadError: { name: "Error", message: "Failed to evaluate module" },
-      unreadBodyRuns: 0, unreadCacheAbsent: true,
-    }, "an actual embedded CommonJS import and native unread-record binding/removal");
-  }
 }
 function rsFileReadControl(
   cell: RsCell,
@@ -11437,7 +12420,7 @@ function rsFileReadControl(
 ) {
   const mode = cell.named?.replace("carrier/consumed/", "");
   const noMatchRefetch = RS_REFETCH_NO_MATCH.includes(mode ?? "");
-  if (!noMatchRefetch && mode !== "fetching-pending/file-read" && mode !== "fetching-pending/compiled-builtin") return;
+  if (!noMatchRefetch && mode !== "fetching-pending/file-read") return;
   const probe = record.refetchProbe as {
     hookOrd?: number; hookCall?: number; hooksAtReturn?: number; returnedOrd?: number; evaluations?: number;
     cacheAbsent?: boolean;
@@ -11501,9 +12484,7 @@ function rsFileReadControl(
       (!recordedHook || stages[probe!.hookCall! - 1]?.requiring === true), true,
       "each hook records whether require invoked it, including any referenced fallback");
     const fallbackHooks = stages.slice(0, hooksAtReturn).flatMap((stage, n) =>
-      stage.requiring && (n + 1 > 2 || noMatchRefetch || mode === "fetching-pending/file-read" ||
-        (category === "setup" && mode === "fetching-pending/compiled-builtin"))
-        ? [n + 1] : []);
+      stage.requiring && (n + 1 > 2 || noMatchRefetch || mode === "fetching-pending/file-read") ? [n + 1] : []);
     same(category, "refetchProbe.hookReached", recordedHook, fallbackHooks.length > 0,
       "hook-reference presence agrees with the callbacks that assign it in the actual trace");
     if (recordedHook)
@@ -11541,7 +12522,36 @@ function rsFileReadControl(
   return unequal;
 }
 
-function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: ChildRun) {
+function rsCleanRun(cap: ChildRun) {
+  same("cap", "exitCode", cap.exitCode, 0, "the cell ran to its end");
+  same("cap", "stderr", cap.stderr, "", "a clean run");
+  same("cap", "signalCode", cap.signalCode, null, "a recorded absence of a signal");
+}
+function rsHookTwinWant(expected: Record<string, unknown>, plain: Record<string, unknown>, names: ChildRun | undefined) {
+  same("twin self-check", "names-twin.recorded", !!names?.record, true, "the K form of the onLoad-hook twin");
+  same("twin self-check", "names-twin.exitCode", names!.exitCode, 0, "a clean exit");
+  const keyed = names!.record as unknown as Record<string, unknown>;
+  same("twin self-check", "names-twin.tableCalls", keyed.tableCalls, [], "no table");
+  for (const field of ["evaluations", "identity"])
+    same("twin self-check", `names-twin.${field}`, keyed[field], plain[field], "the P form's operation");
+  same("twin self-check", "names-twin.hookCalls", (keyed.hookCalls as unknown[]).length,
+    (plain.hookCalls as unknown[]).length, "the P form's onLoad asks");
+  const want = structuredClone(expected);
+  for (const path of ["cache", "cacheAtEnd", "modules.A", "modules.B"]) {
+    const from = rsAt(keyed, path) as Record<string, unknown> | null;
+    const to = rsAt(want, path) as Record<string, unknown> | null;
+    same("twin self-check", `names-twin.${path}`, !!from, !!to, "the P form's records");
+    if (from && to) Object.assign(to, { filename: from.filename, children: from.children });
+  }
+  // The cap has no user hook: the twin's onLoad stands where the cap's table load runs, compared by count.
+  want.hookCalls = [];
+  return want;
+}
+function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: ChildRun, namesTwin?: ChildRun, messageTwin?: ChildRun) {
+  if (cell.launch === "compiled-commonjs") {
+    rsCleanRun(cap);
+    return;
+  }
   if (cell.named === "metadata/body-paths") {
     same("twin self-check", "exit code", twin.exitCode, 0, "a clean native K exit");
     same("setup", "cap exit code", cap.exitCode, 0, "a clean cap exit");
@@ -11600,8 +12610,39 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
   };
   const got = strip(k);
   let expected = rsPlain(cell, t);
-  if (!cell.nullLoad || cell.named?.startsWith("carrier/persistent-provider-"))
+  if (!cell.nullLoad)
     expected = rsCarrierWant(cell, rsPlain(cell, t)) ?? rsTakeWant(cell, t);
+  const hookTwin = !!RS_HOOK_TWINS[cell.named ?? ""];
+  if (hookTwin) expected = rsHookTwinWant(expected, t, namesTwin);
+  if (rsPendingLaterMessage(t)) {
+    const requested = `<dir>/r.js?${Q}`;
+    const observed = messageTwin?.record as unknown as {
+      id?: string; requested?: string; hookPath?: string; outcome?: string;
+      error?: { class?: { constructor?: string; name?: string }; message?: string };
+    } | null;
+    same("twin self-check", "message-twin.recorded", !!observed, true, "a separate native require(K) observation");
+    same("twin self-check", "message-twin.exitCode", messageTwin?.exitCode, 0, "a clean official-Bun exit");
+    same("twin self-check", "message-twin.id", observed?.id, cell.id);
+    same("twin self-check", "message-twin.requested", observed?.requested, requested);
+    same("twin self-check", "message-twin.hookPath", observed?.hookPath, requested);
+    same("twin self-check", "message-twin.outcome", observed?.outcome, "throw");
+    same("twin self-check", "message-twin.error.class", observed?.error?.class,
+      { constructor: "TypeError", name: "TypeError" });
+    same("twin self-check", "message-twin.error.message", typeof observed?.error?.message === "string" &&
+      observed.error.message.length > 0, true, "a recorded native message");
+    const laterError = (expected.later as { error?: { class?: { name?: string }; message?: string; stack?: unknown } } | undefined)?.error;
+    if (laterError) {
+      const priorMessage = laterError.message;
+      const nextMessage = observed!.error!.message!;
+      laterError.message = nextMessage;
+      if (typeof priorMessage === "string" && typeof laterError.stack === "string") {
+        const lines = laterError.stack.split("\n");
+        const errorName = laterError.class?.name;
+        if (errorName && lines[0] === `${errorName}: ${priorMessage}`) lines[0] = `${errorName}: ${nextMessage}`;
+        laterError.stack = lines.join("\n");
+      }
+    }
+  }
   const dropAfter = cell.named === "carrier/consumed/fetching-pending/drop-before-refetch" ? 2 :
     cell.named === "carrier/consumed/claimed-pending/drop-table" ? 3 : null;
   if (dropAfter !== null)
@@ -11619,7 +12660,7 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
     same("twin self-check", "extra.providerReach.providerInvoked",
       (nativeExtra.providerReach?.callsAfter.length ?? 0) > (nativeExtra.providerReach?.callsBefore.length ?? 0),
       true, "the final native reach actually invokes the persistent provider");
-    rsCatalogSet(expected, "extra.providerCalls", []);
+    if (!cell.nullLoad) rsCatalogSet(expected, "extra.providerCalls", []);
   }
   const worker = cell.named === "carrier/worker-terminated-mid-import" || cell.named === "carrier/never-settles-realm-teardown";
   if (worker) {
@@ -11640,6 +12681,12 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
   const want = strip(expected);
   const left = new Set(label?.fields ?? []);
   const unequal: Record<string, { cap: unknown; want: unknown }> = { ...rsCarrierCalls(cell, k), ...lifecycleUnequal };
+  if (hookTwin) {
+    const loads = (k.tableCalls as { fn: string; key?: string }[])
+      .filter(call => call.fn === "load" && call.key === `<dir>/r.js?${Q}`).length;
+    const standIns = (t.hookCalls as unknown[]).length;
+    if (loads !== standIns) unequal["tableCalls.r.loads"] = { cap: loads, want: standIns };
+  }
   const lifecycle = rsConsumedLifecycle(cell);
   if (lifecycle)
     for (const prefix of lifecycle === "worker"
@@ -11650,8 +12697,9 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
         (at as Record<string, unknown> | undefined)?.[part], k) as Record<string, unknown> | undefined;
       const required = parts.reduce<unknown>((at, part) =>
         (at as Record<string, unknown> | undefined)?.[part], want) as Record<string, unknown>;
+      const compared = comparisonValue(observed, required, prefix) as Record<string, unknown> | undefined;
       for (const field of ["stack", "sourceURL", "position"])
-        if (!observed || !Object.hasOwn(observed, field) || !Bun.deepEquals(observed[field], required[field]))
+        if (!observed || !Object.hasOwn(observed, field) || !Bun.deepEquals(compared?.[field], required[field]))
           unequal[`${prefix}.${field}`] = { cap: observed?.[field], want: required[field] };
     }
   const pending = rsOraclePending(cell, k, t);
@@ -11692,6 +12740,11 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
   const wrongCalls = rsTableContract(k.tableCalls as { fn: string; key?: string; text?: number }[]);
   if (wrongCalls.length)
     unequal.tableCalls = { cap: wrongCalls, want: "loads of the cell's keys, numbered from 1 per key" };
+  if ((cell.moment === "before-load" &&
+      (cell.placer === "user" || (cell.placer === "publish" && (cell.route === "import" || cell.kind === "placed")))) ||
+      cell.named === "moved/published-then-load-puts-B") {
+    if (!Bun.deepEquals(k.tableCalls, [])) unequal.tableCalls = { cap: k.tableCalls, want: [] };
+  }
   const size = rsSizeVerdict(cell, k);
   if (size.status === "failed" || size.status === "malformed") unequal.sizeAssertion = { cap: size, want: size.want };
   const fields = Object.keys(unequal);
@@ -11766,7 +12819,7 @@ function rsNeedsArchitect(id: string, runs: Record<string, ChildRun>) {
   if (!Object.values(codes).includes(1)) return undefined;
   return { codes, reason: "Worker close-code 1 requires architect disposition; first-run H' release is the historical first observation" };
 }
-function diagnosticsMatch(family: string, id: string) {
+function diagnosticsMatch(family: string, id: string, runs: Record<string, ChildRun>) {
   if (family === "rv11") {
     const cell = cells.find(cell => cell.id === id);
     if (cell?.expected.family === "U2") return true;
@@ -11782,7 +12835,10 @@ function diagnosticsMatch(family: string, id: string) {
   }
   if (family === "missing-file") {
     const cell = mfCells.find(cell => cell.id === id);
-    return !cell?.wantFrom && !cell?.shape.programs.twin.config.hooks.some(hook => hook.role === "stand-in");
+    // Only a stand-in that actually ran stands where the cap's own callback throws (04a6375c section 1).
+    const twin = runs.twin?.record as unknown as MfRecord | null | undefined;
+    return !cell?.wantFrom && (!!GRAPH_FRAME_CELLS[id] ||
+      !(Array.isArray(twin?.hooks) && twin.hooks.some(hook => hook.role === "stand-in")));
   }
   if (family === "rs") {
     const cell = rsCells.find(cell => cell.id === (rsReplayAliases[id] ?? id));
@@ -11807,26 +12863,42 @@ function matrixNeedsArchitect(family: string, id: string, runs: Record<string, C
   } : undefined;
 }
 /** Rejudges saved runs without writing records or starting a child runtime. Unknown cells are rejected. */
-export function replayMatrixCell(family: string, id: string, input: Record<string, unknown>) {
+export function replayMatrixCell(family: string, id: string, input: Record<string, unknown>, options: ComparisonOptions = {}) {
   const runs = Object.fromEntries(
     Object.entries(input).filter(([name]) =>
-      ["twin", "cap", "twinAlone", "capAlone", "twin-uninstrumented", "cap-uninstrumented", "message-twin", "physical-twin"].includes(name))
+      ["twin", "cap", "twinAlone", "capAlone", "twin-uninstrumented", "cap-uninstrumented", "message-twin", "state-twin",
+        "physical-twin", "names-twin", "importer-e1-twin", "importer-e2-twin"].includes(name) || name.startsWith("observer."))
       .map(([name, run]) => [name, structuredClone(run)]),
   ) as Record<string, ChildRun>;
+  const stops = input.stops ? structuredClone(input.stops) as Runs["stops"] : undefined;
+  for (const [step, pair] of Object.entries(stops ?? {})) {
+    for (const role of ["twin", "cap"] as const) runs[`stop.${step}.${role}`] = pair[role];
+    if (pair.stateTwin) runs[`stop.${step}.state-twin`] = pair.stateTwin;
+  }
   let judgement: () => void;
   let selfCheck: () => void;
   if (family === "rs") {
     const cell = rsCells.find(cell => cell.id === (rsReplayAliases[id] ?? id));
     if (!cell) throw new Error(`Unknown rs cell: ${id}`);
-    judgement = () => rsJudge(cell, runs.twin, runs.cap, runs["physical-twin"]);
+    judgement = () => {
+      if (cell.launch === "compiled-commonjs") return rsCleanRun(runs.cap);
+      rsJudge(cell, resolveRsObservations("twin", runs.twin, runs),
+        resolveRsObservations("cap", runs.cap, runs), runs["physical-twin"],
+        runs["names-twin"] ? resolveRsObservations("names-twin", runs["names-twin"], runs) : undefined,
+        runs["message-twin"]);
+    };
     selfCheck = () => {
+      if (cell.launch === "compiled-commonjs") {
+        rsCleanRun(runs.cap);
+        return;
+      }
       same("twin self-check", "exitCode", runs.twin.exitCode, 0);
       if (cell.named !== "metadata/body-paths") same("twin self-check", "tableCalls", runs.twin.record?.tableCalls, []);
     };
   } else if (family === "rf") {
     const cell = rfCells.find(cell => cell.id === id);
     if (!cell) throw new Error(`Unknown rf cell: ${id}`);
-    judgement = () => rfJudge(cell, runs.twin, runs.cap);
+    judgement = () => rfJudge(cell, runs.twin, runs.cap, runs["names-twin"]);
     selfCheck = () => {
       same("twin self-check", "exitCode", runs.twin.exitCode, 0);
       same("twin self-check", "tableCalls", runs.twin.record?.tableCalls, []);
@@ -11835,7 +12907,7 @@ export function replayMatrixCell(family: string, id: string, input: Record<strin
     const cell = cells.find(cell => cell.id === id);
     if (!cell) throw new Error(`Unknown rv11 cell: ${id}`);
     const program = cell.slot.program(cell);
-    judgement = () => judge(cell, program, runs as Runs);
+    judgement = () => judge(cell, program, { ...runs, ...(stops ? { stops } : {}) } as Runs);
     selfCheck = () => twinSelfChecks(cell, program, runs.twin);
   } else if (["meet", "own", "native"].includes(family)) {
     const cell = recordCells.find(cell => cell.id === `${family}/${id}` || (cell.id === id && cell.family === family));
@@ -11899,7 +12971,7 @@ export function replayMatrixCell(family: string, id: string, input: Record<strin
   } else if (family === "missing-file") {
     const cell = mfCells.find(cell => cell.id === id);
     if (!cell) throw new Error(`Unknown missing-file cell: ${id}`);
-    judgement = () => mfJudge(cell, runs.twin, runs.cap);
+    judgement = () => mfJudge(cell, runs.twin, runs.cap, [runs["importer-e1-twin"], runs["importer-e2-twin"]]);
     selfCheck = () => {
       same("twin self-check", "exitCode", runs.twin.exitCode, cell.exit ?? 0);
       const record = runs.twin.record as unknown as MfRecord;
@@ -11919,31 +12991,50 @@ export function replayMatrixCell(family: string, id: string, input: Record<strin
   } else if (family === "observer" && OBSERVER_QUERY_IDS.includes(id)) {
     judgement = selfCheck = () => queryCorruptionControl(id);
   } else throw new Error(`Unknown matrix family/cell: ${family}/${id}`);
-  const { failure, diagnostics } = recordedFailure(runs, judgement, selfCheck, diagnosticsMatch(family, id));
+  const { failure, diagnostics } = recordedFailure(runs, judgement, selfCheck, diagnosticsMatch(family, id, runs), {
+    exactStack: exactStackCell(family, id),
+    debug: options.debug,
+    releaseDiagnosticsPassed: options.releaseDiagnosticsPassed ?? releaseDiagnosticsPassedFor(family, id),
+  });
   const needsArchitect = matrixNeedsArchitect(family, id, runs, diagnostics);
   return { ...verdictOf(id, failure), ...(needsArchitect ? { needsArchitect } : {}) };
 }
 async function runRsCell(cell: RsCell) {
-  const twinExe = await officialTwinExe();
-  let twin: ChildRun;
-  let cap: ChildRun;
   if (cell.launch === "compiled-commonjs") {
-    twin = await runChild(twinExe, rsFiles(cell, false), "twin", false, [], cell.launch);
-    cap = await runChild(harness().bunExe(), rsFiles(cell, true), "cap", false, [], cell.launch);
-  } else {
-    [twin, cap] = await Promise.all([
-      runChild(twinExe, rsFiles(cell, false), "twin", false, [], cell.launch),
-      runChild(harness().bunExe(), rsFiles(cell, true), "cap", false, [], cell.launch),
-    ]);
+    const cap = await runChild(harness().bunExe(), rsFiles(cell, true), "cap", false, [], cell.launch);
+    await judgeRecorded("rs", cell.id, { cap }, () => rsCleanRun(cap), () => rsCleanRun(cap));
+    return;
   }
+  const twinExe = await officialTwinExe();
+  const [twin, cap] = await Promise.all([
+    runChild(twinExe, rsFiles(cell, false), "twin", false, [], cell.launch),
+    runChild(harness().bunExe(), rsFiles(cell, true), "cap", false, [], cell.launch),
+  ]);
   const physicalTwin = cell.named === "metadata/body-paths"
     ? await runChild(twinExe, rsFiles(cell, false, true), "twin", false) : undefined;
+  const namesTwin = RS_HOOK_TWINS[cell.named ?? ""]
+    ? await runChild(twinExe, rsFiles(cell, false, false, true), "twin", false) : undefined;
+  const messageTwin = rsPendingLaterMessage(twin.record)
+    ? await runChild(twinExe, rsPendingMessageRecipe(cell.id), "twin", false) : undefined;
+  const runs: Record<string, ChildRun> = { twin, cap, ...(physicalTwin ? { "physical-twin": physicalTwin } : {}),
+    ...(namesTwin ? { "names-twin": namesTwin } : {}), ...(messageTwin ? { "message-twin": messageTwin } : {}) };
+  for (const role of ["twin", "cap", ...(namesTwin ? ["names-twin"] : [])])
+    await runRsObservers(runs, role, role === "cap" ? harness().bunExe() : twinExe,
+      rsFiles(cell, role === "cap", false, role === "names-twin"), role === "names-twin" ? undefined : cell.launch);
   if (cap.record && (cell.named === "carrier/abandonment-without-take" || rsConsumedLifecycle(cell) === "unreferenced"))
     writeCellRecords("rs", cell.id, {
       sizeAssertion: { id: cell.id, ...rsSizeVerdict(cell, cap.record as unknown as Record<string, unknown>) },
     });
-  judgeRecorded("rs", cell.id, { twin, cap, ...(physicalTwin ? { "physical-twin": physicalTwin } : {}) },
-    () => rsJudge(cell, twin, cap, physicalTwin), () => {
+  await judgeRecorded("rs", cell.id, runs,
+    () => {
+      const resolvedTwin = resolveRsObservations("twin", twin, runs);
+      const resolvedCap = resolveRsObservations("cap", cap, runs);
+      const resolvedNames = namesTwin ? resolveRsObservations("names-twin", namesTwin, runs) : undefined;
+      writeCellRecords("rs", cell.id, { "observer-status": {
+        twin: resolvedTwin.rsObservationStatus, cap: resolvedCap.rsObservationStatus, names: resolvedNames?.rsObservationStatus,
+      } });
+      rsJudge(cell, resolvedTwin, resolvedCap, physicalTwin, resolvedNames, messageTwin);
+    }, () => {
       same("twin self-check", "exitCode", twin.exitCode, 0);
       if (cell.named !== "metadata/body-paths") same("twin self-check", "tableCalls", twin.record?.tableCalls, []);
     });
@@ -11953,10 +13044,11 @@ const RS_CATALOG_NEW: Record<string, true> = {
   "carrier/entry-captured-before-removal": true, "carrier/take-inside-table-load": true,
   "carrier/take-inside-answer-validation-getter": true, "carrier/take-inside-table-load/no-take": true,
   "carrier/pending-take-cache-absent-at-settle": true, "carrier/pending-take-cache-absent-at-settle/no-take": true,
-  "carrier/sync-no-hook-read-for-itself": true,
+  "carrier/sync-no-hook-read-for-itself": true, "carrier/reentry-record-first": true,
 };
 const RS_CATALOG_CHANGED: Record<string, true> = {
   "carrier/replaced-by-module-from-setup": true, "carrier/replaced-by-module-through-kept-build": true,
+  "carrier/reentry-while-new": true,
 };
 const RS_CATALOG_NATIVE_FIELDS = ["request", "inner", "nested", "cache", "later", "importedAgain",
   "cacheAtEnd", "modules", "identity", "evaluations", "hookCalls", "extra"];
@@ -11993,12 +13085,32 @@ export function oracleCatalog() {
           newObservationRequirements: ["cap, twin (K), physical-twin (P), including both body paths, module.id/module.filename and cache identity."],
         },
       };
+    if (cell.launch === "compiled-commonjs")
+      return {
+        id: cell.id, class: "clean-run-only", newFixture: true, provenance: RS_COMPILED_BUILTIN_LIMIT,
+        expectedRecord: null,
+        fieldRules: [
+          { field: "exitCode", mode: "contract-literal", expected: 0, reason: "The cell runs to its end (2dd97805)." },
+          { field: "stderr", mode: "contract-literal", expected: "", reason: "No crash diagnostic (2dd97805)." },
+          { field: "signalCode", mode: "contract-literal", expected: null, reason: "Observed absence of a signal; not-recorded is never assumed absent." },
+        ],
+        retainedAssertions: ["the cap prints its record", "exitCode", "stderr", "signalCode"],
+        unmatchedStageExclusions: [{ field: "record.*", reason: RS_COMPILED_BUILTIN_LIMIT }],
+        changedObservation: {
+          reason: "Test limit (2dd97805): no twin runs and no record field is compared; the retained records with literal hook counts and the disk-subject twin no longer qualify.",
+          newObservationRequirements: ["The cap's compiled run: record printed, exit code, stderr and signal, with launch.argv/stdout and the compiled build's argv/stdout/stderr/exit/signal retained."],
+        },
+      };
     const lifecycle = rsConsumedLifecycle(cell);
     const registeredProvider = name === "carrier/consumed/provider/keyof-claimed";
     const nativeReason = lifecycle
       ? "carrier-v8 sections 3,4,6: the same consumedRequire post-provide removal/A-restoration recipe reaches a new pending hook on both sides. rsConsumedLifecycleGuard checks serialized refusal/cache stages before Worker termination or release of every test-owned handle; no private claimed bit is asserted. Each refusal prefix's whole stack comes from that same prefix in rsPlain(native), with only exact twin.mjs-to-cap.mjs frame-location roles mapped. Position and sourceURL remain contract literals."
-      : cell.launch === "compiled-commonjs"
-        ? "N's embedded unread-probe import derives builtin bind-existing-without-text, failure/removal and zero body. Observed test limit: official Bun 1.4.5 cannot resolve <embedded>/r.js?omp-context=1 natively from disk e.mjs (ResolveMessage: Cannot find module '<embedded>/r.js?omp-context=1' imported from <dir>/e.mjs?omp-context=1), so the twin keeps its disk <dir>/r.js subject; S.drop() is table-only and remains cap-only while Module._resolveFilename runs in both roles. rsPlain drops no native hook call."
+      : name === "carrier/entry-removed-before-binder-selection" && !cell.nullLoad
+        ? RS_REMOVED_BINDER_NATIVE
+      : name === "carrier/reentry-while-new"
+        ? RS_REENTRY_NATIVE
+      : name === "carrier/reentry-record-first"
+        ? RS_RECORD_FIRST_NATIVE
       : registeredProvider
         ? "2d1e0cff; official Bun 1.4.5+a7733435c parent-virtual-provider-keyed-native/provider-keyed-native.json: complete same-K provider request/cache/later/import/identity/body/hooks/stages record, including both cache filenames. Spec v71 line 62 maps only live hookCalls[0].path from e2 K to P. Native has no table, so keyOf and derived callback expectations are separately stated protocol test limits."
       : name.startsWith("carrier/consumed/")
@@ -12007,15 +13119,26 @@ export function oracleCatalog() {
         ? `${name}: the require-stage hook removes the captured entry, then its already-acquired text is served once without a table re-acquisition (carrier-v8 section 1 deliverRequireDecision). Native provideFetch and the same synchronous source drain return the replacement entry namespace; CommonJS.ts:132-176 binds that namespace to A. E1's later continuation and provider reach are separate stages.`
         : cell.nullLoad
           ? `${name}/load-null: RS_CHILD's same hook-only lifecycle, table load always null; compare native hook order, request/cache/loaded/children/identity/body and later reaches without a CommonJS-answer substitution.`
+          : rsHookEsTwin(cell)
+          ? `RS_CHILD ${cell.id}: 131f155b: the same user onLoad hook on N, which answers with ES module text and places B (loaded=${cell.loaded}); the cap's table forwards the hook's answer, as Oh My Pi's loadForLoad does. Official Bun 1.4.5 (import-after-require-probe-md@v1, part 1): one hook call, the later require gets B, and the import after the require gets the first require's answer.`
           : `RS_CHILD ${cell.id}: the matching native require/body/handler operation of route=${cell.route}, placer=${cell.placer}, moment=${cell.moment}, kind=${cell.kind}, loaded=${cell.loaded}; rsPlain maps only permitted key diagnostics and explicit module filenames. Table-owned stages have separate contract rules.`;
     const pending = !!rsOraclePending(cell, {}, {});
-    const carrier = (!cell.nullLoad || name.startsWith("carrier/persistent-provider-")) && !!rsCarrierWant(cell);
+    const carrier = !cell.nullLoad && !!rsCarrierWant(cell);
     const takes = !cell.nullLoad && !!rsTakeOverrides(cell);
     const worker = name === "carrier/worker-terminated-mid-import" || name === "carrier/never-settles-realm-teardown" ||
       lifecycle === "worker";
     const newFixture = !!RS_CATALOG_NEW[name] || name.startsWith("carrier/persistent-provider-") ||
       name.startsWith("carrier/consumed/");
-    const changed = !!RS_CATALOG_CHANGED[name] || newFixture || worker;
+    const u3PreTable = (cell.moment === "before-load" &&
+      (cell.placer === "user" || (cell.placer === "publish" && (cell.route === "import" || cell.kind === "placed")))) ||
+      name === "moved/published-then-load-puts-B";
+    const u3KeyedCache = cell.placer === "publish" && cell.moment === "before-load" && cell.loaded === false &&
+      (cell.route === "import" || cell.kind === "placed");
+    const u3ChangedTwin = (cell.placer === "publish" && cell.moment === "before-load" &&
+      (cell.route === "import" || cell.kind === "placed")) || name === "moved/published-then-load-puts-B";
+    const u4DuringLoad = cell.id === "import/publish/during-load/placed/not-loaded";
+    const removedBinder = name === "carrier/entry-removed-before-binder-selection" && !cell.nullLoad;
+    const changed = !!RS_CATALOG_CHANGED[name] || newFixture || worker || u3ChangedTwin || removedBinder || rsHookEsTwin(cell);
     const expectedRecord: Record<string, unknown> = {};
     const fieldRules: Record<string, unknown>[] = [];
     const exclusions: { field: string; reason: string }[] = [];
@@ -12103,6 +13226,43 @@ export function oracleCatalog() {
       for (const field of RS_CATALOG_NATIVE_FIELDS) rule(field, "native-twin", nativeReason);
       rule("tableCalls", "excluded-unmatched-stage", "rsTableContract: per-key consecutive load text numbers; no native table.");
     }
+    if (removedBinder) {
+      const byKey = rsCallsByKey(rsCarrierExpectedCalls(cell)!);
+      rule("derived.tableCallsByKey", "contract-literal", RS_REMOVED_BINDER_LIMIT, byKey);
+      rsCatalogSet(expectedRecord, "derived.tableCallsByKey", byKey);
+      rule("hookCalls[*].ord", "excluded-unmatched-stage", RS_REMOVED_BINDER_LIMIT);
+    }
+    if (RS_HOOK_TWINS[name]) {
+      const prior = fieldRules.findIndex(entry => entry.field === "hookCalls");
+      if (prior >= 0) fieldRules.splice(prior, 1);
+      rule("hookCalls", "contract-literal", RS_HOOK_TWIN_LIMIT, []);
+      rsCatalogSet(expectedRecord, "hookCalls", []);
+      rule("derived.rLoads.count", "native-twin", `${nativeReason} ${RS_HOOK_TWIN_LIMIT}`);
+    }
+    if (u3KeyedCache) {
+      const kReason = "Rule 3 (e874dd1a): native's import generator removes a failed module by its own filename (N-JSCommonJSModule.cpp:1692,:339). In the P form key and filename are one path, so a keyed cache entry with a plain-path filename is a state no plain-path request can make; native K runs (8129dcca native-placed-body/summary.json, cb8cddcb publish-before-load/K/not-loaded) set cache/cacheAtEnd.";
+      for (const field of cell.route === "import" ? ["cache", "cacheAtEnd"] : ["cacheAtEnd"]) {
+        const prior = fieldRules.findIndex(entry => entry.field === field);
+        if (prior >= 0) fieldRules.splice(prior, 1);
+        rule(field, "native-twin", kReason);
+      }
+    }
+    if (u3PreTable) {
+      const prior = fieldRules.findIndex(entry => entry.field === "tableCalls");
+      if (prior >= 0) fieldRules.splice(prior, 1);
+      const priorExclusion = exclusions.findIndex(entry => entry.field === "tableCalls");
+      if (priorExclusion >= 0) exclusions.splice(priorExclusion, 1);
+      rule("tableCalls", "contract-literal",
+        "e874dd1a (spec line 62): pre-table reuse or failure on an unmade key asks no table; native has no table.", []);
+      rsCatalogSet(expectedRecord, "tableCalls", []);
+    }
+    if (u4DuringLoad) {
+      const u4Reason = "e874dd1a U4 contract (native-probe.txt hook.cjs; N-JSCommonJSModule.cpp:218,:732,:801; JSCommonJSModule.cpp:1508,:1755-1804): adoption marks a require-placed or source-holding record loaded and preserves loaded on any other record, including user-placed and makeModuleRecord records.";
+      for (const field of ["cache.loaded", "cacheAtEnd.loaded", "modules.B.loaded"]) {
+        rule(field, "contract-literal", u4Reason, false);
+        rsCatalogSet(expectedRecord, field, false);
+      }
+    }
     if (!pending && !carrier) {
       rule("sizeAssertion", "excluded-unmatched-stage", "Cap-only keyedFetchIndexSize; unavailable carries no count and proves no cleanup.");
     }
@@ -12122,8 +13282,8 @@ export function oracleCatalog() {
       rule(field, "excluded-unmatched-stage", label!.ruling);
     }
     if (RS_REFETCH_NO_MATCH.some(mode => name === `carrier/consumed/${mode}`) ||
-        name === "carrier/consumed/fetching-pending/file-read" || name === "carrier/consumed/fetching-pending/compiled-builtin") {
-      const integrity = "rsFileReadControl treats cap probe integrity as setup and twin integrity as a native self-check. Actual numbered hook stages before the unique return stage determine whether a callback assigned hookCall/hookOrd: requiring calls after 2, call 2 for both roles of file-read and the no-match controls, or a cap compiled-builtin requiring call. Both reference fields must be present exactly when such a callback ran and identify its last event. Table events must be load/compiled with a string key or keyOf with a string path. Hooks and table events have safe positive ordered ordinals whose merged sequence is the observer's complete shared counter; arbitrary interleaving is allowed. Event shapes and identities are validated before window filtering. The return boundary, hook count and cache/evaluation snapshot must agree with that trace.";
+        name === "carrier/consumed/fetching-pending/file-read") {
+      const integrity = "rsFileReadControl treats cap probe integrity as setup and twin integrity as a native self-check. Actual numbered hook stages before the unique return stage determine whether a callback assigned hookCall/hookOrd: requiring calls after 2, or call 2 for both roles of file-read and the no-match controls. Both reference fields must be present exactly when such a callback ran and identify its last event. Table events must be load/compiled with a string key or keyOf with a string path. Hooks and table events have safe positive ordered ordinals whose merged sequence is the observer's complete shared counter; arbitrary interleaving is allowed. Event shapes and identities are validated before window filtering. The return boundary, hook count and cache/evaluation snapshot must agree with that trace.";
       rule("refetchProbe", "excluded-unmatched-stage", `Raw probe and hook/table ordinals are retained and judged by the leaf rules and relational guard, not whole-native ordinal equality. ${integrity}`);
       rule("refetchProbe.hookCall", "native-twin", `${nativeReason} ${integrity}`);
       rule("refetchProbe.hooksAtReturn", "native-twin", `${nativeReason} ${integrity}`);
@@ -12157,10 +13317,16 @@ export function oracleCatalog() {
           ? "Changed fixture: the cap's synchronous require meets no user hook, so its table answers undecided; retained records measure a matched hook's refused undefined answer."
         : name === "carrier/consumed/fetching-pending/file-read"
           ? "Changed fixture in both roles: clear hooks inside decided call 2 and reinstall after require; rsPlain drops no native hook call and refetchProbe native fields compare with the twin."
-        : name === "carrier/consumed/fetching-pending/compiled-builtin"
-          ? "Changed fixture: Module._resolveFilename runs in both roles; S.drop() remains cap-only (table-only test limit); official Bun 1.4.5 cannot resolve <embedded>/r.js?omp-context=1 natively from disk e.mjs (observed test limit), so the twin keeps its disk subject; rsPlain drops no native hook call and refetchProbe native fields compare with the twin."
+        : removedBinder
+          ? "Oracle change (22d329db): the expectation is the native P twin; the retained commit10 cap record predates keepsOwnDecision and carries the table CommonJS answer's values, so only a run of a build with keepsOwnDecision qualifies."
+        : name === "carrier/reentry-while-new"
+          ? "Changed twin (fdc48ccf): the bare native twin's values go; the onLoad-hook twin's P and K runs supply every compared field."
         : RS_REFETCH_NO_MATCH.some(mode => name === `carrier/consumed/${mode}`)
           ? "Changed fixture in both roles: clear hooks inside decided call 2 and reinstall after require; the refetch meets no callback. Historical refused-answer records do not establish either corrected post-ask route. Only hook-dependent fields change; every non-hook native comparison remains."
+        : rsHookEsTwin(cell)
+          ? "Changed fixture in both roles (131f155b): the hook answers with ES module text and places B, the table forwards the hook's answer, and the twin runs the same hook; retained records measure a table answer over a hook's text and a body twin, with hookCalls left out."
+        : u3ChangedTwin
+          ? "e874dd1a U3: twin runs the same pre-import placement as cap (under K when unloaded with plain-path filename per Rule 3), and pre-table reuse/failure asserts tableCalls: []."
         : newFixture ? "New fixture/control: no retained observation exists." :
         worker ? "Changed Worker observer records error events, handshake, close and child signal." :
           "Changed removal-only fixture: retained records and /load-null counterparts need new observations.",
@@ -12200,6 +13366,18 @@ export function oracleCatalog() {
   });
   const changedNonRsCells: Record<string, unknown>[] = [];
   for (const cell of mfCells) {
+    if (cell.id.startsWith("K9/"))
+      changedNonRsCells.push({ family: "missing-file", id: cell.id,
+        reason: cell.messagePath
+          ? MF_K9_DANGLING_RULING
+          : "04a6375c section 3: native resolves the existing file, deletes it and requires it; every error field, including the read path, is compared. Events are not compared.",
+        newObservationRequirements: ["Both requests and all diagnostics; the twin records successful resolution, deletion of only the file or link target, then the request. JSON preparation contains JSON. No wantFrom, label or referrer mapping remains."],
+        provenance: "04a6375c section 3; 352d1165; needs-architect-prep/paired-old-cap-01 and parent-paired-summary.json." });
+    if (cell.resolutionDiagnostics)
+      changedNonRsCells.push({ family: "missing-file", id: cell.id,
+        reason: "04a6375c section 1: all three diagnostics compare because the twin records hooks: []; a configured but uncalled stand-in is not an unmatched throw stage. Only stack line zero and exact Require stack requester lines use withForkReferrer; sourceURL, position and ordinary frames stay unchanged.",
+        newObservationRequirements: ["Complete native/cap resolution errors and twin hooks: []. The prepared paired run passed these eight rows; the current matrix still needs its parent verification."],
+        provenance: "04a6375c section 1; needs-architect-prep/dispatch-comment.md and needs-architect-26-paired-evidence.tar.gz." });
     if (cell.id === "K3/key-in-virtual-keys")
       changedNonRsCells.push({ family: "missing-file", id: cell.id,
         reason: "Native twin's alias edge now requests the same registered K; compare its complete observed provider result instead of manufacturing a request from first.",
@@ -12265,6 +13443,11 @@ export function oracleCatalog() {
         provenance: "repair-v6 section 2.8 accepted keyed cleanup source design controls." });
   }
   for (const cell of rfCells) {
+    if (cell.ownLayout)
+      changedNonRsCells.push({ family: "rf", id: cell.id,
+        reason: "7df844ce: no table answered K and the cell records no key (record is false: K's plain path holds no ?), so the load made no key and spec line 46's exception applies. The ?-free P twin is replaced by official Bun 1.4.5 runs in the cap's own ? layout: require(P) gives behaviour and require(K) gives names (f97092c8). Every expected value, tableCalls [] included, comes from those runs; no path map applies. This replaces repair-plan line 272 for this cell only.",
+        newObservationRequirements: ["Twin require(P) and names-twin require(K) in the cap's layout (link/m.js -> real/q?x/m.js): result, error (class, message, code, requireStack, specifier, referrer, stack, sourceURL, position), calls, tableCalls, exit and stderr. rf-qdir-require-native-01 P.json and K.json both observed BuildMessage ENOENT reading \"<dir>/real/q\" with code, stack, sourceURL and position null."],
+        provenance: "7df844ce; f97092c8; rf-qdir-require-native-01 (official Bun 1.4.5+a7733435c, P.json and K.json)." });
     if (cell.id.startsWith("answer-without-loader/table/") && cell.route === "require")
       changedNonRsCells.push({ family: "rf", id: cell.id,
         reason: "Loader-less table require answers the resolved target key that direct require asks for.",
@@ -12288,11 +13471,25 @@ export function oracleCatalog() {
       reason: "Separate table-only promise control: the native onLoad stand-in throws TypeError synchronously instead of returning an accepted Promise. Cap operations are unchanged.",
       newObservationRequirements: [
         "Fresh native stand-in and cap records, instrumented and uninstrumented. The request fails with TypeError and no key or plain-path cache entry; every later step, error diagnostic, cache field, hook acquisition, getter read, unhandled error and natural-run field uses the corrected native record.",
-        "Retained successful native Promise answers from targeted-old-binary-records-01/cache-reaches-final-kmcbx-01 do not qualify. Frame, sourceURL and position differences remain failures; no stand-in diagnostic limit is authorized.",
+        "Retained successful native Promise answers from targeted-old-binary-records-01/cache-reaches-final-kmcbx-01 do not qualify. For later-reach error.stack only (8b312b1f; member19-table-promise-runtime-evidence-tar-gz@v1), remove from twin only the verified first produce frame at the harness.mjs stand-in throw site, reject any produce frame in cap, and compare every other line, sourceURL and position unchanged.",
       ],
-      provenance: "9a7a96ee-f0ff-4151-9c15-83024e7f535f; loader.d.ts:263,413 in the ruling, current source :284,442." });
+      provenance: "9a7a96ee-f0ff-4151-9c15-83024e7f535f; 8b312b1f-b643-4700-a860-4e7a7ef25a81; loader.d.ts:263,413 in the ruling, current source :284,442." });
+  changedNonRsCells.push({
+    family: "stale-data", id: "code",
+    reason: "D16: a plain table's own code answer yields to an already-fetched ES module before parsing, matching native Bun (same rule as data loaders). All five stale-data cells compare cap.stderr to twin.stderr (native empty).",
+    newObservationRequirements: [
+      "Frozen-P control native-01/1a92622e0074f5ab establishes imported, required and identity ({'namespace~required': true}), with same-K 1cd2584d41333360 agreement.",
+      "Observed release RED d16-control-old-cap-01 (43a5ac2e) and stale-code-final-control-kmcbx-red-01 recorded cap throwing BuildMessage before the fix; native empty stderr is compared on all five stale-data cells.",
+    ],
+    provenance: "74602193; record 1b38462a-3f40-4158-a38c-07dc4e4ac774; frozen-P native-01/1a92622e0074f5ab; same-K 1cd2584d41333360; release RED d16-control-old-cap-01 (43a5ac2e) and stale-code-final-control-kmcbx-red-01.",
+  });
   for (const cell of recordCells) {
     const scenario = cell.of ?? cell;
+    if (cell.family === "meet" && ["waiting-mocked", "finished-mocked"].includes(cell.state))
+      changedNonRsCells.push({ family: "meet", id: cell.id.replace(/^meet\//, ""),
+        reason: "475ddd3b Release 3 (5), 6a43051f section 4 D3: every behaviour field comes from the plain-path twin, including request, identity and user hook calls. No waiting-mocked literal or record-reuse label/exclusion remains; table calls alone follow the table protocol.",
+        newObservationRequirements: ["Complete plain-path twin and cap records for the same mock/handler order; no same-K recipe whose handler never runs substitutes for this operation."],
+        provenance: "475ddd3b; 6a43051f section 4 D3; f97092c8." });
     if (scenario.family === "own" && scenario.route === "R13" &&
         (scenario.table === "live" || scenario.table === "dropped") && refusedDecision(scenario.decision))
       changedNonRsCells.push({ family: cell.family, id: cell.id.replace(new RegExp(`^${cell.family}/`), ""),
@@ -12324,6 +13521,13 @@ export function oracleCatalog() {
       comparatorOnly.push({ family: "missing-file", id: cell.id, fields: ["hooks[*].path"],
         reason: "Live typed-require table: onLoad hook path is plain P, not keyed K.",
         provenance: "repair-v6 section 2.7 R14 provenance-specific hook path mapping." });
+    if (cell.messagePath)
+      comparatorOnly.push({ family: "missing-file", id: cell.id, fields: ["requests[0].error.message"],
+        reason: MF_K9_DANGLING_RULING,
+        provenance: "352d1165; spec v71 line 46; loader.d.ts:518 and :542 in the ruling (current source :554 and :583-584)." });
+    if (GRAPH_FRAME_CELLS[cell.id])
+      comparatorOnly.push({ family: "missing-file", id: cell.id, fields: ["requests[*].error.stack"],
+        reason: GRAPH_FRAME_RULING, provenance: "802d68ae; graph-frame-saved-census/census.json (saved records only)." });
   }
   for (const cell of rsCells)
     if (!cell.nullLoad && !rsCatalog.find(row => row.id === cell.id)!.changedObservation &&
@@ -12332,6 +13536,15 @@ export function oracleCatalog() {
         fields: ["request", "cache", "identity", "tableCalls", "extra"],
         reason: "Per-ID/per-field carrier oracle correction; rejudge retained records without rerun.",
         provenance: RS_CARRIER_CONTRACT });
+  comparatorOnly.push({
+    family: "rs", id: "import/publish/during-load/placed/not-loaded",
+    fields: ["cache.loaded", "cacheAtEnd.loaded", "modules.B.loaded"],
+    reason: "e874dd1a U4: adoption preserves loaded on a user-placed sourceless record; twin uses Bun's own loaded module.",
+    provenance: "e874dd1a; native-probe.txt hook.cjs; N-JSCommonJSModule.cpp:218,:732,:801; JSCommonJSModule.cpp:1508,:1755-1804.",
+  });
+  comparatorOnly.push({ family: "rv11", id: "O19-owned-cycle-own-module-throw/no-hook/settled/no-hook",
+    fields: ["steps[*].error.stack"], reason: GRAPH_FRAME_RULING,
+    provenance: "802d68ae; graph-frame-saved-census/census.json (saved records only)." });
   const offlineControls = OBSERVER_QUERY_IDS.map(id => ({ family: "observer", id,
     reason: "Pure planted-fault comparator control; no child runtime.",
     provenance: id === "observer/R13-live-plain-message"
@@ -12340,6 +13553,42 @@ export function oracleCatalog() {
   return {
     schemaVersion: 1,
     pendingRequests: pendingRequestCatalog(),
+    s11TwinSetup: {
+      slot: "S11-step-underkey-made",
+      capOperation: "L.requireUnderKey(K, L.requireStep(P))",
+      twinOperation: "req(T(x)) (native require(P), leaving P in require.cache with loaded: false and namespace exports)",
+      ruling: "ab8e2a93; d5180fab",
+    },
+    r1StandingRecordReuse: {
+      esRequire: "official Bun, same steps and same hook, answering without __esModule on the require (state-twin mode no-esm-on-sync); loaded: false and ES namespace identity",
+      cjsImport: "official Bun with no hook on the reuse import (state-twin modes no-hook, clear-before, require-first-no-hook); hook calls remain compared against hooked twin",
+      ruling: "ab8e2a93 (edited 2026-12-27T11:17:01Z); f97092c8",
+    },
+    cacheObservation: {
+      family: "rv11",
+      midStep: "steps[*].inCache contains key/path membership, flight state and step-derived plain provenance only",
+      earlierValues: "stops[step].{cap,twin}.record.terminalCache is read once by the same program stopped at that step",
+      terminalValues: "record.terminalCache is read once after the last operation and final answer settlement",
+      legacy: "live replay rejects legacy full mid-step snapshots; explicit control-only conversion labels comparator fixtures",
+      reuseAliases: "only the reach whose value a record-reuse rule replaced is omitted from export is/defaultIs and nested payload is arrays",
+      provenance: "49fda135; 5c2c9318 section 1; 88df0a40; ceb6be98",
+    },
+    rsObservation: {
+      raw: "cache observations are membership-plus-prefix markers; observer.<role>.stop.<realm>:<index> supplies the terminal read",
+      operands: "one live module read only during require of the exact key, only for an original fixture operand, null is a harness fault; body-supplied modules stay the source where available",
+      identity: "one earlier read per whole-program identity child; every other compared field and later stop value must equal that role's no-read main run",
+      prior: "a prior-identity child of the pre-later stop prefix has one earlier prior read and one terminal read; all other prefix fields equal the plain stop, whose prefix equals main",
+      fallback: "a differing identity child records no-earlier-CommonJS-identity and compares later require against the terminal entry",
+      provenance: "49fda135; a36b268f; 3914c9f8",
+    },
+    stackComparison: {
+      ordinary: "exact graph-file frame list; harness, loader and Bun frames remain recorded",
+      retainedExactControls: "8b312b1f table-promise and 69bbdc78 dropped-R13 passing controls retain their exact checks",
+      cut: "at the recorded default frame limit, rerun both roles at 1000; record the applied limit and raw companion, compare full graph frames exactly and default prefixes at least as far as native",
+      sourceURL: "only exact <dir>/twin.mjs maps to <dir>/cap.mjs",
+      debug: "only debug + native top located frame + same family:id present in BUN_LOADER_RELEASE_DIAGNOSTICS_FILE exempts stack/sourceURL",
+      provenance: "802d68ae; e0cf289c; 2c67d840; 5c2c9318 section 4",
+    },
     pendingMessageRoutes: [
       {
         family: "missing-file",
@@ -12395,10 +13644,10 @@ export function oracleCatalog() {
       },
       laterReaches: {
         source: "corrected runtime native stand-in record",
-        fields: ["complete step", "error", "inCache", "hook acquisitions", "getter reads", "unhandled", "uninstrumented run"],
+        fields: ["complete step", "error", "inCache presence", "stop-child cache values", "terminalCache", "hook acquisitions", "getter reads", "unhandled", "uninstrumented run"],
       },
-      diagnostics: "compared without exclusions",
-      provenance: "9a7a96ee-f0ff-4151-9c15-83024e7f535f",
+      diagnostics: "later-reach error.stack removes only twin's first produce frame at the harness.mjs stand-in throw site after twin self-check; cap must contain no produce frame; all other lines, sourceURL and position are compared unchanged",
+      provenance: "9a7a96ee-f0ff-4151-9c15-83024e7f535f; 8b312b1f-b643-4700-a860-4e7a7ef25a81",
     })),
     harnessTestLimits: [
       {
@@ -12410,7 +13659,7 @@ export function oracleCatalog() {
         ids: cells.filter(cell => cell.expected.family === "U2").map(cell => cell.id),
         fields: ["request.error.message", "request.error.code", "request.error.requireStack", "request.error.specifier",
           "request.error.referrer", "request.error.is", "request.error.stack", "request.error.sourceURL", "request.error.position"],
-        reason: "9a7a96ee: the request is a table-only contract control for TypeError and nothing loaded (loader.d.ts:263,413 in the ruling; current source :284,442). Fork API wording and the validator's other request-error fields have no native table counterpart. Later error fields, including the native stack headline and frames, remain compared.",
+        reason: "9a7a96ee & 8b312b1f: the request is a table-only contract control for TypeError and nothing loaded (loader.d.ts:263,413 in the ruling; current source :284,442). Fork API wording and the validator's other request-error fields have no native table counterpart. On later-reach error.stack only (member19-table-promise-runtime-evidence-tar-gz@v1), twin removes only the verified first produce frame at the harness.mjs stand-in throw site while cap rejects any produce frame; every other stack line, sourceURL, position and later error field remain compared unchanged.",
       },
       {
         family: "rv11",
@@ -12420,8 +13669,24 @@ export function oracleCatalog() {
       },
       {
         family: "rs", id: "named/carrier/consumed/fetching-pending/compiled-builtin",
-        fields: ["subject", "S.drop", "refetchProbe.hookOrd", "refetchProbe.returnedOrd", "tableCalls"],
-        reason: "Official Bun 1.4.5 cannot resolve <embedded>/r.js?omp-context=1 from disk e.mjs; the existing disk subject remains. Dropping a load table and table callbacks have no native operation; raw event ordinals compare relationally, not numerically.",
+        fields: ["record.*"],
+        reason: RS_COMPILED_BUILTIN_LIMIT,
+      },
+      {
+        family: "rs", ids: Object.keys(RS_HOOK_TWINS).map(name => `named/${name}`),
+        fields: ["tableCalls", "hookCalls", "sizeAssertion"],
+        reason: RS_HOOK_TWIN_LIMIT,
+      },
+      {
+        family: "rs", id: "named/carrier/entry-removed-before-binder-selection",
+        fields: ["tableCalls", "derived.tableCallsByKey", "sizeAssertion", "hookCalls[*].ord", "hookCalls[*].path"],
+        reason: RS_REMOVED_BINDER_LIMIT,
+      },
+      {
+        family: "stale-data",
+        ids: Object.keys(STALE_DATA),
+        fields: ["loads"],
+        reason: "74602193 / 1b38462a-3f40-4158-a38c-07dc4e4ac774: native Bun has no plain table callback. Table-only protocol under 6a43051f section 3 requires loads to equal exactly two { path: '<dir>/<file>', user: null } entries ({ path: '<dir>/v.mjs', user: null } twice for code, and the matching v.{json,toml,yaml,xml} twice for the four data loaders).",
       },
     ],
     changedNonRsCells,
@@ -12449,7 +13714,9 @@ export function rsMatrixCells() {
 // table. requireUnderKey refuses a file's own CommonJS body, so its route compares the kind of module each gives, as
 // the earlier link cells did. A layout whose path holds a literal `?` compares with Bun's own load of the same layout
 // without it, since Bun's own load cuts a path at its first `?`: the twin's paths are mapped to the cap's before the
-// comparison. Each child makes its links before its first request; a cell with flags runs its child again under them.
+// comparison. Where the cap's request makes no key, Bun's own require of the cap's own layout is the twin instead,
+// require(P) for behaviour and require(K) for names. Each child makes its links before its first request; a cell with
+// flags runs its child again under them.
 
 type RfRoute = "import" | "esm-require" | "require" | "require-step" | "compile" | "cjs-answer";
 interface RfCell {
@@ -12476,6 +13743,8 @@ interface RfCell {
   leave?: "published" | "nothing";
   /** Twin path fragments and the cap's, for a layout whose cap paths hold `?`. */
   pathMap?: [string, string][];
+  /** The twins run in the cap's own layout: require(P) gives behaviour and require(K) gives names. */
+  ownLayout?: boolean;
 }
 
 const rfNeutral = "globalThis.ran.push(typeof arguments);\n";
@@ -12518,7 +13787,9 @@ for (const [name, link] of Object.entries(RF_LINKS))
       }
 
 // A link to a target under `real/q?x/`, and a link that itself sits under a `?` directory, both under type: commonjs
-// packages, the target's own package of type module; the twin's layout has no `?`.
+// packages, the target's own package of type module; the twin's layout has no `?`. A direct require of the first link's
+// key records no key (its plain path holds no `?`), so no load made a key and line 46's exception gives native's own
+// read of the cap's layout (7df844ce).
 const RF_QUESTION: Record<string, Omit<RfCell, "id" | "route">> = {
   "link-to-target-under-q?x": {
     files: { ...rfPackages("commonjs", "commonjs", "qx/m.js"), "real/qx/package.json": rfPkg("qx", "module") },
@@ -12551,7 +13822,11 @@ const RF_QUESTION: Record<string, Omit<RfCell, "id" | "route">> = {
   },
 };
 for (const [name, layout] of Object.entries(RF_QUESTION))
-  for (const route of RF_ROUTES) rfAdd({ id: `question-directory/${name}/${route}`, route, ...layout });
+  for (const route of RF_ROUTES) {
+    const { pathMap, ...rest } = layout;
+    const ownLayout = name === "link-to-target-under-q?x" && route === "require";
+    rfAdd({ id: `question-directory/${name}/${route}`, route, ...rest, ...(ownLayout ? { ownLayout } : { pathMap }) });
+  }
 
 // The package type through a link: a commonjs answer whose module.exports carries __esModule, read through a link in
 // a type: commonjs package to r.cjs in a directory q?x of a type: module package, the answer handing no namespace;
@@ -12866,7 +14141,7 @@ async function request() {
     case "esm-require":
       return viaEntry(require(entry).ns);
     case "require": {
-      const value = require(c.cap ? key : at);
+      const value = require(c.cap || c.requestKey ? key : at);
       return { ran: globalThis.ran, kind: kindOf(value), value: describe(value) };
     }
     // requireUnderKey refuses a file's own CommonJS body, so this route compares the kind of module each gives; with
@@ -12922,19 +14197,21 @@ console.log(JSON.stringify({ record: rel({ result, error, calls, tableCalls, ...
 `;
 
 // The cap's key and written specifier, and each child's files.
-function rfConfig(cell: RfCell, cap: boolean) {
+function rfConfig(cell: RfCell, cap: boolean, requestKey = false) {
   const capAt = cell.capAt ?? cell.at;
   const queries = cell.queries ?? [Q];
   const viaEntry =
     cell.route === "esm-require" || cell.route === "cjs-answer" || (cell.route === "import" && !cell.key);
   const key = cell.key ?? `${capAt}?${queries[0]}`;
+  const own = cap || !!cell.ownLayout;
   return {
     ...cell,
     cap,
-    at: cap ? capAt : cell.at,
+    requestKey,
+    at: own ? capAt : cell.at,
     key,
     written: capAt,
-    links: cap ? (cell.capLinks ?? cell.links) : cell.links,
+    links: own ? (cell.capLinks ?? cell.links) : cell.links,
     queries,
     flags: cell.flags ?? [],
     hook: cell.hook ?? null,
@@ -12944,16 +14221,25 @@ function rfConfig(cell: RfCell, cap: boolean) {
     record: !viaEntry && key.slice(0, key.lastIndexOf("?")).includes("?"),
   };
 }
-function rfFiles(cell: RfCell, cap: boolean): Record<string, string> {
-  const config = rfConfig(cell, cap);
+function rfFiles(cell: RfCell, cap: boolean, requestKey = false): Record<string, string> {
+  const config = rfConfig(cell, cap, requestKey);
   const from = `./${config.at}`;
   const attr = cell.attr ? ` with { type: ${JSON.stringify(cell.attr)} }` : "";
   return {
     ...cell.files,
-    ...(cap ? cell.capFiles : {}),
+    ...(cap || cell.ownLayout ? cell.capFiles : {}),
     "e.mjs": `import * as ns from ${JSON.stringify(from)}${attr};\nexport { ns };\n`,
     "cell.json": JSON.stringify(config),
     [`${cap ? "cap" : "twin"}.mjs`]: RF_CHILD,
+  };
+}
+/** One RF cell's exact child files for each role; it builds text only. */
+export function rfRecipe(id: string) {
+  const cell = rfCells.find(cell => cell.id === id);
+  if (!cell) throw new Error(`Unknown rf cell: ${id}`);
+  return {
+    cap: rfFiles(cell, true), twin: rfFiles(cell, false),
+    ...(cell.ownLayout ? { namesTwin: rfFiles(cell, false, true) } : {}),
   };
 }
 
@@ -12993,6 +14279,14 @@ function rfWant(cell: RfCell, twin: Record<string, unknown>) {
       if (aggregate?.[2] === `<dir>/${cell.compile.twinAt}`)
         error.message = `${aggregate[1]}"${mapped(aggregate[2])}"`;
     }
+    if (cell.id === "loader-rule/compileCommonJS/explicit-js")
+      error.stack = mapStack(error.stack, stack => {
+        const lines = stack.split("\n");
+        const aggregate = /^(AggregateError: \d+ errors? building )"([^"]+)"$/.exec(lines[0]);
+        if (aggregate?.[2] === `<dir>/${cell.compile!.twinAt}`)
+          lines[0] = `${aggregate[1]}"${mapped(aggregate[2])}"`;
+        return lines.join("\n");
+      });
     for (const field of ["referrer", "sourceURL"]) if (field in error) error[field] = mapped(error[field]);
     if (error.position && typeof error.position === "object" && "file" in error.position)
       error.position = { ...error.position, file: mapped(error.position.file) };
@@ -13025,13 +14319,24 @@ function rfTableContract(cell: RfCell, calls: { fn: string; key?: string; text?:
   return wrong;
 }
 
-function rfJudge(cell: RfCell, twin: ChildRun, cap: ChildRun) {
+type RfRecord = { result: unknown; error: Record<string, unknown> | null; calls: unknown[]; tableCalls: unknown[] };
+// Behaviour from Bun's own require(P) of the cap's layout and names (the error message) from its require(K) (f97092c8).
+function rfOwnLayoutWant(plain: RfRecord, names: ChildRun | undefined) {
+  same("twin self-check", "names-twin.recorded", !!names?.record, true, "a native require(K) in the cap's own layout");
+  same("twin self-check", "names-twin.exitCode", names!.exitCode, 0, "a clean exit");
+  const keyed = names!.record as unknown as RfRecord;
+  same("twin self-check", "names-twin.tableCalls", keyed.tableCalls, [], "no table");
+  same("twin self-check", "names-twin.error.class", keyed.error?.class, plain.error?.class, "require(P)'s operation");
+  const { tableCalls: _tableCalls, ...want } = structuredClone(plain);
+  return want.error ? { ...want, error: { ...want.error, message: keyed.error!.message } } : want;
+}
+function rfJudge(cell: RfCell, twin: ChildRun, cap: ChildRun, names?: ChildRun) {
   same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
   const t = twin.record as unknown as Record<string, unknown>;
   const k = cap.record as unknown as Record<string, unknown>;
   same("twin self-check", "table calls", t.tableCalls, [], "no table");
   const { tableCalls: _tableCalls, tableServed, ...got } = k;
-  const want = rfWant(cell, t);
+  const want = cell.ownLayout ? rfOwnLayoutWant(t as unknown as RfRecord, names) : rfWant(cell, t);
   const unequal: Record<string, { cap: unknown; want: unknown }> = {};
   for (const path of differences(got, want)) {
     const parts = path.match(/[^.[\]]+/g) ?? [];
@@ -13040,6 +14345,7 @@ function rfJudge(cell: RfCell, twin: ChildRun, cap: ChildRun) {
     unequal[path] = { cap: read(got), want: read(want) };
   }
   if (cap.exitCode !== twin.exitCode) unequal.exitCode = { cap: cap.exitCode, want: twin.exitCode };
+  if (cell.ownLayout && !Bun.deepEquals(k.tableCalls, t.tableCalls)) unequal.tableCalls = { cap: k.tableCalls, want: t.tableCalls };
   if (cap.stderr !== twin.stderr) unequal.stderr = { cap: cap.stderr, want: twin.stderr };
   const wrongCalls = rfTableContract(cell, k.tableCalls as { fn: string; key?: string; text?: number }[]);
   if (wrongCalls.length) unequal.tableCalls = { cap: wrongCalls, want: "loader.d.ts's resolve and load calls" };
@@ -13069,14 +14375,16 @@ function rfJudge(cell: RfCell, twin: ChildRun, cap: ChildRun) {
 
 async function runRfCell(cell: RfCell) {
   const twinExe = await officialTwinExe();
-  const [twin, cap] = await Promise.all([
+  const [twin, cap, names] = await Promise.all([
     runChild(twinExe, rfFiles(cell, false), "twin", false, cell.flags),
     runChild(harness().bunExe(), rfFiles(cell, true), "cap", false, cell.flags),
+    ...(cell.ownLayout ? [runChild(twinExe, rfFiles(cell, false, true), "twin", false, cell.flags)] : []),
   ]);
-  judgeRecorded("rf", cell.id, { twin, cap }, () => rfJudge(cell, twin, cap), () => {
-    same("twin self-check", "exitCode", twin.exitCode, 0);
-    same("twin self-check", "tableCalls", twin.record?.tableCalls, []);
-  });
+  await judgeRecorded("rf", cell.id, { twin, cap, ...(names ? { "names-twin": names } : {}) },
+    () => rfJudge(cell, twin, cap, names), () => {
+      same("twin self-check", "exitCode", twin.exitCode, 0);
+      same("twin self-check", "tableCalls", twin.record?.tableCalls, []);
+    });
 }
 
 export const rfMatrixCellList: readonly RfCell[] = rfCells;
@@ -13146,6 +14454,7 @@ console.log(JSON.stringify({ record: { imported: { value: rel(ns.default) }, req
 const STALE_FIRST = String.raw`
 import { createRequire } from "node:module";
 import { readFileSync, writeFileSync } from "node:fs";
+if (process.env.HOOK_MATRIX_STACK_TRACE_LIMIT) Error.stackTraceLimit = Number(process.env.HOOK_MATRIX_STACK_TRACE_LIMIT);
 const c = JSON.parse(readFileSync(import.meta.dir + "/cell.json", "utf8"));
 const id = import.meta.dir + "/" + c.file;
 if (!c.cap) writeFileSync(id, c.malformed);
@@ -13169,12 +14478,14 @@ async function runStaleDataCell(name: string) {
     runChild(await officialTwinExe(), files("twin"), "twin", false),
     runChild(harness().bunExe(), files("cap"), "cap", false),
   ]);
-  judgeRecorded("stale-data", name, { twin, cap }, () => staleDataJudge(name, twin, cap));
+  await judgeRecorded("stale-data", name, { twin, cap }, () => staleDataJudge(name, twin, cap));
 }
 function staleDataJudge(name: string, twin: ChildRun, cap: ChildRun) {
     const spec = STALE_DATA[name];
     same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
     same("cap", "exit code", cap.exitCode, 0, "a clean exit");
+    same("twin self-check", "stderr", twin.stderr, "", "native empty stderr");
+    same("cap", "stderr", cap.stderr, twin.stderr);
     const { record: t } = twin;
     same("twin self-check", "required", t?.identity, { "namespace~required": true }, "the fetched module's namespace");
     const loads = [
@@ -13218,7 +14529,7 @@ async function runWrongCodeControl() {
   );
   const record = twin.record as unknown as { request: { error: ErrorRec } } | null;
   const wrong = record && { request: { error: { ...record.request.error, code: "MODULE_NOT_FOUND" } } };
-  judgeRecorded("observer", "K13-wrong-code", { twin }, () => {
+  await judgeRecorded("observer", "K13-wrong-code", { twin }, () => {
     same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
     same(
       "twin self-check",
@@ -13830,7 +15141,6 @@ async function run(op) {
       return;
     }
     default:
-      if (op.setup && !c.cap) return;
       return request(op.name, start(op), op);
   }
 }
@@ -13938,7 +15248,6 @@ type MfOp = {
   path?: string;
   contents?: string;
   dir?: string;
-  setup?: boolean;
 };
 type MfHook = {
   hook: "onResolve" | "onLoad";
@@ -14368,6 +15677,10 @@ type MfCell = {
   exit?: number;
   flags?: string[];
   pathMap?: [string, string][];
+  /** A resolution failure's stack maps only its first line and its `Require stack` lines (04a6375c section 1). */
+  resolutionDiagnostics?: boolean;
+  /** The path native reads and the path the cap reads, replaced in the expected error message only (352d1165). */
+  messagePath?: [string, string];
 };
 
 const MF_RULES = {
@@ -14972,8 +16285,12 @@ mfVariant("K8/requireUnderKey", "control", mfAxes("R12", "present"), p => {
     { op: "step", name: "request", path: "sub/m.js" },
   ];
 });
-// K9: requireStep and requireUnderKey resolve nothing; their read of a missing file keeps its BuildMessage, which
-// keyed-load.test.ts asserts (the patched C10 cells), with no twin.
+// K9: requireStep and requireUnderKey resolve nothing (loader.d.ts requireUnderKey); each twin is native's read of the
+// same missing file (04a6375c section 3): it resolves while the file or the link's target exists, deletes only that file,
+// then requires. Through a dangling link native reads the resolved target, while the cap reads the link itself, which no
+// native operation reads, so only the message's path is the cap's (352d1165).
+const MF_K9_DANGLING_RULING =
+  '352d1165: spec line 46 says "Every other Bun message names a file as native Bun\'s does: an error from reading a file names the path that Bun reads". requireUnderKey is "Bun\'s own `require` of the key\'s plain path" and "does not resolve a written specifier. A failed file read keeps Bun\'s original read error" (loader.d.ts:518 and :542 in the ruling; current source :554 and :583-584), so the cap reads <dir>/sub/<name>, the link itself. "As native Bun\'s does" gives no value here: no native operation reads the link. Native require resolves first; with the link already dangling it fails at resolution, and resolved while the target exists it reads the resolved real path <dir>/real/<name>. So requests[0].error.message names <dir>/sub/<name>, every other error field keeps its comparison with the native twin, and events (only the twin resolves and deletes) are not compared.';
 for (const [route, state] of [
   ["R1", "dangling"],
   ["R1", "absent"],
@@ -14985,19 +16302,28 @@ for (const [route, state] of [
     `K9/${state}/${name}`,
     "control",
     mfAxes(route, state),
-    p => {
-      p.config.ops = [{ op: "step", name: "request", path: `sub/${name}`, setup: true }];
+    (p, role, shape) => {
+      const path = `sub/${name}`;
+      p.config.ops = [{ op: "step", name: "request", path }];
+      if (role === "twin") {
+        const target = state === "dangling" ? `real/${name}` : path;
+        p.files[target] = mfText(name, "file");
+        p.config.ops.unshift({ op: "resolve-delete", spec: `./${path}`, path: target });
+      }
+      shape.referrers.length = 0;
     },
     {
-      label: {
-        name: "no resolution",
-        ruling:
-          "plan v2 2.3 K9: the no-resolve requireStep and requireUnderKey keep their BuildMessage (keyed-load.test.ts, C10)",
-        guard: () => true,
+      twinCheck: twin => {
+        same("twin self-check", "read preparation", mfOrdered(twin.events, [
+          e => e.what === "resolved" && e.spec === `./sub/${name}`,
+          e => e.what === "deleted" && e.path === (state === "dangling" ? `real/${name}` : `sub/${name}`),
+          e => e.what === "request" && e.name === "request",
+        ]), true, "native resolution, deletion of the read file, then the same require");
+        if (state === "dangling")
+          same("twin self-check", "request.error.message", String(mfOutcome(twin, "request")?.error?.message)
+            .includes(`"<dir>/real/${name}"`), true, "native reads the link's resolved target");
       },
-      wantFrom: () => [
-        { name: "request", outcome: "throw", error: newError("BuildMessage", `ENOENT reading "<dir>/sub/${name}"`) },
-      ],
+      ...(state === "dangling" ? { messagePath: [`<dir>/real/${name}`, `<dir>/sub/${name}`] as [string, string] } : {}),
     },
   );
 }
@@ -15077,21 +16403,15 @@ mfVariant("K11/load-throws-admitted", "control", mfAxes("R1", "absent"), (p, rol
       { hook: "onLoad", filter: "other\\.js$", mode: "throw", role: "stand-in", message: "load threw" },
     ];
 });
+const mfLoadKeyStandIn = (file: string): MfHook => ({
+  hook: "onLoad", filter: `${mfEscape(file)}$`, mode: "throw", role: "stand-in",
+  error: "LoadKeyError", message: "loadKey's own",
+});
 mfVariant("K11/loadKey-throws-admitted", "control", mfAxes("R8", "absent"), (p, role) => {
   p.files["other.cjs"] = 'module.exports = { from: "other" };\n';
   p.config.table!.map = { "./other.cjs": { key: "sub/m.js" } };
   p.config.ops = [mfOwned("request", "./other.cjs", "throw-own"), { op: "children", owner: "o.cjs" }];
-  if (role === "twin")
-    p.config.hooks = [
-      {
-        hook: "onLoad",
-        filter: "other\\.cjs$",
-        mode: "throw",
-        role: "stand-in",
-        error: "LoadKeyError",
-        message: "loadKey's own",
-      },
-    ];
+  if (role === "twin") p.config.hooks = [mfLoadKeyStandIn("other.cjs")];
 });
 mfAlias("K11/onLoad-throws-admitted", "R1/present/none/onload-throws/one/none");
 // K12: a failed owned require adds no child edge.
@@ -15240,21 +16560,20 @@ for (const [mode, loadKey] of [
     "capability",
     mfAxes("R8", "present"),
     (p, role) => {
-      // loadKey's result has no native equal: the contract alone is the expectation.
-      p.config.ops = role === "cap" ? [mfOwned("request", MF_W, loadKey)] : [];
+      // loadKey's own value has no native equal; its own throw has the K11 stand-in twin (04a6375c section 4).
+      p.config.ops = role === "cap" || mode === "throw" ? [mfOwned("request", MF_W, loadKey)] : [];
+      if (role === "twin" && mode === "throw") p.config.hooks = [mfLoadKeyStandIn("m.js")];
     },
     {
-      label: {
-        name: "loadKey result",
-        ruling:
-          "loader.d.ts requireWithOwner: a key of a file in a load is given to loadKey, whose result is the result and any other throw is thrown as it is",
-        guard: cap => cap.loadKeys.includes("<dir>/sub/m.js?omp-context=1"),
-      },
-      wantFrom: () => [
-        mode === "value"
-          ? { name: "request", outcome: "value", value: { fromLoadKey: true } }
-          : { name: "request", outcome: "throw", error: newError("LoadKeyError", "loadKey's own") },
-      ],
+      ...(mode === "value" ? {
+        label: {
+          name: "loadKey result",
+          ruling:
+            "loader.d.ts requireWithOwner: a key of a file in a load is given to loadKey, whose result is the result and any other throw is thrown as it is",
+          guard: (cap: MfRecord) => cap.loadKeys.includes("<dir>/sub/m.js?omp-context=1"),
+        },
+        wantFrom: () => [{ name: "request", outcome: "value", value: { fromLoadKey: true } }],
+      } : {}),
       keeps: ["the loadKey call and its result"],
       proofs: [mfReachedSite([MF_W])],
     },
@@ -15613,6 +16932,15 @@ for (const route of ["R11-js", "R11-json"]) {
       ? null : "the canonical saved-handler route did not receive the real-path key and filename"],
   });
 }
+for (const route of ["R1", "R2", "R3", "R7", "R8", "R10", "R11-js", "R11-json"]) {
+  const absent = mfCells.find(cell => cell.id === `${route}/absent/none/load-throws/one/none`)!;
+  const prior = absent.twinCheck;
+  absent.resolutionDiagnostics = true;
+  absent.twinCheck = twin => {
+    prior?.(twin);
+    same("twin self-check", "hooks", twin.hooks, [], "resolution fails before any stand-in call");
+  };
+}
 function mfHookPath(cell: MfCell, hook: string, path: string) {
   const config = cell.shape.programs.cap.config;
   const liveTyped = cell.id.startsWith("R14/") && config.table &&
@@ -15637,7 +16965,8 @@ function mfPhysicalError(error: Record<string, unknown>, pathMap: readonly [stri
     return text;
   };
   const out = { ...error };
-  for (const field of ["message", "stack", "sourceURL", "referrer"]) if (field in out) out[field] = mapped(out[field]);
+  for (const field of ["message", "stack", "sourceURL", "referrer"])
+    if (field in out) out[field] = field === "stack" ? mapStack(out[field], stack => mapped(stack) as string) : mapped(out[field]);
   if (Array.isArray(out.requireStack)) out.requireStack = out.requireStack.map(mapped);
   const position = out.position;
   if (position && typeof position === "object" && "file" in position) out.position = { ...position, file: mapped(position.file) };
@@ -15676,7 +17005,7 @@ function mfCompared(cell: MfCell, record: MfRecord, category: "setup" | "twin se
     unhandled: record.unhandled,
   };
 }
-function mfJudge(cell: MfCell, twinRun: ChildRun, capRun: ChildRun) {
+function mfJudge(cell: MfCell, twinRun: ChildRun, capRun: ChildRun, importerTwins: (ChildRun | undefined)[] = []) {
   const twin = twinRun.record as unknown as MfRecord;
   const cap = capRun.record as unknown as MfRecord;
   same("twin self-check", "exit code", twinRun.exitCode, cell.exit ?? 0, "the cell's exit");
@@ -15686,12 +17015,31 @@ function mfJudge(cell: MfCell, twinRun: ChildRun, capRun: ChildRun) {
     if (failed) throw new Unequal("setup", "proof", failed, "the cell's setup", "expected");
   }
   const roles = cell.shape.referrers.map(r => ({ native: `<dir>/${r}`, keyed: `<dir>/${r}?${Q}` }));
-  const referred = (error: Record<string, unknown>) => expectedError(mfPhysicalError(error, cell.pathMap ?? []), roles);
+  const referred = (error: Record<string, unknown>) => {
+    const physical = mfPhysicalError(error, cell.pathMap ?? []);
+    if (!cell.resolutionDiagnostics) return expectedError(physical, roles);
+    let mapped = physical;
+    for (const role of roles) {
+      mapped = withForkReferrer(mapped, role.native, role.keyed);
+      mapped = { ...mapped, stack: mapStack(mapped.stack, stack => {
+        let requireStack = false;
+        return stack.split("\n").map((line, n) => {
+          if (n === 0) return withForkReferrer({ message: line }, role.native, role.keyed).message;
+          if (line === "Require stack:") requireStack = true;
+          else if (requireStack && !line.startsWith("- ")) requireStack = false;
+          return requireStack && line === `- ${role.native}` ? `- ${role.keyed}` : line;
+        }).join("\n");
+      }) };
+    }
+    return mapped;
+  };
   const want = mfCompared(cell, twin, "twin self-check");
   const twinName = Object.fromEntries(Object.entries(cell.twinOf ?? {}).map(([c, t]) => [t, c]));
   want.requests = twin.requests
     .filter(r => !cell.twinOnly?.includes(r.name))
-    .map(r => ({ ...r, name: twinName[r.name] ?? r.name, ...(r.error ? { error: referred(r.error) } : {}) }));
+    .map(r => ({ ...r, name: twinName[r.name] ?? r.name, ...(r.error ? { error: referred(r.error) } : {}) }))
+    .map(r => cell.messagePath && typeof r.error?.message === "string" ? { ...r, error: { ...r.error,
+      message: r.error.message.replaceAll(`"${cell.messagePath[0]}"`, `"${cell.messagePath[1]}"`) } } : r);
   for (const contract of cell.wantFrom?.(twin) ?? []) {
     const at = want.requests.findIndex(r => r.name === contract.name);
     if (at < 0) want.requests.push(contract);
@@ -15708,7 +17056,11 @@ function mfJudge(cell: MfCell, twinRun: ChildRun, capRun: ChildRun) {
     const keyPath = `<dir>/${answer.key}`;
     childKeys.set(keyPath, `${keyPath}?${Q}`);
     const target = cell.shape.programs.twin.config.links.find(([link]) => link === answer.key)?.[1];
-    if (target) childKeys.set(physical(`<dir>/${target}`), `${keyPath}?${Q}`);
+    if (target) {
+      const targetPath = physical(`<dir>/${target}`);
+      // Native cannot represent a real path holding `?`; those cells keep their catalogued made key.
+      childKeys.set(targetPath, targetPath.includes("?") ? `${keyPath}?${Q}` : `${targetPath}?${Q}`);
+    }
   }
   if (cell.shape.programs.cap.config.observeFileLoads)
     for (const [path, key] of Object.entries(cell.shape.programs.cap.config.table?.keys ?? {}))
@@ -15725,6 +17077,29 @@ function mfJudge(cell: MfCell, twinRun: ChildRun, capRun: ChildRun) {
       return { ...load, id: url + (childKeys.get(path) ?? path) };
     });
   const got = mfCompared(cell, cap, "setup");
+  if (cell.id === "R6-static/absent/none/none/two-modules/none") {
+    const candidates = importerTwins.map((run, index) => {
+      const importer = `<dir>/e${index + 1}.mjs`;
+      same("twin self-check", `importer-e${index + 1}.recorded`, !!run?.record, true,
+        "an independent native error from each root dependency");
+      same("twin self-check", `importer-e${index + 1}.exitCode`, run!.exitCode, 0, "a completed native observation");
+      const record = run!.record as unknown as MfRecord;
+      const request = record.requests.find(request => request.name === "request");
+      same("twin self-check", `importer-e${index + 1}.error.referrer`, request?.error?.referrer, importer,
+        "the native error of this importer");
+      same("twin self-check", `importer-e${index + 1}.outcome`, request?.outcome, "rejection");
+      return referred(request!.error!);
+    });
+    const observed = got.requests[0]?.error;
+    const matched = candidates.find(candidate => Bun.deepEquals(comparisonValue(observed, candidate, "requests[0].error"), candidate));
+    same("cap", "requests[0].error.native-alternative", !!matched, true,
+      "one complete native error, never fields selected from different importers");
+    wanted.requests[0] = { ...wanted.requests[0], error: matched! };
+  }
+  if (GRAPH_FRAME_CELLS[cell.id])
+    for (const requests of [got.requests, wanted.requests])
+      for (const request of requests)
+        if (request.error) request.error = { ...request.error, stack: graphFramesOf(request.error.stack) };
   const fields: Record<string, { cap: unknown; want: unknown }> = {};
   for (const [path, c, w] of mfLeaves(got, wanted)) fields[path] = { cap: c, want: w };
   if (capRun.exitCode !== twinRun.exitCode) fields.exitCode = { cap: capRun.exitCode, want: twinRun.exitCode };
@@ -15792,11 +17167,24 @@ async function runMfCell(cell: MfCell) {
     ...cell.shape.programs[role].files,
     "cell.json": JSON.stringify(cell.shape.programs[role].config),
   });
+  const twinExe = await officialTwinExe();
   const [twin, cap] = await Promise.all([
-    runChild(await officialTwinExe(), files("twin"), "twin", false, cell.flags),
+    runChild(twinExe, files("twin"), "twin", false, cell.flags),
     runChild(harness().bunExe(), files("cap"), "cap", false, cell.flags),
   ]);
-  judgeRecorded("missing-file", cell.id, { twin, cap }, () => mfJudge(cell, twin, cap), () => {
+  const importerTwins: ChildRun[] = [];
+  if (cell.id === "R6-static/absent/none/none/two-modules/none")
+    for (const importer of ["e1.mjs", "e2.mjs"]) {
+      const nativeFiles = files("twin");
+      nativeFiles["cell.json"] = JSON.stringify({
+        ...cell.shape.programs.twin.config,
+        ops: [{ op: "import", name: "request", x: `K:${importer}` }],
+      });
+      importerTwins.push(await runChild(twinExe, nativeFiles, "twin", false, cell.flags));
+    }
+  await judgeRecorded("missing-file", cell.id, { twin, cap,
+    ...(importerTwins.length ? { "importer-e1-twin": importerTwins[0], "importer-e2-twin": importerTwins[1] } : {}),
+  }, () => mfJudge(cell, twin, cap, importerTwins), () => {
     same("twin self-check", "exit code", twin.exitCode, cell.exit ?? 0, "the cell's exit");
     cell.twinCheck?.(twin.record as unknown as MfRecord);
     const record = twin.record as unknown as MfRecord;

@@ -50,7 +50,9 @@
 #include "clang/Lex/Lexer.h"
 #include "clang/Tooling/CommonOptionsParser.h"
 #include "clang/Tooling/Tooling.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <fstream>
@@ -95,6 +97,15 @@ static llvm::cl::list<std::string> ImportSummaries(
     "import-summaries",
     llvm::cl::desc("read callee summaries from this file (repeatable)"),
     llvm::cl::cat(Category));
+static llvm::cl::opt<std::string> AnalyzedOut(
+    "analyzed-out",
+    llvm::cl::desc("append normalized paths of analyzed files to this file"),
+    llvm::cl::cat(Category));
+static llvm::cl::opt<std::string> ExportedFilesOut(
+    "exported-files-out",
+    llvm::cl::desc(
+        "append normalized paths of files with exported summaries to this file"),
+    llvm::cl::cat(Category));
 static llvm::cl::opt<bool>
     JsonOutput("json", llvm::cl::desc("emit one JSON object per line"),
                llvm::cl::cat(Category));
@@ -104,6 +115,12 @@ static llvm::cl::opt<bool>
             llvm::cl::cat(Category));
 
 namespace {
+
+static std::string normalizedPath(llvm::StringRef file) {
+  llvm::SmallString<256> path(file);
+  llvm::sys::path::remove_dots(path, /*remove_dot_dot=*/true);
+  return path.str().str();
+}
 
 // Abstract state bits. The set of reachable states at a program point is a
 // bitmask over the 8 combinations of these three bits.
@@ -464,7 +481,8 @@ public:
   }
 
   void exportSummaries(llvm::raw_ostream &os,
-                       const std::vector<std::string> &under) {
+                       const std::vector<std::string> &under,
+                       std::set<std::string> *exportedFiles = nullptr) {
     for (auto &[FD, s] : m_summaries) {
       if (s.kind == Summary::Check || s.kind == Summary::Release)
         continue;
@@ -489,10 +507,13 @@ public:
           m_sm.getPresumedLoc(m_sm.getExpansionLoc(def->getLocation()));
       if (!P.isValid())
         continue;
-      std::string file = P.getFilename();
+      std::string file =
+          normalizedPath(P.getFilename() ? P.getFilename() : "");
       if (!matchesAny(file, under) ||
           file.find("vendor/WebKit") != std::string::npos)
         continue;
+      if (exportedFiles)
+        exportedFiles->insert(file);
       os << mangledKey(FD) << "\t" << summaryKey(FD) << "\t"
          << Summary::kindName(s.kind) << "\t" << s.exitStates << "\t"
          << (s.verifiesAtEntry ? "1" : "0") << "\t" << s.why << "\n";
@@ -708,7 +729,8 @@ private:
     SourceLocation spelling = m_sm.getExpansionLoc(loc);
     PresumedLoc P = m_sm.getPresumedLoc(spelling);
     Finding f;
-    f.file = P.isValid() ? P.getFilename() : "<unknown>";
+    f.file = P.isValid() && P.getFilename() ? normalizedPath(P.getFilename())
+                                            : "<unknown>";
     f.line = P.isValid() ? P.getLine() : 0;
     f.col = P.isValid() ? P.getColumn() : 0;
     f.function = qualifiedName(FD);
@@ -1047,6 +1069,8 @@ public:
     return true;
   }
 
+  const std::set<std::string> &analyzedFiles() const { return m_analyzedFiles; }
+
 private:
   void maybeAnalyze(FunctionDecl *FD) {
     if (!FD->doesThisDeclarationHaveABody() || !FD->getBody())
@@ -1061,19 +1085,22 @@ private:
     PresumedLoc P = SM.getPresumedLoc(loc);
     if (!P.isValid())
       return;
-    std::string file = P.getFilename();
-    if (file.find(m_onlyUnder) != std::string::npos)
+    std::string file = normalizedPath(P.getFilename() ? P.getFilename() : "");
+    if (file.find(m_onlyUnder) != std::string::npos) {
       m_analyzer.analyzeFunction(FD);
-    else if (!ExportSummaries.empty() &&
-             Analyzer::matchesAny(file, m_exportUnder) &&
-             file.find("vendor/WebKit") == std::string::npos)
+      m_analyzedFiles.insert(file);
+    } else if (!ExportSummaries.empty() &&
+               Analyzer::matchesAny(file, m_exportUnder) &&
+               file.find("vendor/WebKit") == std::string::npos) {
       m_analyzer.summarizeForExport(FD);
+    }
   }
 
   ASTContext &m_ctx;
   Analyzer &m_analyzer;
   std::string m_onlyUnder;
   std::vector<std::string> m_exportUnder;
+  std::set<std::string> m_analyzedFiles;
 };
 
 class Consumer : public ASTConsumer {
@@ -1088,13 +1115,53 @@ public:
     Visitor visitor(Ctx, analyzer, OnlyPathPrefix, exportUnder);
     visitor.TraverseDecl(Ctx.getTranslationUnitDecl());
 
-    if (!ExportSummaries.empty()) {
+    bool hasErrors = Ctx.getDiagnostics().hasErrorOccurred();
+
+    if (!ExportSummaries.empty() && !hasErrors) {
+      std::set<std::string> exportedFiles;
       std::error_code ec;
       llvm::raw_fd_ostream os(ExportSummaries, ec,
                               llvm::sys::fs::OF_Append |
                                   llvm::sys::fs::OF_Text);
-      if (!ec)
-        analyzer.exportSummaries(os, exportUnder);
+      if (!ec) {
+        analyzer.exportSummaries(os, exportUnder, &exportedFiles);
+      } else {
+        llvm::errs() << "failed to open --export-summaries file "
+                     << ExportSummaries << ": " << ec.message() << "\n";
+      }
+      if (!ExportedFilesOut.empty() && !exportedFiles.empty()) {
+        std::error_code fec;
+        llvm::raw_fd_ostream fos(ExportedFilesOut, fec,
+                                 llvm::sys::fs::OF_Append |
+                                     llvm::sys::fs::OF_Text);
+        if (!fec) {
+          for (const std::string &f : exportedFiles)
+            fos << f << "\n";
+        }
+      }
+    }
+
+    if (!AnalyzedOut.empty() && !hasErrors) {
+      std::set<std::string> analyzed = visitor.analyzedFiles();
+      SourceManager &SM = Ctx.getSourceManager();
+      PresumedLoc mainP =
+          SM.getPresumedLoc(SM.getLocForStartOfFile(SM.getMainFileID()));
+      if (mainP.isValid() && mainP.getFilename()) {
+        std::string mainFile = normalizedPath(mainP.getFilename());
+        if (mainFile.find(OnlyPathPrefix) != std::string::npos ||
+            !analyzed.empty())
+          analyzed.insert(mainFile);
+      }
+      if (!analyzed.empty()) {
+        std::error_code aec;
+        llvm::raw_fd_ostream aos(AnalyzedOut, aec,
+                                 llvm::sys::fs::OF_Append |
+                                     llvm::sys::fs::OF_Text);
+        if (!aec) {
+          for (const std::string &f : analyzed)
+            aos << f << "\n";
+        }
+      }
     }
 
     // Dedupe (template instantiations report the same line many times).

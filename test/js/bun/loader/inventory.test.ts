@@ -910,10 +910,13 @@ const rows: Record<string, readonly Case[]> = {
     ["owner key", "build.module() module", "plain native require"],
     ["owned require", "build.module() module", "resolve is not asked"],
     ["owned require", "build.module() module whose name ends in its owner's query", "resolve is not asked"],
-    ...[
-      ["gives no file of its graph", "the virtual module, one object"],
-      ["gives a file of its graph", "the load's one record", "the load is asked once"],
-    ].map(terms => ["owned require", "build.module() name first", ...terms, "then an import of that key"]),
+    ...["gives no file of its graph", "gives a file of its graph"].map(owned => [
+      "owned require",
+      "build.module() name first",
+      owned,
+      "then an import of that key",
+      "the virtual module, one object, without asking keyOf",
+    ]),
     ...["throw", "rejected promise", "pending promise"].map(kind => [kind, "leaves the next request native"]),
     ["direct calls preserve receiver", "return and thrown object"],
     ["one wrapper is reused", "clearAll", "without marking its original"],
@@ -952,6 +955,7 @@ const rows: Record<string, readonly Case[]> = {
         "byte above 127",
       ],
     ),
+    ["private visibility", "requireWithOwner", "requireUnderKey", "OwnedLoad"],
   ],
   "key-split": [
     ["?-free link", "one record, one evaluation"],
@@ -1106,6 +1110,9 @@ const rows: Record<string, readonly Case[]> = {
     ]),
     ["commonjs answer", "native derivation would drop a name", "keeps that name of the names object"],
     ["require map holds", "published under the key", "exports is the answered value", "key's one record"],
+    ["require map holds", "placed module marked loaded", "matching user onLoad hook", "load is not asked"],
+    ["require map holds", "placed module not marked loaded", "matching user onLoad hook", "load is not asked"],
+    ["require map holds", "plain-object require.cache entry", "require returns its exports", "import ignores it"],
     ["rs matrix", "import/publish/before-load/namespace/loaded"],
     ["require map holds", "require in progress", "filled in place"],
     ["rs matrix", "import/publish/before-load/namespace/not-loaded"],
@@ -1148,6 +1155,36 @@ const rows: Record<string, readonly Case[]> = {
       "not at the answer or at a require",
       "once",
     ]),
+    [
+      "carrier N2 table text and data during Fetching/Pending",
+      "invalid JSON table-data",
+      "rejects the outer import before originalRelease",
+    ],
+    ...["success", "delete-success"].map(mode => [
+      "carrier N2 table text and data during Fetching/Pending",
+      `lazy CommonJS-text ${mode}`,
+      "appends the captured module to parent.children once",
+      "does not resurrect a deleted cache entry",
+    ]),
+    ...["throw", "delete-throw"].map(mode => [
+      "carrier N2 table text and data during Fetching/Pending",
+      `lazy CommonJS-text ${mode}`,
+      "preserves partial exports on the loaded module",
+      "identical body error before originalRelease",
+      "without another load or evaluation",
+    ]),
+    [
+      "carrier N2 FileRead boundary",
+      "table.load returns null",
+      "leaves the outer import pending until originalRelease",
+    ],
+    [
+      "compiled-builtin Condition 2",
+      "plain-named embedded CommonJS import and require",
+      "bypass a catch-all user onLoad hook",
+      "live null-answering table",
+      "embedded runner and a keyed module",
+    ],
   ],
   "own-hooks": [
     ...[

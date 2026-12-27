@@ -1015,20 +1015,13 @@ describe.concurrent("request-local origin and table lifetime", () => {
     });
   }
 
-  // An owned require reaches the owner's key of v.mjs first, a build.module() name that a user hook answers, and then
-  // the host imports that key. JSC keeps one record per key, so both get one object: the module where the owner's load
-  // gives no file of its graph that key, as natively, and where it does, the record that loadKey made under the key,
-  // with the load's table not asked again.
-  for (const [owns, owned, keyOf, gets] of [
-    [false, "which the owner's load gives no file of its graph", "() => null", "the virtual module, one object"],
-    [
-      true,
-      "which the owner's load gives a file of its graph",
-      'path => (path === h.at("v.mjs") ? h.key("v.mjs") : null)',
-      "the load's one record, and the load is asked once",
-    ],
+  // An owned require reaches the owner's key of v.mjs first, a pre-registered build.module() name that a user hook
+  // answers, and then the host imports that key. Neither keyOf nor load is asked; both requests get the virtual module.
+  for (const [owned, keyOf] of [
+    ["which the owner's load gives no file of its graph", "() => null"],
+    ["which the owner's load gives a file of its graph", 'path => (path === h.at("v.mjs") ? h.key("v.mjs") : null)'],
   ] as const) {
-    test(`an owned require that reaches the owner's key of a build.module() name first, ${owned}, and then an import of that key get ${gets}`, async () => {
+    test(`an owned require that reaches the owner's key of a build.module() name first, ${owned}, and then an import of that key get the virtual module, one object, without asking keyOf`, async () => {
       const setup = String.raw`Bun.plugin({ name: "virtual", setup(build) {
         build.module(h.key("v.mjs"), () => ({ exports: { default: { from: "virtual" } }, loader: "object" }));
         build.onResolve({ filter: /request\.cjs$/ }, args => { h.note("virtual", args); return { path: h.key("v.mjs") }; });
@@ -1042,17 +1035,16 @@ describe.concurrent("request-local origin and table lifetime", () => {
          ${report} });`,
         `${setup}
          const loads = [];
-         h.table(loader, { load: (key, user) => (loads.push(key), user), keyOf: ${keyOf} });
+         const keyOfs = [];
+         const chooseKey = ${keyOf};
+         h.table(loader, { load: (key, user) => (loads.push(key), user), keyOf: path => (keyOfs.push(path), chooseKey(path)) });
          const required = h.own(loader, h.key("entry.mjs"), h.native, "./request.cjs", h.esGraph(loader)).default;
          const imported = (await import(h.key("v.mjs"))).default;
-         ${report}, routes: h.routes, graph: h.graph, loads }, loader);`,
+         ${report}, routes: h.routes, graph: h.graph, loads, keyOfs }, loader);`,
       );
       const hooks = [hook("virtual", "./request.cjs", "<dir>/entry.mjs")];
       const native = { required: "virtual", imported: "virtual", url: null, same: true, hooks };
-      // The load's record is the file at the key's plain path that loadKey compiled under the key.
-      const loadRecord = { required: "file", imported: "file", url: `file://<dir>/v.mjs?${QUERY}` };
-      const graph = owns ? [{ key: `<dir>/v.mjs?${QUERY}`, nativePlaceholder: false }] : [];
-      finish(twin, cap, native, { ...native, ...(owns ? loadRecord : {}), routes: [], graph, loads: [] });
+      finish(twin, cap, native, { ...native, routes: [], graph: [], loads: [], keyOfs: [] });
     });
   }
 
@@ -1908,5 +1900,85 @@ describe.concurrent("an owned requireUnderKey once its table is dropped", () => 
     finish(twin, cap, native, native);
   });
 });
+
+test.concurrent(
+  "private visibility keeps requireWithOwner, requireUnderKey and OwnedLoad methods out of thrown stacks",
+  async () => {
+    const { twin, cap } = await pair(
+      {
+        "owner.cjs": "exports.require = require;",
+        "boom.cjs": 'throw new Error("owned-hop-boom");',
+        "boom.mjs": 'export {}; throw new Error("direct-hop-boom");',
+      },
+      `const o = h.native("./owner.cjs");
+       let stack = "";
+       try { o.require("./boom.cjs"); } catch (error) { stack = String(error.stack ?? ""); }
+       h.emit({ hasBoom: stack.includes("owned-hop-boom") && stack.includes("boom.cjs"), loaderFrames: [] });`,
+      `const o = h.native("./owner.cjs");
+       const cjsKey = h.key("boom.cjs");
+       const esKey = h.key("boom.mjs");
+       h.table(loader, {
+         resolve: specifier => (specifier === "./boom.cjs" ? { key: cjsKey } : specifier === "./boom.mjs" ? { key: esKey } : null),
+       });
+       const meta = {
+         withOwner: [loader.requireWithOwner.name, loader.requireWithOwner.length],
+         underKey: [loader.requireUnderKey.name, loader.requireUnderKey.length],
+       };
+       const runCase = fn => {
+         try { fn(); return ""; } catch (error) { return String(error.stack ?? ""); }
+       };
+       const compileBody = (key, source, mod) => {
+         const compiled = loader.compileCommonJS({
+           key,
+           source,
+           loader: "js",
+           reach: "require",
+           wrapper: loader.moduleWrapper(),
+         });
+         return Function.prototype.bind.call(compiled.fn, mod.exports, mod.exports, o.require, mod, h.at("boom.cjs"), h.at("."));
+       };
+       const ownedStack = runCase(() =>
+         h.own(loader, h.key("owner.cjs"), o.require, "./boom.cjs", (answered, load) =>
+           load.requireUnderKey(answered, () => ({
+             loader: "js",
+             evaluate: mod => compileBody(answered, 'throw new Error("owned-hop-boom");', mod),
+           })),
+         ),
+       );
+       const directStack = runCase(() =>
+         loader.requireUnderKey(esKey, loader.requireStep(h.at("boom.mjs"))),
+       );
+       const firstStack = runCase(() =>
+         h.own(loader, h.key("owner.cjs"), o.require, "./boom.cjs", (answered, load) => {
+           const mod = loader.makeModuleRecord(answered, null);
+           o.require.cache[answered] = mod;
+           return load.firstCommonJS(mod, compileBody(answered, 'throw new Error("first-hop-boom");', mod));
+         }),
+       );
+       const forbidden = /\\b(?:requireWithOwner|requireUnderKey|firstCommonJS|cachedCommonJS|noChild)\\b/;
+       const loaderFrames = [ownedStack, directStack, firstStack].flatMap(s =>
+         s.split("\\n").slice(1).filter(line => forbidden.test(line)),
+       );
+       h.emit({
+         meta,
+         hasBoom:
+           ownedStack.includes("owned-hop-boom") && ownedStack.includes("boom.cjs") &&
+           directStack.includes("direct-hop-boom") && directStack.includes("boom.mjs") &&
+           firstStack.includes("first-hop-boom") && firstStack.includes("boom.cjs"),
+         loaderFrames,
+       }, loader);`,
+    );
+    finish(
+      twin,
+      cap,
+      { hasBoom: true, loaderFrames: [] },
+      {
+        meta: { withOwner: ["requireWithOwner", 4], underKey: ["requireUnderKey", 2] },
+        hasBoom: true,
+        loaderFrames: [],
+      },
+    );
+  },
+);
 
 require("./hook-answer-matrix").hookAnswerCells("owned-load");

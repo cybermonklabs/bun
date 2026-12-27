@@ -158,11 +158,11 @@ JSOwnedLoad* JSOwnedLoad::create(Zig::GlobalObject* globalObject, const OwnedLoa
     if (!structure) {
         auto* prototype = constructEmptyObject(globalObject);
         tables.ownedLoadPrototype().set(vm, globalObject, prototype);
-        prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "require"_s), 0, ownedRequire, ImplementationVisibility::Public, NoIntrinsic, 0);
-        prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "requireUnderKey"_s), 2, ownedUnderKey, ImplementationVisibility::Public, NoIntrinsic, 0);
-        prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "firstCommonJS"_s), 2, ownedFirst, ImplementationVisibility::Public, NoIntrinsic, 0);
-        prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "cachedCommonJS"_s), 2, ownedCached, ImplementationVisibility::Public, NoIntrinsic, 0);
-        prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "noChild"_s), 0, ownedNoChild, ImplementationVisibility::Public, NoIntrinsic, 0);
+        prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "require"_s), 0, ownedRequire, ImplementationVisibility::Private, NoIntrinsic, 0);
+        prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "requireUnderKey"_s), 2, ownedUnderKey, ImplementationVisibility::Private, NoIntrinsic, 0);
+        prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "firstCommonJS"_s), 2, ownedFirst, ImplementationVisibility::Private, NoIntrinsic, 0);
+        prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "cachedCommonJS"_s), 2, ownedCached, ImplementationVisibility::Private, NoIntrinsic, 0);
+        prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "noChild"_s), 0, ownedNoChild, ImplementationVisibility::Private, NoIntrinsic, 0);
         structure.set(vm, globalObject, Structure::create(vm, globalObject, prototype, TypeInfo(ObjectType, StructureFlags), info()));
     }
     auto* cell = new (NotNull, allocateCell<JSOwnedLoad>(vm)) JSOwnedLoad(vm, structure.get());
@@ -287,6 +287,22 @@ static JSValue ownedIdOfTarget(Zig::GlobalObject* globalObject, OwnedRequire& ow
     return {};
 }
 
+static JSValue ownedIdOfAnsweredKey(Zig::GlobalObject* globalObject, const String& key, const std::optional<ResolvedFile>& file)
+{
+    auto& vm = globalObject->vm();
+    if (!file)
+        return jsString(vm, key);
+    auto& tables = globalObject->m_loadTables;
+    size_t query = tables.queryStart(key);
+    ASSERT(query != notFound);
+    String path = file->path.toWTFString();
+    if (path.contains('?') || StringView(key).left(query) == path)
+        return jsString(vm, key);
+    String id = makeString(path, StringView(key).substring(query));
+    tables.recordMadeKey(id);
+    return jsString(vm, id);
+}
+
 JSValue resolveOwnedRequire(Zig::GlobalObject* globalObject, OwnedRequire& owned, JSValue specifierValue, JSValue fromValue, RequirePaths paths)
 {
     if (!fromValue.isString())
@@ -332,16 +348,18 @@ JSValue resolveOwnedRequire(Zig::GlobalObject* globalObject, OwnedRequire& owned
             bool answeredFileKey = paths && isAnsweredFileKey(globalObject, key, owned.queries.span());
             RETURN_IF_EXCEPTION(scope, {});
             if (answeredFileKey) {
-                auto target = resolveRequireUnderPaths(globalObject, key, resolving, from, user, *paths);
+                std::optional<ResolvedFile> file;
+                auto target = resolveRequireUnderPaths(globalObject, key, resolving, from, user, *paths, &file);
                 RETURN_IF_EXCEPTION(scope, {});
                 if (!target)
-                    return jsString(vm, key);
+                    return ownedIdOfAnsweredKey(globalObject, key, file);
                 RELEASE_AND_RETURN(scope, ownedIdOfTarget(globalObject, owned, *target));
             }
             std::optional<NativeResolution> request;
-            rejectMissingFileKey(globalObject, key, owned.queries.span(), resolving, from, user, true, paths, request);
+            std::optional<ResolvedFile> file;
+            rejectMissingFileKey(globalObject, key, owned.queries.span(), resolving, from, user, true, paths, request, &file);
             RETURN_IF_EXCEPTION(scope, {});
-            return jsString(vm, key);
+            return ownedIdOfAnsweredKey(globalObject, key, file);
         }
     }
 
@@ -507,6 +525,12 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
         RETURN_IF_EXCEPTION(scope, {});
     }
     return JSValue::encode(result);
+}
+
+JSValue createBunLoaderRequireWithOwner(Zig::GlobalObject* globalObject)
+{
+    // Private visibility keeps bun:loader's forwarding hop out of extension error stacks (default stackTraceLimit = 10).
+    return JSFunction::create(globalObject->vm(), globalObject, 4, "requireWithOwner"_s, jsBunLoader_requireWithOwner, ImplementationVisibility::Private);
 }
 
 }

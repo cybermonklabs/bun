@@ -1733,7 +1733,7 @@ std::optional<JSC::SourceCode> createCommonJSModule(
         sourceOrigin = sourceProvider->sourceOrigin();
         if (takes) {
             moduleObject->sourceCode = JSC::SourceCode(WTF::move(sourceProvider));
-            globalObject->requireBinderTookResult(moduleObject);
+            globalObject->requireBinderTookResult(moduleObject, loadTableId && !ownRead ? Zig::GlobalObject::RequireBinderTake::TableTextOrData : Zig::GlobalObject::RequireBinderTake::FileRead);
         } else {
             moduleObject = createRequireMapModule(globalObject, graph, requireMap, requireMapKey, sourceURL, JSC::SourceCode(WTF::move(sourceProvider)));
             RETURN_IF_EXCEPTION(scope, {});
@@ -1760,7 +1760,7 @@ JSC::JSSourceCode* createCommonJSAnswerModule(Zig::GlobalObject* globalObject, J
     RETURN_IF_EXCEPTION(scope, nullptr);
     if (binder) {
         binder->setCommonJSAnswer(vm, exports, names, ignoreESModuleAnnotation);
-        globalObject->requireBinderTookResult(binder, true);
+        globalObject->requireBinderTookResult(binder, Zig::GlobalObject::RequireBinderTake::CommonJSAnswer);
         return JSSourceCode::create(vm, requiredCommonJSModuleSource(key));
     }
     MarkedArgumentBuffer roots;
@@ -1777,19 +1777,26 @@ JSC::JSSourceCode* createCommonJSAnswerModule(Zig::GlobalObject* globalObject, J
         RETURN_IF_EXCEPTION(scope, );
         auto* mapped = entry ? dynamicDowncast<JSCommonJSModule>(entry) : nullptr;
         JSCommonJSModule* module = nullptr;
+        bool preserveLoaded = false;
         if (mapped) {
             JSValue currentExports = mapped->exportsObject();
             RETURN_IF_EXCEPTION(scope, );
-            module = currentExports == exports
-                ? mapped
-                : JSCommonJSModule::create(globalObject, keyString, constructEmptyObject(globalObject), false, JSValue());
-            RETURN_IF_EXCEPTION(scope, );
+            if (currentExports == exports) {
+                module = mapped;
+                preserveLoaded = !mapped->placedByRequire && mapped->sourceCode.isNull();
+            } else {
+                module = JSCommonJSModule::create(globalObject, keyString, constructEmptyObject(globalObject), false, JSValue());
+                RETURN_IF_EXCEPTION(scope, );
+            }
         } else {
             module = createRequireMapModule(globalObject, nullptr, map, keyString, moduleKey.string(), JSC::SourceCode());
             RETURN_IF_EXCEPTION(scope, );
         }
         Strong<JSCommonJSModule> keptModule(vm, module);
+        bool priorLoaded = module->hasEvaluated;
         module->setCommonJSAnswer(vm, exports, names, ignoreESModuleAnnotation);
+        if (preserveLoaded)
+            module->hasEvaluated = priorLoaded;
         module->toSyntheticSource(globalObject, moduleKey, exportNames, exportValues);
         RETURN_IF_EXCEPTION(scope, );
     },
@@ -1928,7 +1935,7 @@ std::optional<JSC::SourceCode> createCommonJSModule(
 
     if (takesText(moduleObject, binder)) {
         moduleObject->sourceCode = JSC::SourceCode(WTF::move(sourceProvider));
-        globalObject->requireBinderTookResult(moduleObject);
+        globalObject->requireBinderTookResult(moduleObject, Zig::GlobalObject::RequireBinderTake::FileRead);
     } else if (!moduleObject) {
         moduleObject = createRequireMapModule(globalObject, graph, requireMap, requireMapKey, sourceURL, JSC::SourceCode(WTF::move(sourceProvider)));
         RETURN_IF_EXCEPTION(scope, {});

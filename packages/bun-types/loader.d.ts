@@ -103,6 +103,9 @@ declare module "bun:loader" {
    * A present native cache entry bypasses the callback. Otherwise `loadKey` receives the resolved file key and a
    * selector; its original result, including undefined, is returned. Selected operations apply child effects at
    * their native point. A later callback throw neither replays nor reverses them.
+   * An answered file key reached through a symlink uses the resolved real path with its load query when that path
+   * holds no `?`, including the same-file `options.paths` case. Bun records that name as a made key.
+   * A table answers the real-path key for a file whose real path holds `?`.
    *
    * Without a successful selection, only the exact marked module made or reused by Bun's cache writer supplies a
    * default child. Unmarked incidental records supply none. Explicit no-child and namespace selections take precedence.
@@ -152,13 +155,17 @@ declare module "bun:loader" {
    * | Direct require | Its own published target | The target takes the answer. |
    * | A require's binder fetch | The require's exact record before its fetch | The binder takes the answer. |
    * | Import with a qualifying take | Its exact captured JavaScript entry, during its live fetch | A deferred bridge reads the cache at record making, even if empty. |
-   * | Other import | A cached module with matching exports at record making | That exact module. |
+   * | Other import | A cached module with matching exports at record making | That exact module; a record that Bun's own `require` placed, or whose body Bun has not run yet, is marked loaded, and any other record (including one user code made or {@link makeModuleRecord} made) keeps its `loaded`. |
    * | Other import | A cached module with different exports at record making | A separate record; cache, exports and loaded stay unchanged. |
    * | Other import | No cached module at record making | A new module published under the key. |
    *
-   * Placement before or during `load`, including nested loads, does not itself select a record.
-   * Ordinary pre-table reuse remains separate and may avoid `load`. Only a qualifying CommonJS-answer take can
-   * replace a table's own answer after `load`; CommonJS text, data and handler takes do not qualify.
+   * For an import of an unmade key, the order is the user's `onLoad` hooks, then a real `Module` already in Bun's
+   * require cache (plain objects are ignored and run the file), then `table.load`. A matching user `onLoad` hook wins
+   * directly without asking `table.load` and leaves the placed module unchanged; with no matching hook, the placed
+   * module binds or fails before `table.load` is asked. Placement during `load`, including nested loads, does not
+   * itself select a record; an unmarked adopted record with no source stays unloaded, so a later fresh import fails as
+   * native does. Ordinary pre-table reuse remains separate and may avoid `load`. Only a qualifying CommonJS-answer
+   * take can replace a table's own answer after `load`; CommonJS text, data and handler takes do not qualify.
    * A typed entry, provisional root without an entry, removed replacement entry or retired lease receives no other
    * entry's take. An already-captured live entry can still receive its own take after removal.
    * Only load tables may answer this shape; invalid namespaces refuse before loading.
@@ -295,15 +302,14 @@ declare module "bun:loader" {
      * gets what Bun's own `require` gives for that asset, one asset per key and type. For a key whose CommonJS body the
      * loader has run itself, `load` may answer the commonjs shape of {@link TableAnswer}.
      *
-     * Bun does not ask about a key that is the name of a `build.module()` or `mock.module()` module, unless a load
-     * made the key or `keyOf` gives it for its plain path: that module serves the key for every request, also where it
-     * ends in one of `queries`, as in Bun's own load, and the module's own imports and `require` resolve as Bun's own
-     * do. A `resolve` answer that is such a name when `resolve` answers makes no key, and that module serves it whatever
-     * `keyOf` gives (see `resolve`). A key that a load
-     * made or that this load gives a file of its graph stays the load's, whatever module a user registered under that
-     * name, before or after. Bun decides once for such a key, at its first fetch or `require`, and keeps the
-     * decision for the realm, also once this table is dropped. Nor does Bun ask again about a key that a load made
-     * while it keeps the record that a request of the key made (see {@link registerLoad}).
+     * Bun does not ask about a key that is the name of a `build.module()` or `mock.module()` module unless a load
+     * already made the key: that module serves the key for every request without calling `keyOf` or `load`, also where
+     * the name ends in one of `queries`, as in Bun's own load, and the module's own imports and `require` resolve as
+     * Bun's own do. A `resolve` answer that is such a name when `resolve` answers makes no key, and that module serves
+     * it without calling `keyOf` (see `resolve`). A key that a load already made stays the load's, whatever module a
+     * user registers under that name afterward. Bun decides once for such a key, at its first fetch or `require`, and
+     * keeps the decision for the realm, also once this table is dropped. Nor does Bun ask again about a key that a load
+     * made while it keeps the record that a request of the key made (see {@link registerLoad}).
      */
     load(key: string, user: Contents | null, text: number): TableAnswer | null;
 
@@ -342,11 +348,10 @@ declare module "bun:loader" {
 
     /**
      * The key of a plain path in this load's graph, or null outside it. A saved builtin extension handler asks when
-     * its filename argument differs from the bound record's own path. Bun asks about the plain path of a key under one
-     * of `queries` that is the name of a `build.module()` or `mock.module()` module, which serves it when the answer is
-     * not that key (see `load`). An owned require asks about the file that its caller's `options.paths` resolve to
-     * when that file is not its answered key's own (see `resolve`); a key it gives must end in one of `queries` and
-     * have that file as its plain path.
+     * its filename argument differs from the bound record's own path. An owned require asks about the file that its
+     * caller's `options.paths` resolve to when that file is not its answered key's own (see `resolve`); a key it gives
+     * must end in one of `queries` and have that file as its plain path. A pre-registered `build.module()` or
+     * `mock.module()` name is never offered to `keyOf`.
      */
     keyOf(path: string): string | null;
 
@@ -398,9 +403,12 @@ declare module "bun:loader" {
    * whatever `module.loaded` says, or one that is not marked loaded and holds no text, and no hook decides the import,
    * the import reads the file for itself, still asking no table, as Bun's own import of the file does: a CommonJS
    * result gets that record, which fails the import and leaves Bun's require cache where it is not marked loaded and
-   * holds no text, and any other result is the import's own module. A record that user code made and filled, and put
-   * in `require.cache`, answers as any other record does. An answer that made the record, a hook's or a load's, and a
-   * later writer of it, such as `mock.module()` or `module._compile()`, leave the import that record.
+   * holds no text, and any other result is the import's own module. A record that user code made and put in
+   * `require.cache` before an import of an unmade key follows the same native order: a matching user `onLoad` hook
+   * wins without asking the table and leaves the placed module unchanged, and with no matching hook the placed module
+   * binds or fails without asking the table; a plain object in `require.cache` is ignored by `import`. An answer that
+   * made the record, a hook's or a load's, and a later writer of it, such as `mock.module()` or `module._compile()`,
+   * leave the import that record.
    */
   export function registerLoad(table: LoadTable): () => void;
 
@@ -604,7 +612,8 @@ declare module "bun:loader" {
    * Bun's own module record for the key's plain path, with Bun's own `id`, `filename` and `parent`, bound to the live
    * load that holds the key's query; it throws for a key that no live load holds. Bun's own `_compile` and
    * `Module._extensions` handlers called on the record run under the key: `table.compiled` first, then
-   * `table.require(key)` as the body's `require`. Once the load is dropped, the record is Bun's own.
+   * `table.require(key)` as the body's `require`. Once the load is dropped, the record is Bun's own. Because this
+   * record is neither placed by `require` nor holds source, CommonJS-answer adoption keeps its `loaded`.
    */
   export function makeModuleRecord(key: string, parent: NodeJS.Module | null): NodeJS.Module;
 

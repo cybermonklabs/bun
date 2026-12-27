@@ -81,5 +81,6 @@ JSC::JSValue resolveOwnedRequire(Zig::GlobalObject*, OwnedRequire&, JSC::JSValue
 
 JSC_DECLARE_HOST_FUNCTION(jsBunLoader_nativeOnlyResolveHook);
 JSC_DECLARE_HOST_FUNCTION(jsBunLoader_requireWithOwner);
+JSC::JSValue createBunLoaderRequireWithOwner(Zig::GlobalObject*);
 
 }

@@ -999,8 +999,9 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         if (binderParameters)
             globalObject->m_requireBinderFrames = frame.prev;
     });
-    // Only an undecided require performs the explicit native read; a consumed decision leaves refetch to the loader.
-    if (!decisionConsumed && binderParameters && (globalObject->m_loadTables.tableOfKey(keyString) || globalObject->m_loadTables.isOwnedKey(keyString))) {
+    bool pendingConsumedFetch = decisionConsumed && capturedEntry
+        && capturedEntry->ensureFetchPromise(globalObject)->status() == JSC::JSPromise::Status::Pending;
+    if (binderParameters && (!decisionConsumed || pendingConsumedFetch) && (globalObject->m_loadTables.tableOfKey(keyString) || globalObject->m_loadTables.isOwnedKey(keyString))) {
         JSC::VM::SynchronousModuleQueue queue;
         queue.prev = vm.m_synchronousModuleQueue;
         vm.m_synchronousModuleQueue = &queue;
@@ -1008,8 +1009,24 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         if (!scope.exception())
             JSC::JSModuleLoader::drainSynchronousModuleQueue(globalObject);
         vm.m_synchronousModuleQueue = queue.prev;
-        RETURN_IF_EXCEPTION(scope, {});
-        if (frame.tookResult) {
+        if (auto* exception = scope.exception(); exception && vm.isTerminationException(exception)) [[unlikely]]
+            return {};
+        bool capturedEntryPending = capturedEntry
+            && capturedEntry == loader->getRegisteredMayBeNull(key, JSC::ScriptFetchParameters::Type::JavaScript)
+            && capturedEntry->status() == JSC::ModuleRegistryEntry::Status::Fetching
+            && capturedEntry->ensureFetchPromise(globalObject)->status() == JSC::JSPromise::Status::Pending;
+        if (auto* exception = scope.exception()) {
+            if (!capturedEntryPending)
+                return {};
+            JSValue error = exception->value();
+            (void)scope.tryClearException();
+            fetched = JSC::JSPromise::create(vm, globalObject->promiseStructure());
+            fetched->rejectAsHandled(vm, error);
+        }
+        bool fetchRejected = fetched && fetched->status() == JSC::JSPromise::Status::Rejected;
+        bool completesPendingImport = frame.took == Zig::GlobalObject::RequireBinderTake::TableTextOrData && capturedEntryPending;
+        if (!fetchRejected && frame.took != Zig::GlobalObject::RequireBinderTake::None && !completesPendingImport
+            && (!decisionConsumed || frame.took == Zig::GlobalObject::RequireBinderTake::CommonJSAnswer)) {
             requireRecord->load(vm, globalObject);
             RETURN_IF_EXCEPTION(scope, {});
             return JSValue::encode(requireRecord);
@@ -1081,9 +1098,7 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         }
     }
 
-    // CommonJS.ts requireResolved and requireESMFromHijackedExtension take the record itself as a CommonJS module
-    // whose body ran.
-    if (frame.tookResult)
+    if (frame.took != Zig::GlobalObject::RequireBinderTake::None)
         return JSValue::encode(requireRecord);
 
     auto* ns = record->getModuleNamespace(globalObject, false);
@@ -3902,12 +3917,12 @@ static JSC::JSPromise* resolvedInternalPromise(JSC::JSGlobalObject* globalObject
     return promise;
 }
 
-void GlobalObject::requireBinderTookResult(Bun::JSCommonJSModule* record, bool commonJSAnswer)
+void GlobalObject::requireBinderTookResult(Bun::JSCommonJSModule* record, RequireBinderTake kind)
 {
     for (auto* frame = m_requireBinderFrames; frame; frame = frame->prev) {
         if (frame->record == record) {
-            frame->tookResult = true;
-            if (commonJSAnswer && frame->capturedEntry)
+            frame->took = kind;
+            if (kind == RequireBinderTake::CommonJSAnswer && frame->capturedEntry)
                 m_keyedFetchIndex->took(frame->capturedEntry, m_loadTables.nextOrder());
             return;
         }

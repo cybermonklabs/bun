@@ -18,8 +18,17 @@ const repo = resolve(import.meta.dirname, "../..");
 const args = process.argv.slice(2);
 const sIdx = args.indexOf("--summaries");
 const summaryFile = sIdx !== -1 ? args[sIdx + 1] : join(repo, "build/debug/jsc-exception-lint/bun-summaries.tsv");
-if (!existsSync(summaryFile)) {
-  console.error(`missing ${summaryFile}; run scripts/jsc-exception-lint/run.ts first`);
+const completionFile = `${summaryFile}.complete`;
+const SUMMARY_COMPLETE_VERSION = "2\n";
+if (
+  !existsSync(summaryFile) ||
+  !existsSync(completionFile) ||
+  readFileSync(completionFile, "utf8") !== SUMMARY_COMPLETE_VERSION
+) {
+  console.error(
+    `summary "${summaryFile}" has no matching completion witness "${completionFile}"; recompute with:\n` +
+      "  bun scripts/jsc-exception-lint/run.ts --webkit",
+  );
   process.exit(1);
 }
 

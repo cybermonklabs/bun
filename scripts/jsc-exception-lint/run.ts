@@ -12,7 +12,7 @@
 //   --webkit-rounds <n>  summary passes over JavaScriptCore (default 3). Each pass
 //                        resolves one more level of cross-file calls.
 //   --no-summaries       skip the whole-project summary passes (faster, more false positives)
-//   --reuse-summaries    skip the Bun summary pass and import the one from the previous run
+//   --reuse-summaries    skip the Bun summary pass and import the previous complete run
 //   --kind <k>[,<k>]     only print these kinds (pending-call, thrown-call, unchecked-exit,
 //                        scope-while-pending, maybe-thrown-call). maybe-thrown-call is
 //                        hidden unless asked for: it marks a call made after a helper
@@ -26,22 +26,25 @@
 // Summaries: functions defined in another translation unit cannot be analyzed
 // from their call site. Two export passes (JavaScriptCore sources, then Bun's
 // bindings) record each function's effect on the exception state in a .tsv,
-// which the final pass imports. The JavaScriptCore summaries are cached in the
-// build dir keyed by the WebKit version and only recomputed with --webkit.
+// which the final pass imports. Summary caches require a matching completion
+// witness and are recomputed if missing or mismatched. Nonzero shards fail
+// the run and save partial outputs under build/debug/jsc-exception-lint/failed-shards-*.
 
 import { spawn } from "bun";
 import {
   copyFileSync,
   existsSync,
+  mkdtempSync,
   mkdirSync,
   readFileSync,
   readdirSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { cpus } from "node:os";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 
 const repo = resolve(import.meta.dirname, "../..");
 const toolDir = import.meta.dirname;
@@ -150,23 +153,25 @@ async function buildTool(): Promise<string> {
   return bin;
 }
 
-type Entry = { directory: string; arguments?: string[]; command?: string; file: string };
+type Entry = { directory: string; arguments?: string[]; command?: string; file: string; output?: string };
 
 function loadCompileCommands(dir: string): Entry[] {
   return JSON.parse(readFileSync(join(dir, "compile_commands.json"), "utf8"));
 }
 
-// The individual bindings .cpp files, plus the unified sources that are the
-// only compile entries for src/jsc/modules, src/runtime/bake and friends.
+// Real build TUs (unified bundles + standalone sources) rather than the
+// clangd-only per-file entries for already-bundled sources, which omit PCH
+// and bundle context.
 function bunSourceFiles(entries: Entry[]): string[] {
+  const hasUnifiedBindings = entries.some(e => e.file.includes("/unified/UnifiedSource-src_jsc_bindings"));
   return entries
-    .map(e => e.file)
-    .filter(f => f.endsWith(".cpp"))
-    .filter(
-      f =>
-        f.includes("/src/jsc/bindings/") ||
-        (f.includes("/unified/UnifiedSource-src_") && !f.includes("-src_jsc_bindings")),
-    );
+    .filter(e => e.file.endsWith(".cpp"))
+    .filter(e => {
+      if (e.file.includes("/unified/UnifiedSource-src_")) return true;
+      if (!e.file.includes("/src/jsc/bindings/")) return false;
+      return !hasUnifiedBindings || e.output !== undefined || (e.arguments?.includes("-o") ?? false);
+    })
+    .map(e => e.file);
 }
 
 // Generated C++ (ZigGeneratedClasses.cpp, JSSink.cpp, ...). Summarized so
@@ -176,8 +181,50 @@ function generatedSourceFiles(entries: Entry[]): string[] {
   return entries.map(e => e.file).filter(f => f.endsWith(".cpp") && f.includes("/codegen/"));
 }
 
-// Run the tool over `files` in parallel shards. Returns the concatenated stdout.
-async function shardRun(bin: string, ccDir: string, files: string[], extra: string[], label: string): Promise<string> {
+type ShardResult = { code: number; stdout: string; stderr: string; files: string[] };
+
+function spillArtifacts(label: string, outputs: ShardResult[], extra: string[]): string {
+  const artifacts = mkdtempSync(join(outDir, "failed-shards-"));
+  const manifest = outputs.map((r, i) => {
+    const stdout = join(artifacts, `${i}.partial.stdout`);
+    const stderr = join(artifacts, `${i}.stderr`);
+    writeFileSync(stdout, r.stdout);
+    writeFileSync(stderr, r.stderr);
+    let summaries: string | undefined;
+    for (const arg of extra) {
+      if (!arg.startsWith("--export-summaries=")) continue;
+      const file = arg.slice("--export-summaries=".length).replace("{shard}", String(i));
+      if (existsSync(file)) {
+        summaries = join(artifacts, `${i}.partial.tsv`);
+        copyFileSync(file, summaries);
+      }
+    }
+    return {
+      shard: i,
+      status: r.code === 0 ? "ok" : "failed",
+      files: r.files,
+      exitCode: r.code,
+      stdout,
+      stderr,
+      ...(summaries ? { summaries } : {}),
+    };
+  });
+  writeFileSync(
+    join(artifacts, "manifest.json"),
+    JSON.stringify({ complete: false, phase: label, shards: manifest }, null, 2),
+  );
+  return artifacts;
+}
+
+// Run the tool over `files` in parallel shards; throws after saving partial
+// outputs if any shard exits nonzero.
+async function shardRun(
+  bin: string,
+  ccDir: string,
+  files: string[],
+  extra: string[],
+  label: string,
+): Promise<{ stdout: string; outputs: ShardResult[] }> {
   const shards: string[][] = Array.from({ length: Math.min(jobs, files.length) }, () => []);
   files.forEach((f, i) => shards[i % shards.length].push(f));
   let done = 0;
@@ -186,18 +233,43 @@ async function shardRun(bin: string, ccDir: string, files: string[], extra: stri
     shards.map(async (shard, i) => {
       const r = await run([bin, "-p", ccDir, ...extra.map(a => a.replace("{shard}", String(i))), ...shard]);
       done += shard.length;
-      if (r.code !== 0 && !r.stdout) console.error(`[${label}] shard ${i} exited ${r.code}: ${r.stderr.slice(-2000)}`);
-      return r.stdout;
+      if (r.code !== 0) {
+        console.error(`[${label}] shard ${i} failed (files: ${JSON.stringify(shard)}, exit code ${r.code})`);
+      } else if (r.stderr) {
+        console.error(`[${label}] shard ${i} stderr:`);
+      }
+      if (r.stderr) process.stderr.write(r.stderr.endsWith("\n") ? r.stderr : `${r.stderr}\n`);
+      return { ...r, files: shard };
     }),
   );
+  const failed = outputs.filter(r => r.code !== 0);
+  if (failed.length) {
+    const artifacts = spillArtifacts(label, outputs, extra);
+    throw new Error(
+      `[${label}] incomplete: ${outputs
+        .map((r, i) => ({ r, i }))
+        .filter(({ r }) => r.code !== 0)
+        .map(({ r, i }) => `shard ${i} (files: ${JSON.stringify(r.files)}, exit code ${r.code})`)
+        .join("; ")}; partial output and full diagnostics: ${artifacts}`,
+    );
+  }
   console.error(`[${label}] ${done} files in ${((Date.now() - started) / 1000).toFixed(0)}s`);
-  return outputs.join("");
+  return { stdout: outputs.map(r => r.stdout).join(""), outputs };
+}
+
+// Versioned sidecar written only after all shards succeed and merge completes;
+// legacy or mismatched summary files are untrusted and recomputed.
+const SUMMARY_COMPLETE_VERSION = "2\n";
+
+function completeMarker(file: string): string {
+  return `${file}.complete`;
 }
 
 // Merge per-shard summary files. "unknown" rows are leaves the analysis had
 // to guess (no body anywhere); the most frequent ones are printed so they can
 // be added to nothrow.txt or covered by another summary pass.
-function mergeTsv(dir: string, out: string, label: string) {
+function mergeTsv(dir: string, out: string, label: string, markComplete = false) {
+  rmSync(completeMarker(out), { force: true });
   const lines = new Set<string>();
   const unknown = new Map<string, number>();
   for (const f of readdirSync(dir)) {
@@ -218,6 +290,65 @@ function mergeTsv(dir: string, out: string, label: string) {
     console.error(`[${label}] most frequent callees without a known body (guessed as may-throw):`);
     for (const [k, n] of top) console.error(`  ${String(n).padStart(5)}  ${k}`);
   }
+  if (markComplete) writeFileSync(completeMarker(out), SUMMARY_COMPLETE_VERSION);
+}
+
+function reusableSummaries(file: string): boolean {
+  const marker = completeMarker(file);
+  return existsSync(file) && existsSync(marker) && readFileSync(marker, "utf8") === SUMMARY_COMPLETE_VERSION;
+}
+
+function unifiedRelativeSources(unifiedFile: string, roots: string[]): string[] {
+  if (!existsSync(unifiedFile)) return [];
+  const dir = dirname(unifiedFile);
+  const out: string[] = [];
+  for (const line of readFileSync(unifiedFile, "utf8").split(/\r?\n/)) {
+    const m = line.match(/^\s*#include\s+"([^"]+)"/);
+    if (!m || !m[1].includes("..")) continue;
+    const resolved = resolve(dir, m[1]);
+    if (roots.some(r => resolved.startsWith(r))) out.push(resolved);
+  }
+  return out;
+}
+
+function readPathListDir(dir: string): Set<string> {
+  const paths = new Set<string>();
+  if (!existsSync(dir)) return paths;
+  for (const f of readdirSync(dir)) {
+    if (!f.endsWith(".txt")) continue;
+    for (const line of readFileSync(join(dir, f), "utf8").split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed) paths.add(resolve(trimmed));
+    }
+  }
+  return paths;
+}
+
+function verifyUnifiedExports(
+  label: string,
+  files: string[],
+  exportRoots: string[],
+  exportDir: string,
+  outputs: ShardResult[],
+  extra: string[],
+) {
+  const exportedFiles = readPathListDir(exportDir);
+  const missing: { unified: string; targets: string[] }[] = [];
+  for (const f of files) {
+    if (!f.includes("/unified/UnifiedSource-")) continue;
+    const targets = unifiedRelativeSources(f, exportRoots);
+    if (targets.length > 0 && !targets.some(t => exportedFiles.has(t))) {
+      missing.push({ unified: f, targets });
+    }
+  }
+  if (missing.length) {
+    const artifacts = spillArtifacts(label, outputs, extra);
+    throw new Error(
+      `[${label}] incomplete: unified source ../ paths left unexported: ${missing
+        .map(m => `${m.unified} -> ${JSON.stringify(m.targets)}`)
+        .join("; ")}; partial output and full diagnostics: ${artifacts}`,
+    );
+  }
 }
 
 function freshDir(d: string) {
@@ -225,11 +356,7 @@ function freshDir(d: string) {
   mkdirSync(d, { recursive: true });
 }
 
-// JavaScriptCore is consumed as a prebuilt library, so there is no compile
-// database for its sources. Build one: copy each .cpp next to nothing (so its
-// quoted includes resolve through -I), and assemble one flat header directory
-// from the prebuilt include dir (which has the derived headers) plus the
-// source headers missing from it.
+// Prebuilt generated headers take precedence, and both include spellings must share one file identity.
 function webkitCompileDb(bindingsEntry: Entry): string {
   const wkDir = join(outDir, "webkit");
   const jsc = join(repo, "vendor/WebKit/Source/JavaScriptCore");
@@ -242,17 +369,34 @@ function webkitCompileDb(bindingsEntry: Entry): string {
   freshDir(wkDir);
   const fwd = join(wkDir, "fwd/JavaScriptCore");
   mkdirSync(fwd, { recursive: true });
-  for (const f of readdirSync(join(prebuilt, "JavaScriptCore")))
-    copyFileSync(join(prebuilt, "JavaScriptCore", f), join(fwd, f));
+  const prebuiltHeaders = new Set<string>();
   const walk = (d: string, cb: (p: string) => void) => {
-    for (const e of readdirSync(d, { withFileTypes: true })) {
-      const p = join(d, e.name);
-      if (e.isDirectory()) walk(p, cb);
-      else cb(p);
-    }
+    const entries = readdirSync(d, { withFileTypes: true }).sort((a, b) =>
+      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+    );
+    for (const e of entries) if (!e.isDirectory()) cb(join(d, e.name));
+    for (const e of entries) if (e.isDirectory()) walk(join(d, e.name), cb);
   };
+  walk(join(prebuilt, "JavaScriptCore"), p => {
+    const name = relative(join(prebuilt, "JavaScriptCore"), p);
+    const dst = join(fwd, name);
+    mkdirSync(dirname(dst), { recursive: true });
+    copyFileSync(p, dst);
+    prebuiltHeaders.add(name);
+  });
   walk(jsc, p => {
-    if (p.endsWith(".h") && !existsSync(join(fwd, basename(p)))) copyFileSync(p, join(fwd, basename(p)));
+    if (!p.endsWith(".h")) return;
+    const name = relative(jsc, p);
+    const dst = join(fwd, name);
+    if (existsSync(dst)) return;
+    const flat = join(fwd, basename(p));
+    mkdirSync(dirname(dst), { recursive: true });
+    if (dst !== flat && prebuiltHeaders.has(basename(p))) {
+      symlinkSync(relative(dirname(dst), flat), dst);
+    } else {
+      copyFileSync(p, dst);
+      if (dst !== flat && !existsSync(flat)) symlinkSync(relative(fwd, dst), flat);
+    }
   });
 
   const srcDir = join(wkDir, "src");
@@ -264,7 +408,7 @@ function webkitCompileDb(bindingsEntry: Entry): string {
       skip--;
       continue;
     }
-    if (a === "-include-pch" || a === "-o" || a === "-c") {
+    if (a === "-include-pch" || a === "-include" || a === "-o" || a === "-c") {
       skip = 1;
       continue;
     }
@@ -280,6 +424,10 @@ function webkitCompileDb(bindingsEntry: Entry): string {
     "-DUSE_BUN_JSC_ADDITIONS=1",
     "-DUSE_BUN_EVENT_LOOP=1",
   );
+  // Match WebKit's WEBKIT_ADD_PREFIX_HEADER so non-self-contained JSC headers
+  // (e.g. InlineCacheCompiler.h expecting CCallHelpers.h) parse standalone.
+  const prefixHeader = join(fwd, "JavaScriptCorePrefix.h");
+  if (existsSync(prefixHeader)) keep.push("-include", prefixHeader);
 
   const entries: Entry[] = [];
   const dirs = [
@@ -301,12 +449,24 @@ function webkitCompileDb(bindingsEntry: Entry): string {
     "dfg",
     "llint",
   ];
+  // Use WebKit's own library source list when present so standalone build-time
+  // executables (e.g. LLIntOffsetsExtractor.cpp) and foreign-platform files are excluded.
+  const sourcesFile = join(jsc, "Sources.txt");
+  const allowedSources = existsSync(sourcesFile)
+    ? new Set(
+        readFileSync(sourcesFile, "utf8")
+          .split(/\r?\n/)
+          .map(l => l.replace(/\/\/.*$/, "").trim().split(/\s+/)[0])
+          .filter(Boolean),
+      )
+    : undefined;
   for (const d of dirs) {
     const p = join(jsc, d);
     if (!existsSync(p)) continue;
-    for (const f of readdirSync(p)) {
+    for (const f of readdirSync(p).sort()) {
       if (!f.endsWith(".cpp")) continue;
-      const dst = join(srcDir, `${d.replace("/", "__")}__${f}`);
+      if (allowedSources && !allowedSources.has(`${d}/${f}`)) continue;
+      const dst = join(srcDir, `${d.replaceAll("/", "__")}__${f}`);
       copyFileSync(join(p, f), dst);
       entries.push({ directory: bindingsEntry.directory, arguments: [...keep, "-c", dst], file: dst });
     }
@@ -328,7 +488,9 @@ async function main() {
     const wkVersion =
       bindingsEntry.arguments!.find(a => /webkit-[0-9a-f]+/.test(a))?.match(/webkit-([0-9a-f]+)/)?.[1] ?? "unknown";
     const wkSummaries = join(outDir, `webkit-summaries-${wkVersion}.tsv`);
-    if (recomputeWebKit || !existsSync(wkSummaries)) {
+    const exportRoots = [`${join(repo, "src")}/`, `${join(buildDir, "codegen")}/`];
+    if (recomputeWebKit || !reusableSummaries(wkSummaries)) {
+      rmSync(completeMarker(wkSummaries), { force: true });
       const wkDir = webkitCompileDb(bindingsEntry);
       const wkFiles = loadCompileCommands(wkDir).map(e => e.file);
       // Each round resolves one more level of cross-file calls: a function
@@ -352,8 +514,9 @@ async function main() {
           ],
           `webkit round ${round}`,
         );
-        const merged = round === webkitRounds ? wkSummaries : join(wkDir, `round${round}.tsv`);
-        mergeTsv(tmp, merged, `webkit round ${round}`);
+        const isFinal = round === webkitRounds;
+        const merged = isFinal ? wkSummaries : join(wkDir, `round${round}.tsv`);
+        mergeTsv(tmp, merged, `webkit round ${round}`, isFinal);
         previous = merged;
       }
     }
@@ -367,58 +530,83 @@ async function main() {
     // classification of helpers defined in another translation unit instead
     // of starting from the signature convention again.
     const previous = join(outDir, "bun-summaries.tsv");
-    if (reuseSummaries && existsSync(previous)) {
+    if (reuseSummaries && reusableSummaries(previous)) {
       imports.push(previous);
     } else {
       const bunTmp = join(outDir, "bun-summaries");
       freshDir(bunTmp);
-      const seed = existsSync(previous) ? [`--import-summaries=${previous}`] : [];
-      const exportUnder = [`--export-under=${join(repo, "src")}/`, `--export-under=${join(buildDir, "codegen")}/`];
-      await shardRun(
-        bin,
-        buildDir,
-        [...allBindings, ...generatedSourceFiles(entries)],
-        [
-          "--only-under=NEVER",
-          ...exportUnder,
-          `--nothrow=${nothrow}`,
-          ...imports.map(i => `--import-summaries=${i}`),
-          ...seed,
-          `--export-summaries=${bunTmp}/{shard}.tsv`,
-        ],
-        "bun summaries",
-      );
+      const canSeed = reusableSummaries(previous);
+      const seed = canSeed ? [`--import-summaries=${previous}`] : [];
+      if (!canSeed || !onlyFiles.length) rmSync(completeMarker(previous), { force: true });
+      const bunSummaryFiles = [...allBindings, ...generatedSourceFiles(entries)];
+      const bunSummaryExtra = [
+        "--only-under=NEVER",
+        ...exportRoots.map(r => `--export-under=${r}`),
+        `--nothrow=${nothrow}`,
+        ...imports.map(i => `--import-summaries=${i}`),
+        ...seed,
+        `--export-summaries=${bunTmp}/{shard}.tsv`,
+        `--exported-files-out=${bunTmp}/{shard}.exported.txt`,
+      ];
+      const bunSummaryRun = await shardRun(bin, buildDir, bunSummaryFiles, bunSummaryExtra, "bun summaries");
+      verifyUnifiedExports("bun summaries", bunSummaryFiles, exportRoots, bunTmp, bunSummaryRun.outputs, bunSummaryExtra);
       const bunSummaries = join(outDir, "bun-summaries-round1.tsv");
       mergeTsv(bunTmp, bunSummaries, "bun summaries");
       imports.push(bunSummaries);
     }
   }
 
+  if (onlyFiles.length) {
+    const compileDbFiles = new Set(entries.map(e => resolve(e.directory, e.file)));
+    const missingOnDisk = onlyFiles.filter(f => !existsSync(f));
+    const missingInDb = onlyFiles.filter(f => existsSync(f) && !compileDbFiles.has(f));
+    if (missingOnDisk.length || missingInDb.length) {
+      const parts: string[] = [];
+      if (missingOnDisk.length) parts.push(`missing on disk: ${JSON.stringify(missingOnDisk)}`);
+      if (missingInDb.length) parts.push(`not in compile_commands.json: ${JSON.stringify(missingInDb)}`);
+      throw new Error(`[analysis] incomplete: requested file(s) cannot be analyzed (${parts.join("; ")})`);
+    }
+  }
+
   const files = onlyFiles.length ? onlyFiles : allBindings;
+  const exportRoots = [`${join(repo, "src")}/`, `${join(buildDir, "codegen")}/`];
   const exportArgs: string[] = [];
   const bunTmp2 = join(outDir, "bun-summaries-2");
   if (!noSummaries && !onlyFiles.length) {
     freshDir(bunTmp2);
+    rmSync(completeMarker(join(outDir, "bun-summaries.tsv")), { force: true });
     exportArgs.push(
-      `--export-under=${join(repo, "src")}/`,
-      `--export-under=${join(buildDir, "codegen")}/`,
+      ...exportRoots.map(r => `--export-under=${r}`),
       `--export-summaries=${bunTmp2}/{shard}.tsv`,
+      `--exported-files-out=${bunTmp2}/{shard}.exported.txt`,
     );
   }
-  const out = await shardRun(
-    bin,
-    buildDir,
-    files,
-    [
-      "--json",
-      `--only-under=${join(repo, "src")}/`,
-      `--nothrow=${nothrow}`,
-      ...imports.map(i => `--import-summaries=${i}`),
-      ...exportArgs,
-    ],
-    "analysis",
-  );
-  if (exportArgs.length) mergeTsv(bunTmp2, join(outDir, "bun-summaries.tsv"), "analysis");
+  const analyzedTmp = join(outDir, "analyzed");
+  freshDir(analyzedTmp);
+  const analysisExtra = [
+    "--json",
+    `--only-under=${join(repo, "src")}/`,
+    `--nothrow=${nothrow}`,
+    `--analyzed-out=${analyzedTmp}/{shard}.analyzed.txt`,
+    ...imports.map(i => `--import-summaries=${i}`),
+    ...exportArgs,
+  ];
+  const analysisRun = await shardRun(bin, buildDir, files, analysisExtra, "analysis");
+  if (onlyFiles.length) {
+    const analyzedFiles = readPathListDir(analyzedTmp);
+    const unanalyzed = onlyFiles.filter(f => !analyzedFiles.has(f));
+    if (unanalyzed.length) {
+      const artifacts = spillArtifacts("analysis", analysisRun.outputs, analysisExtra);
+      throw new Error(
+        `[analysis] incomplete: requested file(s) produced no analysis: ${JSON.stringify(unanalyzed)}; partial output and full diagnostics: ${artifacts}`,
+      );
+    }
+  }
+  if (exportArgs.length) {
+    verifyUnifiedExports("analysis", files, exportRoots, bunTmp2, analysisRun.outputs, analysisExtra);
+    mergeTsv(bunTmp2, join(outDir, "bun-summaries.tsv"), "analysis", true);
+  }
+  const out = analysisRun.stdout;
   type Finding = {
     file: string;
     line: number;

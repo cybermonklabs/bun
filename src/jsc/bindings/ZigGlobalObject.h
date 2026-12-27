@@ -807,6 +807,13 @@ public:
     // De-optimization once `require("module").runMain` is written to
     bool hasOverriddenModuleRunMain = false;
 
+    enum class RequireBinderTake : uint8_t {
+        None,
+        FileRead,
+        TableTextOrData,
+        CommonJSAnswer,
+    };
+
     // A functionEsmLoadSync call that binds a key whose import entry is still fetching, which makes the module loader
     // fetch the key again for the require (JSModuleLoader::fetchSynchronously). That fetch is the require's own, and
     // moduleLoaderFetch knows it by `parameters`, which the call created for it and which reaches no other fetch.
@@ -827,8 +834,7 @@ public:
         JSC::ModuleRegistryEntry* capturedEntry;
         // Rooted by functionEsmLoadSync's fourth argument for the frame's synchronous lifetime.
         JSC::JSValue originalSpecifier;
-        // Native CommonJS completion; only an answer take also notifies the captured entry's fetch leases.
-        bool tookResult { false };
+        RequireBinderTake took { RequireBinderTake::None };
         // That fetch's result, where functionEsmLoadSync made the fetch before the loader asked for it: the loader's
         // fetch for the require gets it (moduleLoaderFetch).
         JSC::JSPromise* fetched { nullptr };
@@ -844,7 +850,7 @@ public:
     };
     KeyedNewClaimFrame* m_keyedNewClaimFrames { nullptr };
     // Marks the innermost frame of `record` once its require's own fetch gave it what Bun's own require keeps there.
-    void requireBinderTookResult(Bun::JSCommonJSModule* record, bool commonJSAnswer = false);
+    void requireBinderTookResult(Bun::JSCommonJSModule* record, RequireBinderTake kind);
     // Whether the innermost frame of `record` is the own fetch of a require that reads the file first (readsAsRequire).
     bool requireBinderReads(const Bun::JSCommonJSModule* record) const;
     // Whether the innermost frame of `record` is the own fetch of a require whose hooks none matched (hooksUnmatched).

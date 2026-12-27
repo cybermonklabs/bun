@@ -21,6 +21,34 @@ The first run also parses the JavaScriptCore sources under `vendor/WebKit`
 to learn which JSC functions can throw. That takes about ten minutes and is
 cached in `build/debug/jsc-exception-lint/` per WebKit version.
 
+### Complete summary files
+
+`run.ts` reuses a summary only when its adjacent `<summary>.complete` file
+contains the supported completion version (`2` followed by a newline).
+It writes that file after every shard succeeds and the merged summary is
+fully written. A failed refresh removes the completion file and reports
+the directory containing partial output and full diagnostics.
+
+`rust-externs.ts` requires the same completion file for the selected summary.
+The default is `build/debug/jsc-exception-lint/bun-summaries.tsv`;
+`--summaries <tsv>` selects another file and requires `<tsv>.complete`.
+The six-column TSV format does not change.
+Keep the summary and its completion file together when moving them.
+Do not create a completion file for partial output.
+
+A missing or mismatched completion file requires a full recomputation
+before the summary can be read or reused. Run without target-file arguments
+to produce the complete Bun summary:
+
+```sh
+bun scripts/jsc-exception-lint/run.ts --webkit
+```
+
+The first run with an unmarked summary recomputes the WebKit and Bun
+summaries rather than trusting that file. After the whole run succeeds,
+the reader and subsequent runs can use the resulting summary and completion
+file.
+
 ## What it checks
 
 JSC's validator works like this. Every function that can throw declares a

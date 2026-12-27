@@ -8,6 +8,7 @@
 #include "headers.h"
 #include "helpers.h"
 #include "JSCommonJSModule.h"
+#include "ModuleLoader.h"
 #include "ZigGlobalObject.h"
 #include "ZigSourceProvider.h"
 
@@ -17,6 +18,7 @@
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSSourceCode.h>
 #include <wtf/Scope.h>
+#include <wtf/SetForScope.h>
 #include <wtf/text/MakeString.h>
 
 extern "C" BunLoaderType Bun__getDefaultLoader(JSC::JSGlobalObject*, const BunString* specifier);
@@ -130,8 +132,7 @@ EncodedJSValue compileUnderLoad(Zig::GlobalObject* globalObject, JSCommonJSModul
 BoundBuiltinLoad builtinLoaderUnderLoad(Zig::GlobalObject* globalObject, JSCommonJSModule* record, JSValue filename, const String& path, BunLoaderType loader)
 {
     JSObject* table = loadTableOfRecord(globalObject, record);
-    // Bun's JSON handler compiles no code, so it reads the file as it does for any record.
-    if (!table || !isJavaScriptLoader(loader))
+    if (!table || (!isJavaScriptLoader(loader) && loader != BunLoaderTypeJSON))
         return BoundBuiltinLoad::Native;
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -156,6 +157,16 @@ BoundBuiltinLoad builtinLoaderUnderLoad(Zig::GlobalObject* globalObject, JSCommo
             throwTypeError(globalObject, scope, makeString("table.keyOf must return null or a key of its own load for "_s, path));
             return BoundBuiltinLoad::Served;
         }
+    }
+
+    if (loader == BunLoaderTypeJSON) {
+        SetForScope pathOnly { globalObject->m_loadTables.pathArgument(), path };
+        BunString pathZ = Bun::toString(path);
+        BunString empty = Zig::BunStringEmpty;
+        ErrorableResolvedSource res;
+        fetchCommonJSModuleNonBuiltin<true>(globalObject->bunVM(), vm, globalObject, &pathZ, filename, &empty, &empty, &res, record, path, loader, scope);
+        RETURN_IF_EXCEPTION(scope, BoundBuiltinLoad::Served);
+        return BoundBuiltinLoad::Served;
     }
 
     std::optional<ResolvedFile> ownFile;

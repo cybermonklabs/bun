@@ -16,6 +16,7 @@
 
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSDestructibleObject.h>
+#include <JavaScriptCore/JSFunction.h>
 #include <JavaScriptCore/JSMap.h>
 #include <JavaScriptCore/JSMapInlines.h>
 #include <JavaScriptCore/JSModuleLoader.h>
@@ -664,6 +665,12 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalG
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     RELEASE_AND_RETURN(scope, JSValue::encode(requireUnderKeyImpl(globalObject, callFrame->argument(0), callFrame->argument(1))));
+}
+
+JSValue createBunLoaderRequireUnderKey(Zig::GlobalObject* globalObject)
+{
+    // Private visibility keeps bun:loader's forwarding hop out of extension error stacks (default stackTraceLimit = 10).
+    return JSFunction::create(globalObject->vm(), globalObject, 2, "requireUnderKey"_s, jsBunLoader_requireUnderKey, ImplementationVisibility::Private);
 }
 
 } // namespace Bun

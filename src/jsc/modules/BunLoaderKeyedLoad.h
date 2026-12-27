@@ -284,11 +284,11 @@ NativeResolution resolvePathAfterUserHooks(Zig::GlobalObject*, const WTF::String
 // query of the resolving table or of another live load, which Bun's own virtual-module path does not serve and which,
 // with its plain path, names no build.module() or mock.module() module when the table answers.
 bool isAnsweredFileKey(Zig::GlobalObject*, const WTF::String& key, std::span<const WTF::String> resolvingQueries);
-void rejectMissingFileKey(Zig::GlobalObject*, const WTF::String& key, std::span<const WTF::String> resolvingQueries, const WTF::String& specifier, const WTF::String& importer, const WTF::String& user, bool require, RequirePaths paths, std::optional<NativeResolution>&);
+void rejectMissingFileKey(Zig::GlobalObject*, const WTF::String& key, std::span<const WTF::String> resolvingQueries, const WTF::String& specifier, const WTF::String& importer, const WTF::String& user, bool require, RequirePaths paths, std::optional<NativeResolution>&, std::optional<ResolvedFile>* = nullptr);
 // For a `require` that passed `paths` and whose table answered `key` (isAnsweredFileKey): Bun's own `require`-mode
 // resolution of `specifier` from `importer`, once the user's hooks answered `user`, searching those paths. Its failure
 // is thrown; a file that is `key`'s own, with symlinks resolved, gives nullopt; any other target is given.
-std::optional<NativeResolution> resolveRequireUnderPaths(Zig::GlobalObject*, const WTF::String& key, const WTF::String& specifier, const WTF::String& importer, const WTF::String& user, std::span<const BunString> paths);
+std::optional<NativeResolution> resolveRequireUnderPaths(Zig::GlobalObject*, const WTF::String& key, const WTF::String& specifier, const WTF::String& importer, const WTF::String& user, std::span<const BunString> paths, std::optional<ResolvedFile>* = nullptr);
 
 // `table.compiled(key, text, source, by, loader)`: Bun is about to compile `source`, the text of `key` numbered `text`,
 // with the JavaScript loader `loader`, for an `import` or a `require` (`by`); with no loader for Bun's own `_compile`.
@@ -373,7 +373,10 @@ void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF:
 // `binder` what Bun's own `require` keeps in its record, a CommonJS text (createCommonJSModule), a data value or a
 // replaced handler's exports (requireBinderTakes), reading the file first as Bun's own `require` does where that
 // `require` bound the entry without reading it (GlobalObject::requireBinderReads), and gives the entry anything else.
-// An import's fetch gives a record of the key that supersedes it in place of its answer (supersedingRecord).
+// An import's fetch gives a record of the key that supersedes it in place of its answer (supersedingRecord). For an
+// untyped import of an unmade key with a non-require-placed JSCommonJSModule already in `require.cache`, user `onLoad`
+// hooks run first and win directly without asking `table.load`; when no hook answers, that cached module binds without
+// asking `table.load`.
 template<bool allowPromise>
 JSC::JSValue fetchKeyedSource(Zig::GlobalObject*, BunString* specifier, BunString* referrer, BunString* typeAttribute, JSCommonJSModule* target, JSCommonJSModule* binder, std::optional<ResolvedFile>* = nullptr, HookCallFailure* = nullptr, bool* retiredToVirtual = nullptr, JSC::ScriptFetchParameters::Type rawType = JSC::ScriptFetchParameters::Type::JavaScript, JSC::JSValue originalSpecifier = {});
 

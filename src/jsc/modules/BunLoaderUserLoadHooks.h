@@ -31,5 +31,6 @@ JSC_DECLARE_HOST_FUNCTION(jsBunLoader_requireStep);
 // the step that `requireStep` gave, running no hook; with no live load holding the key's query, Bun's own `require` of
 // the key, with its own resolution and `onResolve` hooks, whatever the step.
 JSC_DECLARE_HOST_FUNCTION(jsBunLoader_requireUnderKey);
+JSC::JSValue createBunLoaderRequireUnderKey(Zig::GlobalObject*);
 
 }

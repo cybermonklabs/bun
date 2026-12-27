@@ -18,10 +18,9 @@ const requireStep: (path: string, type?: string, referrer?: string) => object = 
   "jsBunLoader_requireStep",
   3,
 );
-const requireUnderKey: (key: string, step: object) => unknown = $newCppFunction(
+const requireUnderKey: (key: string, step: object) => unknown = $cpp(
   "BunLoaderUserLoadHooks.cpp",
-  "jsBunLoader_requireUnderKey",
-  2,
+  "createBunLoaderRequireUnderKey",
 );
 const compileCommonJS: (request: object) => object = $newCppFunction(
   "BunLoaderCompileCommonJS.cpp",
@@ -50,7 +49,7 @@ const requireWithOwner: (
   specifier: string,
   loadKey: (resolvedKey: string, load: object) => unknown,
   options?: unknown,
-) => unknown = $newCppFunction("BunLoaderResolveOrigin.cpp", "jsBunLoader_requireWithOwner", 4);
+) => unknown = $cpp("BunLoaderResolveOrigin.cpp", "createBunLoaderRequireWithOwner");
 const runText: (
   key: string,
   text: number,

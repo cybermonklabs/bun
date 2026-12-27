@@ -298,6 +298,8 @@ JSC::SourceCode requiredCommonJSModuleSource(const WTF::String& key);
 JSC::JSSourceCode* requiredCommonJSModuleSourceReadingAnswer(Zig::GlobalObject*, const WTF::String& key, JSC::JSObject* answerExports);
 
 // The binder alone takes an answer before record making; otherwise the generator chooses from the then-current cache.
+// Adopting a cached module marks it loaded only when Bun's own `require` placed it or it still holds source; any other
+// adopted record keeps its `loaded`.
 JSC::JSSourceCode* createCommonJSAnswerModule(Zig::GlobalObject*, JSC::JSString* requireMapKey, JSC::JSValue exports, JSC::JSObject* names, bool ignoreESModuleAnnotation, JSCommonJSModule* binder);
 
 inline std::optional<JSC::SourceCode> createCommonJSModule(

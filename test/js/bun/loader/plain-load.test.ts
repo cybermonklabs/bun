@@ -489,7 +489,7 @@ for (const [answer, name, load] of [
         ].join("\n"),
         { imported: "virtual", required: "virtual" },
       );
-      expect(cap.record).toEqual({ ...twin, asked: [], ...(load ? { loads: [], keyOfs: ["<dir>/v.mjs"] } : {}) });
+      expect(cap.record).toEqual({ ...twin, asked: [], ...(load ? { loads: [], keyOfs: [] } : {}) });
       expect(cap.exitCode).toBe(0);
     },
   );

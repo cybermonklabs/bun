@@ -482,8 +482,12 @@ JSValue serveOnLoadResult(
         // fetched never gets here (plainRequireDecision).
         if (onLoadResult.fromTable && Bun::isDataModule(res->result.value)) {
             String path = specifier->toWTFString();
-            if (!commonJSModule)
-                RELEASE_AND_RETURN(scope, rejectOrResolve(Bun::dataModuleSource(globalObject, res->result.value, path)));
+            if (!commonJSModule) {
+                JSValue data = Bun::dataModuleSource(globalObject, res->result.value, path);
+                if (scope.exception()) [[unlikely]]
+                    RELEASE_AND_RETURN(scope, rejectOrResolve({}));
+                RELEASE_AND_RETURN(scope, resolve(data));
+            }
             requireTranspiledSource<false>(globalObject->bunVM(), vm, globalObject, globalObject->moduleLoader(), res, commonJSModule, path, jsString(vm, path), nullptr, nullptr, scope);
             if (scope.exception()) [[unlikely]] {
                 return rejectOrResolve({});

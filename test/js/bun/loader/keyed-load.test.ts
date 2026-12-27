@@ -6490,6 +6490,57 @@ describe.concurrent("keyed exceptional fetch cleanup", () => {
     }
   }
 
+  for (const mode of ["import", "require"] as const) {
+    test(`pre-KeyedFetch keyOf ${mode}: pre-registered build.module() provider serves without asking keyOf`, async () => {
+      const script = (cap: boolean) => `
+        import { createRequire } from "node:module";
+        import { makeTable, report } from "./observe.mjs";
+        ${cap ? `import { registerLoad } from "bun:loader";` : ""}
+        const require = createRequire(import.meta.url);
+        const path = import.meta.dir + "/subject.mjs";
+        const id = path + ${JSON.stringify(cap ? "?" + Q : "")};
+        const events = [];
+        ${
+          cap
+            ? `
+        const table = makeTable({
+          keyOf(requested) {
+            events.push("keyOf:" + requested.replace(import.meta.dir, "<dir>"));
+            throw new Error("unexpected pre-KeyedFetch keyOf");
+          },
+          load(key) {
+            events.push("load:" + key.replace(import.meta.dir, "<dir>"));
+            return null;
+          },
+        });
+        registerLoad(table);
+        `
+            : ""
+        }
+        Bun.plugin({
+          name: "pre-registered provider",
+          setup(build) {
+            build.module(id, () => {
+              events.push("provider");
+              return { exports: { default: { from: "provider" } }, loader: "object" };
+            });
+          },
+        });
+        const reached = ${mode === "import" ? "await import(id)" : "require(id)"};
+        report({ from: reached.default.from, events });
+      `;
+      const result = await pair({
+        "subject.mjs": 'export default { from: "file" };\n',
+        "twin.mjs": script(false),
+        "cap.mjs": script(true),
+      });
+      expect(result.twin().record).toEqual({ from: "provider", events: ["provider"] });
+      expect(result.cap().record).toEqual(result.twin().record);
+      expect({ stderr: result.twin().stderr, exitCode: result.twin().exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      expect({ stderr: result.cap().stderr, exitCode: result.cap().exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    });
+  }
+
   for (const classified of [true, false]) {
     for (const nestedType of ["text", "json"] as const) {
       test(`${classified ? "classified" : "unclassified then registered"} outer text entry: caught same-key dynamic ${nestedType} failure preserves the outer namespace`, async () => {
@@ -6816,6 +6867,255 @@ describe.concurrent("keyed exceptional fetch cleanup", () => {
       expect([0, 1]).toContain((child.record.fresh as Rec).code);
       expect({ stderr: child.stderr, exitCode: child.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     }
+  });
+});
+
+describe.concurrent("F12 canonical owned symlink keys", () => {
+  const query = "?omp-context=1";
+  const body = `globalThis.runs = (globalThis.runs ?? 0) + 1;
+function linkedBoom() {
+  throw new Error("linked boom");
+}
+let error;
+try { linkedBoom(); } catch (caught) { error = caught; }
+module.exports = { id: module.id, filename: module.filename, bodyFilename: __filename, bodyDirname: __dirname, error };
+`;
+  const driver = String.raw`
+import Module, { createRequire } from "node:module";
+import { readFileSync, symlinkSync } from "node:fs";
+const dir = import.meta.dir;
+const c = JSON.parse(readFileSync(dir + "/cell.json", "utf8"));
+const Q = "?omp-context=1";
+const suffix = c.role === "P" ? "" : Q;
+const cap = c.role === "cap";
+// Official twins have no bun:loader module; only the capability child may load it.
+const L = cap ? await import("bun:loader") : null;
+const req = createRequire(dir + "/main.mjs");
+const owner = req("./o.cjs");
+const json = c.scenario === "paths" || c.scenario === "direct";
+const file = json ? "d.json" : "m.js";
+const link = dir + "/sub/" + file;
+const real = dir + "/real/" + file;
+symlinkSync(real, link);
+if (c.scenario === "two-links") symlinkSync(real, dir + "/sub/other.js");
+const calls = [];
+const loadKeys = [];
+const handlerFilenames = [];
+const savedJs = Module._extensions[".js"];
+if (c.scenario === "handler") {
+  Module._extensions[".js"] = function(mod, filename) {
+    handlerFilenames.push(filename);
+    return savedJs.call(this, mod, filename);
+  };
+}
+let drop = () => {};
+if (cap) {
+  drop = L.registerLoad({
+    queries: ["omp-context=1"],
+    boundModule: { default: {} },
+    resolve(specifier) {
+      calls.push({ fn: "resolve", specifier });
+      if (specifier === "./sub/" + file || specifier === "./sub/other.js")
+        return { key: dir + "/" + specifier.slice(2) + Q };
+      return null;
+    },
+    load(key, user) { calls.push({ fn: "load", key }); return user; },
+    compiled(key) { calls.push({ fn: "compiled", key }); },
+    require(key) { calls.push({ fn: "require", key }); return createRequire(key.slice(0, -Q.length)); },
+    keyOf(path) {
+      calls.push({ fn: "keyOf", path });
+      return (c.keyOf === "link" ? link : real) + Q;
+    },
+    builtin() { return false; },
+  });
+}
+function get(specifier, options) {
+  if (!cap) return owner.require(specifier + suffix, options);
+  return L.requireWithOwner(dir + "/o.cjs" + Q, owner.require, specifier, (key, load) => {
+    loadKeys.push(key);
+    return load.require();
+  }, options);
+}
+function metadata(value) {
+  const cacheKeys = Object.keys(owner.require.cache).filter(key =>
+    key.startsWith(dir + "/sub/") || key.startsWith(dir + "/real/")).sort();
+  const records = cacheKeys.map(key => owner.require.cache[key]);
+  return {
+    cacheKeys,
+    cacheIds: records.map(record => record.id),
+    cacheFilenames: records.map(record => record.filename),
+    cacheExportsAreValue: records.map(record => record.exports === value),
+    childIds: owner.module.children.map(child => child.id),
+  };
+}
+let observed;
+try {
+  if (c.scenario === "direct") {
+    if (cap && c.dropped) drop();
+    const value = cap ? L.requireUnderKey(link + Q, { loader: "json" }) : owner.require(link + suffix);
+    observed = { value, ...metadata(value) };
+  } else if (c.scenario === "paths") {
+    const options = { paths: [dir] };
+    const resolved = !cap ? owner.require.resolve("./sub/d.json" + suffix, options) : null;
+    const value = cap ? get("./sub/d.json", options) : owner.require(resolved);
+    observed = { value, ...metadata(value), ...(!cap ? { resolved } : {}) };
+  } else {
+    const first = get("./sub/m.js");
+    const base = { id: first.id, filename: first.filename, runs: globalThis.runs, ...metadata(first) };
+    if (c.scenario === "two-links") {
+      const firstRecord = owner.require.cache[real + suffix];
+      const second = get("./sub/other.js");
+      const byReal = owner.require(real + suffix);
+      observed = {
+        ...base, ...metadata(first), runs: globalThis.runs,
+        same12: first === second, same1Real: first === byReal,
+        sameRecord: firstRecord === owner.require.cache[real + suffix],
+      };
+    } else if (c.scenario === "post-drop") {
+      const record = owner.require.cache[real + suffix];
+      const beforeDropCalls = calls.length;
+      drop();
+      const cached = owner.require(real + suffix);
+      const imported = await import(real + suffix);
+      observed = {
+        ...base, ...metadata(first), runs: globalThis.runs,
+        sameCached: cached === first, sameImported: imported.default === first,
+        sameRecord: record === owner.require.cache[real + suffix],
+        ...(cap ? { beforeDropCalls, afterDropCalls: calls.length } : {}),
+      };
+    } else if (c.scenario === "handler") {
+      observed = { ...base, bodyFilename: first.bodyFilename, handlerFilenames };
+    } else {
+      const error = first.error;
+      const frames = [];
+      for (const line of String(error.stack).split("\n")) {
+        const match = /^\s*at (?:(.*) \()?(\/.*?):(\d+):(\d+)\)?$/.exec(line);
+        if (match && [real, real + Q, link, link + Q].includes(match[2]))
+          frames.push({ fn: match[1] ?? null, file: match[2], line: +match[3], column: +match[4] });
+      }
+      observed = {
+        ...base, bodyFilename: first.bodyFilename, bodyDirname: first.bodyDirname,
+        error: { name: error.name, message: error.message, line: error.line ?? null,
+          column: error.column ?? null, sourceURL: error.sourceURL ?? null, frames },
+      };
+    }
+  }
+  console.log(JSON.stringify({ observed, ...(cap ? { calls, loadKeys } : {}) }, (_, value) =>
+    typeof value === "string" ? value.replaceAll(dir, "<dir>") : value));
+} finally {
+  Module._extensions[".js"] = savedJs;
+  drop();
+}
+`;
+
+  type RecordValue = Record<string, any>;
+  type Result = { observed: RecordValue; calls?: RecordValue[]; loadKeys?: string[] };
+
+  async function roles(scenario: string, names: readonly string[], extra: Record<string, unknown> = {}) {
+    const official = process.env.BUN_LOADER_TWIN_EXE;
+    if (!official) throw new Error("BUN_LOADER_TWIN_EXE must name official Bun 1.4.5");
+    await using revision = Bun.spawn({ cmd: [official, "--revision"], env: { ...bunEnv }, stdout: "pipe", stderr: "pipe" });
+    const [version, versionError, versionExit] = await Promise.all([revision.stdout.text(), revision.stderr.text(), revision.exited]);
+    expect({ version: version.trim(), stderr: versionError, exitCode: versionExit }).toEqual({
+      version: "1.4.5+a7733435c", stderr: "", exitCode: 0,
+    });
+    const results: Record<string, Result> = {};
+    for (const role of names) {
+      using dir = tempDir("f12-canonical", {
+        "main.mjs": driver,
+        "cell.json": JSON.stringify({ scenario, role, ...extra }),
+        "o.cjs": "module.exports = { require, module };\n",
+        "sub/.keep": "",
+        "real/m.js": body,
+        "real/d.json": '{ "from": "file" }\n',
+      });
+      await using proc = Bun.spawn({
+        cmd: [role === "cap" ? bunExe() : official, "main.mjs"], cwd: String(dir), env: { ...bunEnv },
+        stdout: "pipe", stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      results[role] = JSON.parse(stdout);
+    }
+    return results;
+  }
+
+  test("linked.js names module/cache/child and diagnostics by R with query, but __filename by R", async () => {
+    const { P, K, cap } = await roles("linked", ["P", "K", "cap"]);
+    const path = "<dir>/real/m.js";
+    const key = path + query;
+    expect(P.observed).toMatchObject({ id: path, filename: path, bodyFilename: path,
+      bodyDirname: "<dir>/real", runs: 1, cacheKeys: [path], childIds: [path], error: { sourceURL: path } });
+    expect(K.observed).toMatchObject({ id: key, filename: key, runs: 1, cacheKeys: [key], childIds: [key], error: { sourceURL: path } });
+    expect(P.observed.error.frames.length).toBeGreaterThan(0);
+    expect(K.observed.error.frames).toEqual(P.observed.error.frames);
+    expect(cap.observed).toEqual({
+      ...K.observed,
+      bodyFilename: P.observed.bodyFilename,
+      bodyDirname: P.observed.bodyDirname,
+      // Native queried frames omit the query; the keyed-text diagnostic contract requires that one substitution.
+      error: { ...P.observed.error, sourceURL: path + query,
+        frames: P.observed.error.frames.map((frame: RecordValue) => ({ ...frame, file: frame.file + query })) },
+    });
+    expect(cap.loadKeys).toEqual([key]);
+    expect(cap.calls!.filter(call => call.fn === "load" || call.fn === "compiled" || call.fn === "require"))
+      .toEqual([{ fn: "load", key }, { fn: "compiled", key }, { fn: "require", key }]);
+  });
+
+  test("two links answered by link keys share one record and one body", async () => {
+    const { K, cap } = await roles("two-links", ["K", "cap"]);
+    const key = "<dir>/real/m.js" + query;
+    expect(K.observed).toMatchObject({ id: key, runs: 1, cacheKeys: [key], childIds: [key],
+      same12: true, same1Real: true, sameRecord: true, cacheExportsAreValue: [true] });
+    expect(cap.observed).toEqual(K.observed);
+    expect(cap.loadKeys).toEqual([key]);
+    expect(cap.calls!.filter(call => call.fn === "load")).toEqual([{ fn: "load", key }]);
+  });
+
+  test.each(["real", "link"])("linked.js forwarding saved builtin still loads with keyOf returning %s key", async keyOf => {
+    const { P, K, cap } = await roles("handler", ["P", "K", "cap"], { keyOf });
+    const path = "<dir>/real/m.js";
+    const key = path + query;
+    expect(P.observed).toMatchObject({ id: path, runs: 1, handlerFilenames: [path], bodyFilename: path });
+    expect(K.observed).toMatchObject({ id: key, runs: 1, cacheKeys: [key], childIds: [key] });
+    expect(cap.observed).toEqual({ ...K.observed, bodyFilename: P.observed.bodyFilename,
+      handlerFilenames: P.observed.handlerFilenames });
+    expect(cap.calls!.filter(call => call.fn === "keyOf")).toEqual([]);
+    expect(cap.calls!.filter(call => call.fn === "compiled")).toEqual([{ fn: "compiled", key }]);
+  });
+
+  test("options.paths same-file exit uses real JSON key, as native paths resolution does", async () => {
+    const { P, K, cap } = await roles("paths", ["P", "K", "cap"]);
+    const path = "<dir>/real/d.json";
+    const key = path + query;
+    expect(P.observed).toMatchObject({ resolved: path, value: { from: "file" }, cacheKeys: [path], cacheIds: [path],
+      cacheFilenames: [path], cacheExportsAreValue: [true], childIds: [path] });
+    expect(K.observed).toEqual({ value: { from: "file" }, resolved: key, cacheKeys: [key], cacheIds: [key],
+      cacheFilenames: [key], cacheExportsAreValue: [true], childIds: [key] });
+    const { resolved: _resolved, ...expected } = K.observed;
+    expect(cap.observed).toEqual(expected);
+    expect(cap.loadKeys).toEqual([key]);
+  });
+
+  test("direct requireUnderKey preserves its supplied live key and resolves natively with no live load", async () => {
+    const live = await roles("direct", ["cap"]);
+    const dropped = await roles("direct", ["K", "cap"], { dropped: true });
+    const link = "<dir>/sub/d.json" + query;
+    expect(live.cap.observed).toMatchObject({ value: { from: "file" }, cacheKeys: [link], cacheIds: [link], cacheFilenames: [link] });
+    const real = "<dir>/real/d.json" + query;
+    expect(dropped.K.observed).toMatchObject({ value: { from: "file" }, cacheKeys: [real], cacheIds: [real], cacheFilenames: [real] });
+    expect(dropped.cap.observed).toEqual({ ...dropped.K.observed, childIds: [] });
+  });
+
+  test("post-drop R?q keeps the same record and body without another table call", async () => {
+    const { K, cap } = await roles("post-drop", ["K", "cap"]);
+    const key = "<dir>/real/m.js" + query;
+    expect(K.observed).toMatchObject({ id: key, runs: 1, sameCached: true, sameImported: true, sameRecord: true,
+      cacheKeys: [key], cacheExportsAreValue: [true] });
+    const { beforeDropCalls, afterDropCalls, ...observed } = cap.observed;
+    expect(observed).toEqual(K.observed);
+    expect(beforeDropCalls).toBeGreaterThan(0);
+    expect(afterDropCalls).toBe(beforeDropCalls);
   });
 });
 
