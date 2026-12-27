@@ -5706,22 +5706,36 @@ function checkTables(cell: Cell, program: Program, cap: ChildRecord) {
       return owner === at;
     });
   const keyOf = (call: TableCall) => String(call.fn === "record" ? call.path : call.key);
+  const tableTexts = (key: string, before: number) =>
+    cap.tableCalls
+      .filter(
+        call =>
+          call.seq < before &&
+          (call.fn === "load" || call.fn === "compiled") &&
+          call.key === key &&
+          typeof call.text === "number",
+      )
+      .map(call => call.text as number);
+  // compileCommonJS takes its key's next text number and reports it to no table, so the judge assigns each one the
+  // number after the key's earlier texts and never takes it from the build.
+  const ownNumbers: number[] = [];
+  for (const [i, own] of cap.ownTexts.entries()) {
+    const earlier = cap.ownTexts.slice(0, i).flatMap((prior, j) => (prior.key === own.key ? [ownNumbers[j]] : []));
+    ownNumbers.push(1 + Math.max(0, ...tableTexts(own.key, own.seq), ...earlier));
+  }
+  same(
+    "cap",
+    "ownTexts (each compileCommonJS text takes its key's next number)",
+    cap.ownTexts.map(own => own.text),
+    ownNumbers,
+    "expected",
+  );
   const nextText = (key: string, before: number) =>
     1 +
     Math.max(
       0,
-      ...cap.tableCalls
-        .filter(
-          call =>
-            call.seq < before &&
-            (call.fn === "load" || call.fn === "compiled") &&
-            call.key === key &&
-            typeof call.text === "number",
-        )
-        .map(call => call.text as number),
-      ...cap.ownTexts
-        .filter(own => own.seq <= before && own.key === key && typeof own.text === "number")
-        .map(own => own.text as number),
+      ...tableTexts(key, before),
+      ...cap.ownTexts.flatMap((own, i) => (own.seq <= before && own.key === key ? [ownNumbers[i]] : [])),
     );
   const producers = (step: string | null, prefix: string) =>
     cap.hookCalls.filter(call => call.role === "producer" && call.step === step).map(call => `${prefix}[${call.i}]`);
