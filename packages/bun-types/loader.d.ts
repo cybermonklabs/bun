@@ -78,10 +78,12 @@ declare module "bun:loader" {
    */
   export interface OwnedLoad {
     /**
-     * {@link requireUnderKey} for this request, with its parent and arguments. While no live load holds the key's query,
-     * it is this request's own `require` of `key`, as the id the request wrote, which is a second operation: Bun reads
-     * the parent's `filename` again, then the request's `options.paths`. It resolves `key`, running the `onResolve`
-     * hooks, then loads it, whatever the step, and calls no supplier.
+     * {@link requireUnderKey} for this request, with its parent and arguments. A data file that it reads with no
+     * decision is Bun's own read of the file (see {@link registerLoad}), which the module-level {@link requireUnderKey}
+     * is not. While no live load holds the key's query, it is this request's own `require` of `key`, as the id the
+     * request wrote, which is a second operation: Bun reads the parent's `filename` again, then the request's
+     * `options.paths`. It resolves `key`, running the `onResolve` hooks, then loads it, whatever the step, and calls no
+     * supplier.
      */
     requireUnderKey(key: string, step: OwnedStep | ((type: string | undefined, referrer: string) => OwnedStep)): unknown;
     /** Captures native child state before the optional continuation and reads exports after the child phase. */
@@ -466,6 +468,14 @@ declare module "bun:loader" {
    * asks no table. A CommonJS result gets that record, which fails the import and leaves the cache if it is not marked
    * loaded and holds no text. Any other result is the import's own module. The load's own record that meets none of
    * these conditions binds the import.
+   * An owned `require`'s {@link OwnedLoad.requireUnderKey} of a data file, a file whose loader gives a value (JSON, TOML
+   * and the like) and not code, with no decision, is Bun's own read of that file, as the owner's own `require` of it
+   * is: an import after it parses the file again and gets a second value, and a `require` after an import gets the
+   * import's module namespace, whose `default` is the import's value, as in Bun without a load. The module-level
+   * {@link requireUnderKey} of such a file, which has no parent, is not Bun's own read: its record answers a later
+   * import. Code that `requireUnderKey` serves is never Bun's own read: an ES file is the key's one ES record, and a
+   * CommonJS body that the step's `evaluate` runs is the record that every later request of the key gets, so the body
+   * runs once.
    * A record that user code made and put in
    * `require.cache` before an import of an unmade key follows the same native order: a matching user `onLoad` hook
    * wins without asking the table and leaves the placed module unchanged, and with no matching hook the placed module
