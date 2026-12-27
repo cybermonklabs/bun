@@ -3694,7 +3694,8 @@ function produce(call, kind, mode, prefix) {
     return promise;
   }
   const answer = makeAnswer(kind, i, prefix);
-  if (role === "twin" && cell.requireWithoutEsModule && call.sync && kind === "obj-esm-default")
+  const strip = cell.requireWithoutEsModule;
+  if (role === "twin" && strip && call.sync && kind === "obj-esm-default" && (strip === "sync" || call.step === strip))
     delete answer.exports.__esModule;
   if (mode !== "pending") return answer;
   if (call.sync) pendingRequires.push(call);
@@ -4751,18 +4752,20 @@ const isDirect = (slot: Slot) => slot.state.startsWith("no entry");
 const uninstrumentedPair = (cell: Cell) =>
   cell.mode === "pending" || cell.expected.result === "set-aside" || inFlight(cell.slot) || cell.expected.family === "U2";
 
-function esRequireReference(cell: Cell): boolean {
-  if (cell.kind !== "obj-esm-default" || cell.mode !== "settled" || cell.slot.key !== "made") return false;
+// Where the twin's answer leaves out __esModule, so that official Bun's require over a standing ES record keeps that
+// record: "sync", every synchronous obj-esm-default answer; or only the answer at the require reach of a
+// sync-dependency slot, whose synchronous request answer is a static import's inside the required module and keeps it.
+function esRequireReference(cell: Cell): "sync" | "reach[require]" | null {
+  if (cell.kind !== "obj-esm-default" || cell.mode !== "settled" || cell.slot.key !== "made") return null;
   if (cell.expected.family === "set-aside" && cell.slot.form !== "import" && cell.slot.state.startsWith("es-"))
-    return true;
-  // A sync-dependency request's answer reaches the key through a static import inside the required module, not
-  // through a require over a standing ES record.
-  return (
-    cell.slot.form === "import" &&
-    cell.slot.fetch !== "sync-dependency" &&
-    !cell.slot.state.startsWith("cjs-record") &&
-    !!cell.expected.reaches?.some(reach => reach.form === "require" && reach.expected === "record-reuse")
-  );
+    return "sync";
+  if (
+    cell.slot.form !== "import" ||
+    cell.slot.state.startsWith("cjs-record") ||
+    !cell.expected.reaches?.some(reach => reach.form === "require" && reach.expected === "record-reuse")
+  )
+    return null;
+  return cell.slot.fetch === "sync-dependency" ? "reach[require]" : "sync";
 }
 
 function cjsImportReference(cell: Cell): { before: string; previous: string; noHook: boolean } | null {
@@ -6095,7 +6098,8 @@ function twinSelfChecks(cell: Cell, program: Program, run: ChildRun) {
   if (cell.expected.hooks.as === "phased") {
     const direct = isDirect(cell.slot);
     const proof = direct && cell.kind === "code-es" && cell.mode === "settled" ? "setup" : "twin self-check";
-    const nativeBinds = !direct && cell.mode === "settled" && (BINDS.has(cell.kind) || esRequireReference(cell));
+    const nativeBinds =
+      !direct && cell.mode === "settled" && (BINDS.has(cell.kind) || esRequireReference(cell) !== null);
     same("twin self-check", "phases.setup.hookCalls (count)", twin.phases.setup.hookCalls.length, 1, "expected");
     same(
       proof,
@@ -13693,10 +13697,11 @@ export function oracleCatalog() {
       ruling: "d5180fab; runtime observation required",
     },
     r1StandingRecordReuse: {
-      esRequire: "official Bun, same steps and same hook; only synchronous obj-esm-default answers omit their __esModule property. Every value field, cache entry, loaded flag, hook call, getter, error and later effect comes from that run; values retain identity with the load's own record.",
+      esRequire:
+        "official Bun, same steps and same hook; only synchronous obj-esm-default answers omit their __esModule property, and in a sync-dependency slot (SY5s-keyed) only the answer at reach[require], since step[request]'s answer is a static import's. Every value field, cache entry, loaded flag, hook call, getter, error and later effect comes from that run; values retain identity with the load's own record.",
       cjsImport: "record-twin: official Bun without a hook on the reuse import, after an identical complete CommonJS cache snapshot. Full value/identity/payload, stop caches, terminal caches and children come from record-twin; hook calls, paths, hook-answer reads/errors and aftermath remain with twin.",
       unresolved: "M13 direct-import and O19 require-then-import-made-after keep their hooked twins and strict red aliases: removing or reordering a held fetch does not reproduce the same native state.",
-      ruling: "ab8e2a93 (edited 2026-12-27T11:17:01Z); f97092c8",
+      ruling: "ab8e2a93 (edited 2026-12-27T11:17:01Z); f97092c8; 83ec1b77",
     },
     cacheObservation: {
       family: "rv11",
