@@ -12085,9 +12085,15 @@ if (config.cap) {
 const requested = config.physical ? plain : key;
 const value = require(requested);
 const cached = require.cache[requested];
+const bodyModule = globalThis.bodyModule;
+const idioms = { cacheById: require.cache[bodyModule.id] === bodyModule };
+delete require.cache[bodyModule.id];
+require(requested);
+idioms.runsAfterDelete = globalThis.bodyRuns;
 console.log(JSON.stringify({ record: {
   request: { value },
   cache: { id: cached.id, filename: cached.filename, loaded: cached.loaded, exportsIsRequest: cached.exports === value },
+  idioms,
 } }, (_, value) => typeof value === "string" ? value.replaceAll(import.meta.dir, "<dir>") : value));
 `;
 
@@ -12095,7 +12101,7 @@ const RS_ENTRY = 'import * as ns from "./r.js";\nexport { ns };\n';
 function rsFiles(cell: RsCell, cap: boolean, physical = false): Record<string, string> {
   if (cell.named === "metadata/body-paths")
     return {
-      "body.cjs": "module.exports = { __filename, __dirname, moduleId: module.id, moduleFilename: module.filename };\n",
+      "body.cjs": "globalThis.bodyRuns = (globalThis.bodyRuns ?? 0) + 1;\nglobalThis.bodyModule = module;\nmodule.exports = { __filename, __dirname, moduleId: module.id, moduleFilename: module.filename };\n",
       "cell.json": JSON.stringify({ cap, physical }),
       [`${cap ? "cap" : "twin"}.mjs`]: RS_BODY_PATH_CHILD,
     };
@@ -13262,6 +13268,9 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
     for (const field of ["moduleId", "moduleFilename"])
       same("twin self-check", `request.value.${field}`, keyed.request?.value?.[field],
         "<dir>/body.cjs?omp-context=1", "native K metadata, spec v71 line 62");
+    for (const [role, record] of [["keyed", keyed], ["physical", plain]] as const)
+      same("twin self-check", `${role}.idioms`, (record as unknown as Record<string, unknown>).idioms,
+        { cacheById: true, runsAfterDelete: 2 }, "native: require.cache[module.id] is the module, and its delete reruns the body");
     // At a key that a load made, every filename is the plain path, as with no loader (8a8b5308); module.id keeps the key.
     same("cap", "record", cap.record, {
       ...twin.record,
@@ -13761,6 +13770,7 @@ export function oracleCatalog() {
             mode: "native-twin",
             reason: "Native require(K), with strict exports identity; its filename as above.",
           },
+          { field: "idioms", mode: "native-twin", reason: "Native require(K): module.id stays the key, the cache's own name for the module." },
           { field: "exitCode", mode: "native-twin", reason: "Both native observations and cap must exit cleanly." },
           { field: "signalCode", mode: "native-twin", reason: "Compared with the K twin." },
           { field: "stderr", mode: "native-twin", reason: "Compared with the K twin." },

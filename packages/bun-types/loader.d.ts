@@ -435,6 +435,12 @@ declare module "bun:loader" {
    * it resolves to that real path with the key's query, a string that equals no recorded key, so Bun reads the real
    * path as its own loading does, cut at its first `?`, and the `require` fails as Bun's own read of that path fails.
    *
+   * A CommonJS or data module under a key that a load made or recorded, whoever reads the file's text, gives the key's
+   * path without its query as `module.filename` (for a CommonJS module, the same path as its body's `__filename`), and
+   * keeps the key as `module.id`. Bun's require cache holds the module under the key, so
+   * `require.cache[module.id] === module`, and deleting that entry makes the next `require` of the key build the module
+   * again.
+   *
    * A recorded key is a load's for the realm, also once its table is dropped. A `build.module()` or `mock.module()`
    * module registered under it, also after Bun recorded the key, is asked about it as in Bun's own load: after the
    * record that Bun's module loader holds, for an import, or that Bun's require cache holds, for a `require`, and
