@@ -4672,7 +4672,9 @@ function prepareFullStacks(runs: Record<string, ChildRun>): () => void {
   return () => { for (const [run, record] of originals) run.record = record; };
 }
 type Runs = Record<"twin" | "cap", ChildRun> &
-  Partial<Record<"twin-uninstrumented" | "cap-uninstrumented" | "message-twin" | "record-twin", ChildRun>> & {
+  Partial<
+    Record<"twin-uninstrumented" | "cap-uninstrumented" | "message-twin" | "record-twin" | "file-twin", ChildRun>
+  > & {
     stops?: Record<string, { twin: ChildRun; cap: ChildRun; recordTwin?: ChildRun }>;
   };
 
@@ -4871,6 +4873,26 @@ function recordReferenceConfig(cell: Cell, program: Program) {
     ...(reference.noHook ? { twinHook: null, recordReferenceWithoutHook: true } : { recordReferenceBefore: reference.before }),
   };
 }
+// A table's own answer stands for the file, so the later reaches that meet the record it made ask no table again,
+// where Bun's own `require` asks the twin's stand-in hook (a reuse rule with one hook call) and reads the getters of its
+// new answer. Those reaches' twin is Bun's own read, with no hook, of a file in the answer's place: one that throws
+// while it runs for a throwing getter.
+function fileTwinOf(cell: Cell, program: Program) {
+  if (cell.producer !== "table-own" || (cell.kind !== "read-once" && !GETTER_KINDS.has(cell.kind))) return null;
+  if (
+    !cell.expected.reaches?.some(
+      reach => reach.expected === "observed" || (reach.expected === "record-reuse" && reach.hooks === 1),
+    )
+  )
+    return null;
+  const file = program.hookFile;
+  return {
+    program: GETTER_KINDS.has(cell.kind)
+      ? { ...program, files: { ...program.files, [file]: throwing(file, file.endsWith(".mjs")) } }
+      : program,
+    config: { ...childConfig(cell, program), twinHook: null },
+  };
+}
 function childConfig(cell: Cell, program: Program) {
   const p = cell.producer;
   const hookKind = program.answerKind ?? cell.kind;
@@ -4939,9 +4961,11 @@ export function hookAnswerRecipe(id: string, stopAt?: string) {
   if (stopAt && !stops.includes(stopAt)) throw new Error(`Unknown hook-answer stop: ${id}/${stopAt}`);
   const config = { ...childConfig(cell, program), ...(stopAt ? { stopAt } : {}) };
   const reference = recordReferenceConfig(cell, program);
+  const fileTwin = fileTwinOf(cell, program);
   return {
     cap: childFiles(program, "cap", config), twin: childFiles(program, "twin", config), stops,
     ...(reference ? { recordTwin: childFiles(program, "twin", { ...reference, ...(stopAt ? { stopAt } : {}) }) } : {}),
+    ...(fileTwin ? { fileTwin: childFiles(fileTwin.program, "twin", fileTwin.config) } : {}),
   };
 }
 
@@ -6035,6 +6059,7 @@ function checkReaches(
   program: Program,
   cap: ChildRecord,
   twin: ChildRecord,
+  fileTwin?: ChildRecord,
 ): { ruled: Map<string, number>; replaced: Set<string> } {
   const ruled = new Map<string, number>();
   const replaced = new Set<string>();
@@ -6053,8 +6078,26 @@ function checkReaches(
   const reuse = (name: string, form: string, c: StepRec, t: StepRec, gets: Rel[] | "refusal", replacesValue: boolean) => {
     if (gets === "refusal") compareRefusal(name, c, t);
     else for (const r of gets) holds(name, c, r);
+    const own = fileTwin ? stepOf(fileTwin, name, "twin self-check") : undefined;
+    if (own) {
+      same("cap", `${name}.outcome`, c.outcome, own.outcome, "Bun's own read of the file");
+      if (gets !== "refusal")
+        for (const r of gets) {
+          const holdsLabel = (step: StepRec) => {
+            const field = relField(step, r);
+            return Array.isArray(field) && field.includes(r.label);
+          };
+          same(
+            "cap",
+            `${name}.${r.field} holds ${r.label}`,
+            holdsLabel(c),
+            holdsLabel(own),
+            "Bun's own read of the file",
+          );
+        }
+    }
     if (replacesValue) replaced.add(name);
-    nothingServed(name, c, program, c.hookCalls, true, t);
+    nothingServed(name, c, program, c.hookCalls, true, own ?? t);
     compareInCache(name, c, t, program);
     same(
       "cap",
@@ -6092,7 +6135,9 @@ function checkReaches(
         // record keeps its evaluation error, which shows as Bun throwing that same error object again; the record-reuse
         // rule then applies in full, hook calls included.
         const previous = cap.steps[cap.steps.indexOf(c) - 1];
-        const keptError = !!previous && !!c.error?.is.includes(`${previous.name}.error`);
+        // Where Bun's own read of the file is the twin, it says whether the reach meets the kept error, not the cap.
+        const observed = fileTwin ? stepOf(fileTwin, name, "twin self-check") : c;
+        const keptError = !!previous && !!observed.error?.is.includes(`${previous.name}.error`);
         if (previous?.inCache?.key.present || keptError) {
           const state: State = keptError
             ? { record: "es-error", label: previous.name, mapped: false }
@@ -6101,7 +6146,7 @@ function checkReaches(
           if (entry.expected === "record-reuse") {
             const replacesValue = entry.gets !== "refusal" && !keptError && entry.hooks === 1;
             reuse(name, reach.form, c, t, entry.gets, replacesValue);
-            if (keptError && entry.gets !== "refusal") compareRefusal(name, c, t);
+            if (keptError && entry.gets !== "refusal" && !fileTwin) compareRefusal(name, c, t);
           }
         } else {
           compareStep(name, c, t, nativeHooks, program);
@@ -6470,7 +6515,14 @@ function judge(cell: Cell, program: Program, runs: Runs) {
       break;
   }
   checkTables(cell, program, capRaw);
-  const { ruled, replaced } = checkReaches(cell, program, cap, twin);
+  let fileTwin: ChildRecord | undefined;
+  if (fileTwinOf(cell, program)) {
+    const run = runs["file-twin"];
+    same("twin self-check", "file-twin.recorded", !!run?.record, true, "Bun's own read of the file, with no hook");
+    same("twin self-check", "file-twin.exitCode", run?.exitCode, 0, "a clean official-Bun exit");
+    fileTwin = run!.record!;
+  }
+  const { ruled, replaced } = checkReaches(cell, program, cap, twin, fileTwin);
   const reference = cjsImportReference(cell);
   let recordTwin: ChildRecord | undefined;
   if (reference) {
@@ -6610,6 +6662,12 @@ async function runCell(cell: Cell) {
   const referenceConfig = recordReferenceConfig(cell, program);
   if (referenceConfig)
     jobs.push(["record-twin", () => runChild(twinExe, childFiles(program, "twin", referenceConfig), "twin", false)]);
+  const fileTwin = fileTwinOf(cell, program);
+  if (fileTwin)
+    jobs.push([
+      "file-twin",
+      () => runChild(twinExe, childFiles(fileTwin.program, "twin", fileTwin.config), "twin", false),
+    ]);
   if (uninstrumentedPair(cell))
     jobs.push(
       ["twin-uninstrumented", () => runChild(twinExe, childFiles(program, "twin", config), "twin", true)],
@@ -6638,6 +6696,7 @@ async function runCell(cell: Cell) {
     cap: results.cap,
     ...(results["message-twin"] ? { "message-twin": results["message-twin"] } : {}),
     ...(results["record-twin"] ? { "record-twin": results["record-twin"] } : {}),
+    ...(results["file-twin"] ? { "file-twin": results["file-twin"] } : {}),
     ...(results["twin-uninstrumented"] ? { "twin-uninstrumented": results["twin-uninstrumented"] } : {}),
     ...(results["cap-uninstrumented"] ? { "cap-uninstrumented": results["cap-uninstrumented"] } : {}),
     ...(stopSteps.length
@@ -13266,9 +13325,25 @@ function matrixNeedsArchitect(family: string, id: string, runs: Record<string, C
 /** Rejudges saved runs without writing records or starting a child runtime. Unknown cells are rejected. */
 export function replayMatrixCell(family: string, id: string, input: Record<string, unknown>, options: ComparisonOptions = {}) {
   const runs = Object.fromEntries(
-    Object.entries(input).filter(([name]) =>
-      ["twin", "cap", "twinAlone", "capAlone", "twin-uninstrumented", "cap-uninstrumented", "message-twin", "record-twin",
-        "physical-twin", "names-twin", "importer-e1-twin", "importer-e2-twin"].includes(name) || name.startsWith("observer."))
+    Object.entries(input)
+      .filter(
+        ([name]) =>
+          [
+            "twin",
+            "cap",
+            "twinAlone",
+            "capAlone",
+            "twin-uninstrumented",
+            "cap-uninstrumented",
+            "message-twin",
+            "record-twin",
+            "file-twin",
+            "physical-twin",
+            "names-twin",
+            "importer-e1-twin",
+            "importer-e2-twin",
+          ].includes(name) || name.startsWith("observer."),
+      )
       .map(([name, run]) => [name, structuredClone(run)]),
   ) as Record<string, ChildRun>;
   const stops = input.stops ? structuredClone(input.stops) as Runs["stops"] : undefined;
@@ -13980,6 +14055,18 @@ export function oracleCatalog() {
         "Retained successful native Promise answers from targeted-old-binary-records-01/cache-reaches-final-kmcbx-01 do not qualify. For later-reach error.stack only (8b312b1f; member19-table-promise-runtime-evidence-tar-gz@v1), remove from twin only the verified first produce frame at the harness.mjs stand-in throw site, reject any produce frame in cap, and compare every other line, sourceURL and position unchanged.",
       ],
       provenance: "9a7a96ee-f0ff-4151-9c15-83024e7f535f; 8b312b1f-b643-4700-a860-4e7a7ef25a81; loader.d.ts:263,413 in the ruling, current source :284,442." });
+  for (const cell of cells)
+    if (fileTwinOf(cell, cell.slot.program(cell)))
+      changedNonRsCells.push({
+        family: "rv11",
+        id: cell.id,
+        reason:
+          "A table's own answer stands for the file, so the later reaches that meet the record it made ask no table, where Bun's own require asks a hook again. At each reach that a reuse rule judges, the outcome, reads.bun and identity with the value or error of the step whose record it meets come from Bun's own read of a file in the answer's place, with no hook. Every other field keeps the stand-in twin.",
+        newObservationRequirements: [
+          "file-twin: official Bun 1.4.5 running the cell's steps with no hook over a file that throws while it runs (getter kinds) or that runs (read-once): exit code 0, and each reach's outcome, reads.bun and error or value identity labels.",
+        ],
+        provenance: "b5e2aadb; kept-error-and-transpiler-probe-md@v1 part 1.",
+      });
   changedNonRsCells.push({
     family: "stale-data", id: "code",
     reason: "D16: a plain table's own code answer yields to an already-fetched ES module before parsing, matching native Bun (same rule as data loaders). All five stale-data cells compare cap.stderr to twin.stderr (native empty).",
