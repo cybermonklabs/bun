@@ -9674,6 +9674,20 @@ const BODY_TWIN = "5d02aad6: the twin of a hook whose text the table replaces is
 function rsHookEsTwin(cell: RsCell): boolean {
   return cell.route === "require" && cell.placer === "hook" && cell.moment === "before-load";
 }
+// A module placed before the request answers it with no table call (e874dd1a U3, spec line 62).
+function rsPreTable(cell: RsCell): boolean {
+  return (
+    (cell.moment === "before-load" && (cell.placer === "user" || cell.placer === "publish")) ||
+    cell.named === "moved/published-then-load-puts-B"
+  );
+}
+// The twin places P under K as the cap does where P is not marked loaded: a failed import evicts by the module's own
+// filename, so only the K form keeps P, whose filename is the plain path, under the key (e874dd1a rule 3, b46e6a54).
+function rsPublishTwinKeyed(cell: RsCell): boolean {
+  return (
+    cell.placer === "publish" && cell.loaded === false && (cell.moment === "before-load" || cell.route === "require")
+  );
+}
 function rsLabelOf(cell: RsCell): RsLabel | null {
   if (rsHookEsTwin(cell)) return null;
   if (cell.placer === "hook") return hookStandsInLabel(cell.moment === "nested" ? "r2.js" : "r.js", BODY_TWIN);
@@ -10029,16 +10043,15 @@ async function generated() {
     if (moment === "nested") S.nested = outcome(() => require(id2)).out;
     else if (moment === "during-load") {
       if (placer === "user") placeB(loaded);
-      else if (placer === "publish" && (c.cap || kind !== "placed")) placeP(loaded, kind === "placed" ? {} : undefined);
+      else if (placer === "publish" && (c.cap || kind !== "placed" || route === "require"))
+        placeP(loaded, kind === "placed" ? {} : undefined);
       else if (placer === "require" && (route === "require" || c.cap)) innerRequire();
-    } else if (moment === "before-load" && !c.cap) {
-      if (placer === "hook") placeB(loaded);
-      else if (placer === "publish" && kind !== "placed" && route !== "import") placeP(loaded);
-    }
+    } else if (moment === "before-load" && !c.cap && placer === "hook") placeB(loaded);
   }
   globalThis.atBody = module => {
     captureA();
-    if (!c.cap && placer === "publish" && kind === "placed" && moment === "during-load" && !S.B) S.B = module;
+    if (!c.cap && route === "import" && placer === "publish" && kind === "placed" && moment === "during-load" && !S.B)
+      S.B = module;
     duringLoad();
   };
   globalThis.atNested = () => {
@@ -10067,7 +10080,7 @@ async function generated() {
   };
   if (moment === "before-load") {
     if (placer === "user") placeB(loaded);
-    else if (placer === "publish" && (c.cap || route === "import" || kind === "placed")) {
+    else if (placer === "publish") {
       const P = placeP(loaded, kind === "placed" ? {} : undefined);
       if (kind === "placed") {
         runFile(path, P);
@@ -11557,8 +11570,7 @@ function rsFiles(cell: RsCell, cap: boolean, physical = false, nativeKey = false
     "e3.mjs": 'import * as ns from "./r2.js";\nexport { ns };\n',
     "realm.mjs": RS_REALM,
     "cell.json": JSON.stringify({ ...cell, cap, nativeKey,
-      nativeKeyedCache: !cap && cell.placer === "publish" && cell.moment === "before-load" && cell.loaded === false &&
-        (cell.route === "import" || cell.kind === "placed"),
+      nativeKeyedCache: !cap && rsPublishTwinKeyed(cell),
       sizeBatches: RS_SIZE_BATCHES, sizeFetches: RS_SIZE_FETCHES }),
     [`${cap ? "cap" : "twin"}.mjs`]: RS_CHILD,
   };
@@ -12856,9 +12868,7 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
   const wrongCalls = rsTableContract(k.tableCalls as { fn: string; key?: string; text?: number }[]);
   if (wrongCalls.length)
     unequal.tableCalls = { cap: wrongCalls, want: "loads of the cell's keys, numbered from 1 per key" };
-  if ((cell.moment === "before-load" &&
-      (cell.placer === "user" || (cell.placer === "publish" && (cell.route === "import" || cell.kind === "placed")))) ||
-      cell.named === "moved/published-then-load-puts-B") {
+  if (rsPreTable(cell)) {
     if (!Bun.deepEquals(k.tableCalls, [])) unequal.tableCalls = { cap: k.tableCalls, want: [] };
   }
   const size = rsSizeVerdict(cell, k);
@@ -13252,17 +13262,27 @@ export function oracleCatalog() {
       lifecycle === "worker";
     const newFixture = !!RS_CATALOG_NEW[name] || name.startsWith("carrier/persistent-provider-") ||
       name.startsWith("carrier/consumed/");
-    const u3PreTable = (cell.moment === "before-load" &&
-      (cell.placer === "user" || (cell.placer === "publish" && (cell.route === "import" || cell.kind === "placed")))) ||
-      name === "moved/published-then-load-puts-B";
-    const u3KeyedCache = cell.placer === "publish" && cell.moment === "before-load" && cell.loaded === false &&
-      (cell.route === "import" || cell.kind === "placed");
-    const u3ChangedTwin = (cell.placer === "publish" && cell.moment === "before-load" &&
-      (cell.route === "import" || cell.kind === "placed")) || name === "moved/published-then-load-puts-B";
+    const u3PreTable = rsPreTable(cell);
+    const u3KeyedCache = rsPublishTwinKeyed(cell);
+    const u3ChangedTwin =
+      (cell.placer === "publish" && cell.moment === "before-load") || name === "moved/published-then-load-puts-B";
+    const requirePublishTwin =
+      !u3ChangedTwin &&
+      cell.route === "require" &&
+      cell.placer === "publish" &&
+      (cell.loaded === false || (cell.moment === "during-load" && cell.kind === "placed"));
     const u4DuringLoad = cell.id === "import/publish/during-load/placed/not-loaded";
     const removedBinder = name === "carrier/entry-removed-before-binder-selection" && !cell.nullLoad;
     const nestedBeforeBodyTwin = cell.route === "import" && cell.placer === "require" && cell.moment === "nested";
-    const changed = !!RS_CATALOG_CHANGED[name] || newFixture || worker || u3ChangedTwin || removedBinder || rsHookEsTwin(cell) || nestedBeforeBodyTwin;
+    const changed =
+      !!RS_CATALOG_CHANGED[name] ||
+      newFixture ||
+      worker ||
+      u3ChangedTwin ||
+      requirePublishTwin ||
+      removedBinder ||
+      rsHookEsTwin(cell) ||
+      nestedBeforeBodyTwin;
     const expectedRecord: Record<string, unknown> = {};
     const fieldRules: Record<string, unknown>[] = [];
     const exclusions: { field: string; reason: string }[] = [];
@@ -13494,7 +13514,9 @@ export function oracleCatalog() {
         : rsHookEsTwin(cell)
           ? "Changed fixture in both roles (131f155b): the hook answers with ES module text and places B, the table forwards the hook's answer, and the twin runs the same hook; retained records measure a table answer over a hook's text and a body twin, with hookCalls left out."
         : u3ChangedTwin
-          ? "e874dd1a U3: twin runs the same pre-import placement as cap (under K when unloaded with plain-path filename per Rule 3), and pre-table reuse/failure asserts tableCalls: []."
+          ? "e874dd1a U3: twin runs the same pre-request placement as cap (under K when unloaded with plain-path filename per Rule 3), and pre-table reuse/failure asserts tableCalls: []."
+        : requirePublishTwin
+          ? "3258ea71 (e874dd1a, b46e6a54): the twin places P as the cap's load does, the loader's own module with the plain path as filename, at the start of the require's body for during-load/placed, and under K where P is not marked loaded."
         : nestedBeforeBodyTwin
           ? "Changed twin: runs nested require(r2.js) -> require(r.js) before r.js's body runs, matching the cap's load order."
         : newFixture ? "New fixture/control: no retained observation exists." :
