@@ -11206,7 +11206,8 @@ async function inWorker(mode) {
     closed.resolve({ closed: true, code: event?.code ?? null });
   }, { once: true });
   try {
-    await (mode === "later" || claimed ? reachedHook.promise : reported.promise);
+    // A "later" realm's import is still waiting on its hook's 500 ms timer when the report arrives.
+    await (claimed ? reachedHook.promise : reported.promise);
     terminationRequested = true;
     if (claimed) events.push("terminate-requested");
     worker.terminate();
@@ -11417,7 +11418,10 @@ try {
 }
 requiring = false;
 await nextTask();
-parentPort.postMessage({ state, required });
+// The report goes out from a later task, once this entry module has finished evaluating: the parent terminates the
+// Worker on it, and a terminate() that lands inside the entry's evaluation closes with code 1 instead of 0.
+const report = { state, required };
+setTimeout(() => parentPort.postMessage(report), 0);
 `;
 
 /** A record's value at `path`: its first segment names the field, the rest one key of that field (a pair's name). */
