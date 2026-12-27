@@ -12206,9 +12206,27 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
   const hookCount = refetch || dropped || never ? 3 :
     stale || beside || rejected ? 4 : two ? 3 :
       tableTake ? 3 : noTake || sync ? 1 : 2;
+  // The cap's require makes a CommonJS record, so the held import waits for its hook, as an undecided native require
+  // leaves it (71bcf038, loader.d.ts:180-183): the hook's rejection fails it.
+  const hookError = {
+    error: {
+      class: { constructor: "Error", name: "Error" },
+      message: "hook rejected",
+      code: null,
+      requireStack: null,
+      specifier: null,
+      referrer: null,
+      stack: [],
+      sourceURL: "<dir>/cap.mjs",
+      position: null,
+    },
+  };
   return {
-    request: never ? { pending: "pending" } :
-      rejected ? native?.request : result(staticRequest ? through(noTake || tableTake ? outer : ns) : ns),
+    request: never
+      ? { pending: "pending" }
+      : rejected
+        ? hookError
+        : result(staticRequest ? through(noTake || tableTake ? outer : ns) : ns),
     inner: noTake ? null : result(value),
     nested: null,
     cache: { is: cacheName, ...carrierModule },
@@ -12777,10 +12795,15 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
     return { ...rest, hookCalls: rsCallbackView(hookCalls as Record<string, unknown>[]) };
   };
   const got = strip(k);
-  if (cell.named === "carrier/consumed/fetching-pending/lazy-cjs-throw") {
-    // The require's own error is compared by its graph-file frames (GRAPH_FRAME_RULING), as the twin's are.
-    const inner = got.inner as { error?: Record<string, unknown> } | null;
-    if (inner?.error) got.inner = { ...inner, error: { ...inner.error, stack: graphFramesOf(inner.error.stack) } };
+  if (
+    cell.named === "carrier/consumed/fetching-pending/lazy-cjs-throw" ||
+    cell.named === "carrier/abandoned-rejected"
+  ) {
+    // An error's stack is compared by its graph-file frames (GRAPH_FRAME_RULING), as the twin's are.
+    const field = cell.named === "carrier/abandoned-rejected" ? "request" : "inner";
+    const outcome = got[field] as { error?: Record<string, unknown> } | null;
+    if (outcome?.error)
+      got[field] = { ...outcome, error: { ...outcome.error, stack: graphFramesOf(outcome.error.stack) } };
   }
   let expected = rsPlain(cell, t);
   if (!cell.nullLoad)
@@ -12821,9 +12844,10 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
     const realm = structuredClone(nativeRealm);
     realm.terminated = { value: { json: { closed: true, code: capClose.value.json.code } } };
     if (!cell.nullLoad && cell.named === "carrier/never-settles-realm-teardown") {
-      const messages = realm.messages as { required?: { value: string } }[];
+      // The cap's require makes a CommonJS record, so the import waits for its hook, which never settles (71bcf038).
+      const messages = realm.messages as { state?: string; required?: { value: string } }[];
       const report = messages.find(message => message.required);
-      if (report) report.required = { value: '{"answer":true}' };
+      if (report) Object.assign(report, { state: "pending", required: { value: '{"answer":true}' } });
     }
     rsCatalogSet(expected, "extra.realm", realm);
   }
