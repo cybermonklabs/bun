@@ -44,12 +44,17 @@ public:
     void setState(State state) { m_state = state; }
     OwnedLoadRequest request() const;
     bool close();
+    // Whether the selection was a requireUnderKey of this request's own id that returned: Bun's own require owns that
+    // key's entry from then on, so requireWithOwner writes no record into it.
+    bool publishedOwnId() const { return m_publishedOwnId; }
+    void setPublishedOwnId() { m_publishedOwnId = true; }
 
 private:
     JSOwnedLoad(JSC::VM&, JSC::Structure*);
     State m_state { State::Unselected };
     int32_t m_argumentCount { 0 };
     bool m_admittedMissingFile { false };
+    bool m_publishedOwnId { false };
     JSC::WriteBarrier<JSC::Unknown> m_parent;
     JSC::WriteBarrier<JSC::Unknown> m_id;
     JSC::WriteBarrier<JSC::Unknown> m_specifier;

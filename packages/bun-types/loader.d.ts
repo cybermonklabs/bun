@@ -108,6 +108,8 @@ declare module "bun:loader" {
    *
    * Without a successful selection, only the exact marked module made or reused by Bun's cache writer supplies a
    * default child. Unmarked incidental records supply none. Explicit no-child and namespace selections take precedence.
+   * After a {@link OwnedLoad.requireUnderKey} of the resolved key itself returns, an empty entry under that key stays
+   * empty, as Bun's own `require` of that key leaves it.
    * A fresh owned fill publishes before its filename/type prelude and supplier; fill failure removes the requested
    * key unconditionally, except on termination. Namespace assignment, child append and final exports reads occur
    * outside that region. Supplied-record operations remove nothing. The original callback exception propagates

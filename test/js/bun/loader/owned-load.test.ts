@@ -112,6 +112,20 @@ export function commonJSGraph(loader) {
   };
   return loadKey;
 }
+export function commonJSStep(loader, key) {
+  return (type, referrer) => {
+    const file = key.split("?")[0];
+    const step = loader.requireStep(file, type, referrer);
+    if (type !== undefined || "decision" in step || "handler" in step) return step;
+    return {
+      loader: step.loader,
+      evaluate: module => {
+        const compiled = loader.compileCommonJS({ key, source: readFileSync(file, "utf8"), loader: step.loader, reach: "require", wrapper: null });
+        return compiled.fn.bind(module.exports, module.exports, createRequire(file), module, file, dirname(file));
+      },
+    };
+  };
+}
 export function failure(error) {
   return { name: error?.name ?? typeof error, code: error?.code ?? null, message: String(error?.message ?? error) };
 }
@@ -1472,6 +1486,118 @@ describe.concurrent("owned-load explicit selection, supplier, flags, namespace a
     });
   });
 
+  test("a requireUnderKey of the request's own key that throws, then noChild: the marked synthetic entry is still written", async () => {
+    using dir = tempDir("owned-load-throw-then-no-child", {
+      "owner.cjs": "exports.require = require; exports.module = module;\n",
+      "t.cjs": "module.exports = { v: 1 };\n",
+      "run.mjs": `
+        import * as loader from "bun:loader";
+        import { createRequire } from "node:module";
+        import { join } from "node:path";
+        const at = name => join(import.meta.dir, name);
+        const Q = "owner=one";
+        const key = name => at(name) + "?" + Q;
+        const o = createRequire(at("entry.mjs"))("./owner.cjs");
+        loader.registerLoad({
+          queries: [Q],
+          boundModule: { default: {} },
+          resolve: spec => spec.startsWith("./") ? { key: key(spec.slice(2)) } : null,
+          load: () => null,
+          require: k => createRequire(k.split("?")[0]),
+          compiled() {},
+          builtin: () => false,
+          keyOf: () => null,
+        });
+        const out = {};
+        const fallback = { fallback: true };
+        const before = o.module.children.length;
+        const got = loader.requireWithOwner(key("owner.cjs"), o.require, "./t.cjs", (k, load) => {
+          try {
+            load.requireUnderKey(k, () => { throw new Error("supplier"); });
+          } catch (e) {
+            out.err = e.message;
+            out.emptyAfterThrow = !Object.hasOwn(require.cache, k);
+          }
+          load.noChild();
+          return fallback;
+        });
+        out.got = got === fallback;
+        out.written = require.cache[key("t.cjs")]?.exports === fallback;
+        out.childAdded = o.module.children.length - before;
+        console.log(JSON.stringify(out));
+      `,
+    });
+    const run = await child(String(dir), "run.mjs");
+    expect(run.stderr).toBe("");
+    expect(run.exitCode).toBe(0);
+    expect(JSON.parse(run.stdout.trim())).toEqual({
+      err: "supplier",
+      emptyAfterThrow: true,
+      got: true,
+      written: true,
+      childAdded: 0,
+    });
+  });
+
+  test("a requireUnderKey of the request's own key whose body deletes its entry: the entry stays empty and the next require runs the body again", async () => {
+    const setup = String.raw`
+      const o = h.native("./owner.cjs");
+      const observed = request => {
+        const first = request();
+        const entryAfter = Object.hasOwn(h.cache, globalThis.__selfKey);
+        const second = request();
+        return { first: first.run, entryAfter, second: second.run, runs: globalThis.__runs };
+      };
+    `;
+    const { twin, cap } = await pair(
+      {
+        "owner.cjs": "exports.require = require; exports.module = module;",
+        "self.cjs":
+          "globalThis.__runs = (globalThis.__runs ?? 0) + 1;\nmodule.exports = { run: globalThis.__runs };\nif (globalThis.__runs === 1) delete require.cache[globalThis.__selfKey];\n",
+      },
+      `${setup}
+       globalThis.__selfKey = h.at("self.cjs");
+       h.emit(observed(() => o.require("./self.cjs")));`,
+      `${setup}
+       globalThis.__selfKey = h.key("self.cjs");
+       h.table(loader, { resolve: specifier => (specifier === "./self.cjs" ? { key: h.key("self.cjs") } : null) });
+       h.emit(observed(() => h.own(loader, h.key("owner.cjs"), o.require, "./self.cjs", (k, load) => load.requireUnderKey(k, h.commonJSStep(loader, k)))), loader);`,
+    );
+    const native = { first: 1, entryAfter: false, second: 2, runs: 2 };
+    finish(twin, cap, native, native);
+  });
+
+  test("a requireUnderKey of another key, and cachedCommonJS, leave the request's own empty key to the marked synthetic entry", async () => {
+    using dir = tempDir("owned-load-cap", {
+      ...FILES,
+      "h.mjs": HELPER,
+      "owner.cjs": "exports.require = require; exports.module = module;",
+      "a.cjs": "module.exports = { v: 1 };\n",
+      "b.cjs": "module.exports = { v: 2 };\n",
+      "c.cjs": "module.exports = { v: 3 };\n",
+      "cap.mjs":
+        CAP +
+        String.raw`
+        const o = h.native("./owner.cjs");
+        h.table(loader, { resolve: specifier => (specifier === "./a.cjs" || specifier === "./c.cjs" ? { key: h.key(specifier.slice(2)) } : null) });
+        const other = h.own(loader, h.key("owner.cjs"), o.require, "./a.cjs", (_k, load) =>
+          load.requireUnderKey(h.key("b.cjs"), h.commonJSStep(loader, h.key("b.cjs"))));
+        const cached = h.own(loader, h.key("owner.cjs"), o.require, "./c.cjs", (_k, load) => load.cachedCommonJS(h.cache[h.key("b.cjs")]));
+        h.emit({
+          other: other.v,
+          otherWritten: h.cache[h.key("a.cjs")]?.exports === other,
+          cached: cached.v,
+          cachedWritten: h.cache[h.key("c.cjs")]?.exports === cached,
+        }, loader);`,
+    });
+    const cap = await child(String(dir), "cap.mjs");
+    expect({ result: cap.result, stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({
+      result: { other: 2, otherWritten: true, cached: 2, cachedWritten: true },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test("graph supplier prelude order, paired flags, typed Fetched decision and recorded .node boundary", async () => {
     using dir = tempDir("owned-load-graph-controls", {
       "owner.cjs": "exports.require = require; exports.module = module;\n",
@@ -1901,6 +2027,70 @@ describe.concurrent("an owned requireUnderKey once its table is dropped", () => 
         : { first: { value: "<dir>/sub/m.js" }, second: { error: { name: "Error", code: null, message: "filename second read" } }, log: ["filename"] };
     finish(twin, cap, native, native);
   });
+
+  test.each([
+    ["Bun's own resolution gives another id", "before requireUnderKey"],
+    ["Bun's own resolution gives another id", "while requireUnderKey reads its step"],
+    ["the key is Bun's id and the body deletes its entry", "before requireUnderKey"],
+    ["the key is Bun's id and the body deletes its entry", "while requireUnderKey reads its step"],
+  ] as const)(
+    "%s, the table dropped %s: requireWithOwner writes nothing under the key, as Bun's own require of the key leaves it",
+    async (state, stage) => {
+      const redirect = state === "Bun's own resolution gives another id";
+      const early = stage === "before requireUnderKey";
+      const setup = String.raw`
+      const o = h.native("./owner.cjs");
+      const key = h.key("sub/m.cjs");
+      globalThis.__selfDelete = ${!redirect};
+      ${redirect ? 'Bun.plugin({ name: "redirect", setup(build) { build.onResolve({ filter: /m\\.cjs\\?/ }, () => ({ path: h.at("sub/other.cjs") })); } });' : ""}
+      const run = fn => {
+        try { return { value: JSON.parse(JSON.stringify(fn())) }; }
+        catch (error) { return { error: { name: error.name, message: error.message } }; }
+      };
+      const observed = first => ({
+        first,
+        entryAfter: Object.hasOwn(h.cache, key),
+        otherEntry: Object.hasOwn(h.cache, h.at("sub/other.cjs")),
+        second: run(() => o.require(key)),
+        runs: globalThis.__runs ?? 0,
+      });
+    `;
+      const { twin, cap } = await pair(
+        {
+          "owner.cjs": "exports.require = require; exports.module = module;",
+          "sub/m.cjs":
+            "globalThis.__runs = (globalThis.__runs ?? 0) + 1;\nmodule.exports = { run: globalThis.__runs };\nif (globalThis.__runs === 1 && globalThis.__selfDelete) delete require.cache[module.id];\n",
+          "sub/other.cjs": 'module.exports = { from: "other" };\n',
+        },
+        `${setup}
+       h.emit(observed(run(() => o.require(key))));`,
+        `${setup}
+       const t = h.table(loader, { resolve: specifier => (specifier === "./sub/m.cjs" ? { key } : null) });
+       const step = ${early} ? { loader: "js" } : { get loader() { t.drop(); return "js"; } };
+       const first = run(() => h.own(loader, h.key("owner.cjs"), o.require, "./sub/m.cjs", (answered, load) => {
+         if (${early}) t.drop();
+         return load.requireUnderKey(answered, step);
+       }));
+       h.emit(observed(first), loader);`,
+      );
+      const native = redirect
+        ? {
+            first: { value: { from: "other" } },
+            entryAfter: false,
+            otherEntry: true,
+            second: { value: { from: "other" } },
+            runs: 0,
+          }
+        : {
+            first: { value: { run: 1 } },
+            entryAfter: false,
+            otherEntry: false,
+            second: { value: { run: 2 } },
+            runs: 2,
+          };
+      finish(twin, cap, native, native);
+    },
+  );
 });
 
 // An owned request whose table answers a written specifier that Bun's own resolution finds with the key of a file that

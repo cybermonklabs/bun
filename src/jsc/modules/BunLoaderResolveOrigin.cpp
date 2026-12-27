@@ -90,10 +90,17 @@ static EncodedJSValue ownedOperation(JSGlobalObject* lexicalGlobalObject, CallFr
     roots.append(evaluate);
     ASSERT(!roots.hasOverflowed());
     JSValue result = jsUndefined();
+    bool ownId = false;
     switch (operation) {
-    case OwnedOperation::UnderKey:
+    case OwnedOperation::UnderKey: {
+        String key = module.toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        String id = request.id.toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        ownId = key == id;
         result = requireUnderKeyImpl(globalObject, module, evaluate, &request);
         break;
+    }
     case OwnedOperation::Cached:
         applyOwnedCommonJSChild(globalObject, module, request.parent, "consumer-cache-hit"_s, evaluate);
         RETURN_IF_EXCEPTION(scope, {});
@@ -103,6 +110,8 @@ static EncodedJSValue ownedOperation(JSGlobalObject* lexicalGlobalObject, CallFr
         break;
     }
     RETURN_IF_EXCEPTION(scope, {});
+    if (ownId)
+        cell->setPublishedOwnId();
     cell->setState(JSOwnedLoad::State::Selected);
     return JSValue::encode(result);
 }
@@ -452,6 +461,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
     completionRoots.append(result ? result : jsUndefined());
     completionRoots.append(parent);
     ASSERT(!completionRoots.hasOverflowed());
+    bool publishedOwnId = cell->publishedOwnId();
     bool selected = cell->close();
     if (auto* exception = scope.exception()) {
         if (vm.isTerminationException(exception))
@@ -474,7 +484,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
         syntheticDefault = written;
         completionRoots.append(written);
         written->setExportsObject(result);
-    } else if (entry.isUndefined()) {
+    } else if (entry.isUndefined() && !publishedOwnId) {
         // Marked evaluated, so a map hit runs nothing (JSCommonJSModule::load).
         auto* module = JSCommonJSModule::create(globalObject, resolved, result, true, parent);
         RETURN_IF_EXCEPTION(scope, {});
