@@ -11118,8 +11118,7 @@ async function inWorker(mode) {
       messages: seen, errors, terminationRequested, closedBeforeTermination,
       reachedHook: messages.some(message => message?.reached === (claimed ? "claimed-pending-refused" : "hook")),
       terminated,
-      ...(claimed ? { events, closeCode, needsArchitect: closeCode === 1
-        ? { closeCode, reason: "Newly observed Worker close-code 1 requires architect disposition" } : null } : {}),
+      ...(claimed ? { events, closeCode } : {}),
     };
   } finally {
     worker.terminate();
@@ -11730,6 +11729,8 @@ const RS_N2_RULE =
   "3dd4441f (passed with e3110b04): in this operation no user hook answers the require, since Bun.plugin.clearAll() comes first and the table's text or data answers, so the waiting import stays pending until its own hook ends, as official Bun's does: the hook's answer is its value and the hook's error rejects it. Where the require's module still stands (table-data, lazy-cjs-text), R1 (131f155b exception 2) makes that module the import's value in place of the hook's answer; where none stands (lazy-cjs-throw), every field is the twin's. loader.d.ts:167-168: CommonJS text, data and handler takes do not qualify as CommonJS-answer takes, so this take sends no lease notification.";
 const RS_N2_TWIN =
   "The twin runs the cap's operation (e3110b04 condition 1): Bun.plugin.clearAll() before innerRequire, r.js holding the table's text, whose first line names A as the cap's table load does, and the hooks reinstalled after the require. Official Bun 1.4.5+a7733435c records of that twin: m19-n2-removal-runs/rs-records.";
+const RS_WORKER_CLOSE_RULE =
+  "749ed87f: the cell judges the Worker close code of the main cap run against the twin's main run, and a difference fails the cell. Each observer run's close code is recorded and not judged, because its stops change what the Worker is running when terminate() arrives, on condition that the observer run's events are in the twin's order: message:claimed-pending-refused, terminate-requested, close.";
 const RS_CROSS_STAGE: Record<string, string> = {
   "carrier/replaced-by-module-from-setup": "RS_CHILD replacedByModule(false): carrier-v8 section 1 supplies acquired hook text to E2 once. N ModuleLoader.cpp:408-415,1263-1298 supplies removed E1 its own hook text as Module source: its namespace is empty and distinct from E2. W JSMicrotask.cpp:1024-1031 calls makeModule for E1, unlike the root-only record bypass (:1183-1193); wrapping E2's record via JSModuleLoader.cpp:1467-1474 is a product mismatch, not an approved default-export oracle. CommonJS.ts:132-176 leaves A unloaded with E2's empty namespace.",
   "carrier/replaced-by-module-through-kept-build": "RS_CHILD replacedByModule(true): the retained builder uses BunPlugin.cpp module()'s same cache/registry removal. Carrier-v8 section 1 supplies acquired text to E2 once; N ModuleLoader.cpp:408-415,1263-1298 and W JSMicrotask.cpp:1024-1031 independently make removed E1 from its hook source, with no exports or body run. CommonJS.ts:132-176 assigns E2's distinct empty namespace to unloaded A. Returning E2's module-loader record for removed E1 is not native-equivalent.",
@@ -11741,7 +11742,7 @@ const RS_CROSS_STAGE: Record<string, string> = {
   "carrier/consumed/provider/owned-excluded": "RS_CHILD provider/owned-excluded: the initial table resolution records ownership (BunLoaderKeyedLoad.cpp:210-221,790-799), which survives cache deletion. servesVirtualModule:982-1014 skips keyOf and BunPlugin.cpp:1132-1134 skips the provider. Two freshLoad bodies produce distinct original/final exports; the final namespace and cache share only the second.",
   "carrier/persistent-provider-from-setup": "RS_CHILD persistentProvider(false): carrier-v8 sections 1 and 5 and repair-v6 section 2.5 retain removed E1 and acquired-source E2 separately, await both, then delete the settled record. BunPlugin.cpp:1132-1134 excludes the registered provider for an owned key; CommonJS.ts:289-317 deletes map/registry and materializes a loaded namespace wrapper only when no CommonJS map record exists. Non-null freshLoad runs RS_R once at the final reach; null-load hook text makes an empty ES namespace without running its wrapper.",
   "carrier/persistent-provider-through-kept-build": "RS_CHILD persistentProvider(true): the retained builder uses BunPlugin.cpp module()'s same cache/registry deletion; carrier-v8 sections 1 and 5 keep acquired-source E2 and removed E1 independent. After both settle, CommonJS.ts:289-317 removes the settled entry; the owned-key provider exclusion at BunPlugin.cpp:1132-1134 forces the final table/hook route, not N's object provider.",
-  "carrier/consumed/claimed-pending/worker-terminated": "RS_CHILD inWorker('claimed-pending'): carrier-v8 sections 1,3,4 supplies the object once, removes/restores A in hook and export getter, refuses the new pending fetch and removes A. ObjectModule.cpp:24-40 reads acquired once; CommonJS.ts:132-140 preserves the TypeError. The serialized snapshot has three hooks, no K table call, zero bodies and pending original import. The parent realm independently loads K once with freshLoad after termination. Worker close code is the separately guarded domain {0,1}, not equality.",
+  "carrier/consumed/claimed-pending/worker-terminated": `RS_CHILD inWorker('claimed-pending'): carrier-v8 sections 1,3,4 supplies the object once, removes/restores A in hook and export getter, refuses the new pending fetch and removes A. ObjectModule.cpp:24-40 reads acquired once; CommonJS.ts:132-140 preserves the TypeError. The serialized snapshot has three hooks, no K table call, zero bodies and pending original import. The parent realm independently loads K once with freshLoad after termination. ${RS_WORKER_CLOSE_RULE}`,
   "carrier/consumed/claimed-pending/unreferenced-continuation": "RS_CHILD consumedUnreferenced: carrier-v8 sections 1,3,4 supplies one object/export getter, then refuses the new pending source and removes A without running a body. The snapshot is captured before removeEntry and every owning handle is cleared. After its frame returns and GC, both hook WeakRefs must be dead, original import still pending, and the independent index must return to baseline where exported. A fresh e2.mjs import executes RS_R once; its namespace/default/cache share only that new exports object.",
 };
 const RS_REMOVED_BINDER_NATIVE =
@@ -11793,9 +11794,7 @@ function rsObservedMetadata(cell: RsCell, path: string) {
   const lifecycle = cell.named === "carrier/consumed/claimed-pending/worker-terminated" ||
     cell.named === "carrier/consumed/claimed-pending/unreferenced-continuation";
   if (!lifecycle) return false;
-  return /(?:hookCalls|tableCalls)\[\d+\]\.ord$/.test(path) ||
-    ["extra.realm.closeCode", "extra.realm.needsArchitect", "extra.realm.terminated.value.json.code"]
-      .some(field => path === field || path.startsWith(`${field}.`));
+  return /(?:hookCalls|tableCalls)\[\d+\]\.ord$/.test(path) || path === "extra.realm.terminated.value.json.code";
 }
 function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<string, unknown> | undefined {
   const name = cell.named;
@@ -12289,9 +12288,12 @@ function rsConsumedLifecycleGuard(
   const extra = record.extra as {
     lifecycle?: { pending?: unknown; scopeReturned?: boolean; hookPromisesAliveAfterGc?: Record<string, unknown> };
     stages?: { at: string; cacheAbsent?: boolean }[];
-    realm?: { messages?: { reached?: string; lifecycle?: unknown }[]; events?: string[];
-      closeCode?: number; needsArchitect?: { closeCode?: number } | null;
-      terminated?: { value?: { json?: { code?: number } } } };
+    realm?: {
+      messages?: { reached?: string; lifecycle?: unknown }[];
+      events?: string[];
+      closeCode?: number;
+      terminated?: { value?: { json?: { code?: number } } };
+    };
   };
   if (kind === "worker") {
     rsWorkerGuard(cell, run, category, check);
@@ -12303,8 +12305,6 @@ function rsConsumedLifecycleGuard(
       ["message:claimed-pending-refused", "terminate-requested", "close"], "refusal precedes termination and clean close");
     const code = extra.realm?.terminated?.value?.json?.code;
     check(category, "extra.realm.closeCode", extra.realm?.closeCode, code, "actual close code");
-    check(category, "extra.realm.needsArchitect.closeCode", extra.realm?.needsArchitect?.closeCode ?? null,
-      code === 1 ? 1 : null, "every newly observed 1 has a visible disposition marker");
   } else {
     rsClaimedLifecyclePremise(extra.lifecycle?.pending, category, "extra.lifecycle.pending", check);
     check(category, "extra.lifecycle.scopeReturned", extra.lifecycle?.scopeReturned, true, "the promise-owning frame returned before GC");
@@ -12332,6 +12332,28 @@ function rsConsumedLifecycleGuard(
           isStackPair(stack.stack) && typeof stack.stack.full === "string" && stack.stack.full.length > 0), true,
         "a complete stack from this matching native refusal prefix");
     }
+}
+function rsWorkerRealm(record: unknown): Record<string, unknown> | undefined {
+  if (!record || typeof record !== "object" || !("extra" in record)) return undefined;
+  const extra = record.extra;
+  if (!extra || typeof extra !== "object" || !("realm" in extra)) return undefined;
+  const realm = extra.realm;
+  return realm && typeof realm === "object" ? (realm as Record<string, unknown>) : undefined;
+}
+// An identity-read observer runs the cell to its end, so its Worker closes, while a stop observer exits at its stop.
+// The identity reads' close codes stay unjudged only while their events keep the twin's order (749ed87f).
+function rsWorkerObservers(cell: RsCell, runs: Record<string, ChildRun>) {
+  if (rsConsumedLifecycle(cell) !== "worker") return;
+  const order = rsWorkerRealm(runs.twin.record)?.events;
+  for (const [name, run] of Object.entries(runs))
+    if (/^observer\.(?:twin|cap)\.identity\./.test(name))
+      same(
+        name.startsWith("observer.cap.") ? "cap" : "twin self-check",
+        `${name}.extra.realm.events`,
+        rsWorkerRealm(run.record)?.events,
+        order,
+        "the twin's main-run order",
+      );
 }
 function rsConsumedPremise(cell: RsCell, record: Record<string, unknown>, category: Unequal["category"]) {
   if (!cell.named?.startsWith("carrier/consumed/")) return;
@@ -12676,6 +12698,8 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
     }
     rsCatalogSet(expected, "extra.realm", realm);
   }
+  if (rsConsumedLifecycle(cell) === "worker")
+    rsCatalogSet(expected, "extra.realm.closeCode", rsWorkerRealm(t)?.closeCode);
   const want = strip(expected);
   const left = new Set(label?.fields ?? []);
   const unequal: Record<string, { cap: unknown; want: unknown }> = { ...rsCarrierCalls(cell, k), ...lifecycleUnequal };
@@ -12818,8 +12842,7 @@ function rsSizeVerdict(cell: RsCell, cap: Record<string, unknown>): RsSize {
 }
 
 function rsNeedsArchitect(id: string, runs: Record<string, ChildRun>) {
-  if (!id.includes("worker-terminated-mid-import") && !id.includes("never-settles-realm-teardown") &&
-      id !== "named/carrier/consumed/claimed-pending/worker-terminated") return undefined;
+  if (!id.includes("worker-terminated-mid-import") && !id.includes("never-settles-realm-teardown")) return undefined;
   const codes = Object.fromEntries(Object.entries(runs).map(([role, run]) => {
     const record = run.record as unknown as { extra?: { realm?: { terminated?: { value?: { json?: { code?: number } } } } } } | null;
     return [role, record?.extra?.realm?.terminated?.value?.json?.code];
@@ -12894,6 +12917,7 @@ export function replayMatrixCell(family: string, id: string, input: Record<strin
         resolveRsObservations("cap", runs.cap, runs), runs["physical-twin"],
         runs["names-twin"] ? resolveRsObservations("names-twin", runs["names-twin"], runs) : undefined,
         runs["message-twin"]);
+      rsWorkerObservers(cell, runs);
     };
     selfCheck = () => {
       if (cell.launch === "compiled-commonjs") {
@@ -13042,6 +13066,7 @@ async function runRsCell(cell: RsCell) {
         twin: resolvedTwin.rsObservationStatus, cap: resolvedCap.rsObservationStatus, names: resolvedNames?.rsObservationStatus,
       } });
       rsJudge(cell, resolvedTwin, resolvedCap, physicalTwin, resolvedNames, messageTwin);
+      rsWorkerObservers(cell, runs);
     }, () => {
       same("twin self-check", "exitCode", twin.exitCode, 0);
       if (cell.named !== "metadata/body-paths") same("twin self-check", "tableCalls", twin.record?.tableCalls, []);
@@ -13209,10 +13234,20 @@ export function oracleCatalog() {
         for (const array of ["hookCalls", "tableCalls"])
           rule(`${prefix}.${array}`, "excluded-unmatched-stage",
             "Only raw ord is observed-only metadata; the more specific literal rules compare every recorded callback field.");
-        if (name.endsWith("/worker-terminated"))
-          for (const field of ["extra.realm.closeCode", "extra.realm.needsArchitect", "extra.realm.terminated.value.json.code"])
-            rule(field, "excluded-unmatched-stage",
-              "rsConsumedLifecycleGuard checks code domain {0,1}, close-code consistency and mandatory needsArchitect marker for 1; no native equality or numeric literal.");
+        if (name.endsWith("/worker-terminated")) {
+          rule("extra.realm.closeCode", "native-twin", RS_WORKER_CLOSE_RULE);
+          rule(
+            "extra.realm.terminated.value.json.code",
+            "excluded-unmatched-stage",
+            "The close event's own code, which rsConsumedLifecycleGuard requires to equal extra.realm.closeCode.",
+          );
+          rule("observer.{twin,cap}.identity.read.*.extra.realm.events", "native-twin", RS_WORKER_CLOSE_RULE);
+          rule(
+            "observer.{twin,cap}.identity.read.*.extra.realm.closeCode",
+            "excluded-unmatched-stage",
+            RS_WORKER_CLOSE_RULE,
+          );
+        }
       }
     } else if (takes) {
       const overrides = rsTakeOverrides(cell)!;
@@ -13377,7 +13412,7 @@ export function oracleCatalog() {
           ...(registeredProvider ? ["Reuse parent-virtual-provider-keyed-native/provider-keyed-native.json: provider registered as K and static dependency, cache read, later require and later import all request K. Both cache filenames are observed K. Only the live onLoad path maps to P; table callbacks and keyOf remain explicit protocol test limits."] : []),
           ...(name.startsWith("carrier/consumed/fetching-pending/") ? ["extra.requireReturned cache/evaluation snapshot; retain original outer settlement and all later requests."] : []),
           ...(name.startsWith("carrier/consumed/claimed-pending/") ? ["claimed-pending-hook, synchronous refusal/cache snapshot, variant action and subsequent settlement or explicit teardown."] : []),
-          ...(lifecycle === "worker" ? ["Exactly one serialized refusal handshake; messages/termination/close order; raw Worker error events, actual close code, needsArchitect for 1; successful later parent request."] : []),
+          ...(lifecycle === "worker" ? ["Exactly one serialized refusal handshake; messages/termination/close order; raw Worker error events; the main run's close code against the twin's main run; each identity-read observer run's close code, recorded, with its events in the twin's order; successful later parent request."] : []),
           ...(lifecycle === "unreferenced" ? ["The promise/resolver-owning frame returned, hooks/installers/closures/maps released every handle, both hook WeakRefs observed after GC, later request succeeded; cap index size is measured only where exported, otherwise unavailable with no count."] : []),
           ...(cell.launch ? [
             `Explicit child launch ${cell.launch}; retain launch.argv/stdout and compiled build argv/stdout/stderr/exit/signal.`,
