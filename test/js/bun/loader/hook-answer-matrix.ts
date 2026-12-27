@@ -2490,23 +2490,30 @@ for (const form of ["import", "require"] as const) {
     form: "requireStep+requireUnderKey",
     file: "v.mjs",
     setupMapByStep: true,
+    // Oh My Pi requires the key through requireWithOwner, whose loadKey hands requireUnderKey a supplier that calls
+    // requireStep only where no record stands; the map-first cell keeps the eager form, which loader.d.ts allows callers.
     program: cell =>
-      keyedProgram("v.mjs", [
-        before(cell.variant ? "step" : "underKeyLoader", "step[0]", "K:v.mjs", "v.mjs"),
-        HOOK,
-        request("step", "K:v.mjs"),
-      ])(),
+      keyedProgram(
+        "v.mjs",
+        [
+          before(cell.variant ? "step" : "underKeyLoader", "step[0]", "K:v.mjs", "v.mjs"),
+          HOOK,
+          cell.variant
+            ? request("step", "K:v.mjs")
+            : request("owned", "K:v.mjs", { spec: "./v.mjs", owner: "entry", loadKey: "step" }),
+        ],
+        { resolves: { "./v.mjs": "v.mjs" } },
+      )(),
   });
-  cross(slot, "reuse", (kind, mode) =>
-    mode === "pending" || !accepted(kind)
-      ? {
-          result: "keyed-rule",
-          family: "step-refusal",
-          tables: [exact("request", NONE, [], "K:v.mjs")],
-          hooks: { as: "twin" },
-        }
-      : setAside(slot, "require")(kind, "settled"),
-  );
+  cross(slot, "reuse", (kind, mode) => ({
+    ...twinRule(() => [exact("request", NONE, [], "K:v.mjs")], slot)(kind, mode),
+    reaches: (["import", "require"] as const).map((form): Reach => ({
+      form,
+      expected: "record-reuse",
+      gets: [rel("step[0].value", "value.is")],
+      hooks: 0,
+    })),
+  }));
   add(
     slot,
     "hook",
@@ -6265,10 +6272,16 @@ function judge(cell: Cell, program: Program, runs: Runs) {
       checkPhases(cell, program, cap, twin);
       checkSetAside(cell, program, runs, cap, twin);
       break;
-    case "map-first":
+    // Official Bun has no requireStep, so no native run is the eager request's reference: requireStep's own hook call
+    // and the standing record's value are its expectation.
+    case "map-first": {
       compareStep("step[0]", stepOf(cap, "step[0]"), stepOf(twin, "step[0]"), { as: "twin" }, program);
-      compareStep(program.request, ...request(), e.hooks, program);
+      const [c] = request();
+      same("cap", `${program.request}.outcome`, c.outcome, "value", "expected");
+      holds(program.request, c, rel("step[0].value", "value.is"));
+      compareHooks(program.request, c, c, e.hooks, program);
       break;
+    }
     case "set-aside-direct": {
       aftermath = false;
       checkPhases(cell, program, cap, twin);
@@ -13583,10 +13596,22 @@ export function oracleCatalog() {
     pendingRequests: pendingRequestCatalog(),
     s11TwinSetup: {
       slot: "S11-step-underkey-made",
-      capOperation: "L.requireUnderKey(K, L.requireStep(P))",
-      requestOperation: "Explicit requireStep(P) runs hooks and validates their answer before requireUnderKey reads require.cache[K]; native cached require(P) bypasses both. This unresolved difference remains red; getter and error comparisons are unchanged.",
-      twinOperation: "req(T(x)) (native require(P), leaving P in require.cache with loaded: false and namespace exports)",
-      ruling: "ab8e2a93; d5180fab",
+      capOperation: "step[0]: L.requireUnderKey(K, L.requireStep(P)) before the hook is installed",
+      requestOperation:
+        "Oh My Pi's supplier form (legacy-pi-compat.ts requireUnderKeyOf and evaluateGraphCommonJs, design v2 section 2.3): requireWithOwner(entryKey, req, './v.mjs', loadKey), whose loadKey runs load.requireUnderKey(K, (type, referrer) => L.requireStep(P, type, referrer)). Bun's require map holds K, so requireWithOwner answers it as Bun's own require before it calls loadKey (BunLoaderResolveOrigin.cpp:450-454), and requireUnderKey reads that map before it calls a supplier (BunLoaderUserLoadHooks.cpp:459-471, 495-509). Every field is compared with the aligned twin: no hook call, and the record's value.",
+      twinOperation:
+        "step[0]: req(T(x)) (native require(P), leaving P in require.cache with loaded: false and namespace exports); step[request]: req('./v.mjs'), a hit of that entry",
+      eagerCell: {
+        id: "S11-step-underkey-made-map-first/hook/settled/code-bad",
+        operation: "L.requireUnderKey(K, L.requireStep(P)) at step[request]",
+        allowedBy:
+          "loader.d.ts:559-566 (requireStep gives { decision }, { handler } or { loader }) and loader.d.ts:569, 601-604 (requireUnderKey serves the step that requireStep gave)",
+        records:
+          "requireStep's one hook call, on P, and that the standing record answered: step[request] has outcome value and is step[0].value",
+        reference:
+          "No native run is its reference: official Bun has no requireStep, and its cached require(P) runs no hook. step[request] is judged by these literals alone; step[0] and the reaches keep the aligned twin.",
+      },
+      ruling: "ab8e2a93; d5180fab; 3a7dab96 item 1; 749ed87f",
     },
     s13KeyOfSetup: {
       slot: "S13-step-underkey-during-import-keyOf",
