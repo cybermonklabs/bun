@@ -2279,7 +2279,9 @@ describe.concurrent("a require that a user's hook answers while that hook holds 
 // import takes its own hook's answer or error, as in official Bun, except that a load's own record standing at settle
 // answers in place of the hook's value. build.module() drops the record with the entry, so only a removal before the
 // require leaves it standing; there official Bun still gives the hook's value. The require's take does not reach the
-// held import, so once its entry is removed its hook's decision is served without asking `load` again.
+// held import, so once its entry is removed its hook's decision is served without asking `load` again. A table's null
+// answer makes no key, so the record of the same require read by Bun itself is no load's record, and the held hook's
+// answer stands, as in official Bun: the two removals before the require differ only in that answer.
 describe.concurrent("a static import that a user's hook holds, a require that reads the file, and build.module() removing the key's entry", () => {
   const hookTrace = ["ask1", "require(", "body", ")", "release", "run1", "importer body", "settled"];
   const failedTrace = ["ask1", "require(", "body", ")", "release", "settled"];
@@ -2301,17 +2303,17 @@ describe.concurrent("a static import that a user's hook holds, a require that re
       loads: [null],
     },
     {
-      name: "removal before the require made the record: the load's own record stands and answers in place of the held hook's value",
+      name: "removal before the require made the record, the table answering, so a load made the key: the load's own record stands and answers in place of the held hook's value",
       cell: { via: "static", kind: "body", release: "answers", removal: "before" },
       twin: { ...answered, cacheAtRelease: true },
       cap: { outcome: { from: "body" }, sameObject: true, trace: ["ask1", "require(", "body", ")", "release", "importer body", "settled"] },
       loads: [null],
     },
     {
-      name: "removal before a require that Bun's own read answered: that record stands and answers in place of the held hook's value",
+      name: "removal before a require that Bun's own read answered, the table answering null, which makes no key: the held hook's answer stands, as in Bun",
       cell: { via: "static", kind: "body", release: "answers", removal: "before", table: "null" },
       twin: { ...answered, cacheAtRelease: true },
-      cap: { outcome: { from: "body" }, sameObject: true, trace: ["ask1", "require(", "body", ")", "release", "importer body", "settled"] },
+      cap: {},
       loads: [null],
     },
     {
