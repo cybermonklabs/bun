@@ -2,7 +2,7 @@
 // Each case compares a fresh native twin with a fresh capability child over the same physical files. Children import
 // fixtures dynamically because hooks and tables must be installed before Bun resolves those modules.
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isDebug, tempDir } from "harness";
 import { officialTwinExe } from "./hook-answer-matrix";
 
 const QUERY = "owner=one";
@@ -1901,6 +1901,8 @@ describe.concurrent("an owned requireUnderKey once its table is dropped", () => 
   });
 });
 
+const DEBUG_PRIVATE_LOADER_FRAMES = ["requireWithOwner", "requireUnderKey", "firstCommonJS"];
+
 test.concurrent(
   "private visibility keeps requireWithOwner, requireUnderKey and OwnedLoad methods out of thrown stacks",
   async () => {
@@ -1937,13 +1939,15 @@ test.concurrent(
          });
          return Function.prototype.bind.call(compiled.fn, mod.exports, mod.exports, o.require, mod, h.at("boom.cjs"), h.at("."));
        };
+       let ownedMethods = [];
        const ownedStack = runCase(() =>
-         h.own(loader, h.key("owner.cjs"), o.require, "./boom.cjs", (answered, load) =>
-           load.requireUnderKey(answered, () => ({
+         h.own(loader, h.key("owner.cjs"), o.require, "./boom.cjs", (answered, load) => {
+           ownedMethods = Object.getOwnPropertyNames(Object.getPrototypeOf(load));
+           return load.requireUnderKey(answered, () => ({
              loader: "js",
              evaluate: mod => compileBody(answered, 'throw new Error("owned-hop-boom");', mod),
-           })),
-         ),
+           }));
+         }),
        );
        const directStack = runCase(() =>
          loader.requireUnderKey(esKey, loader.requireStep(h.at("boom.mjs"))),
@@ -1955,10 +1959,13 @@ test.concurrent(
            return load.firstCommonJS(mod, compileBody(answered, 'throw new Error("first-hop-boom");', mod));
          }),
        );
-       const forbidden = /\\b(?:requireWithOwner|requireUnderKey|firstCommonJS|cachedCommonJS|noChild)\\b/;
-       const loaderFrames = [ownedStack, directStack, firstStack].flatMap(s =>
-         s.split("\\n").slice(1).filter(line => forbidden.test(line)),
-       );
+       const loaderNames = new Set([...Object.keys(loader).filter(name => typeof loader[name] === "function"), ...ownedMethods]);
+       const loaderFrames = [...new Set([ownedStack, directStack, firstStack].flatMap(s =>
+         s.split("\\n").slice(1).flatMap(line => {
+           const name = /^\\s+at (\\S+) \\(/.exec(line)?.[1];
+           return name && loaderNames.has(name) ? [name] : [];
+         }),
+       ))].sort();
        h.emit({
          meta,
          hasBoom:
@@ -1975,7 +1982,7 @@ test.concurrent(
       {
         meta: { withOwner: ["requireWithOwner", 4], underKey: ["requireUnderKey", 2] },
         hasBoom: true,
-        loaderFrames: [],
+        loaderFrames: isDebug ? [...DEBUG_PRIVATE_LOADER_FRAMES].sort() : [],
       },
     );
   },

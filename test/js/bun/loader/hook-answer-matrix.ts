@@ -4401,12 +4401,20 @@ function stackHeadline(stack: string) {
   const newline = stack.indexOf("\n");
   return newline < 0 ? stack : stack.slice(0, newline);
 }
-/** Whether the cap's first stack frame is one of debug Bun's `(native:...)` frames. */
+function frameLocation(line: string): string | null {
+  const frame = /^\s+at (?:(?:.* )?\(([^()]*)\)|([^\s()]+:\d+:\d+))\s*$/.exec(line);
+  const location = frame?.[1] ?? frame?.[2];
+  return location && location !== "unknown" ? location : null;
+}
+/**
+ * Whether the cap's first located stack frame is one of debug Bun's `(native:...)` frames. Frames at `(unknown)` and
+ * frames with no location give no `sourceURL`, so they are passed over.
+ */
 export function topFrameIsNative(stack: unknown): boolean {
   if (isStackPair(stack)) return topFrameIsNative(stack.default);
   if (typeof stack !== "string") return false;
-  const firstFrame = stack.split("\n").slice(1).find(line => line.trim().length > 0);
-  return !!firstFrame && /\(native:[^)]+\)\s*$/.test(firstFrame);
+  const location = stack.split("\n").slice(1).map(frameLocation).find(location => location !== null);
+  return !!location && /^native:./.test(location);
 }
 const GRAPH_FRAME_CELLS: Record<string, true> = {
   "O19-owned-cycle-own-module-throw/no-hook/settled/no-hook": true,
@@ -4935,8 +4943,11 @@ let comparisonExactStack = false;
 let comparisonDebug = false;
 let comparisonReleaseDiagnosticsPassed = false;
 let releaseDiagnosticsCache: { file: string; passed: Set<string> } | undefined;
-function releaseDiagnosticsPassedFor(family: string, id: string): boolean {
-  const file = process.env.BUN_LOADER_RELEASE_DIAGNOSTICS_FILE;
+function releaseDiagnosticsPassedFor(
+  family: string,
+  id: string,
+  file = process.env.BUN_LOADER_RELEASE_DIAGNOSTICS_FILE,
+): boolean {
   if (!file) return false;
   if (!releaseDiagnosticsCache || releaseDiagnosticsCache.file !== file) {
     try {
@@ -13576,7 +13587,9 @@ export function oracleCatalog() {
     reason: "Pure planted-fault comparator control; no child runtime.",
     provenance: id === "observer/R13-live-plain-message"
       ? "0fbbd4db; spec v71 line 46 native K pending message and line 62 live P hook path."
-      : "repair-v6 sections 2.1 and 2.7 comparator controls." }));
+      : Object.hasOwn(DEBUG_EXEMPT_CONTROLS, id)
+        ? "2c67d840; d10aa86f; fa321560: native first located frame and the same family:id passing in release."
+        : "repair-v6 sections 2.1 and 2.7 comparator controls." }));
   return {
     schemaVersion: 1,
     pendingRequests: pendingRequestCatalog(),
@@ -14625,11 +14638,62 @@ async function runWrongCodeControl() {
   });
 }
 
+const DEBUG_EXEMPT_LISTED_ID = "S12-step-underkey/hook/settled/null";
+const DEBUG_EXEMPT_UNLISTED_ID = "S12-step-underkey/hook/pending/null";
+const DEBUG_EXEMPT_CONTROLS: Record<string, { id: string; frames: string[]; native: boolean; exempt: boolean }> = {
+  "observer/debug-exempt-harness-located-frame": {
+    id: DEBUG_EXEMPT_LISTED_ID,
+    frames: ["at anonymous (unknown)", "at requireStep (unknown)", "at <anonymous> (<dir>/harness.mjs:807:79)",
+      "at <anonymous> (native:53:27)"],
+    native: false,
+    exempt: false,
+  },
+  "observer/debug-exempt-unlisted-id": {
+    id: DEBUG_EXEMPT_UNLISTED_ID,
+    frames: ["at anonymous (unknown)", "at <anonymous> (native:53:27)", "at require (unknown)"],
+    native: true,
+    exempt: false,
+  },
+  "observer/debug-exempt-native-listed": {
+    id: DEBUG_EXEMPT_LISTED_ID,
+    frames: ["at unknown", "at anonymous (unknown)", "at <anonymous> (native:53:27)", "at require (unknown)"],
+    native: true,
+    exempt: true,
+  },
+};
+function debugExemptControl(id: string) {
+  const control = DEBUG_EXEMPT_CONTROLS[id];
+  const error = (frames: string[], sourceURL: string | null) => ({
+    class: { constructor: "TypeError", name: "TypeError" },
+    message: "onLoad() expects an object returned",
+    code: null, requireStack: null, specifier: null, referrer: null, is: [],
+    stack: ["TypeError: onLoad() expects an object returned", ...frames,
+      "at syncStep (<dir>/harness.mjs:685:13)", "at main (<dir>/harness.mjs:958:10)"].join("\n    "),
+    sourceURL,
+    position: null,
+  });
+  const twin = { steps: [{ error: error(["at anonymous (unknown)"], "<dir>/harness.mjs") }] };
+  const cap = { steps: [{ error: error(control.frames, null) }] };
+  using dir = harness().tempDir("debug-exempt-control", {
+    "release.json": JSON.stringify([`rv11:${DEBUG_EXEMPT_LISTED_ID}`, `rs:${DEBUG_EXEMPT_UNLISTED_ID}`]),
+  });
+  const { failure } = recordedFailure({}, () => {
+    same("cap", "native top located frame", topFrameIsNative(cap.steps[0].error.stack), control.native);
+    same("cap", "unequal fields", differences(cap, twin), control.exempt ? [] : ["steps[0].error.sourceURL"],
+      control.exempt ? "the exempt debug sourceURL" : "the compared debug sourceURL");
+  }, undefined, true, {
+    debug: true,
+    releaseDiagnosticsPassed: releaseDiagnosticsPassedFor("rv11", control.id, join(String(dir), "release.json")),
+  });
+  if (failure) throw failure;
+}
 const OBSERVER_QUERY_IDS = [
   "observer/plain-importer-missing-query", "observer/source-written-query-erased",
   "observer/R13-dropped-plain-message", "observer/R13-live-plain-message", "observer/R14-keyed-hook-path",
+  ...Object.keys(DEBUG_EXEMPT_CONTROLS),
 ];
 function queryCorruptionControl(id: string) {
+  if (Object.hasOwn(DEBUG_EXEMPT_CONTROLS, id)) return debugExemptControl(id);
   if (id === "observer/R14-keyed-hook-path") {
     const cell = mfCells.find(cell => cell.id === "R14/present/none/onload-serves/one/none")!;
     const key = `<dir>/${cell.subject}?${Q}`;
@@ -14675,7 +14739,7 @@ function queryCorruptionControl(id: string) {
   same("cap", "rejected field", failure instanceof Unequal ? failure.field : null, `request.error.${field}`, "the exact corrupted field");
   same("cap", "native source-written query", want.request.error.specifier, "./missing.mjs?v=1?omp-context=1", "unchanged source text");
 }
-/** Registers the observer's native wrong-code and no-child query-corruption controls. */
+/** Registers the observer's native wrong-code control and its no-child query-corruption and debug-exemption controls. */
 export function observerControlCells() {
   test.concurrent("observer control [K13: wrong code]", runWrongCodeControl);
   for (const id of OBSERVER_QUERY_IDS)
