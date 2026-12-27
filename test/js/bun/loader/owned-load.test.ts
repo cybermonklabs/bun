@@ -1676,6 +1676,75 @@ describe.concurrent("owned-load explicit selection, supplier, flags, namespace a
   });
 });
 
+// A pending answer that the supplier's requireStep refuses inside an owned requireUnderKey is compiled under the
+// request's key with the default loader of the file that the hook was asked about, as Bun's own require of the file
+// compiles it; the refusal's message names that file's plain path once, as requireStep alone names it, also under a
+// directory whose name holds `?`.
+describe.concurrent("an owned requireUnderKey whose supplier's requireStep meets a pending answer", () => {
+  const PENDING = String.raw`
+    const answers = [];
+    Bun.plugin({
+      name: "pending",
+      setup(build) {
+        build.onLoad({ filter: /\/v\.ts$/ }, () => {
+          const answer = (async () => { await null; return { contents: ${JSON.stringify(`const from: string = "hook";\nmodule.exports = { from };\n`)} }; })();
+          answers.push(answer);
+          return answer;
+        });
+      },
+    });
+  `;
+  const refused = (path: string) => ({
+    error: {
+      name: "TypeError",
+      code: null,
+      message: `require() async module "${path}" is unsupported. use "await import()" instead.`,
+    },
+  });
+
+  test("an owned requireUnderKey whose supplier's requireStep of a .ts file meets a pending answer with TypeScript contents and no loader: the process reports what Bun's own require of the file leaves", async () => {
+    const { twin, cap } = await pair(
+      { "v.ts": 'export default { from: "disk" };\n' },
+      String.raw`${PENDING}
+       const failure = h.attempt(() => h.native("./v.ts"));
+       await Promise.allSettled(answers);
+       h.emit({ failure });`,
+      String.raw`${PENDING}
+       h.table(loader, { resolve: specifier => (specifier === "./v.ts" ? { key: h.key("v.ts") } : null) });
+       const failure = h.attempt(() => h.own(loader, h.key("entry.mjs"), h.native, "./v.ts", (key, load) =>
+         load.requireUnderKey(key, (type, referrer) => loader.requireStep(h.at("v.ts"), type, referrer))));
+       await Promise.allSettled(answers);
+       h.emit({ failure }, loader);`,
+    );
+    const native = { failure: refused("<dir>/v.ts") };
+    finish(twin, cap, native, native);
+  });
+
+  test("an owned requireUnderKey whose supplier's requireStep meets a pending answer for a .ts file under a ? directory: the refusal names the plain path once, as requireStep alone does", async () => {
+    using dir = tempDir("owned-load-pending-question", {
+      ...FILES,
+      "h.mjs": HELPER,
+      "q?x/v.ts": 'export default { from: "disk" };\n',
+      "run.mjs":
+        CAP +
+        String.raw`${PENDING}
+          const path = h.at("q?x/v.ts");
+          h.table(loader, { resolve: specifier => (specifier === "./target" ? { key: h.key("q?x/v.ts") } : null) });
+          const owned = h.attempt(() => h.own(loader, h.key("entry.mjs"), h.native, "./target", (key, load) =>
+            load.requireUnderKey(key, (type, referrer) => loader.requireStep(path, type, referrer))));
+          const alone = h.attempt(() => loader.requireStep(path));
+          await Promise.allSettled(answers);
+          h.emit({ owned, alone }, loader);`,
+    });
+    const run = await child(String(dir), "run.mjs");
+    expect({ result: run.result, stderr: run.stderr, exitCode: run.exitCode }).toEqual({
+      result: { owned: refused("<dir>/q?x/v.ts"), alone: refused("<dir>/q?x/v.ts") },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
 // An owned require that passes `paths` gets the file that Bun's own require with those paths gets. The table answers
 // the key of <dir>/sub/m.mjs for every request; Bun's own resolution under the caller's paths decides whether that key
 // loads, whether the request fails, or whether another file loads: under the key that keyOf gives it, or by Bun's own

@@ -335,7 +335,7 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     RETURN_IF_EXCEPTION(scope, {});
     if (user.state == UserHooksAnswer::State::Pending) {
         scope.release();
-        refusePendingRequire(globalObject, uncheckedDowncast<JSPromise>(user.promise), key, referrer, originalSpecifier);
+        refusePendingRequire(globalObject, uncheckedDowncast<JSPromise>(user.promise), key, path, referrer, originalSpecifier);
         return {};
     }
     if (user.settled) {

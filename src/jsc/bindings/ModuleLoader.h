@@ -74,8 +74,9 @@ OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject*, JSC::JSValue, BunS
 
 // What Bun makes of a pending `onLoad` answer for `specifier` (handleVirtualModuleResult): a promise that, once the answer
 // settles, takes what Bun makes of its value, which is validated and, for contents, compiled, but not run
-// (jsFunctionOnLoadObjectResultResolve), or the answer's rejection.
-JSC::JSPromise* handlePendingVirtualModuleResult(Zig::GlobalObject*, JSC::JSPromise* answer, BunString* specifier, BunString* referrer, bool wasModuleMock);
+// (jsFunctionOnLoadObjectResultResolve), or the answer's rejection. `defaultLoader`, unless none, is the loader of an
+// answer that names none, in place of the one that `specifier`'s extension gives.
+JSC::JSPromise* handlePendingVirtualModuleResult(Zig::GlobalObject*, JSC::JSPromise* answer, BunString* specifier, BunString* referrer, bool wasModuleMock, BunLoaderType defaultLoader = BunLoaderTypeNone);
 
 struct KeyedText;
 
@@ -101,7 +102,7 @@ public:
     }
 
     JS_EXPORT_PRIVATE static PendingVirtualModuleResult* create(VM&, Structure*);
-    static PendingVirtualModuleResult* create(JSC::JSGlobalObject* globalObject, const WTF::String& specifier, const WTF::String& referrer, bool wasModuleMock);
+    static PendingVirtualModuleResult* create(JSC::JSGlobalObject* globalObject, const WTF::String& specifier, const WTF::String& referrer, bool wasModuleMock, BunLoaderType defaultLoader);
     static Structure* createStructure(VM&, JSGlobalObject*, JSValue);
 
     JSC::JSPromise* internalPromise();
@@ -113,6 +114,7 @@ public:
     void finishCreation(JSC::VM&, const WTF::String& specifier, const WTF::String& referrer);
 
     bool wasModuleMock = false;
+    BunLoaderType defaultLoader = BunLoaderTypeNone;
 };
 
 // `graph`: the Bun.ModuleGraph whose loader is fetching, or null. A CommonJS file

@@ -348,9 +348,16 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireStep, (JSGlobalObject * lexicalGloba
     UserHooksAnswer user = askUserHooks(globalObject, path);
     RETURN_IF_EXCEPTION(scope, {});
     if (user.state == UserHooksAnswer::State::Pending) {
+        auto& tables = globalObject->m_loadTables;
+        String pendingKey = tables.pendingRequireKey();
+        String id = !pendingKey.isNull() && tables.plainPathOfKey(pendingKey) == path ? pendingKey : path;
+        JSValue originalSpecifier = id != path ? jsString(vm, path) : JSValue();
         BunString referrer = Bun::toString(referrerString);
         scope.release();
-        refusePendingRequire(globalObject, uncheckedDowncast<JSPromise>(user.promise), path, &referrer);
+        {
+            SetForScope pathOnly { tables.pathArgument(), path };
+            refusePendingRequire(globalObject, uncheckedDowncast<JSPromise>(user.promise), id, path, &referrer, originalSpecifier);
+        }
         return {};
     }
     if (user.state == UserHooksAnswer::State::Settled) {
@@ -486,7 +493,11 @@ JSValue requireUnderKeyImpl(Zig::GlobalObject* globalObject, JSValue keyValue, J
             arguments.append(prelude.type.isNull() ? jsUndefined() : jsString(vm, prelude.type));
             arguments.append(jsString(vm, prelude.referrer));
             ASSERT(!arguments.hasOverflowed());
-            JSValue supplied = JSC::call(globalObject, stepValue, JSC::getCallData(stepValue), jsUndefined(), arguments);
+            JSValue supplied;
+            {
+                SetForScope pendingRequireKey { globalObject->m_loadTables.pendingRequireKey(), key };
+                supplied = JSC::call(globalObject, stepValue, JSC::getCallData(stepValue), jsUndefined(), arguments);
+            }
             RETURN_IF_EXCEPTION(fillScope, {});
             roots.append(supplied);
             step = supplied.getObject();

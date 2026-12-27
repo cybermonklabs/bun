@@ -231,11 +231,12 @@ void PendingVirtualModuleResult::visitChildrenImpl(JSCell* cell, Visitor& visito
 
 DEFINE_VISIT_CHILDREN(PendingVirtualModuleResult);
 
-PendingVirtualModuleResult* PendingVirtualModuleResult::create(JSC::JSGlobalObject* globalObject, const WTF::String& specifier, const WTF::String& referrer, bool wasModuleLock)
+PendingVirtualModuleResult* PendingVirtualModuleResult::create(JSC::JSGlobalObject* globalObject, const WTF::String& specifier, const WTF::String& referrer, bool wasModuleLock, BunLoaderType defaultLoader)
 {
     auto* virtualModule = create(globalObject->vm(), static_cast<Zig::GlobalObject*>(globalObject)->pendingVirtualModuleResultStructure());
     virtualModule->finishCreation(globalObject->vm(), specifier, referrer);
     virtualModule->wasModuleMock = wasModuleLock;
+    virtualModule->defaultLoader = defaultLoader;
     return virtualModule;
 }
 
@@ -374,7 +375,7 @@ OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject* globalObject, JSC::
     return result;
 }
 
-static OnLoadResult handleOnLoadResult(Zig::GlobalObject* globalObject, JSC::JSValue objectValue, BunString* specifier, bool wasModuleMock = false)
+static OnLoadResult handleOnLoadResult(Zig::GlobalObject* globalObject, JSC::JSValue objectValue, BunString* specifier, bool wasModuleMock = false, BunLoaderType defaultLoader = BunLoaderTypeNone)
 {
     if (dynamicDowncast<JSC::JSPromise>(objectValue)) {
         OnLoadResult result = {};
@@ -384,10 +385,10 @@ static OnLoadResult handleOnLoadResult(Zig::GlobalObject* globalObject, JSC::JSV
         return result;
     }
 
-    return handleOnLoadResultNotPromise(globalObject, objectValue, specifier, wasModuleMock);
+    return handleOnLoadResultNotPromise(globalObject, objectValue, specifier, wasModuleMock, false, defaultLoader);
 }
 
-JSC::JSPromise* handlePendingVirtualModuleResult(Zig::GlobalObject* globalObject, JSC::JSPromise* promise, BunString* specifier, BunString* referrer, bool wasModuleMock)
+JSC::JSPromise* handlePendingVirtualModuleResult(Zig::GlobalObject* globalObject, JSC::JSPromise* promise, BunString* specifier, BunString* referrer, bool wasModuleMock, BunLoaderType defaultLoader)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -396,7 +397,7 @@ JSC::JSPromise* handlePendingVirtualModuleResult(Zig::GlobalObject* globalObject
     ASSERT(callData.type != CallData::Type::None);
     auto specifierString = specifier->toWTFString(BunString::ZeroCopy);
     auto referrerString = referrer->toWTFString(BunString::ZeroCopy);
-    PendingVirtualModuleResult* pendingModule = PendingVirtualModuleResult::create(globalObject, specifierString, referrerString, wasModuleMock);
+    PendingVirtualModuleResult* pendingModule = PendingVirtualModuleResult::create(globalObject, specifierString, referrerString, wasModuleMock, defaultLoader);
     JSC::JSPromise* internalPromise = pendingModule->internalPromise();
     MarkedArgumentBuffer arguments;
     arguments.append(promise);
@@ -568,10 +569,11 @@ static JSValue handleVirtualModuleResult(
     BunString* specifier,
     BunString* referrer,
     bool wasModuleMock = false,
-    JSCommonJSModule* commonJSModule = nullptr)
+    JSCommonJSModule* commonJSModule = nullptr,
+    BunLoaderType defaultLoader = BunLoaderTypeNone)
 {
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
-    auto onLoadResult = handleOnLoadResult(globalObject, virtualModuleResult, specifier, wasModuleMock);
+    auto onLoadResult = handleOnLoadResult(globalObject, virtualModuleResult, specifier, wasModuleMock, defaultLoader);
     RETURN_IF_EXCEPTION(scope, {});
     RELEASE_AND_RETURN(scope, serveOnLoadResult<allowPromise>(globalObject, onLoadResult, res, specifier, referrer, wasModuleMock, commonJSModule));
 }
@@ -1686,7 +1688,7 @@ BUN_DEFINE_HOST_FUNCTION(jsFunctionOnLoadObjectResultResolve, (JSC::JSGlobalObje
 
     bool wasModuleMock = pendingModule->wasModuleMock;
 
-    JSC::JSValue result = handleVirtualModuleResult<false>(static_cast<Zig::GlobalObject*>(globalObject), objectResult, &res, &specifier, &referrer, wasModuleMock);
+    JSC::JSValue result = handleVirtualModuleResult<false>(static_cast<Zig::GlobalObject*>(globalObject), objectResult, &res, &specifier, &referrer, wasModuleMock, nullptr, pendingModule->defaultLoader);
     if (!scope.exception() && !res.success) [[unlikely]] {
         throwException(globalObject, scope, result);
     }

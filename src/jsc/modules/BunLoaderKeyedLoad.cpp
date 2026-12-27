@@ -49,6 +49,7 @@
 
 extern "C" bool Bun__hasPlugins(Zig::GlobalObject*);
 extern "C" bool Bun__hasUserPlugins(Zig::GlobalObject*);
+extern "C" BunLoaderType Bun__getDefaultLoader(JSC::JSGlobalObject*, const BunString* specifier);
 // src/runtime/bun_loader.rs
 extern "C" int32_t BunLoader__runOnResolve(JSC::JSGlobalObject*, const BunString* specifier, const BunString* importer, BunString* answer);
 extern "C" void BunLoader__resolveAfterOnResolve(ErrorableString*, JSC::JSGlobalObject*, const BunString* specifier, const BunString* source, BunString* query, const BunString* answer, bool require, const BunString* paths, size_t pathsLength, bool customPaths);
@@ -1359,7 +1360,7 @@ static void throwAsyncModuleRequire(Zig::GlobalObject* globalObject, ThrowScope&
     throwTypeError(globalObject, scope, makeString("require() async module \""_s, path, "\" is unsupported. use \"await import()\" instead."_s));
 }
 
-void refusePendingRequire(Zig::GlobalObject* globalObject, JSPromise* answer, const String& id, BunString* referrer, JSValue originalSpecifier)
+void refusePendingRequire(Zig::GlobalObject* globalObject, JSPromise* answer, const String& id, const String& hookPath, BunString* referrer, JSValue originalSpecifier)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     String messagePath = id;
@@ -1377,8 +1378,9 @@ void refusePendingRequire(Zig::GlobalObject* globalObject, JSPromise* answer, co
         }
     }
     BunString idZ = Bun::toString(id);
+    BunString hookPathZ = Bun::toString(hookPath);
     // Nothing handles the promise this gives, as nothing handles the one Bun's own `require` gets (fetchCommonJSModule).
-    handlePendingVirtualModuleResult(globalObject, answer, &idZ, referrer, false);
+    handlePendingVirtualModuleResult(globalObject, answer, &idZ, referrer, false, Bun__getDefaultLoader(globalObject, &hookPathZ));
     RETURN_IF_EXCEPTION(scope, );
     throwAsyncModuleRequire(globalObject, scope, messagePath);
 }
@@ -1415,7 +1417,7 @@ JSValue requireImportedRecord(Zig::GlobalObject* globalObject, JSModuleLoader* l
     RETURN_IF_EXCEPTION(scope, {});
     if (user.state == UserHooksAnswer::State::Pending) {
         scope.release();
-        refusePendingRequire(globalObject, uncheckedDowncast<JSPromise>(user.promise), key, referrer, originalSpecifier);
+        refusePendingRequire(globalObject, uncheckedDowncast<JSPromise>(user.promise), key, path, referrer, originalSpecifier);
         return {};
     }
     if (user.settled) {
@@ -2073,7 +2075,7 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
         auto* promise = uncheckedDowncast<JSPromise>(user.promise);
         if (target || (binder && !fetch.refetchOwned)) {
             scope.release();
-            refusePendingRequire(globalObject, promise, fetch.key, referrer, originalSpecifier);
+            refusePendingRequire(globalObject, promise, fetch.key, fetch.file.path.toWTFString(), referrer, originalSpecifier);
             return {};
         }
         fetch.binder = nullptr;

@@ -1613,14 +1613,14 @@ const V_MJS = `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\nexpo
 const keyOfNullTable = `registerLoad(makeTable({ name: "second", keyOf: () => null }));`;
 const objectTable = `registerLoad(makeTable({ name: "second", load: () => ({ exports: { __esModule: true, default: { from: "second" } }, loader: "object" }) }));`;
 /**
- * A user onLoad hook of v.cjs and v.mjs, installed late, that notes each path it gets and returns `answer`, which it
- * keeps in `globalThis.answers`.
+ * A user onLoad hook, installed late, of the files that the regular expression `filter` matches (v.cjs and v.mjs unless
+ * given), that notes each path it gets and returns `answer`, which it keeps in `globalThis.answers`.
  */
-const hookAnswering = (answer: string) => `
+const hookAnswering = (answer: string, filter = String.raw`/\/v\.[cm]js/`) => `
           Bun.plugin({
             name: "late hook",
             setup(build) {
-              build.onLoad({ filter: /\\/v\\.[cm]js/ }, args => {
+              build.onLoad({ filter: ${filter} }, args => {
                 hooked.push(args.path);
                 const answer = ${answer};
                 (globalThis.answers ??= []).push(answer);
@@ -2256,6 +2256,40 @@ for (const { answered, contents, exits } of pendingContents) {
   );
 }
 
+// A refused pending answer that names no loader is compiled, once it settles, with the default loader of the file that
+// the user's hooks were asked about, as their settled answer is and as Bun's own require compiles it, never with one
+// that the key's text after the file name, a load's query, gives.
+const V_TS = `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\nconst from: string = "disk";\nexport default { from };\n`;
+const pendingTypeScript = hookAnswering(
+  `(async () => { await null; return { contents: ${JSON.stringify(`const from: string = "hook";\nmodule.exports = { from };\n`)} }; })()`,
+  String.raw`/\/v\.ts$/`,
+);
+for (const [reached, twinFirst, capFirst, evaluations, asked] of [
+  ["imported first", "await import(KEY);", "await import(key);", 1, [`first load <dir>/v.ts?${Q}`]],
+  ["with no record", "", "", 0, []],
+] as const) {
+  test.concurrent(
+    `a key that no load made, under a live load whose table answers nothing, ${reached}, with a user onLoad hook of its .ts file whose pending answer has TypeScript contents and no loader: the process reports what Bun's own require of the file leaves`,
+    async () => {
+      const result = await pair({
+        "v.ts": V_TS,
+        "twin.mjs": droppedTwin("v.ts", twinFirst, pendingTypeScript, failing("require(KEY)"), "failed"),
+        "cap.mjs": unmadeCap("v.ts", capFirst, pendingTypeScript, failing("require(key)")),
+      });
+      const twin = result.twin();
+      expect(twin.record).toEqual({ failed: asyncModule("<dir>/v.ts"), evaluations, hooked: ["<dir>/v.ts"] });
+      expect(unhandled(twin)).toEqual({ exitCode: 0, rejections: [] });
+      const cap = result.cap();
+      const { evaluations: capEvaluations, asked: capAsked, hooked, ...got } = cap.record;
+      expect(got).toEqual({ failed: asyncModule(`<dir>/v.ts?${Q}`) });
+      expect(unhandled(cap)).toEqual(unhandled(twin));
+      expect(capEvaluations).toBe(evaluations);
+      expect(capAsked).toEqual(asked);
+      expect(hooked).toEqual(twin.record.hooked);
+    },
+  );
+}
+
 // A made key's existing import record takes the requireImportedRecord route, separate from an unmade key's
 // requireLoadRecord and a new fetch. Its hooks still receive the file path, but a pending refusal names the id that
 // the require requested.
@@ -2294,6 +2328,86 @@ test.concurrent("a made key with an imported record: a pending hook refusal name
   });
   expect(unhandled(cap)).toEqual({ exitCode: 0, rejections: [] });
 });
+
+// The same for a made key's imported record, whose hooks get the key's resolved file.
+test.concurrent(
+  "a made key of a .ts file with an imported record: a pending hook answer with TypeScript contents and no loader leaves what Bun's own require of the file leaves",
+  async () => {
+    const result = await pair({
+      "v.ts": V_TS,
+      "twin.mjs": droppedTwin("v.ts", "await import(KEY);", pendingTypeScript, failing("require(KEY)"), "failed"),
+      "cap.mjs": `${capPrelude}
+        import { runText } from "bun:loader";
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        const key = import.meta.dir + "/v.ts?omp-context=1";
+        const hooked = [];
+        registerLoad(makeTable());
+        runText(key, 1);
+        await import(key);
+        ${pendingTypeScript}
+        ${failing("require(key)")}
+        report({ failed, evaluations: globalThis.evaluations, hooked, loads: callsOf("load").map(call => call.key) });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ failed: asyncModule("<dir>/v.ts"), evaluations: 1, hooked: ["<dir>/v.ts"] });
+    expect(unhandled(twin)).toEqual({ exitCode: 0, rejections: [] });
+    const cap = result.cap();
+    expect(cap.record).toEqual({
+      failed: asyncModule(`<dir>/v.ts?${Q}`),
+      evaluations: 1,
+      hooked: ["<dir>/v.ts"],
+      loads: [`<dir>/v.ts?${Q}`],
+    });
+    expect(unhandled(cap)).toEqual(unhandled(twin));
+  },
+);
+
+// Bun's own resolution of a host's import or require of an extensionless key gives the file's own key, so the key
+// that reaches the refusal keeps its form only where a table names it as given: here a plain table's `record` names
+// <dir>/v?omp-context=1 for the require of v.ts, whose hooks get v.ts. The refusal's message names that key's plain
+// path, <dir>/v, which shows that the refused id is the extensionless key.
+test.concurrent(
+  "an extensionless key that a plain table's record names for a .ts file: a pending hook answer with TypeScript contents and no loader leaves what Bun's own require of the file leaves",
+  async () => {
+    const result = await pair({
+      "v.ts": V_TS,
+      "twin.mjs": droppedTwin("v.ts", "", pendingTypeScript, failing("require(KEY)"), "failed"),
+      "cap.mjs": `${capPrelude}
+        import { setPlainTable } from "bun:loader";
+        import { callsOf, makeTable, report } from "./observe.mjs";
+        const key = import.meta.dir + "/v?omp-context=1";
+        const hooked = [];
+        const records = [];
+        registerLoad(makeTable());
+        setPlainTable({
+          paths: new Set([import.meta.dir + "/v.ts"]),
+          load: () => null,
+          resolve: () => null,
+          record(path, mode) {
+            records.push({ path, mode });
+            return { key };
+          },
+        });
+        ${pendingTypeScript}
+        ${failing(`require(import.meta.dir + "/v.ts")`)}
+        report({ failed, evaluations: globalThis.evaluations ?? 0, hooked, records, loads: callsOf("load").map(call => call.key) });
+      `,
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ failed: asyncModule("<dir>/v.ts"), evaluations: 0, hooked: ["<dir>/v.ts"] });
+    expect(unhandled(twin)).toEqual({ exitCode: 0, rejections: [] });
+    const cap = result.cap();
+    expect(cap.record).toEqual({
+      failed: asyncModule("<dir>/v"),
+      evaluations: 0,
+      hooked: ["<dir>/v.ts"],
+      records: [{ path: "<dir>/v.ts", mode: "require" }],
+      loads: [],
+    });
+    expect(unhandled(cap)).toEqual(unhandled(twin));
+  },
+);
 
 // A require of a key that no load made, whose ES record an import made, gives the hooks' answer to Bun's own handling
 // of a hook's answer before it binds that record, as Bun's own require does: contents that do not parse throw Bun's

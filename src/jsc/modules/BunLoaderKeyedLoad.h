@@ -165,6 +165,10 @@ public:
     // and nothing is recorded for it, so a later import of the same string splits as any other string does.
     WTF::String& pathArgument() { return m_pathArgument; }
 
+    // The key whose own `requireUnderKey` supplier runs now (requireUnderKeyImpl): a pending answer that requireStep
+    // refuses for that key's plain path is compiled under the key, as Bun's own `require` of the key compiles it.
+    WTF::String& pendingRequireKey() { return m_pendingRequireKey; }
+
     // The keys whose JavaScript entry the realm's module loader is making from the source that the entry's own fetch
     // gave for an object answer, whose exports' getters run then (createObjectModuleSourceCode), counted once per
     // making: a getter can make another key's record, and a `require` that binds the entry makes the same key's record
@@ -235,6 +239,7 @@ private:
     PlainTable m_plainTable;
     bool m_routedResolve { false };
     WTF::String m_pathArgument;
+    WTF::String m_pendingRequireKey;
     WTF::HashCountedSet<WTF::String> m_recordsInMaking;
     // Kept for the realm, as JSC keeps the module that the key's first fetch gave and Bun's require cache the module
     // that its first require made.
@@ -392,8 +397,9 @@ JSC::JSValue requireImportedRecord(Zig::GlobalObject*, JSC::JSModuleLoader*, JSC
 // does this one.
 bool requireRecordUnplaced(Zig::GlobalObject*, JSC::ModuleRegistryEntry* entry, JSCommonJSModule* target, const WTF::String& key);
 
-// Delayed validation and compilation keep `id`; the immediate refusal names the written operand's native path/query.
-void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF::String& id, BunString* referrer, JSC::JSValue originalSpecifier = {});
+// Delayed validation and compilation keep `id`, with the default loader of `hookPath`, the path that the user's hooks
+// were asked about, as their settled answer has; the immediate refusal names the written operand's native path/query.
+void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF::String& id, const WTF::String& hookPath, BunString* referrer, JSC::JSValue originalSpecifier = {});
 
 // fetchESMSourceCode: the source of a module under a registered key or of a load's own `node:module` record, or the
 // empty value when `specifier` is neither, or is a key that Bun's own virtual-module path serves (servesVirtualModule;
