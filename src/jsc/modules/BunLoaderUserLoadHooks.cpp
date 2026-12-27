@@ -596,7 +596,7 @@ JSValue requireUnderKeyImpl(Zig::GlobalObject* globalObject, JSValue keyValue, J
     if (auto* exception = scope.exception()) {
         if (vm.isTerminationException(exception))
             return {};
-        Strong<Exception> original(vm, exception);
+        Strong<JSC::Exception> original(vm, exception);
         (void)scope.tryClearException();
         if (attribution) {
             requireMap->remove(globalObject, keyValue);
