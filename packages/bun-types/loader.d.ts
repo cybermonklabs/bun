@@ -155,8 +155,9 @@ declare module "bun:loader" {
    * answers or at a `require`, so a names object may derive its names on that first read. With no `namespace`, or
    * `undefined`, an import gets the namespace that Bun's own import of a CommonJS file gives for that
    * `module.exports`: `default` is `exports`, with the names Bun derives from it. Handed
-   * names hold until Bun's own handling replaces the record's `module.exports`, as `mock.module()` does, or runs a body
-   * in it; an import made after that gets the names Bun derives from `module.exports`.
+   * names hold until Bun's own handling runs a body in the record, as `module._compile()` does; an import made after
+   * that gets the names Bun derives from `module.exports`. An import made after `mock.module()` of the key gets the
+   * mock's module, as in Bun's own load (see {@link registerLoad}).
    *
    * | Request | Placer and moment | Record |
    * | --- | --- | --- |
@@ -264,8 +265,8 @@ declare module "bun:loader" {
      *
      * An answer whose key, or else whose key's plain path, is the name of a `build.module()` or `mock.module()` module
      * when `resolve` answers resolves the request to that name, as Bun's own import of the name does, and that module
-     * serves it. Bun makes no key of that answer, and `keyOf` is not asked to claim it. A name registered after a load
-     * made a key never takes that key.
+     * serves it. Bun makes no key of that answer, and `keyOf` is not asked to claim it. A key that a load already made
+     * keeps its own name where only its plain path is such a name.
      *
      * Before loading any other answered absolute file key, Bun rejects the request when both the key's plain path and
      * the written specifier fail native resolution. The key's query must belong to this resolving table, captured
@@ -347,14 +348,16 @@ declare module "bun:loader" {
      * fetched, that `require` then reads the file into its own module, which `record` is, as Bun's own does; where the
      * import entry is past fetching, the `require` binds it as Bun's own does, and `load` is not asked.
      *
-     * Bun does not ask about a key that is the name of a `build.module()` or `mock.module()` module unless a load
-     * already made the key: that module serves the key for every request without calling `keyOf` or `load`, also where
+     * Bun does not ask about a key that is the name of a `build.module()` or `mock.module()` module, also one that a
+     * load already made: that module serves the key for every request without calling `keyOf` or `load`, also where
      * the name ends in one of `queries`, as in Bun's own load, and the module's own imports and `require` resolve as
      * Bun's own do. A `resolve` answer that is such a name when `resolve` answers makes no key, and that module serves
-     * it without calling `keyOf` (see `resolve`). A key that a load already made stays the load's, whatever module a
-     * user registers under that name afterward. Bun decides once for such a key, at its first fetch or `require`, and
-     * keeps the decision for the realm, also once this table is dropped. Nor does Bun ask again about a key that a load
-     * made while it keeps the record that a request of the key made (see {@link registerLoad}).
+     * it without calling `keyOf` (see `resolve`). A record of the key that Bun's module loader holds when the name is
+     * registered still answers an import, as in Bun's own load: an import, then `mock.module()`, then an import gets
+     * the first namespace. Once a request of the key finds the name registered, the key is Bun's own for the realm,
+     * also once this table is dropped or the module is removed: no table is asked about it again. Nor does Bun ask
+     * again about a key that a load made while it keeps the record that a request of the key made (see
+     * {@link registerLoad}).
      */
     load(key: string, user: Contents | null, text: number, record: NodeJS.Module | null): TableAnswer | null;
 
@@ -429,8 +432,10 @@ declare module "bun:loader" {
    * it resolves to that real path with the key's query, a string that equals no recorded key, so Bun reads the real
    * path as its own loading does, cut at its first `?`, and the `require` fails as Bun's own read of that path fails.
    *
-   * A recorded key is a load's for the realm, also once its table is dropped, and a `build.module()` or
-   * `mock.module()` module never serves it, also one registered after Bun recorded the key. While Bun's module loader
+   * A recorded key is a load's for the realm, also once its table is dropped. A `build.module()` or `mock.module()`
+   * module registered under it, also after Bun recorded the key, is asked about it as in Bun's own load: after the
+   * record that Bun's module loader holds, for an import, or that Bun's require cache holds, for a `require`, and
+   * before any other record or table of the load (see {@link LoadTable.load}). Otherwise, while Bun's module loader
    * keeps the key's record, or Bun's require cache holds the load's current own CommonJS record for the key, every
    * later request without a `type` attribute gets that record, and no table is asked about it: neither the table that
    * made it, nor a later table of the same query. The current own CommonJS record is the latest record Bun published
@@ -465,8 +470,9 @@ declare module "bun:loader" {
    * binds or fails without asking the table where Bun's own read of the file gives CommonJS, while any other file goes
    * on to the table as if nothing were placed and leaves the placed module unchanged; a plain object in
    * `require.cache` is ignored by `import`. A load's answer
-   * that made the record, and a later writer of it, such as `mock.module()` or `module._compile()`, leave the import
-   * that record; a record that a hook's answer made follows Bun's own read of the file, as above.
+   * that made the record, and a later writer of it, such as `module._compile()`, leave the import that record; a record
+   * that a hook's answer made follows Bun's own read of the file, as above. After `mock.module()` of the key, the
+   * import gets the mock's module, as above.
    */
   export function registerLoad(table: LoadTable): () => void;
 

@@ -917,7 +917,8 @@ for (const route of mixedRoutes.filter(route => route.require === route.import |
 // with no hook deciding it gets. Bun's own read with nothing answering, the load's null answer or Bun's own require once
 // no live load holds the key's query, leaves the import to read the file for itself, as natively: a neutral file is its
 // own ES module, one with CommonJS exports the require's record. A require that a hook or a load answered, and every
-// later writer of the record, leave the import the record, as record reuse has it.
+// later writer of the record, leave the import the record, as record reuse has it. mock.module() of the key also
+// registers a module, which serves the import as it serves Bun's own import of the key.
 const recordTable = `const drop = keyedLoad("omp-context=1");\nplainTable({ paths: [path], record: () => ({ key }) });`;
 const answerTable = (answer: string) =>
   `import { registerLoad } from "bun:loader";\nregisterLoad({ queries: ["omp-context=1"], boundModule: {}, resolve: () => null, load(k) { events.push({ table: "answer load", key: k }); return ${answer}; }, require: k => createRequire(k.slice(0, k.indexOf("?"))), compiled() {}, keyOf: () => null, builtin: () => false });\nplainTable({ paths: [path], record: () => ({ key }) });`;
@@ -943,7 +944,7 @@ const writers = [
     bodies: ["statement"],
     twin: `import { mock } from "bun:test";\nconst got = require(path);\nmock.module(path, () => ({ from: "mock" }));\nconst imported = await import(path);`,
     cap: `import { mock } from "bun:test";\n${recordTable}\nconst got = require(path);\nmock.module(key, () => ({ from: "mock" }));\nconst imported = await import(path);`,
-    record: { from: "mock", gotIsExports: false, evaluations: 1 },
+    outcome: "an import that no hook decides gets the mock's own namespace, as natively",
     asked: ["require", loadOfKey, "import"],
   },
   {
@@ -977,9 +978,12 @@ for (const { writer, bodies, twin: twinReaches, cap: capReaches, asked, ...rest 
     for (const body of bodies) {
       const file = `${pkg}/${body}.cjs`;
       const label = `${{ empty: "an empty", statement: "a statement-only", exports: "a CommonJS exports" }[body]} .cjs file in a package ${pkg === "module" ? 'of type "module"' : "with no type"}`;
-      const outcome = record
-        ? "an import that no hook decides gets the require's one record"
-        : "an import that no hook decides reads the file for itself, as natively";
+      const outcome =
+        "outcome" in rest
+          ? rest.outcome
+          : record
+            ? "an import that no hook decides gets the require's one record"
+            : "an import that no hook decides reads the file for itself, as natively";
       test.concurrent(`${label}, record naming K, ${writer}: ${outcome}`, async () => {
         const report = `report({ required: Object.prototype.toString.call(got), keys: Object.keys(imported).sort(), namespaceIsRequired: imported === got, defaultIsRequired: imported.default === got, default: JSON.stringify(imported.default) ?? null, evaluations: globalThis.mixedEvaluations ?? 0, asked: events.map(event => event.hook ?? (event.table === "record" ? event.mode : event.table)) });`;
         const path = `const path = import.meta.dir + ${JSON.stringify("/" + file)};\nconst key = path + "?omp-context=1";`;

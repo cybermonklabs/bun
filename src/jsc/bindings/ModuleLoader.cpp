@@ -785,8 +785,9 @@ JSValue fetchCommonJSModule(
         RELEASE_AND_RETURN(scope, jsNumber(-1));
 
     // A key that a load made keeps the ES record that an import made: a table's answer could give the `require` another
-    // module (BunLoaderKeyedLoad.h requireImportedRecord).
-    if (!typeAttribute && !target->moduleGraph() && globalObject->m_loadTables.hasOwnedKeys() && globalObject->m_loadTables.isOwnedKey(specifierWtfString)) {
+    // module (BunLoaderKeyedLoad.h requireImportedRecord). A build.module() or mock.module() module registered under
+    // the key is asked first, as Bun's own `require` asks that module before its registry check.
+    if (!typeAttribute && !target->moduleGraph() && globalObject->m_loadTables.hasOwnedKeys() && globalObject->m_loadTables.isOwnedKey(specifierWtfString) && !Bun::servesVirtualModule(globalObject, specifierWtfString)) {
         JSValue imported = Bun::requireImportedRecord(globalObject, loader, target, specifierWtfString, referrer, originalSpecifier);
         RETURN_IF_EXCEPTION(scope, {});
         if (imported)
@@ -815,7 +816,7 @@ JSValue fetchCommonJSModule(
     // When "bun test" is enabled, allow users to override builtin modules
     // This is important for being able to trivially mock things like the filesystem.
     if (isBunTest) {
-        JSC::JSValue virtualModuleResult = Bun::runVirtualModule(globalObject, &specifier, wasModuleMock, target->moduleGraph());
+        JSC::JSValue virtualModuleResult = Bun::runVirtualModule(globalObject, &specifier, wasModuleMock);
         RETURN_IF_EXCEPTION(scope, {});
         PlainRequireAnswer plain;
         bool planned = Bun::plainRequireDecision(globalObject, target, specifierWtfString, virtualModuleResult, wasModuleMock, plain);
@@ -894,7 +895,7 @@ JSValue fetchCommonJSModule(
 
     // When "bun test" is NOT enabled, disable users from overriding builtin modules
     if (!isBunTest) {
-        JSC::JSValue virtualModuleResult = Bun::runVirtualModule(globalObject, &specifier, wasModuleMock, target->moduleGraph());
+        JSC::JSValue virtualModuleResult = Bun::runVirtualModule(globalObject, &specifier, wasModuleMock);
         RETURN_IF_EXCEPTION(scope, {});
         PlainRequireAnswer plain;
         bool planned = Bun::plainRequireDecision(globalObject, target, specifierWtfString, virtualModuleResult, wasModuleMock, plain);
@@ -1222,13 +1223,17 @@ static JSValue fetchESMSourceCodeBody(
     // and the transpile below gives that record (createCommonJSModule) or a module of the import's own. A `require`'s
     // own fetch of the entry that it binds (`binder`) is no later request of the record that it placed, and that record
     // gets what Bun's own `require` keeps there also where no table serves the key and Bun's own fetch below reads the
-    // file: a CommonJS text, a data value or a replaced handler's exports.
+    // file: a CommonJS text, a data value or a replaced handler's exports. A build.module() or mock.module() module
+    // registered under the key serves it instead, as Bun's own import asks that module before it reads anything.
     bool ownRead = false;
     HookCallFailure callFailure { HookCallFailure::None };
     std::optional<ResolvedFile> file;
     if (!binder && globalObject->m_loadTables.hasOwnedKeys() && !graph && !typeAttribute) {
         WTF::String key = specifier->toWTFString();
-        if (globalObject->m_loadTables.isOwnedKey(key)) {
+        bool owned = globalObject->m_loadTables.isOwnedKey(key);
+        if (owned && Bun::servesVirtualModule(globalObject, key))
+            claim.cleanupEligible = false;
+        else if (owned) {
             JSValue required = Bun::fetchRequiredRecord(globalObject, specifierJS, key, referrer, ownRead, file, &callFailure);
             if (auto* exception = scope.exception()) {
                 if (callFailure == HookCallFailure::CallThrew) {
@@ -1285,7 +1290,7 @@ static JSValue fetchESMSourceCodeBody(
     // When "bun test" is enabled, allow users to override builtin modules
     // This is important for being able to trivially mock things like the filesystem.
     if (isBunTest && !plainLoadsFile && !ownRead) {
-        JSC::JSValue virtualModuleResult = Bun::runVirtualModule(globalObject, specifier, wasModuleMock, graph);
+        JSC::JSValue virtualModuleResult = Bun::runVirtualModule(globalObject, specifier, wasModuleMock);
         RETURN_IF_EXCEPTION(scope, {});
         if (virtualModuleResult) {
             RELEASE_AND_RETURN(scope, handleVirtualModuleResult<allowPromise>(globalObject, virtualModuleResult, res, specifier, referrer, wasModuleMock));
@@ -1377,7 +1382,7 @@ static JSValue fetchESMSourceCodeBody(
 
     // When "bun test" is NOT enabled, disable users from overriding builtin modules
     if (!isBunTest && !plainLoadsFile && !ownRead) {
-        JSC::JSValue virtualModuleResult = Bun::runVirtualModule(globalObject, specifier, wasModuleMock, graph);
+        JSC::JSValue virtualModuleResult = Bun::runVirtualModule(globalObject, specifier, wasModuleMock);
         RETURN_IF_EXCEPTION(scope, {});
         if (virtualModuleResult) {
             RELEASE_AND_RETURN(scope, handleVirtualModuleResult<allowPromise>(globalObject, virtualModuleResult, res, specifier, referrer, wasModuleMock));

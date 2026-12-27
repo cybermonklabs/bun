@@ -6783,7 +6783,8 @@ type RecordTable = "live" | "dropped" | "hook-drops" | "load-drops";
 // handler is the one Bun's own `require` of the file calls. `user-filled`: user code made a record, marked it loaded,
 // ran the file's body in it itself and put it in require.cache, as a loader that runs a walk's CommonJS body does;
 // `user-filled-required` then requires the key; `user-loaded`: user code made a record with exports of its own and
-// marked it loaded; `user-unloaded`: the same record, not marked loaded.
+// marked it loaded; `user-unloaded`: the same record, not marked loaded. `imported-mocked`: an import of the key, then
+// mock.module() of it.
 type RecordState =
   | "none"
   | "waiting"
@@ -6794,6 +6795,7 @@ type RecordState =
   | "finished-loaded"
   | "finished-unloaded"
   | "finished-mocked"
+  | "imported-mocked"
   | "body"
   | "own-read"
   | "loaded-false"
@@ -6993,6 +6995,20 @@ for (const state of ["waiting-mocked", "finished-mocked"] as const)
       error: "none",
       file,
     });
+
+// An import of a key that a load made, then mock.module() of the key, then an import and a `require` of it: the module
+// loader's record that the first import made still answers the second import, as natively.
+for (const file of ["subject.json", "subject.cjs"])
+  addRecordCell({
+    family: "meet",
+    route: "import-require",
+    key: "made",
+    table: "live",
+    state: "imported-mocked",
+    decision: "no-hook",
+    error: "none",
+    file,
+  });
 
 // Each own route with each other file, where the route's own fetch reads the file or a table answers for it: a null
 // answer of a live table, of one that `load` drops, or a dropped table; a table's own data answer where `load` is asked,
@@ -7558,10 +7574,11 @@ if (c.family === "own") {
       if (c.state === "finished-unloaded") module.loaded = false;
     };
   if (c.state.startsWith("user-")) makeUserRecord();
+  else if (c.state === "imported-mocked") see("imported", await import(id));
   else if (c.state !== "none") see("required", require(id));
   if (c.state === "user-filled-required") see("required", require(id));
   if (c.state === "loaded-false") require.cache[id].loaded = false;
-  if (c.state === "finished-mocked") mockRecord();
+  if (c.state === "finished-mocked" || c.state === "imported-mocked") mockRecord();
   if (c.dropBefore) drop();
   if (!waiting) startRequest();
   phase = "request";
@@ -10062,7 +10079,8 @@ const embeddedRoot = c.launch === "compiled-commonjs" ? globalThis.rsCompiled.ro
 const plainRoute = c.named === "carrier/consumed/fetching-pending/plain-table" ||
   c.named === "carrier/consumed/fetching-pending/no-loader" ||
   c.named === "carrier/consumed/fetching-pending/isolation-cache";
-const keyed = (c.cap || c.nativeKeyedCache || c.named === "carrier/consumed/provider/keyof-claimed") && !plainRoute;
+const keyed = (c.cap || c.nativeKeyedCache || c.named === "carrier/consumed/provider/keyof-claimed" ||
+  c.named === "carrier/consumed/provider/owned-excluded") && !plainRoute;
 const id = keyed ? path + "?" + Q : path;
 const id2 = keyed ? path2 + "?" + Q : path2;
 const entryId = dir + "/e.mjs" + (keyed ? "?" + Q : "");
@@ -11475,7 +11493,7 @@ async function replacedByModule(kept, persistent = false) {
     });
   S.extra.providerCalls = [];
   const provider = () => {
-    S.extra.providerCalls.push(id);
+    S.extra.providerCalls.push(path);
     return { exports: { provider: true }, loader: "object" };
   };
   let replacement = null;
@@ -11800,7 +11818,11 @@ function rsPlain(cell: RsCell, native: Record<string, unknown>): Record<string, 
     const published =
       (cell.placer === "publish" || cell.named === "carrier/reentry-record-first") &&
       (tail === "B" || module.is === "B");
-    if (!published && module.filename === "<dir>/r.js") module.filename = `<dir>/r.js?${Q}`;
+    // The provider cells whose twin requests K report native K's own filenames.
+    const keyedTwin =
+      cell.named === "carrier/consumed/provider/keyof-claimed" ||
+      cell.named === "carrier/consumed/provider/owned-excluded";
+    if (!published && !keyedTwin && module.filename === "<dir>/r.js") module.filename = `<dir>/r.js?${Q}`;
     if (Array.isArray(module.children))
       module.children = module.children.map(child => roles.find(role => role.native === child)?.keyed ?? child);
   }
@@ -11913,7 +11935,10 @@ function rsFiles(cell: RsCell, cap: boolean, physical = false): Record<string, s
     "package.json": "{}",
     "r.js": RS_R,
     "r2.js": RS_R2,
-    "e.mjs": RS_ENTRY,
+    "e.mjs":
+      !cap && cell.named === "carrier/consumed/provider/owned-excluded"
+        ? `import * as ns from "./r.js?${Q}";\nexport { ns };\n`
+        : RS_ENTRY,
     "e2.mjs": RS_ENTRY,
     "e3.mjs": 'import * as ns from "./r2.js";\nexport { ns };\n',
     "realm.mjs": RS_REALM,
@@ -12204,9 +12229,8 @@ const RS_CROSS_STAGE: Record<string, string> = {
   "carrier/consumed/provider/keyof-claimed": "2d1e0cff: a name registered at answer time serves its provider, with no later keyOf claim. Official Bun 1.4.5+a7733435c parent-virtual-provider-keyed-native/provider-keyed-native.json supplies the complete same-K provider record, including cache.filename and cacheAtEnd.filename. Spec v71 line 62 maps only the live e2 onLoad path from K to P. Native has no table: extra.keyOfPaths=[], extra.keyOfAsked=false, e2 load/compiled callbacks only, and callback order [hook:e2.mjs] are fork table-protocol test limits, not native callback observations or saved-branch literals.",
   "carrier/consumed/provider/keyof-not-claimed":
     "887d6352, 5c2c9318 and 3258ea71: Bun asks no keyOf for a registered build.module() name (loader.d.ts LoadTable.load and keyOf), so the table's keyOf answer decides nothing. servesVirtualModule (BunLoaderKeyedLoad.cpp:1260-1270) records the virtual key with no keyOf call, and the provider serves it as on official Bun. Every field is the official twin's (rsPlain of the plain-path run), extra.keyOfPaths [] and extra.keyOfAsked false included; the table calls are e2.mjs's load and compiled only, with no keyOf call for <dir>/r.js.",
-  "carrier/consumed/provider/owned-excluded": "RS_CHILD provider/owned-excluded: the initial table resolution records ownership (BunLoaderKeyedLoad.cpp:210-221,790-799), which survives cache deletion. servesVirtualModule:982-1014 skips keyOf and BunPlugin.cpp:1132-1134 skips the provider. Two freshLoad bodies produce distinct original/final exports; the final namespace and cache share only the second.",
-  "carrier/persistent-provider-from-setup": "RS_CHILD persistentProvider(false): carrier-v8 sections 1 and 5 and repair-v6 section 2.5 retain removed E1 and acquired-source E2 separately, await both, then delete the settled record. BunPlugin.cpp:1132-1134 excludes the registered provider for an owned key; CommonJS.ts:289-317 deletes map/registry and materializes a loaded namespace wrapper only when no CommonJS map record exists. Non-null freshLoad runs RS_R once at the final reach; null-load hook text makes an empty ES namespace without running its wrapper.",
-  "carrier/persistent-provider-through-kept-build": "RS_CHILD persistentProvider(true): the retained builder uses BunPlugin.cpp module()'s same cache/registry deletion; carrier-v8 sections 1 and 5 keep acquired-source E2 and removed E1 independent. After both settle, CommonJS.ts:289-317 removes the settled entry; the owned-key provider exclusion at BunPlugin.cpp:1132-1134 forces the final table/hook route, not N's object provider.",
+  "carrier/consumed/provider/owned-excluded":
+    "6a43051f B3: the key that the setup's table answer made is the load's, and the provider that e2.mjs's onLoad hook registers under it serves e2.mjs's import of it, as official Bun 1.4.5+a7733435c given K asks it (the K twin's e.mjs imports ./r.js?omp-context=1). Every field is the K twin's, its filenames included; the table calls are the setup's e.mjs load and compiled and one load of the key, and e2.mjs's load and compiled, with no keyOf call and no second load of the key.",
   "carrier/consumed/claimed-pending/worker-terminated": `RS_CHILD inWorker('claimed-pending'): carrier-v8 sections 1,3,4 supplies the object once, removes/restores A in hook and export getter, refuses the new pending fetch and removes A. ObjectModule.cpp:24-40 reads acquired once; CommonJS.ts:132-140 preserves the TypeError. The serialized snapshot has three hooks, no K table call, zero bodies and pending original import. The parent realm independently loads K once with freshLoad after termination. ${RS_WORKER_CLOSE_RULE}`,
   "carrier/consumed/claimed-pending/unreferenced-continuation": "RS_CHILD consumedUnreferenced: carrier-v8 sections 1,3,4 supplies one object/export getter, then refuses the new pending source and removes A without running a body. The snapshot is captured before removeEntry and every owning handle is cleared. After its frame returns and GC, both hook WeakRefs must be dead, original import still pending, and the independent index must return to baseline where exported. A fresh e2.mjs import executes RS_R once; its namespace/default/cache share only that new exports object.",
 };
@@ -12333,8 +12357,9 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
     };
   }
   // Bun asks no keyOf for a registered build.module() name (887d6352), so the literal is the twin's run (RS_CROSS_STAGE).
-  if (name === "carrier/consumed/provider/keyof-claimed" || name === "carrier/consumed/provider/keyof-not-claimed") {
+  if (name?.startsWith("carrier/consumed/provider/")) {
     const claimed = name.endsWith("/keyof-claimed");
+    const owned = name.endsWith("/owned-excluded");
     const provided = { namespace: [["provider", true]] };
     const observed: Record<string, unknown> = native
       ? structuredClone(native)
@@ -12347,8 +12372,12 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
           importedAgain: result(provided),
           cacheAtEnd: { is: "other", ...module(provided, claimed) },
           modules: { A: null, B: null },
-          identity: pairs({ "later~entry:exports": true, "namespace~namespaceAgain": true }),
-          evaluations: 0,
+          identity: pairs({
+            "later~entry:exports": true,
+            ...(owned ? { "later~answered": false } : {}),
+            "namespace~namespaceAgain": true,
+          }),
+          evaluations: owned ? 1 : 0,
           hookCalls: [{ path: "<dir>/e2.mjs" }],
           tableCalls: [],
           extra: {
@@ -12356,6 +12385,7 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
             getters: {},
             providerCalls: claimed ? ["<dir>/r.js"] : ["<dir>/r.js", "<dir>/r.js"],
             providerAsked: true,
+            ...(owned ? { ownedSetup: result(through(ns)) } : {}),
           },
         };
     observed.hookCalls = (observed.hookCalls as Record<string, unknown>[]).map(call =>
@@ -12364,67 +12394,33 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
     observed.extra = { ...(observed.extra as Record<string, unknown>), keyOfPaths: [], keyOfAsked: false };
     return observed;
   }
-  if (name === "carrier/consumed/provider/owned-excluded")
-    return {
-      request: result(through(ns)),
-      inner: null,
-      nested: null,
-      cache: { is: "other", ...module(value) },
-      later: result(value),
-      importedAgain: result(ns),
-      cacheAtEnd: { is: "other", ...module(value) },
-      modules: { A: null, B: null },
-      identity: pairs({
-        "default~entry:exports": true,
-        "default~answered": true,
-        "later~entry:exports": true,
-        "later~answered": true,
-        "namespace~namespaceAgain": true,
-      }),
-      evaluations: 2,
-      hookCalls: [{ path: "<dir>/e2.mjs" }],
-      tableCalls: [],
-      extra: {
-        stages: [{ at: "provider-installed-in-hook" }],
-        getters: {},
-        providerCalls: [],
-        providerAsked: false,
-        keyOfPaths: [],
-        keyOfAsked: false,
-        ownedSetup: result(through(ns)),
-      },
-    };
-  const removedByModule = name?.startsWith("carrier/replaced-by-module-");
-  const persistent = name?.startsWith("carrier/persistent-provider-");
-  if ((removedByModule || persistent) && !cell.nullLoad) {
-    const finalCommonJS = persistent && !cell.nullLoad;
-    const oldNamespace = empty;
-    const finalNamespace = finalCommonJS ? ns : empty;
-    const finalExports = finalCommonJS ? value : empty;
+  if (name?.startsWith("carrier/replaced-by-module-") && !cell.nullLoad) {
     const original = module(empty, false);
     return {
-      request: result(through(oldNamespace)), inner: result(empty), nested: null,
-      cache: persistent ? { is: "other", ...module(finalExports) } : { is: "A", ...original },
-      later: result(persistent ? finalExports : empty), importedAgain: result(finalNamespace),
-      cacheAtEnd: persistent ? { is: "other", ...module(finalExports) } : { is: "A", ...original },
+      request: result(through(empty)),
+      inner: result(empty),
+      nested: null,
+      cache: { is: "A", ...original },
+      later: result(empty),
+      importedAgain: result(empty),
+      cacheAtEnd: { is: "A", ...original },
       modules: { A: original, B: null },
       identity: pairs({
-        "A~entry": !persistent, "req~A:exports": true,
+        "A~entry": true,
+        "req~A:exports": true,
         "default~req": null,
         "default~A:exports": null,
         "default~entry:exports": null,
         "default~answered": null,
-        "later~req": !persistent, "later~entry:exports": true,
-        "later~answered": finalCommonJS ? true : null, "namespace~namespaceAgain": false,
+        "later~req": true,
+        "later~entry:exports": true,
+        "later~answered": null,
+        "namespace~namespaceAgain": false,
       }),
-      evaluations: finalCommonJS ? 1 : 0,
-      hookCalls: Array.from({ length: persistent ? 3 : 2 }, () => ({ path: "<dir>/r.js" })),
-      tableCalls: [], extra: { providerCalls: [], cacheAfterModule: true,
-        replacement: result(through(empty)),
-        ...(persistent ? { providerReach: {
-          settled: true, callsBefore: [], cacheBeforeDelete: original, cacheDeleted: true,
-          request: result(finalNamespace), callsAfter: [], defaultIsInner: false, cache: module(finalExports),
-        } } : {}) },
+      evaluations: 0,
+      hookCalls: Array.from({ length: 2 }, () => ({ path: "<dir>/r.js" })),
+      tableCalls: [],
+      extra: { providerCalls: [], cacheAfterModule: true, replacement: result(through(empty)) },
     };
   }
   if (RS_N2_CELLS.includes(name ?? "")) {
@@ -12599,8 +12595,7 @@ function rsCarrierExpectedCalls(cell: RsCell): Record<string, unknown>[] | undef
   // it as provided text, so no fetch asks `load` for r.js; this call expectation outlives the cell's record literal.
   if (name === "carrier/entry-removed-before-binder-selection" && !cell.nullLoad)
     return [...entry("e.mjs"), ...entry("e2.mjs")];
-  if (cell.nullLoad && name?.startsWith("carrier/persistent-provider-"))
-    return [...entry("e.mjs"), ...entry("e2.mjs")];
+  if (name?.startsWith("carrier/persistent-provider-")) return [...entry("e.mjs"), ...entry("e2.mjs")];
   if (cell.nullLoad || !rsCarrierWant(cell)) return undefined;
   let want: unknown[];
   if (name === "carrier/consumed/claimed-pending/worker-terminated") return [load(1, null)];
@@ -12612,12 +12607,9 @@ function rsCarrierExpectedCalls(cell: RsCell): Record<string, unknown>[] | undef
       ...(owned ? [...entry("e.mjs"), load(1, null)] : []),
       { fn: "load", key: `<dir>/e2.mjs?${Q}`, text: 1, user: "js" },
       compiled("e2.mjs"),
-      ...(owned ? [load(2, null)] : []),
     ];
   }
-  if (name?.startsWith("carrier/replaced-by-module-") || name?.startsWith("carrier/persistent-provider-"))
-    return [...entry("e.mjs"), ...entry("e2.mjs"),
-      ...(name.startsWith("carrier/persistent-provider-") ? [load(1)] : [])];
+  if (name?.startsWith("carrier/replaced-by-module-")) return [...entry("e.mjs"), ...entry("e2.mjs")];
   if (name?.startsWith("carrier/consumed/fetching-pending/"))
     return [
       ...entry("e.mjs"),
@@ -12657,14 +12649,11 @@ function rsCarrierOrder(cell: RsCell): string[] | undefined {
   if (name === "carrier/consumed/claimed-pending/unreferenced-continuation")
     return ["hook:r.js", "hook:r.js", "hook:r.js", "load:1"];
   if (name.startsWith("carrier/consumed/provider/")) {
-    if (name.endsWith("/owned-excluded")) return ["load:1", "hook:e2.mjs", "load:2"];
+    if (name.endsWith("/owned-excluded")) return ["load:1", "hook:e2.mjs"];
     return ["hook:e2.mjs"];
   }
   if (name.startsWith("carrier/replaced-by-module-") && !cell.nullLoad) return ["hook:r.js", "hook:r.js"];
-  if (name.startsWith("carrier/persistent-provider-") && !cell.nullLoad)
-    return ["hook:r.js", "hook:r.js", "hook:r.js", "load:1"];
-  if (name.startsWith("carrier/persistent-provider-") && cell.nullLoad)
-    return ["hook:r.js", "hook:r.js"];
+  if (name.startsWith("carrier/persistent-provider-")) return ["hook:r.js", "hook:r.js"];
   if (RS_N2_CELLS.includes(name))
     return ["hook:r.js", "load:1", ...(name.endsWith("/lazy-cjs-throw") ? ["load:2", "compiled:2", "hook:r.js"] : [])];
 }
@@ -13187,7 +13176,6 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
     same("twin self-check", "extra.providerReach.providerInvoked",
       (nativeExtra.providerReach?.callsAfter.length ?? 0) > (nativeExtra.providerReach?.callsBefore.length ?? 0),
       true, "the final native reach actually invokes the persistent provider");
-    if (!cell.nullLoad) rsCatalogSet(expected, "extra.providerCalls", []);
   }
   const worker = cell.named === "carrier/worker-terminated-mid-import" || cell.named === "carrier/never-settles-realm-teardown";
   if (worker) {
@@ -13609,7 +13597,8 @@ export function oracleCatalog() {
     const lifecycle = rsConsumedLifecycle(cell);
     const registeredProvider = name === "carrier/consumed/provider/keyof-claimed";
     const unclaimedProvider = name === "carrier/consumed/provider/keyof-not-claimed";
-    const nativeProvider = registeredProvider || unclaimedProvider;
+    const ownedProvider = name === "carrier/consumed/provider/owned-excluded";
+    const nativeProvider = registeredProvider || unclaimedProvider || ownedProvider;
     const nativeReason = lifecycle
       ? "carrier-v8 sections 3,4,6: the same consumedRequire post-provide removal/A-restoration recipe reaches a new pending hook on both sides. rsConsumedLifecycleGuard checks serialized refusal/cache stages before Worker termination or release of every test-owned handle; no private claimed bit is asserted. Each refusal prefix's whole stack comes from that same prefix in rsPlain(native), with only exact twin.mjs-to-cap.mjs frame-location roles mapped. Position and sourceURL remain contract literals."
       : name === "carrier/entry-removed-before-binder-selection" && !cell.nullLoad
@@ -13620,7 +13609,7 @@ export function oracleCatalog() {
         ? RS_RECORD_FIRST_NATIVE
       : registeredProvider
         ? "2d1e0cff; official Bun 1.4.5+a7733435c parent-virtual-provider-keyed-native/provider-keyed-native.json: complete same-K provider request/cache/later/import/identity/body/hooks/stages record, including both cache filenames. Spec v71 line 62 maps only live hookCalls[0].path from e2 K to P. Native has no table, so keyOf and derived callback expectations are separately stated protocol test limits."
-      : unclaimedProvider
+      : unclaimedProvider || ownedProvider
         ? RS_CROSS_STAGE[name]
       : name.startsWith("carrier/consumed/")
       ? `consumedRequire/${name.slice("carrier/consumed/".length)}: the same named user hook acquisition and loader state on N, established by rsConsumedPremise; W JSModuleLoader.cpp:400-425 separates Pending refetch from settled reuse; carrier-v8 sections 1-4 retain this native operation and CommonJS.ts:132-176 completes require. Table-owned and provider stages use their separate field rules.`
@@ -13774,8 +13763,9 @@ export function oracleCatalog() {
       for (const field of RS_CATALOG_NATIVE_FIELDS) rule(field, "native-twin", nativeReason);
       rule("tableCalls", "excluded-unmatched-stage", "rsTableContract: per-key consecutive load text numbers; no native table.");
     }
-    if (cell.nullLoad && name.startsWith("carrier/persistent-provider-")) {
-      const reason = "d5180fab Group 2; load-null forwards no table answer. The two entry modules load and compile once; a registered provider serves r.js without keyOf/load/compiled. B4+D3 is expected red until provider exclusion is removed.";
+    if (name.startsWith("carrier/persistent-provider-")) {
+      const reason =
+        "6a43051f section 4 B4 and d5180fab Group 2: native governs, so every field is the twin's. The table protocol alone is a test limit: the two entry modules load and compile once, and the registered provider serves r.js at the final reach and the later require without keyOf, load or compiled.";
       const byKey = rsCallsByKey(rsCarrierExpectedCalls(cell)!);
       rule("derived.tableCallsByKey", "contract-literal", reason, byKey);
       rsCatalogSet(expectedRecord, "derived.tableCallsByKey", byKey);
@@ -13881,6 +13871,8 @@ export function oracleCatalog() {
     const changedObservation = changed ? {
       reason: registeredProvider
         ? "2d1e0cff corrects provider suppression from complete official P and same-K records; both cache filenames come from the same-K observation. Historical suppressed-provider records remain unchanged and must fail the corrected fields."
+        : ownedProvider
+        ? "6a43051f B3: the K twin supplies every field, as official Bun given K asks the provider as given P. A record of a build that never asked the provider for a key the load made must fail."
         : unclaimedProvider
         ? "3258ea71 (887d6352, 5c2c9318): every field comes from the official plain-path twin, keyOfAsked false; a record of a build before 159718ba, which asked keyOf once for <dir>/r.js, must fail."
         : name === "carrier/consumed/fetching-settled"
@@ -14109,6 +14101,17 @@ export function oracleCatalog() {
           "Twin on official Bun 1.4.5 with BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER=1: request (error class, message, stack, sourceURL), cache, identity, hooks, exit code.",
         ],
         provenance: "b5e2aadb; kept-error-and-transpiler-probe-md@v1 part 3.",
+      });
+    if (cell.family === "meet" && cell.state === "imported-mocked")
+      changedNonRsCells.push({
+        family: "meet",
+        id: cell.id.replace(/^meet\//, ""),
+        reason:
+          "ab8e2a93 Group 4, the limit of the D3 fix: where an ES record of the key already stands, native keeps it. Every field comes from the plain-path twin: identity imported~namespace shows that the import after mock.module() gets the first import's namespace, and `required` is what native's require gives after the mock; table calls follow the table protocol.",
+        newObservationRequirements: [
+          "Complete plain-path twin and cap records of the same import, mock.module(), import and require order, for .cjs and .json.",
+        ],
+        provenance: "ab8e2a93 Group 4; mock-and-es-entry-probe-md@v1.",
       });
     if (scenario.family === "own" && scenario.route === "R13" &&
         (scenario.table === "live" || scenario.table === "dropped") && refusedDecision(scenario.decision))

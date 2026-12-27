@@ -755,45 +755,46 @@ test.concurrent(
   },
 );
 
-// Bun's own handling that replaces the record's module.exports, as mock.module() does, ends the handed names: an import
-// after it gets the names that Bun derives from module.exports. The twin's table answers the file's text, so its key is
-// a key that a load made, whose CommonJS record Bun made itself and an import gets as that record, mock or not. A table
-// needs this build, so the twin runs here: the case compares two paths of this build, not this build with native Bun.
-test.concurrent(
-  "two paths of this build, a commonjs answer and a code answer, then mock.module() of the key: an import gets the names Bun derives from the mock's exports for both",
-  async () => {
-    const child = (answer: string) => `
-      import { mock } from "bun:test";
-      import { readFileSync } from "node:fs";
-      import { describe, namespaceOf, report } from "./observe.mjs";
-      import { evaluate, register } from "./table.mjs";
-      const path = import.meta.dir + "/r.cjs";
-      const key = path + "?${Q}";
-      register(() => ${answer});
-      const required = require(key);
-      mock.module(key, () => ({ mocked: 1 }));
-      const ns = await import(key);
-      report({ required: describe(required), namespace: namespaceOf(ns, require(key)) });
-    `;
-    const result = await pair(
-      {
+// mock.module() of the key registers a module that serves a later import of the key, as in Bun's own load, so the import
+// gets the mock's own namespace and not the handed names or the names Bun derives from the replaced exports, whether the
+// table answered commonjs or the file's text. The twin is official Bun's require of the file, then mock.module() of the
+// key and an import of it.
+for (const [answered, answer] of [
+  [
+    "a commonjs answer",
+    `{ const exports = evaluate(path); return { loader: "commonjs", exports, namespace: { from: "names", default: exports } }; }`,
+  ],
+  ["a code answer", `({ contents: readFileSync(path, "utf8"), loader: "js" })`],
+] as const)
+  test.concurrent(
+    `${answered}, then mock.module() of the key: an import gets the mock's own namespace, as Bun's own import after mock.module() does`,
+    async () => {
+      const prelude = `
+        import { mock } from "bun:test";
+        import { describe, namespaceOf, report } from "./observe.mjs";
+        const path = import.meta.dir + "/r.cjs";
+        const key = path + "?${Q}";
+      `;
+      const steps = `
+        const required = require(key);
+        mock.module(key, () => ({ mocked: 1 }));
+        const ns = await import(key);
+        report({ required: describe(required), namespace: namespaceOf(ns, require(key)) });
+      `;
+      const result = await pair({
         "r.cjs": body(`{ a: 1 }`),
-        "twin.mjs": child(`({ contents: readFileSync(path, "utf8"), loader: "js" })`),
-        "cap.mjs": child(`{
-        const exports = evaluate(path);
-        return { loader: "commonjs", exports, namespace: { from: "names", default: exports } };
-      }`),
-      },
-      "this build",
-    );
-    const twin = result.twin();
-    expect(twin.record.namespace).toEqual([
-      ["default", { type: "object", json: `{"mocked":1}` }, true],
-      ["mocked", { type: "number", value: 1 }, false],
-    ]);
-    expect(result.cap().record).toEqual(twin.record);
-  },
-);
+        "twin.mjs": `${prelude}${steps}`,
+        "cap.mjs": `${prelude}
+          import { readFileSync } from "node:fs";
+          import { evaluate, register } from "./table.mjs";
+          register(() => ${answer});
+          ${steps}`,
+      });
+      const twin = result.twin();
+      expect(twin.record.namespace).toEqual([["mocked", { type: "number", value: 1 }, false]]);
+      expect(result.cap().record).toEqual(twin.record);
+    },
+  );
 
 // Once user code marks the answered record not loaded, the record holds no text and is not marked loaded. With no hook
 // deciding it, the import reads the file for itself and asks no table (loader.d.ts, registerLoad), and binds the record

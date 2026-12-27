@@ -1394,36 +1394,44 @@ for (const [form, name] of [
   );
 }
 
-// A key that a load made stays the load's (loader.d.ts, registerLoad): a build.module() name registered after the load
-// made it, as the key itself or as its plain path, takes no later request that the table answers with the key. Bun
-// without a load serves such a late name, so the load's contract, not a twin, gives the expectation.
+// A build.module() name registered after the load made the key K, as K itself or as K's plain path, then a later import
+// that the table answers with K. Bun's own import of K gets the module only where K itself is the name: build.module()
+// takes the module loader's record of its own name away, and a name that is K's plain path leaves K's record standing.
+// The twin imports K itself at both reaches.
 for (const [form, name] of [
   ["the key itself", "key"],
   ["the key's plain path", `import.meta.dir + "/sub/m.mjs"`],
 ] as const) {
   test.concurrent(
-    `a build.module() name registered as ${form} after the load made the key: a later import that the table answers with the key gets the load's file`,
+    `a build.module() name registered as ${form} after the load made the key: a later import that the table answers with the key gets what Bun's own import of the key gets`,
     async () => {
       const importer = `import { from } from "./sub/m.mjs";\nexport { from };\n`;
-      using dir = tempDir("keyed-load", {
-        "observe.mjs": observe,
+      const late = `const name = ${name};\nBun.plugin({ name: "late", setup(build) { build.module(name, () => ({ exports: { from: "virtual" }, loader: "object" })); } });`;
+      const result = await pair({
         "sub/m.mjs": `export const from = "file";\n`,
         "e1.mjs": importer,
         "e2.mjs": importer,
+        "twin.mjs": `
+          import { report } from "./observe.mjs";
+          const key = import.meta.dir + "/sub/m.mjs?omp-context=1";
+          const first = (await import(key)).from;
+          ${late}
+          const second = (await import(key)).from;
+          report({ first, second });
+        `,
         "cap.mjs": `${capPrelude}
           import { makeTable, report } from "./observe.mjs";
           const key = import.meta.dir + "/sub/m.mjs?omp-context=1";
           registerLoad(makeTable({ resolve: specifier => (specifier === "./sub/m.mjs" ? { key } : null) }));
           const first = (await import(import.meta.dir + "/e1.mjs?omp-context=1")).from;
-          const name = ${name};
-          Bun.plugin({ name: "late", setup(build) { build.module(name, () => ({ exports: { from: "virtual" }, loader: "object" })); } });
+          ${late}
           const second = (await import(import.meta.dir + "/e2.mjs?omp-context=1")).from;
           report({ first, second });
         `,
       });
-      const { record, exitCode } = await run(String(dir), ["cap.mjs"]);
-      expect(record).toEqual({ first: "file", second: "file" });
-      expect(exitCode).toBe(0);
+      const cap = result.cap();
+      expect(cap.record).toEqual(result.twin().record);
+      expect(cap.exitCode).toBe(0);
     },
   );
 }

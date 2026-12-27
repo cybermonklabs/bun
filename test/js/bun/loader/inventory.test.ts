@@ -764,7 +764,7 @@ const rows: Record<string, readonly Case[]> = {
           ["an empty", "a statement-only", "a CommonJS exports"],
           "gets the require's one record",
         ],
-        ["mock.module() of the key", ["a statement-only"], "gets the require's one record"],
+        ["mock.module() of the key", ["a statement-only"], "gets the mock's own namespace, as natively"],
         ["a load's commonjs answer to the require", ["a statement-only"], "gets the require's one record"],
         ["a load's CommonJS text answer to the require", ["a statement-only"], "gets the require's one record"],
         ["module._compile() of the record by user code", ["a statement-only"], "gets the require's one record"],
@@ -1115,7 +1115,11 @@ const rows: Record<string, readonly Case[]> = {
     ["require map holds", "require in progress", "filled in place"],
     ["rs matrix", "import/publish/before-load/namespace/not-loaded"],
     ["names object only the record holds", "collection before the import", "gets those names"],
-    ["mock.module() of the key", "names Bun derives from the mock's exports"],
+    ...["a commonjs answer", "a code answer"].map(answer => [
+      answer,
+      "mock.module() of the key",
+      "the mock's own namespace",
+    ]),
     [
       "module.loaded = false",
       "the import fails with Bun's error",

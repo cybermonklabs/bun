@@ -278,16 +278,17 @@ JSC::SourceProvider* callerSourceProvider(VM& vm, LineColumn* position)
 }
 
 // The build.module() or mock.module() name that a table's answer `key` is when the table answers: `key` itself, else
-// the plain path that recording `key` would give it. None for a key that a load made, which a name registered later
-// never takes.
+// the plain path that recording `key` would give it, which a key that a load already made keeps.
 static std::optional<String> registeredNameOfAnswer(Zig::GlobalObject* globalObject, const String& key)
 {
     auto& plugins = globalObject->onLoadPlugins;
-    auto& tables = globalObject->m_loadTables;
-    if (!plugins.hasVirtualModules() || tables.isOwnedKey(key))
+    if (!plugins.hasVirtualModules())
         return std::nullopt;
     if (plugins.virtualModules->contains(key))
         return key;
+    auto& tables = globalObject->m_loadTables;
+    if (tables.isOwnedKey(key))
+        return std::nullopt;
     size_t query = tables.madeQueryStart(key);
     String path = query == notFound ? tables.plainPathOfKey(key) : key.left(query);
     if (plugins.virtualModules->contains(path))
@@ -1291,7 +1292,7 @@ bool servesVirtualModule(Zig::GlobalObject* globalObject, const String& key)
     if (tables.isVirtualKey(key))
         return true;
     auto& plugins = globalObject->onLoadPlugins;
-    if (!plugins.hasVirtualModules() || !plugins.virtualModules->contains(key) || tables.isOwnedKey(key))
+    if (!plugins.hasVirtualModules() || !plugins.virtualModules->contains(key))
         return false;
     tables.recordVirtualKey(key);
     return true;

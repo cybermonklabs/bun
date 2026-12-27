@@ -182,17 +182,19 @@ public:
     void endRecord(const WTF::String& key) { m_recordsInMaking.remove(key); }
 
     // The keys that Bun's own virtual-module path serves although a live load holds their query: a name that a table
-    // answered while it was registered (KeyedLoad::keyOfResolveAnswer), or one that servesVirtualModule left to it.
-    // The fetch and a `require` of such a key, and the requests of its module's own text, read this record, as the
-    // key's text names the load.
+    // answered while it was registered (KeyedLoad::keyOfResolveAnswer), or one that servesVirtualModule left to it,
+    // also once a load made it. The fetch and a `require` of such a key, and the requests of its module's own text,
+    // read this record, as the key's text names the load.
     void recordVirtualKey(const WTF::String& key) { m_virtualKeys.add(key); }
     bool isVirtualKey(const WTF::String& key) const { return m_virtualKeys.contains(key); }
     // Every key that a load made (recordMadeKey), but one that Bun's own virtual-module path already serves, kept for
-    // the realm, also once no live load holds its query: Bun's own virtual-module path never serves such a key, and
-    // while the module loader holds the key's record, or Bun's require cache holds the load's current own CommonJS
-    // module of the key (isLoadsOwnModule), every later untyped request gets that record and no table is asked about
-    // it (fetchRequiredRecord, requireImportedRecord), since a table's answer could make a second module of the key;
-    // an import that nothing answered reads the file for itself instead (fetchRequiredRecord's `ownRead`).
+    // the realm, also once no live load holds its query. A build.module() or mock.module() module registered under such
+    // a key serves a request of it as it serves any name (servesVirtualModule), where no record answers the request
+    // first: the module loader's record of the key, and for a `require` also Bun's require cache. Otherwise, while the
+    // module loader holds the key's record, or Bun's require cache holds the load's current own CommonJS module of the
+    // key (isLoadsOwnModule), every later untyped request gets that record and no table is asked about it
+    // (fetchRequiredRecord, requireImportedRecord), since a table's answer could make a second module of the key; an
+    // import that nothing answered reads the file for itself instead (fetchRequiredRecord's `ownRead`).
     bool hasOwnedKeys() const { return !m_ownedKeys.isEmpty(); }
     bool isOwnedKey(const WTF::String& key) const { return m_ownedKeys.contains(key); }
     // The load's current own CommonJS module of `key`: the latest module that Bun published for the key, the record
@@ -359,8 +361,9 @@ private:
     LoadTables* m_tables { nullptr };
 };
 
-// Whether Bun's virtual-module path serves a registered name that no load made. A provider registered before the
-// request cannot be claimed by a later keyOf call; the virtual-key record survives the table.
+// Whether Bun's virtual-module path serves `key`: a name registered now, also one that a load made, or one that it
+// served before. A provider registered before the request cannot be claimed by a later keyOf call; the virtual-key
+// record survives the table.
 bool servesVirtualModule(Zig::GlobalObject*, const WTF::String& key);
 
 // fetchESMSourceCode, before any table, for an untyped request of `key`, a key that a load made
@@ -453,9 +456,10 @@ namespace KeyedLoad {
 // The module key of the load `tableId`'s own `node:module` record, which every `{ boundModule: true }` answer binds.
 WTF::String boundModuleKey(uint64_t tableId);
 // The key that `answer`, a non-null answer of the load `tableId`'s `table.resolve`, names; a TypeError for any other.
-// A key that, or whose plain path, is a build.module() or mock.module() name when the table answers gives that name, as
-// Bun's own resolution of the name gives it: the load makes no key of it, and the name is recorded as one that Bun's
-// own virtual-module path serves (LoadTables::recordVirtualKey). Any other key is recorded as made (recordMadeKey).
+// A key that is a build.module() or mock.module() name when the table answers, or whose plain path is one while no
+// load made the key, gives that name, as Bun's own resolution of the name gives it: the load makes no key of it, and
+// the name is recorded as one that Bun's own virtual-module path serves (LoadTables::recordVirtualKey). Any other key
+// is recorded as made (recordMadeKey).
 WTF::String keyOfResolveAnswer(JSC::JSGlobalObject*, uint64_t tableId, JSC::JSValue answer);
 // Keeps what a key's text wrote, which BunLoader__transpileKeyed found (`written` of transpileKeyedText), for that key
 // of the load `tableId`, in place of what its previous text wrote.
