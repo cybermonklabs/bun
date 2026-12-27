@@ -4774,8 +4774,9 @@ const uninstrumentedPair = (cell: Cell) =>
 // Where the twin's answer leaves out __esModule, so that official Bun's require over a standing ES record keeps that
 // record: "sync", every synchronous obj-esm-default answer; or only the answer at the require reach of a
 // sync-dependency slot, whose synchronous request answer is a static import's inside the required module and keeps it.
+// An unmade slot counts too: its table's own answer makes the load's own record, which its require reach reuses.
 function esRequireReference(cell: Cell): "sync" | "reach[require]" | null {
-  if (cell.kind !== "obj-esm-default" || cell.mode !== "settled" || cell.slot.key !== "made") return null;
+  if (cell.kind !== "obj-esm-default" || cell.mode !== "settled" || cell.slot.key === "plain") return null;
   if (cell.expected.family === "set-aside" && cell.slot.form !== "import" && cell.slot.state.startsWith("es-"))
     return "sync";
   if (
