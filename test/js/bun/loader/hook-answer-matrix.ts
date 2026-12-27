@@ -993,10 +993,6 @@ interface Program {
   plugin?: boolean;
   /** The producer hook's calls and Bun's reads of an accessor push `hook:<n>` and `read:<prop>` to the log. */
   orderLog?: boolean;
-  /**
-   * In the cap, a build.module() module named as this key, whose existence makes the import's fetch ask the keyed
-   * table's `keyOf`, which runs step[require] as requireUnderKey of the key before it answers with the key itself.
-   */
   keyOfStep?: Ref;
 }
 
@@ -2494,7 +2490,6 @@ for (const form of ["import", "require"] as const) {
     form: "requireStep+requireUnderKey",
     file: "v.mjs",
     setupMapByStep: true,
-    // The map-first witness's twin requires P first, so that its request is a hit of Bun's require map, as the cap's.
     program: cell =>
       keyedProgram("v.mjs", [
         before(cell.variant ? "step" : "underKeyLoader", "step[0]", "K:v.mjs", "v.mjs"),
@@ -2512,8 +2507,6 @@ for (const form of ["import", "require"] as const) {
         }
       : setAside(slot, "require")(kind, "settled"),
   );
-  // Bun's require map holds K's module, so requireUnderKey returns it and ignores the decision, here code that does
-  // not parse: nothing is compiled, and the request's one hook call is requireStep's own.
   add(
     slot,
     "hook",
@@ -2657,9 +2650,6 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
     },
   );
 }
-// The import's fetch asks keyOf before its hooks, because a build.module() module has the key's name, and keyOf's
-// requireUnderKey decides while that import has begun: the import keeps its own module, as the twin's import in flight
-// does when a require decides during its fetch.
 {
   const slot = defineSlot({
     id: "S13-step-underkey-during-import-keyOf",
@@ -2683,7 +2673,7 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
           { op: "release", phase: "settlement" },
           { op: "settle" },
         ],
-        { policy: "held-after", request: "step[require]", parent: "K:v.mjs", keyOfStep: "K:v.mjs", resolves: { "v.mjs": "K:entry.mjs" } },
+        { policy: "held-after", request: "step[require]", parent: "K:v.mjs", keyOfStep: "K:v.mjs", resolves: { "./v.mjs": "entry.mjs" } },
       )(),
   });
   add(slot, "hook", "settled", "obj-esm-default", {
@@ -2692,9 +2682,9 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
     tables: [
       ...noSetupCalls,
       exact("phase:request", NONE, [], "K:v.mjs"),
-      exact("phase:settlement", NONE, reportedLoad("K:v.mjs", { call: 2 }, 1, "import"), "K:v.mjs"),
+      exact("phase:settlement", NONE, reportedLoad("K:v.mjs", { call: 1 }, 1, "import"), "K:v.mjs"),
     ],
-    hooks: { as: "phased", setup: 2, request: 0, settlement: 0, twin: false },
+    hooks: { as: "phased", setup: 1, request: 1, settlement: 0, twin: true },
   });
 }
 // The specifier carries the load's query and the table's resolve answers null, so the owned require reaches loadKey
@@ -3664,8 +3654,9 @@ function produce(call, kind, mode, prefix) {
     if (call.sync) pendingRequires.push(call);
     return promise;
   }
-  const effectiveKind = role === "twin" && cell.stateTwinMode === "no-esm-on-sync" && call.sync && kind === "obj-esm-default" ? "obj" : kind;
-  const answer = makeAnswer(effectiveKind, i, prefix);
+  const answer = makeAnswer(kind, i, prefix);
+  if (role === "twin" && cell.requireWithoutEsModule && call.sync && kind === "obj-esm-default")
+    delete answer.exports.__esModule;
   if (mode !== "pending") return answer;
   if (call.sync) pendingRequires.push(call);
   call.pending = true;
@@ -4130,11 +4121,11 @@ async function exec(op) {
   const x = role === "cap" ? op.x : op.twinX ?? op.x;
   if (role === "cap" && cell.cacheKey && op.s && x === "P:" + cell.cacheKey.slice(2) && !(cell.plainRecord && plainActive))
     plainAttempts.set(op.s, observePlainAttemptBefore(cache, join(dir, cell.cacheKey.slice(2)), loadInFlight(null)));
-  if (role === "twin" && cell.stateTwinMode === "clear-before" && op.s && op.s === cell.stateTwinClearBefore)
+  if (role === "twin" && cell.recordReferenceBefore && op.s === cell.recordReferenceBefore)
     Bun.plugin.clearAll();
   switch (op.op) {
     case "hook":
-      if (role === "twin" && (cell.stateTwinMode === "no-hook" || cell.stateTwinMode === "require-first-no-hook")) return;
+      if (role === "twin" && cell.recordReferenceWithoutHook) return;
       return installHook();
     case "plugin":
       Bun.plugin({ name: "unrelated", setup(build) { build.onLoad({ filter: /\.never-matched$/ }, () => undefined); } });
@@ -4193,7 +4184,7 @@ async function exec(op) {
       return syncStep(op.s, () => (host = req("./host.cjs")));
     case "keyOfStep":
       if (role !== "cap") return syncStep(op.s, () => req(T(x)));
-      L.requireWithOwner(entryPath + "?" + Q, req, plainOf(T(x)).slice(dir.length + 1), () => undefined, { paths: [dir] });
+      L.requireWithOwner(entryPath + "?" + Q, req, "./" + plainOf(T(x)).slice(dir.length + 1), () => undefined, { paths: [dir] });
       return;
     case "make":
       if (role === "cap") make(op.by, T(x));
@@ -4311,23 +4302,15 @@ export async function main(asRole, loader, uninstrumented) {
     if (cell.keyed) dropKeyed = L.registerLoad(keyedTable("keyed"));
     if (cell.plainPaths) dropPlain = L.setPlainTable(plainTable("plain", cell.plainPaths));
   }
-  if (role === "twin" && cell.stateTwinMode === "require-first-no-hook") {
-    const reqOp = cell.ops.find(op => op.op === "require");
-    const dirOp = cell.ops.find(op => op.op === "direct");
-    if (reqOp && !stopped) await exec(reqOp);
-    if (dirOp && !stopped) await awaitStep(dirOp.s, () => import(T(dirOp.x)));
-  } else {
-    for (const op of cell.ops) {
-      if (stopped) break;
-      await exec(op);
-    }
+  for (const op of cell.ops) {
+    if (stopped) break;
+    await exec(op);
   }
   for (const form of cell.reaches) {
     if (stopped) break;
     state.phase = "reach";
     const name = "reach[" + form + "]";
-    if (role === "twin" && cell.stateTwinMode === "clear-before" && name === cell.stateTwinClearBefore)
-      Bun.plugin.clearAll();
+    if (role === "twin" && name === cell.recordReferenceBefore) Bun.plugin.clearAll();
     if (form === "import") await awaitStep(name, () => import(T(cell.reach)));
     else syncStep(name, () => req(T(cell.reach)));
   }
@@ -4596,8 +4579,8 @@ function prepareFullStacks(runs: Record<string, ChildRun>): () => void {
   return () => { for (const [run, record] of originals) run.record = record; };
 }
 type Runs = Record<"twin" | "cap", ChildRun> &
-  Partial<Record<"twin-uninstrumented" | "cap-uninstrumented" | "message-twin" | "state-twin", ChildRun>> & {
-    stops?: Record<string, { twin: ChildRun; cap: ChildRun; stateTwin?: ChildRun }>;
+  Partial<Record<"twin-uninstrumented" | "cap-uninstrumented" | "message-twin" | "record-twin", ChildRun>> & {
+    stops?: Record<string, { twin: ChildRun; cap: ChildRun; recordTwin?: ChildRun }>;
   };
 
 const Q = "omp-context=1";
@@ -4724,62 +4707,31 @@ const isDirect = (slot: Slot) => slot.state.startsWith("no entry");
 const uninstrumentedPair = (cell: Cell) =>
   cell.mode === "pending" || cell.expected.result === "set-aside" || inFlight(cell.slot) || cell.expected.family === "U2";
 
-type R1StateTwinSpec =
-  | { row: "es-require"; mode: "no-esm-on-sync" }
-  | { row: "cjs-import"; mode: "no-hook" | "clear-before" | "require-first-no-hook"; clearBefore?: string };
+function esRequireReference(cell: Cell): boolean {
+  if (cell.kind !== "obj-esm-default" || cell.mode !== "settled" || cell.slot.key !== "made") return false;
+  if (cell.expected.family === "set-aside" && cell.slot.form !== "import" && cell.slot.state.startsWith("es-"))
+    return true;
+  return cell.slot.form === "import" && !cell.slot.state.startsWith("cjs-record") &&
+    !!cell.expected.reaches?.some(reach => reach.form === "require" && reach.expected === "record-reuse");
+}
 
-function r1StateTwin(cell: Cell): R1StateTwinSpec | null {
-  if (cell.slot.key === "plain") return null;
-  // ab8e2a93 Group 3 row 1: require over a standing ES record with obj-esm-default.
-  if (cell.kind === "obj-esm-default" && cell.mode === "settled") {
-    if (cell.expected.family === "set-aside" && cell.slot.form !== "import" && cell.slot.state.startsWith("es-"))
-      return { row: "es-require", mode: "no-esm-on-sync" };
-    if (cell.expected.reaches?.some(r => r.form === "require" && r.expected === "record-reuse") &&
-        (cell.slot.form === "import" || cell.slot.id.startsWith("M5-") || cell.slot.id.startsWith("M17-")))
-      return { row: "es-require", mode: "no-esm-on-sync" };
-  }
-  // ab8e2a93 Group 3 row 2: import over a standing CommonJS record (M3, M13, O19).
-  if (cell.expected.family === "set-aside" && cell.slot.form === "import" && cell.slot.state.startsWith("cjs-record"))
-    return cell.slot.hookAtFirstReach
-      ? { row: "cjs-import", mode: "clear-before", clearBefore: "step[request]" }
-      : { row: "cjs-import", mode: "no-hook" };
-  if (cell.expected.family === "set-aside-direct")
-    return { row: "cjs-import", mode: "require-first-no-hook" };
-  if (cell.slot.id === "O19-owned-require-then-import-made-after" && cell.kind === "obj-esm-default" && cell.mode === "settled")
-    return { row: "cjs-import", mode: "clear-before", clearBefore: "step[parent]" };
-  if (cell.slot.id === "O19-owned-first-again" && cell.kind === "obj-esm-default" && cell.mode === "settled")
-    return { row: "cjs-import", mode: "clear-before", clearBefore: "reach[import]" };
+function cjsImportReference(cell: Cell): { before: string; previous: string; noHook: boolean } | null {
+  if (cell.expected.family === "set-aside" && cell.slot.form === "import" &&
+      cell.slot.state.startsWith("cjs-record") && !cell.expected.setAside?.refused)
+    return { before: "step[request]", previous: "step[0]", noHook: !cell.slot.hookAtFirstReach };
+  if (cell.slot.id === "O19-owned-first" && cell.variant === "again" &&
+      cell.kind === "obj-esm-default" && cell.mode === "settled")
+    return { before: "reach[import]", previous: "step[again]", noHook: false };
   return null;
 }
 
-function compareRequireFirstCache(
-  where: string,
-  capCache: TerminalCacheRec | undefined,
-  stateCache: TerminalCacheRec | undefined,
-  requireStep: StepRec,
-  program: Program,
-) {
-  const stripAnswers = (labels: string[]) => labels.filter(label => !label.startsWith("answer["));
-  const normalize = (cache: TerminalCacheRec | undefined): TerminalCacheRec | undefined => {
-    if (!cache) return cache;
-    const exp = cache.key.exports;
-    return {
-      ...cache,
-      key: {
-        ...cache.key,
-        exports: exp ? { ...exp, is: stripAnswers(exp.is), defaultIs: stripAnswers(exp.defaultIs), payload: null } : null,
-      },
-    };
+function recordReferenceConfig(cell: Cell, program: Program) {
+  const reference = cjsImportReference(cell);
+  if (!reference) return null;
+  return {
+    ...childConfig(cell, program),
+    ...(reference.noHook ? { twinHook: null, recordReferenceWithoutHook: true } : { recordReferenceBefore: reference.before }),
   };
-  compareFullCache(where, normalize(capCache), normalize(stateCache), program, new Set());
-  if (capCache?.key.exports) {
-    same("cap", `${where}.key.exports.payload`, capCache.key.exports.payload, requireStep.value?.payload,
-      "the load's own CommonJS record from step[require]");
-    same("cap", `${where}.key.exports.answerLabels`,
-      capCache.key.exports.is.filter(label => label.startsWith("answer[")),
-      (requireStep.value?.is ?? []).filter(label => label.startsWith("answer[")),
-      "identity with step[require]'s own answer, never the set-aside import hook answer");
-  }
 }
 function childConfig(cell: Cell, program: Program) {
   const p = cell.producer;
@@ -4807,6 +4759,7 @@ function childConfig(cell: Cell, program: Program) {
     refetch: program.refetch ?? null,
     parent: program.parent ?? null,
     orderLog: !!program.orderLog,
+    requireWithoutEsModule: esRequireReference(cell),
     tableLoad:
       p === "table-own" || p === "table-own-over-hook"
         ? "own"
@@ -4847,7 +4800,11 @@ export function hookAnswerRecipe(id: string, stopAt?: string) {
   const stops = rv11StopSteps(cell, program);
   if (stopAt && !stops.includes(stopAt)) throw new Error(`Unknown hook-answer stop: ${id}/${stopAt}`);
   const config = { ...childConfig(cell, program), ...(stopAt ? { stopAt } : {}) };
-  return { cap: childFiles(program, "cap", config), twin: childFiles(program, "twin", config), stops };
+  const reference = recordReferenceConfig(cell, program);
+  return {
+    cap: childFiles(program, "cap", config), twin: childFiles(program, "twin", config), stops,
+    ...(reference ? { recordTwin: childFiles(program, "twin", { ...reference, ...(stopAt ? { stopAt } : {}) }) } : {}),
+  };
 }
 
 type ChildLaunch = "script" | "test-isolate" | "compiled-commonjs";
@@ -5437,6 +5394,8 @@ function rv11StopSteps(cell: Cell, program: Program): string[] {
       break;
   }
   const last = all.at(-1);
+  const reference = cjsImportReference(cell);
+  if (reference) compared.unshift(reference.previous);
   return compared.filter((name, n) => name !== last && compared.indexOf(name) === n);
 }
 function compareStep(where: string, c: StepRec, t: StepRec, hooks: Hooks, program: Program, inCache = true) {
@@ -6086,7 +6045,7 @@ function twinSelfChecks(cell: Cell, program: Program, run: ChildRun) {
   if (cell.expected.hooks.as === "phased") {
     const direct = isDirect(cell.slot);
     const proof = direct && cell.kind === "code-es" && cell.mode === "settled" ? "setup" : "twin self-check";
-    const nativeBinds = !direct && cell.mode === "settled" && BINDS.has(cell.kind);
+    const nativeBinds = !direct && cell.mode === "settled" && (BINDS.has(cell.kind) || esRequireReference(cell));
     same("twin self-check", "phases.setup.hookCalls (count)", twin.phases.setup.hookCalls.length, 1, "expected");
     same(
       proof,
@@ -6231,6 +6190,11 @@ function judge(cell: Cell, program: Program, runs: Runs) {
   for (const step of cap.steps) step.tableCalls = cap.tableCalls.filter(call => owner(call) === step.name);
   setupProof(cell, program, cap, "setup");
   madeProof(program, capRaw);
+  if (program.keyOfStep) {
+    const calls = cap.tableCalls.filter(call => call.fn === "keyOf");
+    same("setup", "tableCalls.keyOf", calls.map(call => call.path), [refPath(`P:${program.hookFile}`)],
+      "owned options.paths resolves ./v.mjs, not the table's answered entry.mjs");
+  }
   const e = cell.expected;
   const names = stepNames(program, cell).filter(name => !name.startsWith("reach["));
   const request = () => [stepOf(cap, program.request), stepOf(twin, program.request)] as const;
@@ -6350,23 +6314,41 @@ function judge(cell: Cell, program: Program, runs: Runs) {
   }
   checkTables(cell, program, capRaw);
   const { ruled, replaced } = checkReaches(cell, program, cap, twin);
-  const stateSpec = r1StateTwin(cell);
-  let stateTwin: ChildRecord | undefined;
-  if (stateSpec) {
-    const stateRun = runs["state-twin"];
-    same("twin self-check", "state-twin.recorded", !!stateRun?.record, true, "official Bun Group 3 state twin (ab8e2a93)");
-    same("twin self-check", "state-twin.exitCode", stateRun?.exitCode, 0, "a clean official Bun state-twin exit");
-    stateTwin = expectedRv11Twin(cell, program, stateRun!.record!);
-    if (stateSpec.row === "es-require") {
-      same("twin self-check", "state-twin.terminalCache.key.loaded", stateTwin.terminalCache?.key.loaded, false,
-        "official Bun leaves loaded: false on require over an ES record");
-      same("twin self-check", "state-twin.terminalCache.key.exports.kind", stateTwin.terminalCache?.key.exports?.kind, "namespace",
-        "official Bun keeps the ES namespace on require without __esModule");
-    } else {
-      same("twin self-check", "state-twin.terminalCache.key.loaded", stateTwin.terminalCache?.key.loaded, true,
-        "official Bun leaves loaded: true on import over a CommonJS record");
-      same("twin self-check", "state-twin.terminalCache.key.exports.kind", stateTwin.terminalCache?.key.exports?.kind, "exports",
-        "official Bun keeps the CommonJS exports on import with no hook");
+  const reference = cjsImportReference(cell);
+  let recordTwin: ChildRecord | undefined;
+  if (reference) {
+    const run = runs["record-twin"];
+    same("twin self-check", "record-twin.recorded", !!run?.record, true, "a native import without a hook");
+    same("twin self-check", "record-twin.exitCode", run?.exitCode, 0, "a clean official-Bun exit");
+    recordTwin = expectedRv11Twin(cell, program, run!.record!);
+    const before = runs.stops?.[reference.previous];
+    same("twin self-check", "record-twin.previous.recorded",
+      !!before?.twin.record?.terminalCache && !!before?.recordTwin?.record?.terminalCache, true,
+      "both native runs stopped before the reuse import");
+    const hookedCache = before!.twin.record!.terminalCache!;
+    const unhookedCache = before!.recordTwin!.record!.terminalCache!;
+    same("twin self-check", "record-twin.previous.cache", unhookedCache, hookedCache,
+      "the same complete standing record before the no-hook import");
+    same("twin self-check", "record-twin.previous.loaded", unhookedCache.key.loaded, true,
+      "a standing CommonJS record, not a materialized ES namespace");
+    same("twin self-check", "record-twin.previous.exports.kind", unhookedCache.key.exports?.kind, "exports");
+    const ordered = stepNames(program, cell);
+    for (const name of ordered.slice(ordered.indexOf(reference.before))) {
+      const native = stepOf(recordTwin, name, "twin self-check");
+      const actual = stepOf(cap, name);
+      if (native.value)
+        for (const field of ["kind", "is", "defaultIs", "ownKeys", "payload"] as const)
+          same("cap", `${name}.value.${field}`, actual.value?.[field], native.value[field],
+            "official Bun importing the same standing CommonJS record without a hook");
+    }
+  }
+  if (esRequireReference(cell)) {
+    for (const native of twin.steps) {
+      const actual = stepOf(cap, native.name);
+      if (native.value)
+        for (const field of ["kind", "is", "defaultIs", "ownKeys", "payload"] as const)
+          same("cap", `${native.name}.value.${field}`, actual.value?.[field], native.value[field],
+            "official Bun, same steps and hook, without __esModule on the require");
     }
   }
   if (e.family !== "U3") {
@@ -6378,14 +6360,11 @@ function judge(cell: Cell, program: Program, runs: Runs) {
         return at >= 0 && at <= index;
       }));
     };
-    const compareCache = (where: string, cCache: TerminalCacheRec | undefined, tCache: TerminalCacheRec | undefined, rep: ReadonlySet<string>) => {
-      if (stateSpec?.mode === "require-first-no-hook")
-        compareRequireFirstCache(where, cCache, tCache, stepOf(cap, "step[require]"), program);
-      else compareFullCache(where, cCache, tCache, program, stateSpec ? new Set() : rep);
-    };
+    const compareCache = (where: string, cCache: TerminalCacheRec | undefined, tCache: TerminalCacheRec | undefined, rep: ReadonlySet<string>) =>
+      compareFullCache(where, cCache, tCache, program, recordTwin || esRequireReference(cell) ? new Set() : rep);
     for (const stopStep of rv11StopSteps(cell, program)) {
       const pair = runs.stops?.[stopStep];
-      const twinStop = stateSpec ? pair?.stateTwin : pair?.twin;
+      const twinStop = reference ? pair?.recordTwin : pair?.twin;
       same("setup", `${stopStep}.stopChild.recorded`, !!pair?.cap?.record, true, "a cap stop child for this earlier step");
       same("twin self-check", `${stopStep}.stopChild.recorded`, !!twinStop?.record, true, "a twin stop child for this earlier step");
       same("setup", `${stopStep}.stopChild.exitCode`, pair!.cap.exitCode, 0, "the cap stopped cleanly");
@@ -6400,7 +6379,7 @@ function judge(cell: Cell, program: Program, runs: Runs) {
         same("cap", `${stopStep}.inCache.plainProvenance`, stopCap?.plainProvenance, stopTwin?.plainProvenance);
       }
       const mainCap = stepOf(cap, stopStep).inCache!;
-      const mainTwin = stepOf(stateTwin ?? twin, stopStep).inCache!;
+      const mainTwin = stepOf(recordTwin ?? twin, stopStep).inCache!;
       same("setup", `${stopStep}.stopChild.presence`,
         { key: stopCap!.key.present, path: stopCap!.path.present, inFlight: stopCap!.inFlight },
         { key: mainCap.key.present, path: mainCap.path.present, inFlight: mainCap.inFlight },
@@ -6410,14 +6389,14 @@ function judge(cell: Cell, program: Program, runs: Runs) {
         { key: mainTwin.key.present, path: mainTwin.path.present, inFlight: mainTwin.inFlight },
         "main run presence observation");
     }
-    compareCache("terminalCache", cap.terminalCache, (stateTwin ?? twin).terminalCache, replaced);
+    compareCache("terminalCache", cap.terminalCache, (recordTwin ?? twin).terminalCache, replaced);
     if (e.family === "U2" && (!program.keyed || !twin.terminalCache?.path.present)) {
       same("cap", "terminalCache.path", cap.terminalCache?.path, twin.terminalCache?.path);
       same("cap", "terminalCache.plainProvenance", cap.terminalCache?.plainProvenance, twin.terminalCache?.plainProvenance);
     }
   }
   if (isOwned(cell)) {
-    const childrenTwin = stateTwin ?? twin;
+    const childrenTwin = recordTwin ?? twin;
     for (const step of childrenTwin.steps)
       if (step.children !== undefined)
         same("cap", `${step.name}.children`, stepOf(cap, step.name).children, step.children);
@@ -6443,13 +6422,9 @@ async function runCell(cell: Cell) {
     ["twin", () => runChild(twinExe, childFiles(program, "twin", config), "twin", false)],
     ["cap", () => runChild(harness().bunExe(), childFiles(program, "cap", config), "cap", false)],
   ];
-  // `message-twin` runs after `twin` finishes, only when a literal-K require step actually hit the pending refusal.
-  const stateSpec = r1StateTwin(cell);
-  const stateConfig = stateSpec
-    ? { ...config, stateTwinMode: stateSpec.mode, stateTwinClearBefore: "clearBefore" in stateSpec ? (stateSpec.clearBefore ?? null) : null }
-    : null;
-  if (stateConfig)
-    jobs.push(["state-twin", () => runChild(twinExe, childFiles(program, "twin", stateConfig), "twin", false)]);
+  const referenceConfig = recordReferenceConfig(cell, program);
+  if (referenceConfig)
+    jobs.push(["record-twin", () => runChild(twinExe, childFiles(program, "twin", referenceConfig), "twin", false)]);
   if (uninstrumentedPair(cell))
     jobs.push(
       ["twin-uninstrumented", () => runChild(twinExe, childFiles(program, "twin", config), "twin", true)],
@@ -6462,8 +6437,8 @@ async function runCell(cell: Cell) {
       [`stop.${stopAt}.twin`, () => runChild(twinExe, childFiles(program, "twin", stopConfig), "twin", false)],
       [`stop.${stopAt}.cap`, () => runChild(harness().bunExe(), childFiles(program, "cap", stopConfig), "cap", false)],
     );
-    if (stateConfig)
-      jobs.push([`stop.${stopAt}.state-twin`, () => runChild(twinExe, childFiles(program, "twin", { ...stateConfig, stopAt }), "twin", false)]);
+    if (referenceConfig)
+      jobs.push([`stop.${stopAt}.record-twin`, () => runChild(twinExe, childFiles(program, "twin", { ...referenceConfig, stopAt }), "twin", false)]);
   }
   const results: Record<string, ChildRun> = {};
   if (process.env.HOOK_MATRIX_SERIAL) for (const [name, job] of jobs) results[name] = await job();
@@ -6477,7 +6452,7 @@ async function runCell(cell: Cell) {
     twin: results.twin,
     cap: results.cap,
     ...(results["message-twin"] ? { "message-twin": results["message-twin"] } : {}),
-    ...(results["state-twin"] ? { "state-twin": results["state-twin"] } : {}),
+    ...(results["record-twin"] ? { "record-twin": results["record-twin"] } : {}),
     ...(results["twin-uninstrumented"] ? { "twin-uninstrumented": results["twin-uninstrumented"] } : {}),
     ...(results["cap-uninstrumented"] ? { "cap-uninstrumented": results["cap-uninstrumented"] } : {}),
     ...(stopSteps.length
@@ -6487,7 +6462,7 @@ async function runCell(cell: Cell) {
             {
               twin: results[`stop.${stepName}.twin`],
               cap: results[`stop.${stepName}.cap`],
-              ...(results[`stop.${stepName}.state-twin`] ? { stateTwin: results[`stop.${stepName}.state-twin`] } : {}),
+              ...(results[`stop.${stepName}.record-twin`] ? { recordTwin: results[`stop.${stepName}.record-twin`] } : {}),
             },
           ])),
         }
@@ -12114,6 +12089,8 @@ function rsCarrierExpectedCalls(cell: RsCell): Record<string, unknown>[] | undef
   // it as provided text, so no fetch asks `load` for r.js; this call expectation outlives the cell's record literal.
   if (name === "carrier/entry-removed-before-binder-selection" && !cell.nullLoad)
     return [...entry("e.mjs"), ...entry("e2.mjs")];
+  if (cell.nullLoad && name?.startsWith("carrier/persistent-provider-"))
+    return [...entry("e.mjs"), ...entry("e2.mjs")];
   if (cell.nullLoad || !rsCarrierWant(cell)) return undefined;
   let want: unknown[];
   if (name === "carrier/consumed/claimed-pending/worker-terminated") return [load(1, null)];
@@ -12131,8 +12108,7 @@ function rsCarrierExpectedCalls(cell: RsCell): Record<string, unknown>[] | undef
   }
   if (name?.startsWith("carrier/replaced-by-module-") || name?.startsWith("carrier/persistent-provider-"))
     return [...entry("e.mjs"), ...entry("e2.mjs"),
-      ...(name.startsWith("carrier/persistent-provider-")
-        ? cell.nullLoad ? [load(1), { fn: "compiled", key, text: 1 }] : [load(1)] : [])];
+      ...(name.startsWith("carrier/persistent-provider-") ? [load(1)] : [])];
   if (name?.startsWith("carrier/consumed/fetching-pending/"))
     return [...entry("e.mjs"), load(1, null), ...(name.endsWith("/lazy-cjs-throw") ? [load(2)] : [])];
   if (name === "carrier/pending-hook-commonjs" || name === "carrier/two-dynamic-roots") want = [load(1)];
@@ -12170,6 +12146,8 @@ function rsCarrierOrder(cell: RsCell): string[] | undefined {
   if (name.startsWith("carrier/replaced-by-module-") && !cell.nullLoad) return ["hook:r.js", "hook:r.js"];
   if (name.startsWith("carrier/persistent-provider-") && !cell.nullLoad)
     return ["hook:r.js", "hook:r.js", "hook:r.js", "load:1"];
+  if (name.startsWith("carrier/persistent-provider-") && cell.nullLoad)
+    return ["hook:r.js", "hook:r.js"];
   if (RS_N2_CELLS.includes(name))
     return ["hook:r.js", "load:1", ...(name.endsWith("/lazy-cjs-throw") ? ["load:2", "hook:r.js"] : [])];
 }
@@ -12893,14 +12871,14 @@ function matrixNeedsArchitect(family: string, id: string, runs: Record<string, C
 export function replayMatrixCell(family: string, id: string, input: Record<string, unknown>, options: ComparisonOptions = {}) {
   const runs = Object.fromEntries(
     Object.entries(input).filter(([name]) =>
-      ["twin", "cap", "twinAlone", "capAlone", "twin-uninstrumented", "cap-uninstrumented", "message-twin", "state-twin",
+      ["twin", "cap", "twinAlone", "capAlone", "twin-uninstrumented", "cap-uninstrumented", "message-twin", "record-twin",
         "physical-twin", "names-twin", "importer-e1-twin", "importer-e2-twin"].includes(name) || name.startsWith("observer."))
       .map(([name, run]) => [name, structuredClone(run)]),
   ) as Record<string, ChildRun>;
   const stops = input.stops ? structuredClone(input.stops) as Runs["stops"] : undefined;
   for (const [step, pair] of Object.entries(stops ?? {})) {
     for (const role of ["twin", "cap"] as const) runs[`stop.${step}.${role}`] = pair[role];
-    if (pair.stateTwin) runs[`stop.${step}.state-twin`] = pair.stateTwin;
+    if (pair.recordTwin) runs[`stop.${step}.record-twin`] = pair.recordTwin;
   }
   let judgement: () => void;
   let selfCheck: () => void;
@@ -13256,6 +13234,14 @@ export function oracleCatalog() {
       for (const field of RS_CATALOG_NATIVE_FIELDS) rule(field, "native-twin", nativeReason);
       rule("tableCalls", "excluded-unmatched-stage", "rsTableContract: per-key consecutive load text numbers; no native table.");
     }
+    if (cell.nullLoad && name.startsWith("carrier/persistent-provider-")) {
+      const reason = "d5180fab Group 2; load-null forwards no table answer. The two entry modules load and compile once; a registered provider serves r.js without keyOf/load/compiled. B4+D3 is expected red until provider exclusion is removed.";
+      const byKey = rsCallsByKey(rsCarrierExpectedCalls(cell)!);
+      rule("derived.tableCallsByKey", "contract-literal", reason, byKey);
+      rsCatalogSet(expectedRecord, "derived.tableCallsByKey", byKey);
+      rule("derived.carrierCallbackOrder", "contract-literal", reason, rsCarrierOrder(cell));
+      rsCatalogSet(expectedRecord, "derived.carrierCallbackOrder", rsCarrierOrder(cell));
+    }
     if (removedBinder) {
       const byKey = rsCallsByKey(rsCarrierExpectedCalls(cell)!);
       rule("derived.tableCallsByKey", "contract-literal", RS_REMOVED_BINDER_LIMIT, byKey);
@@ -13608,12 +13594,22 @@ export function oracleCatalog() {
     s11TwinSetup: {
       slot: "S11-step-underkey-made",
       capOperation: "L.requireUnderKey(K, L.requireStep(P))",
+      requestOperation: "Explicit requireStep(P) runs hooks and validates their answer before requireUnderKey reads require.cache[K]; native cached require(P) bypasses both. This unresolved difference remains red; getter and error comparisons are unchanged.",
       twinOperation: "req(T(x)) (native require(P), leaving P in require.cache with loaded: false and namespace exports)",
       ruling: "ab8e2a93; d5180fab",
     },
+    s13KeyOfSetup: {
+      slot: "S13-step-underkey-during-import-keyOf",
+      capOperation: "Hold static import(K:v.mjs); requireWithOwner(entryKey, req, './v.mjs', callback, { paths: [dir] }). resolve answers entry.mjs's key, but native paths resolution gives v.mjs, so table.keyOf(v.mjs) runs requireStep(P)+requireUnderKey(K).",
+      twinOperation: "Hold the same static import(P:v.mjs); native require(P:v.mjs).",
+      setupProof: "Both roles require hookEntered:true, parentSettled:false and zero probe hooks/table calls; cap additionally requires one keyOf(v.mjs). No virtual name is registered.",
+      source: "loader.d.ts:349-356; BunLoaderResolveOrigin.cpp:348-356,256-283; BunLoaderKeyedLoad.cpp:1379-1395",
+      ruling: "d5180fab; runtime observation required",
+    },
     r1StandingRecordReuse: {
-      esRequire: "official Bun, same steps and same hook, answering without __esModule on the require (state-twin mode no-esm-on-sync); loaded: false and ES namespace identity",
-      cjsImport: "official Bun with no hook on the reuse import (state-twin modes no-hook, clear-before, require-first-no-hook); hook calls remain compared against hooked twin",
+      esRequire: "official Bun, same steps and same hook; only synchronous obj-esm-default answers omit their __esModule property. Every value field, cache entry, loaded flag, hook call, getter, error and later effect comes from that run; values retain identity with the load's own record.",
+      cjsImport: "record-twin: official Bun without a hook on the reuse import, after an identical complete CommonJS cache snapshot. Full value/identity/payload, stop caches, terminal caches and children come from record-twin; hook calls, paths, hook-answer reads/errors and aftermath remain with twin.",
+      unresolved: "M13 direct-import and O19 require-then-import-made-after keep their hooked twins and strict red aliases: removing or reordering a held fetch does not reproduce the same native state.",
       ruling: "ab8e2a93 (edited 2026-12-27T11:17:01Z); f97092c8",
     },
     cacheObservation: {
