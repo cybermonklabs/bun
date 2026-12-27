@@ -4989,11 +4989,12 @@ async function runChild(
   flags: readonly string[] = [],
   launch: ChildLaunch = "script",
   stackTraceLimit?: number,
+  childEnv: Readonly<Record<string, string>> = {},
 ): Promise<ChildRun> {
   using dir = harness().tempDir("hook-answer", files);
   const cwd = String(dir);
   const clean = (text: string) => text.replaceAll(cwd, "<dir>");
-  const env = { ...harness().bunEnv };
+  const env = { ...harness().bunEnv, ...childEnv };
   if (stackTraceLimit === undefined) delete env.HOOK_MATRIX_STACK_TRACE_LIMIT;
   else env.HOOK_MATRIX_STACK_TRACE_LIMIT = String(stackTraceLimit);
   if (launch === "test-isolate") delete env.BUN_FEATURE_FLAG_DISABLE_ISOLATION_SOURCE_CACHE;
@@ -5057,7 +5058,9 @@ async function runChild(
     ...(launch === "script" ? {} : { launch: { mode: launch, argv: argv.map(clean), stdout: clean(stdout),
       ...(build ? { build } : {}) } }) };
   if (stackTraceLimit === undefined)
-    stackReruns.set(run, () => runChild(exe, files, role, uninstrumented, flags, launch, FULL_STACK_TRACE_LIMIT));
+    stackReruns.set(run, () =>
+      runChild(exe, files, role, uninstrumented, flags, launch, FULL_STACK_TRACE_LIMIT, childEnv),
+    );
   return run;
 }
 
@@ -7629,7 +7632,7 @@ export const recordMatrixCellList: readonly RecordCell[] = recordCells;
 export function recordRecipe(id: string) {
   const cell = recordCells.find(cell => cell.id === id);
   if (!cell) throw new Error(`Unknown record cell: ${id}`);
-  return { cap: recordFiles(cell, "cap"), twin: recordFiles(cell, "twin") };
+  return { cap: recordFiles(cell, "cap"), twin: recordFiles(cell, "twin"), twinEnv: recordTwinEnv(cell) };
 }
 
 /** The table's `load` and `compiled` calls from the cell's request on that the rulings decide, keys as `<dir>/<file>?<query>`. */
@@ -7806,10 +7809,20 @@ function recordWant(cell: RecordCell, twin: Record<string, unknown>, cap: Record
   return want;
 }
 
+// In these cells the cap compiles the module that the waiting handler's import binds on the calling thread, so the
+// import settles inside the handler's drainMicrotasks() with that frame on its error. Official Bun compiles there only
+// with its async transpiler off.
+const SYNC_TRANSPILER_TWINS = new Set([
+  "meet/import/unmade/live/waiting/table-null/none/subject.cjs",
+  "meet/import/unmade/live/waiting/table-own/none/subject.cjs",
+]);
+const recordTwinEnv = (cell: RecordCell): Record<string, string> =>
+  SYNC_TRANSPILER_TWINS.has(cell.id) ? { BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER: "1" } : {};
+
 async function runRecordCell(cell: RecordCell) {
   const twinExe = await officialTwinExe();
   const [twin, cap] = await Promise.all([
-    runChild(twinExe, recordFiles(cell, "twin"), "twin", false),
+    runChild(twinExe, recordFiles(cell, "twin"), "twin", false, [], "script", undefined, recordTwinEnv(cell)),
     runChild(harness().bunExe(), recordFiles(cell, "cap"), "cap", false),
   ]);
   const messageTwin = recordKeyMessage(cell)
@@ -14083,6 +14096,17 @@ export function oracleCatalog() {
         reason: "475ddd3b Release 3 (5), 6a43051f section 4 D3: every behaviour field comes from the plain-path twin, including request, identity and user hook calls. No waiting-mocked literal or record-reuse label/exclusion remains; table calls alone follow the table protocol.",
         newObservationRequirements: ["Complete plain-path twin and cap records for the same mock/handler order; no same-K recipe whose handler never runs substitutes for this operation."],
         provenance: "475ddd3b; 6a43051f section 4 D3; f97092c8." });
+    if (Object.keys(recordTwinEnv(cell)).length)
+      changedNonRsCells.push({
+        family: "meet",
+        id: cell.id.replace(/^meet\//, ""),
+        reason:
+          "The cap compiles the module that the waiting handler's import binds on the calling thread, so the import settles inside the handler's drainMicrotasks() with that frame on its error. The twin is official Bun with BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER=1, which compiles there too; every field, sourceURL and stack included, comes from that run.",
+        newObservationRequirements: [
+          "Twin on official Bun 1.4.5 with BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER=1: request (error class, message, stack, sourceURL), cache, identity, hooks, exit code.",
+        ],
+        provenance: "b5e2aadb; kept-error-and-transpiler-probe-md@v1 part 3.",
+      });
     if (scenario.family === "own" && scenario.route === "R13" &&
         (scenario.table === "live" || scenario.table === "dropped") && refusedDecision(scenario.decision))
       changedNonRsCells.push({ family: cell.family, id: cell.id.replace(new RegExp(`^${cell.family}/`), ""),
