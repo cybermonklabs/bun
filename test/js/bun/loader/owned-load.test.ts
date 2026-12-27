@@ -585,7 +585,7 @@ describe.concurrent("an owned require that fails", () => {
        h.emit({ failure, routes: h.routes, graph: h.graph }, loader);`,
     );
     const failure = { error: notFound("./same.cjs") };
-    // The request meets the three conditions for rejecting it at resolution, so loadKey is never called and the graph stays empty.
+    // Native resolution under the caller's paths fails before loadKey is called, so the graph stays empty.
     finish(twin, cap, { failure, withoutPaths: "base" }, { failure, routes: [route("./same.cjs", "<dir>/owner.cjs")], graph: [] });
   });
 
@@ -1552,6 +1552,359 @@ describe.concurrent("owned-load explicit selection, supplier, flags, namespace a
       sawAddonLookalike: true,
       notAddon: { bypassed: false },
     });
+  });
+});
+
+// An owned require that passes `paths` gets the file that Bun's own require with those paths gets. The table answers
+// the key of <dir>/sub/m.mjs for every request; Bun's own resolution under the caller's paths decides whether that key
+// loads, whether the request fails, or whether another file loads: under the key that keyOf gives it, or by Bun's own
+// require where keyOf gives none. loadKey ignores its selector, so the same program runs against a build without one.
+describe.concurrent("caller paths decide which file an owned require loads", () => {
+  test.each(["absent", "empty", "lacking", "holding", "other graph", "other native"])("paths %s", async paths => {
+    const other = paths.startsWith("other");
+    const rejected = paths === "empty" || paths === "lacking";
+    const options = paths === "absent"
+      ? ""
+      : `, { paths: ${paths === "empty" ? "[]" : paths === "lacking" ? '[h.at("away")]' : other ? '[h.at("other")]' : '[h.at(".")]'} }`;
+    const setup = String.raw`
+      const o = h.native("./owner.cjs");
+      h.install({ shim: false, filter: /^\.\/sub\/m\.mjs$/ });
+      const capture = fn => {
+        try { return { value: fn().default.from }; }
+        catch (error) { return { error: { ...h.failure(error), requireStack: error.requireStack ?? null } }; }
+      };
+    `;
+    const observe = String.raw`
+      const bodies = globalThis.__pathBodies ?? [];
+      const ids = Object.keys(h.cache).filter(id => id.includes("/sub/m.mjs")).map(id => h.cache[id].id).sort();
+    `;
+    const { twin, cap } = await pair(
+      {
+        "owner.cjs": "exports.require = require; exports.module = module;",
+        "sub/m.mjs": 'globalThis.__pathBodies ??= []; globalThis.__pathBodies.push("dir"); export default { from: "dir" };',
+        "other/sub/m.mjs": 'globalThis.__pathBodies ??= []; globalThis.__pathBodies.push("other"); export default { from: "other" };',
+        "away/readme.txt": "",
+      },
+      `${setup}
+       const outcome = capture(() => o.require("./sub/m.mjs"${options}));
+       ${observe}
+       h.emit({ outcome, bodies, ids, hooks: h.hooks });`,
+      `${setup}
+       const keys = [];
+       const graph = [];
+       h.table(loader, {
+         resolve: specifier => specifier === "./sub/m.mjs" ? { key: h.key("sub/m.mjs") } : null,
+         keyOf: path => { keys.push(path); return ${paths === "other graph" ? 'path === h.at("other/sub/m.mjs") ? h.key("other/sub/m.mjs") : null' : "null"}; },
+       });
+       const loadKey = key => {
+         graph.push(key);
+         return loader.requireUnderKey(key, { loader: "js" });
+       };
+       const outcome = capture(() => h.own(loader, h.key("owner.cjs"), o.require, "./sub/m.mjs", loadKey${options}));
+       ${observe}
+       h.emit({ outcome, bodies, ids, hooks: h.hooks, graph, keys, routes: h.routes }, loader);`,
+    );
+    const file = other ? "other/sub/m.mjs" : "sub/m.mjs";
+    const native = {
+      outcome: rejected ? {
+        error: {
+          name: "ResolveMessage",
+          code: "MODULE_NOT_FOUND",
+          message: "Cannot find module './sub/m.mjs'\nRequire stack:\n- <dir>/owner.cjs",
+          requireStack: ["<dir>/owner.cjs"],
+        },
+      } : { value: other ? "other" : "dir" },
+      bodies: rejected ? [] : [other ? "other" : "dir"],
+      ids: rejected ? [] : [`<dir>/${file}`],
+      hooks: users("./sub/m.mjs", "<dir>/owner.cjs"),
+    };
+    const keyed = !rejected && paths !== "other native";
+    finish(twin, cap, native, {
+      ...native,
+      ids: rejected ? [] : [`<dir>/${file}${keyed ? "?" + QUERY : ""}`],
+      graph: keyed ? [`<dir>/${file}?${QUERY}`] : [],
+      keys: other ? ["<dir>/other/sub/m.mjs"] : [],
+      routes: [route("./sub/m.mjs", "<dir>/owner.cjs")],
+    });
+  });
+
+  test.each(["wrong type", "wrong query", "wrong file"])("a keyOf answer of the %s for the other file is refused before loading", async invalid => {
+    const answer = invalid === "wrong type" ? "42" : invalid === "wrong query" ? 'h.key("other/sub/m.mjs", "owner=foreign")' : 'h.key("sub/m.mjs")';
+    const { twin, cap } = await pair(
+      {
+        "sub/m.mjs": 'export default { from: "dir" };',
+        "other/sub/m.mjs": 'globalThis.__pathBodies = (globalThis.__pathBodies ?? 0) + 1; export default { from: "other" };',
+      },
+      `h.emit({ from: h.native("./sub/m.mjs", { paths: [h.at("other")] }).default.from });`,
+      `let loads = 0;
+       h.table(loader, { resolve: () => ({ key: h.key("sub/m.mjs") }), keyOf: () => ${answer} });
+       const outcome = h.attempt(() => h.own(loader, h.key("entry.mjs"), h.native, "./sub/m.mjs", () => { loads++; }, { paths: [h.at("other")] }));
+       h.emit({ outcome, loads, bodies: globalThis.__pathBodies ?? 0 }, loader);`,
+    );
+    finish(twin, cap, { from: "other" }, {
+      outcome: { error: { name: "TypeError", code: null, message: "table.keyOf must return null or a key of its own load for <dir>/other/sub/m.mjs" } },
+      loads: 0,
+      bodies: 0,
+    });
+  });
+
+  // A refused keyOf answer is not recorded as a key that a load made. Recorded, its path would end at its final `?`
+  // for the realm, also once the load is dropped, so Bun would read `odd.mjs?b=1`, which is missing, for a later
+  // require of the same string. Unrecorded, that require is Bun's own and reads `odd.mjs`.
+  test("a refused keyOf answer that a load would make records nothing", async () => {
+    const odd = 'h.at("odd.mjs") + "?b=1?" + "owner=one"';
+    const { twin, cap } = await pair(
+      {
+        "sub/m.mjs": 'export default { from: "dir" };',
+        "other/sub/m.mjs": 'export default { from: "other" };',
+        "odd.mjs": 'export default { from: "odd" };',
+      },
+      `h.emit({
+         from: h.native("./sub/m.mjs", { paths: [h.at("other")] }).default.from,
+         later: h.attempt(() => h.native(${odd}).default.from),
+       });`,
+      `const t = h.table(loader, { resolve: () => ({ key: h.key("sub/m.mjs") }), keyOf: () => ${odd} });
+       const outcome = h.attempt(() => h.own(loader, h.key("entry.mjs"), h.native, "./sub/m.mjs", () => {}, { paths: [h.at("other")] }));
+       t.drop();
+       h.emit({ outcome, later: h.attempt(() => h.native(${odd}).default.from) }, loader);`,
+    );
+    finish(twin, cap, { from: "other", later: { value: "odd" } }, {
+      outcome: { error: { name: "TypeError", code: null, message: "table.keyOf must return null or a key of its own load for <dir>/other/sub/m.mjs" } },
+      later: { value: "odd" },
+    });
+  });
+
+  test("the user's onResolve hook runs once, and its answer is the file that the caller's paths resolve", async () => {
+    const setup = String.raw`
+      const calls = [];
+      Bun.plugin({
+        name: "captured-paths",
+        setup(build) {
+          build.onResolve({ filter: /^\.\/alias\.mjs$/ }, args => {
+            calls.push(args.path);
+            if (calls.length !== 1) throw new Error("onResolve repeated");
+            return { path: h.at("other/sub/m.mjs") };
+          });
+        },
+      });
+    `;
+    const { twin, cap } = await pair(
+      {
+        "sub/m.mjs": 'export default { from: "dir" };',
+        "other/sub/m.mjs": 'export default { from: "other" };',
+      },
+      `${setup}
+       h.emit({ from: h.native("./alias.mjs", { paths: [] }).default.from, calls });`,
+      `${setup}
+       h.table(loader, { resolve: () => ({ key: h.key("sub/m.mjs") }), keyOf: path => path === h.at("other/sub/m.mjs") ? h.key("other/sub/m.mjs") : null });
+       const value = h.own(loader, h.key("entry.mjs"), h.native, "./alias.mjs", key => loader.requireUnderKey(key, { loader: "js" }), { paths: [] });
+       h.emit({ from: value.default.from, calls, plain: Object.hasOwn(h.cache, h.at("other/sub/m.mjs")) }, loader);`,
+    );
+    finish(twin, cap, { from: "other", calls: ["./alias.mjs"] }, { from: "other", calls: ["./alias.mjs"], plain: false });
+  });
+});
+
+// An owned request whose table is dropped inside loadKey makes two operations: its own resolution of what it wrote,
+// then requireUnderKey of the key. Their native twin is the owner's `require.resolve` of the written specifier, then
+// the owner's `require` of the key: official Bun runs the onResolve hook in both, and the second loads the file, or
+// fails to read a file removed after the first, as Bun's own require of the key does. A written specifier that no file
+// answers fails the first operation, with no second. The step is neither read nor called.
+describe.concurrent("an owned requireUnderKey once its table is dropped", () => {
+  test.each([
+    ["present", "supplier"],
+    ["present", "step"],
+    ["absent", "supplier"],
+    ["removed after resolution", "supplier"],
+  ] as const)("file %s, with a %s that would throw: the owner's own require of the key, with its own resolution", async (file, step) => {
+    const setup = String.raw`
+      import { unlinkSync } from "node:fs";
+      const o = h.native("./owner.cjs");
+      const key = h.key("sub/m.js");
+      const hooks = [];
+      Bun.plugin({
+        name: "two-phase",
+        setup(build) {
+          build.onResolve({ filter: /m\.js/ }, args => { hooks.push({ path: args.path, importer: args.importer }); });
+        },
+      });
+      const run = fn => {
+        try { return { value: JSON.parse(JSON.stringify(fn())) }; }
+        catch (error) { return { error: { name: error.name, code: error.code ?? null, message: error.message, requireStack: error.requireStack ?? null } }; }
+      };
+      const remove = () => { ${file === "removed after resolution" ? 'unlinkSync(h.at("sub/m.js"));' : ""} };
+      const observed = () => ({ hooks, bodies: globalThis.__dropBodies ?? 0, children: o.module.children.map(child => child.id) });
+    `;
+    const { twin, cap } = await pair(
+      {
+        "owner.cjs": "exports.require = require; exports.module = module;",
+        ...(file === "absent" ? {} : { "sub/m.js": 'globalThis.__dropBodies = (globalThis.__dropBodies ?? 0) + 1; export default { from: "file" };' }),
+      },
+      `${setup}
+       const first = run(() => o.require.resolve("./sub/m.js"));
+       remove();
+       const second = "value" in first ? run(() => o.require(key)) : null;
+       h.emit({ first, second, ...observed() });`,
+      `${setup}
+       const t = h.table(loader, { resolve: specifier => (specifier === "./sub/m.js" ? { key } : null) });
+       let reads = 0;
+       const ignored = ${step === "supplier" ? '() => { reads++; throw new Error("supplier called"); }' : '{ get decision() { reads++; throw new Error("step read"); }, get loader() { reads++; throw new Error("step read"); } }'};
+       let resolved = null;
+       const outcome = run(() => h.own(loader, h.key("owner.cjs"), o.require, "./sub/m.js", (answered, load) => {
+         resolved = answered;
+         remove();
+         t.drop();
+         return load.requireUnderKey(answered, ignored);
+       }));
+       const first = resolved === null ? outcome : { value: resolved.slice(0, resolved.lastIndexOf("?")) };
+       const second = resolved === null ? null : outcome;
+       h.emit({ first, second, ...observed(), reads, routes: h.routes }, loader);`,
+    );
+    const written = { path: "./sub/m.js", importer: "<dir>/owner.cjs" };
+    const requested = { path: `<dir>/sub/m.js?${QUERY}`, importer: "<dir>/owner.cjs" };
+    const native =
+      file === "absent"
+        ? {
+            first: {
+              error: {
+                name: "ResolveMessage",
+                code: "MODULE_NOT_FOUND",
+                message: "Cannot find module './sub/m.js'\nRequire stack:\n- <dir>/owner.cjs",
+                requireStack: ["<dir>/owner.cjs"],
+              },
+            },
+            second: null,
+            hooks: [written],
+            bodies: 0,
+            children: [],
+          }
+        : {
+            first: { value: "<dir>/sub/m.js" },
+            second:
+              file === "present"
+                ? { value: { default: { from: "file" } } }
+                : { error: { name: "BuildMessage", code: null, message: 'ENOENT reading "<dir>/sub/m.js"', requireStack: null } },
+            hooks: [written, requested],
+            bodies: file === "present" ? 1 : 0,
+            children: [],
+          };
+    finish(twin, cap, native, { ...native, reads: 0, routes: [route("./sub/m.js", "<dir>/owner.cjs")] });
+  });
+
+  // The owner's own require of the key is a second operation, which reads the request's `options.paths` again, then its
+  // `type`, as Bun's own `require(K, options)` does. A paths getter whose second read gives an invalid list fails it.
+  test.each(["same paths", "changed paths"] as const)("%s on the second read: the owner's own require of the key reads the request's options", async reads => {
+    const setup = String.raw`
+      const o = h.native("./owner.cjs");
+      const key = h.key("sub/m.js");
+      const log = [];
+      let pathsReads = 0;
+      const options = {
+        get paths() {
+          log.push("paths");
+          return ++pathsReads === 1 || ${reads === "same paths"} ? [h.at(".")] : [0];
+        },
+        get type() {
+          log.push("type");
+          return undefined;
+        },
+      };
+      const run = fn => {
+        try { return { value: JSON.parse(JSON.stringify(fn())) }; }
+        catch (error) { return { error: { name: error.name, code: error.code ?? null, message: error.message } }; }
+      };
+    `;
+    const { twin, cap } = await pair(
+      {
+        "owner.cjs": "exports.require = require; exports.module = module;",
+        "sub/m.js": 'export default { from: "file" };',
+      },
+      `${setup}
+       const first = run(() => o.require.resolve("./sub/m.js", options));
+       const second = run(() => o.require(key, options));
+       h.emit({ first, second, log });`,
+      `${setup}
+       const t = h.table(loader, { resolve: specifier => (specifier === "./sub/m.js" ? { key } : null) });
+       let resolved = null;
+       const outcome = run(() => h.own(loader, h.key("owner.cjs"), o.require, "./sub/m.js", (answered, load) => {
+         resolved = answered;
+         t.drop();
+         return load.requireUnderKey(answered, { loader: "js" });
+       }, options));
+       const first = resolved === null ? outcome : { value: resolved.slice(0, resolved.lastIndexOf("?")) };
+       const second = resolved === null ? null : outcome;
+       h.emit({ first, second, log }, loader);`,
+    );
+    const native =
+      reads === "same paths"
+        ? { first: { value: "<dir>/sub/m.js" }, second: { value: { default: { from: "file" } } }, log: ["paths", "paths", "type"] }
+        : {
+            first: { value: "<dir>/sub/m.js" },
+            second: {
+              error: {
+                name: "TypeError",
+                code: "ERR_INVALID_ARG_TYPE",
+                message: 'The "paths[0]" argument must be of type string. Received type number (0)',
+              },
+            },
+            log: ["paths", "paths"],
+          };
+    finish(twin, cap, native, native);
+  });
+
+  // The second operation reads the parent's `filename` again, then the request's `options.paths`, then its `type`, as
+  // Bun's own `require(K, options)` does; a `filename` getter that throws on that read stops it before `paths`. Only
+  // the second operation's reads are compared: the first is `require.resolve` in the twin and the owned request in the
+  // cap, whose orders differ.
+  test.each(["value", "throw"] as const)("a parent filename getter that gives a %s on its second read: the owner's own require of the key reads it before options.paths", async mode => {
+    const setup = String.raw`
+      const o = h.native("./owner.cjs");
+      const key = h.key("sub/m.js");
+      const log = [];
+      let filenameReads = 0;
+      Object.defineProperty(o.module, "filename", {
+        get() {
+          log.push("filename");
+          if (++filenameReads === 2 && ${mode === "throw"}) throw new Error("filename second read");
+          return h.at("owner.cjs");
+        },
+      });
+      const options = {
+        get paths() { log.push("paths"); return [h.at(".")]; },
+        get type() { log.push("type"); return undefined; },
+      };
+      const run = fn => {
+        try { return { value: JSON.parse(JSON.stringify(fn())) }; }
+        catch (error) { return { error: { name: error.name, code: error.code ?? null, message: error.message } }; }
+      };
+    `;
+    const { twin, cap } = await pair(
+      {
+        "owner.cjs": "exports.require = require; exports.module = module;",
+        "sub/m.js": 'export default { from: "file" };',
+      },
+      `${setup}
+       const first = run(() => o.require.resolve("./sub/m.js", options));
+       log.length = 0;
+       const second = run(() => o.require(key, options));
+       h.emit({ first, second, log });`,
+      `${setup}
+       const t = h.table(loader, { resolve: specifier => (specifier === "./sub/m.js" ? { key } : null) });
+       let resolved = null;
+       const outcome = run(() => h.own(loader, h.key("owner.cjs"), o.require, "./sub/m.js", (answered, load) => {
+         resolved = answered;
+         log.length = 0;
+         t.drop();
+         return load.requireUnderKey(answered, { loader: "js" });
+       }, options));
+       const first = resolved === null ? outcome : { value: resolved.slice(0, resolved.lastIndexOf("?")) };
+       const second = resolved === null ? null : outcome;
+       h.emit({ first, second, log }, loader);`,
+    );
+    const native =
+      mode === "value"
+        ? { first: { value: "<dir>/sub/m.js" }, second: { value: { default: { from: "file" } } }, log: ["filename", "paths", "type"] }
+        : { first: { value: "<dir>/sub/m.js" }, second: { error: { name: "Error", code: null, message: "filename second read" } }, log: ["filename"] };
+    finish(twin, cap, native, native);
   });
 });
 

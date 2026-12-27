@@ -317,7 +317,7 @@ JSC::EncodedJSValue resolveSyncPrivate(JSC::JSGlobalObject* lexicalGlobalObject,
                 }
 
                 if (owner) {
-                    JSValue owned = Bun::resolveOwnedRequire(globalObject, *owner, moduleName, from, paths.span());
+                    JSValue owned = Bun::resolveOwnedRequire(globalObject, *owner, moduleName, from, std::span<const BunString> { paths.span() });
                     if (scope.exception()) [[unlikely]]
                         goto cleanup;
                     if (owned) {
@@ -366,7 +366,7 @@ JSC::EncodedJSValue resolveSyncPrivate(JSC::JSGlobalObject* lexicalGlobalObject,
     // A requireWithOwner call of a live owner resolves through the owner's table (BunLoaderResolveOrigin.h), before
     // the plain table, whatever its base.
     if (owner) {
-        JSValue owned = Bun::resolveOwnedRequire(globalObject, *owner, moduleName, from, {});
+        JSValue owned = Bun::resolveOwnedRequire(globalObject, *owner, moduleName, from, std::nullopt);
         RETURN_IF_EXCEPTION(scope, {});
         if (owned)
             return JSValue::encode(owned);

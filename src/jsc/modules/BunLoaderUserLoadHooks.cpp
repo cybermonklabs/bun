@@ -7,6 +7,7 @@
 #include "BunLoaderKeyedLoad.h"
 #include "BunLoaderResolveOrigin.h"
 #include "helpers.h"
+#include "ImportMetaObject.h"
 #include "JSCommonJSModule.h"
 #include "ModuleLoader.h"
 #include "ObjectModule.h"
@@ -290,6 +291,41 @@ static KeyedCompletion serveLoader(Zig::GlobalObject* globalObject, const String
     RELEASE_AND_RETURN(scope, serveTranspiled(globalObject, key, res, tableId, text, module, owned));
 }
 
+// The unbound require builtin is overridable; compose its native resolution and loading steps without calling it.
+static JSValue requireKeyAsBun(Zig::GlobalObject* globalObject, JSValue keyValue, const OwnedLoadRequest* attribution)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue parent = attribution ? attribution->parent : jsUndefined();
+    JSValue options = attribution ? attribution->options : jsUndefined();
+    int32_t argumentCount = attribution ? attribution->argumentCount : 1;
+    auto& builtinNames = WebCore::clientData(vm)->builtinNames();
+    // Bun's own `require` reads these on every call (CommonJS.ts overridableRequire), so this second operation reads
+    // them again rather than reusing what the owned request captured: the parent's `filename`, then `options.paths`.
+    JSValue parentFilename = attribution ? jsUndefined() : jsEmptyString(vm);
+    if (!parent.isUndefinedOrNull()) {
+        parentFilename = parent.get(globalObject, builtinNames.filenamePublicName());
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    JSValue paths = jsUndefined();
+    if (options.toBoolean(globalObject)) {
+        paths = options.get(globalObject, builtinNames.pathsPublicName());
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    JSValue id = JSValue::decode(Zig::resolveSyncPrivate(globalObject, keyValue, parentFilename, false, false, paths, parent, options, nullptr));
+    RETURN_IF_EXCEPTION(scope, {});
+    JSValue requireResolved = globalObject->get(globalObject, builtinNames.requireResolvedPrivateName());
+    RETURN_IF_EXCEPTION(scope, {});
+    MarkedArgumentBuffer arguments;
+    arguments.append(id);
+    arguments.append(keyValue);
+    arguments.append(parentFilename);
+    arguments.append(jsNumber(argumentCount));
+    arguments.append(options);
+    ASSERT(!arguments.hasOverflowed());
+    RELEASE_AND_RETURN(scope, JSC::call(globalObject, requireResolved, JSC::getCallData(requireResolved), parent, arguments));
+}
+
 } // namespace UserLoadHooks
 
 using namespace UserLoadHooks;
@@ -366,6 +402,8 @@ JSValue requireUnderKeyImpl(Zig::GlobalObject* globalObject, JSValue keyValue, J
     RETURN_IF_EXCEPTION(scope, {});
     bool made = globalObject->m_loadTables.isOwnedKey(key);
     globalObject->m_loadTables.recordMadeKey(key);
+    if (!globalObject->m_loadTables.idOfKey(key))
+        RELEASE_AND_RETURN(scope, requireKeyAsBun(globalObject, keyValue, attribution));
     MarkedArgumentBuffer roots;
     roots.append(keyValue);
     roots.append(stepValue);
@@ -433,10 +471,8 @@ JSValue requireUnderKeyImpl(Zig::GlobalObject* globalObject, JSValue keyValue, J
             RELEASE_AND_RETURN(scope, callOwnedRequire(globalObject, *attribution, keyValue));
     }
     uint64_t tableId = globalObject->m_loadTables.idOfKey(key);
-    if (!tableId) {
-        throwTypeError(globalObject, scope, makeString("No live load of this realm holds the query of "_s, key));
-        return {};
-    }
+    if (!tableId)
+        RELEASE_AND_RETURN(scope, requireKeyAsBun(globalObject, keyValue, attribution));
     auto* module = JSCommonJSModule::create(globalObject, key, constructEmptyObject(globalObject), false, attribution ? attribution->parent : jsUndefined());
     RETURN_IF_EXCEPTION(scope, {});
     roots.append(module);
@@ -473,7 +509,6 @@ JSValue requireUnderKeyImpl(Zig::GlobalObject* globalObject, JSValue keyValue, J
             return {};
         }
         String plainPathString = globalObject->m_loadTables.plainPathOfKey(key);
-        BunString plainPath = Bun::toString(plainPathString);
         BunString keyZ = Bun::toString(key);
         BunString referrer = Bun::toString(prelude.referrer);
         std::optional<CheckedAnswer> ownRead;
@@ -512,7 +547,7 @@ JSValue requireUnderKeyImpl(Zig::GlobalObject* globalObject, JSValue keyValue, J
             if (hasDecision) {
                 const CheckedAnswer* answer = readDecision();
                 RETURN_IF_EXCEPTION(fillScope, {});
-                serveForLiveRecord(globalObject, *answer, plainPathString, &referrer, true);
+                serveForLiveRecord(globalObject, *answer, key, &referrer, true);
                 RETURN_IF_EXCEPTION(fillScope, {});
             }
             fillRecord();
@@ -521,7 +556,7 @@ JSValue requireUnderKeyImpl(Zig::GlobalObject* globalObject, JSValue keyValue, J
             if (hasDecision) {
                 const CheckedAnswer* answer = readDecision();
                 RETURN_IF_EXCEPTION(fillScope, {});
-                JSValue served = serveAnswer<true>(globalObject, *answer, { &plainPath, &referrer, module, nullptr });
+                JSValue served = serveAnswer<true>(globalObject, *answer, { &keyZ, &referrer, module, nullptr });
                 RETURN_IF_EXCEPTION(fillScope, {});
                 JSValue result = requireResultOf(globalObject, served, module);
                 RETURN_IF_EXCEPTION(fillScope, {});

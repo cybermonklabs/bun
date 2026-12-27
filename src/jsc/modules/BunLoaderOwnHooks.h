@@ -16,6 +16,8 @@ JSC::JSObject* wrappedHook(JSC::JSObject* wrapper, Zig::NativeFunctionPtr call);
 // A call of a wrapper that wrapHook made: its callback's, with the same receiver, arguments, result and throw.
 JSC::EncodedJSValue callWrappedHook(JSC::JSGlobalObject*, JSC::CallFrame*);
 
+JSC_DECLARE_HOST_FUNCTION(callLoadContinuation);
+
 // The callback an `onLoad` or `onResolve` registration of `callback`, in any namespace, registers in its place, marked
 // as a load's own, when `callback` is a wrapper that ownHook made; null for any other function. A marked hook runs for
 // every request it matches, the routed ones that skip a nativeOnlyResolveHook registration included.

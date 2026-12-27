@@ -93,6 +93,7 @@ const boundaryCalls: BoundaryRule[] = [
     "ModuleLoader.cpp: fetchCommonJSModule",
     "ModuleLoader.cpp: fetchESMSourceCodeBody",
     "ModuleLoader.cpp: fetchESMSourceCode",
+    "BunLoaderKeyedLoad.cpp: registeredNameOfAnswer",
     "BunLoaderKeyedLoad.cpp: servesVirtualModule",
     "BunLoaderKeyedLoad.cpp: supersedingRecord",
     "BunLoaderKeyedLoad.cpp: markDecidedUnmade",

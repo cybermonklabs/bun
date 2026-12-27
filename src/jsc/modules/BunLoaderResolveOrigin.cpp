@@ -20,6 +20,7 @@
 #include <JavaScriptCore/JSFunction.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <wtf/Scope.h>
+#include <wtf/text/MakeString.h>
 #include <JavaScriptCore/JSMapInlines.h>
 
 namespace Bun {
@@ -249,7 +250,44 @@ JSObject* nativeOnlyResolveCallback(JSObject* callback)
     return wrappedHook(callback, callNativeOnlyResolveCallback);
 }
 
-JSValue resolveOwnedRequire(Zig::GlobalObject* globalObject, OwnedRequire& owned, JSValue specifierValue, JSValue fromValue, std::span<const BunString> paths)
+// The id that an owned request loads where its caller's `paths` resolve it to `target`, a file other than the file of
+// its table's answer: the key that the owner's load gives that file (`table.keyOf`), so that the load keeps one record
+// of it, or with none, the target itself, which Bun's own `require` loads as any path outside the load's graph.
+static JSValue ownedIdOfTarget(Zig::GlobalObject* globalObject, OwnedRequire& owned, const NativeResolution& target)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    String id = target.query.isEmpty() ? target.path : makeString(target.path, target.query);
+    if (!isAbsolutePath(target.path))
+        return jsString(vm, id);
+    MarkedArgumentBuffer arguments;
+    arguments.append(jsString(vm, target.path));
+    ASSERT(!arguments.hasOverflowed());
+    JSValue answer = callLoadTable(globalObject, owned.table, "keyOf"_s, arguments);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (answer.isUndefinedOrNull())
+        return jsString(vm, id);
+    if (answer.isString()) {
+        String key = answer.toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        auto& tables = globalObject->m_loadTables;
+        // Split where recordMadeKey would split the key, so that a refused answer records nothing.
+        size_t query = tables.queryStart(key);
+        if (query != notFound) {
+            size_t made = tables.madeQueryStart(key);
+            if (made != notFound)
+                query = made;
+        }
+        if (query != notFound && owned.queries.contains(key.substring(query + 1)) && StringView(key).left(query) == target.path) {
+            tables.recordMadeKey(key);
+            return jsString(vm, key);
+        }
+    }
+    throwTypeError(globalObject, scope, makeString("table.keyOf must return null or a key of its own load for "_s, target.path));
+    return {};
+}
+
+JSValue resolveOwnedRequire(Zig::GlobalObject* globalObject, OwnedRequire& owned, JSValue specifierValue, JSValue fromValue, RequirePaths paths)
 {
     if (!fromValue.isString())
         return {};
@@ -291,6 +329,13 @@ JSValue resolveOwnedRequire(Zig::GlobalObject* globalObject, OwnedRequire& owned
         if (!answer.isUndefinedOrNull()) {
             String key = KeyedLoad::keyOfResolveAnswer(globalObject, owned.tableId, answer);
             RETURN_IF_EXCEPTION(scope, {});
+            if (paths && isAnsweredFileKey(globalObject, key, owned.queries.span())) {
+                auto target = resolveRequireUnderPaths(globalObject, key, resolving, from, user, *paths);
+                RETURN_IF_EXCEPTION(scope, {});
+                if (!target)
+                    return jsString(vm, key);
+                RELEASE_AND_RETURN(scope, ownedIdOfTarget(globalObject, owned, *target));
+            }
             std::optional<NativeResolution> request;
             rejectMissingFileKey(globalObject, key, owned.queries.span(), resolving, from, user, true, paths, request);
             RETURN_IF_EXCEPTION(scope, {});

@@ -1283,10 +1283,12 @@ describe.concurrent("a user onResolve hook of namespace file whose filter matche
   }
 });
 
-// The load gives each key a file of its graph, so the keys stay the load's although a user registered each as a
-// build.module() name. The twin imports the files at the keys' plain paths, which the load reads.
+// A user registered both keys as build.module() names before the load answered. A resolve answer of v's key resolves
+// to that name, as Bun's own import of the name does, so the module serves it and keyOf is never asked to claim it; the
+// twin imports that name. The host's own import of w's key, which no resolve answered, still asks keyOf, which gives
+// the load's file of its graph; the twin imports w.mjs at the key's plain path, which the load reads.
 test.concurrent(
-  "a key of the load that a user also registered as a build.module() name: the load's own import of it, from the host or from a module under a key whose resolve answers it, gets the load's record",
+  "a key that a user also registered as a build.module() name: a resolve answer of it gets the module, as Bun's own import of the name does, and keyOf is not asked to claim it; the host's own import of a key that keyOf gives gets the load's record",
   async () => {
     const virtual = `
       Bun.plugin({
@@ -1304,7 +1306,7 @@ test.concurrent(
       "twin.mjs": `
         import { report } from "./observe.mjs";
         ${virtual}
-        const { v } = await import(import.meta.dir + "/m.mjs");
+        const { default: v } = await import(import.meta.dir + "/v.mjs?omp-context=1");
         const { default: w } = await import(import.meta.dir + "/w.mjs");
         report({ v, w });
       `,
@@ -1317,20 +1319,96 @@ test.concurrent(
         }));
         const { v } = await import(import.meta.dir + "/m.mjs?omp-context=1");
         const { default: w } = await import(import.meta.dir + "/w.mjs?omp-context=1");
-        report({ v, w, loads: callsOf("load").map(call => call.key) });
+        report({ v, w, loads: callsOf("load").map(call => call.key), keyOf: callsOf("keyOf").map(call => call.path) });
       `,
     });
     const twin = result.twin();
-    expect(twin.record).toEqual({ v: "v file://<dir>/v.mjs", w: "w file://<dir>/w.mjs" });
+    expect(twin.record).toEqual({ v: "virtual module", w: "w file://<dir>/w.mjs" });
     const cap = result.cap();
     expect(cap.record).toEqual({
-      v: `v file://<dir>/v.mjs?${Q}`,
+      v: "virtual module",
       w: `w file://<dir>/w.mjs?${Q}`,
-      loads: [`<dir>/m.mjs?${Q}`, `<dir>/v.mjs?${Q}`, `<dir>/w.mjs?${Q}`],
+      loads: [`<dir>/m.mjs?${Q}`, `<dir>/w.mjs?${Q}`],
+      keyOf: ["<dir>/w.mjs"],
     });
     expect(cap.exitCode).toBe(0);
   },
 );
+
+// A build.module() name registered before the load's resolve answers it, as the answer's key K itself or as K's plain
+// path, is Bun's own name: the request resolves to it, as Bun's own import of the name does, and gets its module, though
+// keyOf would claim every file as the load's. The twin imports that name. No file sub/m.mjs exists, so only the module
+// can serve the import.
+for (const [form, name] of [
+  ["the answer's key itself", `import.meta.dir + "/sub/m.mjs?omp-context=1"`],
+  ["the answer's plain path", `import.meta.dir + "/sub/m.mjs"`],
+] as const) {
+  test.concurrent(
+    `a resolve answer whose name, as ${form}, a build.module() module held before the answer: the import gets the module, as Bun's own import of the name does, and neither load nor keyOf is asked about the key`,
+    async () => {
+      const registered = `
+        const name = ${name};
+        Bun.plugin({ name: "registered", setup(build) { build.module(name, () => ({ exports: { from: "virtual" }, loader: "object" })); } });
+      `;
+      const result = await pair({
+        "e.mjs": `import { from } from "./sub/m.mjs";\nexport { from };\n`,
+        "twin.mjs": `
+          import { report } from "./observe.mjs";
+          ${registered}
+          report({ from: (await import(name)).from });
+        `,
+        "cap.mjs": `${capPrelude}
+          import { callsOf, makeTable, report } from "./observe.mjs";
+          ${registered}
+          registerLoad(makeTable({
+            resolve: specifier => (specifier === "./sub/m.mjs" ? { key: import.meta.dir + "/sub/m.mjs?omp-context=1" } : null),
+            keyOf: path => path + "?omp-context=1",
+          }));
+          const { from } = await import(import.meta.dir + "/e.mjs?omp-context=1");
+          report({ from, loads: callsOf("load").map(call => call.key), keyOf: callsOf("keyOf").map(call => call.path) });
+        `,
+      });
+      expect(result.twin().record).toEqual({ from: "virtual" });
+      const cap = result.cap();
+      expect(cap.record).toEqual({ from: "virtual", loads: [`<dir>/e.mjs?${Q}`], keyOf: [] });
+      expect(cap.exitCode).toBe(0);
+    },
+  );
+}
+
+// A key that a load made stays the load's (loader.d.ts, registerLoad): a build.module() name registered after the load
+// made it, as the key itself or as its plain path, takes no later request that the table answers with the key. Bun
+// without a load serves such a late name, so the load's contract, not a twin, gives the expectation.
+for (const [form, name] of [
+  ["the key itself", "key"],
+  ["the key's plain path", `import.meta.dir + "/sub/m.mjs"`],
+] as const) {
+  test.concurrent(
+    `a build.module() name registered as ${form} after the load made the key: a later import that the table answers with the key gets the load's file`,
+    async () => {
+      const importer = `import { from } from "./sub/m.mjs";\nexport { from };\n`;
+      using dir = tempDir("keyed-load", {
+        "observe.mjs": observe,
+        "sub/m.mjs": `export const from = "file";\n`,
+        "e1.mjs": importer,
+        "e2.mjs": importer,
+        "cap.mjs": `${capPrelude}
+          import { makeTable, report } from "./observe.mjs";
+          const key = import.meta.dir + "/sub/m.mjs?omp-context=1";
+          registerLoad(makeTable({ resolve: specifier => (specifier === "./sub/m.mjs" ? { key } : null) }));
+          const first = (await import(import.meta.dir + "/e1.mjs?omp-context=1")).from;
+          const name = ${name};
+          Bun.plugin({ name: "late", setup(build) { build.module(name, () => ({ exports: { from: "virtual" }, loader: "object" })); } });
+          const second = (await import(import.meta.dir + "/e2.mjs?omp-context=1")).from;
+          report({ first, second });
+        `,
+      });
+      const { record, exitCode } = await run(String(dir), ["cap.mjs"]);
+      expect(record).toEqual({ first: "file", second: "file" });
+      expect(exitCode).toBe(0);
+    },
+  );
+}
 
 // Requests of the host, which Bun resolves with no table: the hook answers a build.module() name that ends in the
 // load's query, at whose plain path the file v.mjs has the marker "disk".
@@ -2038,7 +2116,9 @@ function unmadeCap(file: string, first: string, hook: string, next: string, fiel
 // A key that no load made, under its live load, reached by its own string: the hook runs about the key's plain path
 // before the table is asked (fetchKeyedSource), or, for a require of a key whose ES record the module loader holds,
 // before that record is bound (requireLoadRecord). An answer that Bun refuses fails the request as it fails Bun's own
-// request of the file, and the table is not asked about the key once a request is refused.
+// request of the file, and the table is not asked about the key once a request is refused. A require's refusal of a
+// pending answer names the key that it requested, as Bun's own require of an id names that id, while the hook still
+// gets the plain path.
 for (const refused of refusedAnswers) {
   const hook = hookAnswering(refused.answer);
   const unmade = `a key that no load made, under a live load whose table answers nothing`;
@@ -2079,7 +2159,7 @@ for (const refused of refusedAnswers) {
       expect(unhandled(twin)).toEqual(requireUnhandled(refused));
       const cap = result.cap();
       const { evaluations, asked, hooked, ...got } = cap.record;
-      expect(got).toEqual({ failed: requireRefusal("<dir>/v.mjs", refused) });
+      expect(got).toEqual({ failed: requireRefusal(`<dir>/v.mjs?${Q}`, refused) });
       expect(unhandled(cap)).toEqual(unhandled(twin));
       expect(evaluations).toBe(1);
       expect(asked).toEqual([`first load <dir>/v.mjs?${Q}`]);
@@ -2103,7 +2183,7 @@ for (const refused of refusedAnswers) {
       expect(unhandled(twin)).toEqual(requireUnhandled(refused));
       const cap = result.cap();
       const { evaluations, asked, hooked, ...got } = cap.record;
-      expect(got).toEqual({ failed: requireRefusal("<dir>/v.cjs", refused) });
+      expect(got).toEqual({ failed: requireRefusal(`<dir>/v.cjs?${Q}`, refused) });
       expect(unhandled(cap)).toEqual(unhandled(twin));
       expect(evaluations).toBe(0);
       expect(asked).toEqual([]);
@@ -2115,7 +2195,7 @@ for (const refused of refusedAnswers) {
 // Bun's own require refuses a pending answer as an async module whatever its value, and once the answer settles gives
 // its value to Bun's own handling of a hook's answer (handleVirtualModuleResult), which compiles its contents and runs
 // nothing: contents that do not parse reject a promise that nothing handles. A require of a key that no load made does
-// the same, and the table is not asked about the key.
+// the same, naming the key that it requested, and the table is not asked about the key.
 const pendingContents = [
   {
     answered: "contents that do not parse",
@@ -2146,7 +2226,7 @@ for (const { answered, contents, exits } of pendingContents) {
       expect(unhandled(twin)).toEqual(exits);
       const cap = result.cap();
       const { evaluations, asked, hooked, ...got } = cap.record;
-      expect(got).toEqual({ failed: asyncModule("<dir>/v.mjs") });
+      expect(got).toEqual({ failed: asyncModule(`<dir>/v.mjs?${Q}`) });
       expect(unhandled(cap)).toEqual(unhandled(twin));
       expect(evaluations).toBe(1);
       expect(asked).toEqual([`first load <dir>/v.mjs?${Q}`]);
@@ -2166,7 +2246,7 @@ for (const { answered, contents, exits } of pendingContents) {
       expect(unhandled(twin)).toEqual(exits);
       const cap = result.cap();
       const { evaluations, asked, hooked, ...got } = cap.record;
-      expect(got).toEqual({ failed: asyncModule("<dir>/v.cjs") });
+      expect(got).toEqual({ failed: asyncModule(`<dir>/v.cjs?${Q}`) });
       expect(unhandled(cap)).toEqual(unhandled(twin));
       expect(evaluations).toBe(0);
       expect(asked).toEqual([]);
@@ -2174,6 +2254,45 @@ for (const { answered, contents, exits } of pendingContents) {
     },
   );
 }
+
+// A made key's existing import record takes the requireImportedRecord route, separate from an unmade key's
+// requireLoadRecord and a new fetch. Its hooks still receive the file path, but a pending refusal names the id that
+// the require requested.
+test.concurrent("a made key with an imported record: a pending hook refusal names the requested key and keeps the plain hook path", async () => {
+  const result = await pair({
+    "v.mjs": V_MJS,
+    "twin.mjs": droppedTwin(
+      "v.mjs",
+      "await import(KEY);",
+      hookAnswering(`(async () => { await null; return { contents: 'export default "hook";', loader: "js" }; })()`),
+      failing("require(KEY)"),
+      "failed",
+    ),
+    "cap.mjs": `${capPrelude}
+      import { runText } from "bun:loader";
+      import { callsOf, makeTable, report } from "./observe.mjs";
+      const key = import.meta.dir + "/v.mjs?omp-context=1";
+      const hooked = [];
+      registerLoad(makeTable());
+      runText(key, 1);
+      await import(key);
+      ${hookAnswering(`(async () => { await null; return { contents: 'export default "hook";', loader: "js" }; })()`)}
+      ${failing("require(key)")}
+      report({ failed, evaluations: globalThis.evaluations, hooked, loads: callsOf("load").map(call => call.key) });
+    `,
+  });
+  const twin = result.twin();
+  expect(twin.record).toEqual({ failed: asyncModule("<dir>/v.mjs"), evaluations: 1, hooked: ["<dir>/v.mjs"] });
+  expect(unhandled(twin)).toEqual({ exitCode: 0, rejections: [] });
+  const cap = result.cap();
+  expect(cap.record).toEqual({
+    failed: asyncModule(`<dir>/v.mjs?${Q}`),
+    evaluations: 1,
+    hooked: ["<dir>/v.mjs"],
+    loads: [`<dir>/v.mjs?${Q}`],
+  });
+  expect(unhandled(cap)).toEqual({ exitCode: 0, rejections: [] });
+});
 
 // A require of a key that no load made, whose ES record an import made, gives the hooks' answer to Bun's own handling
 // of a hook's answer before it binds that record, as Bun's own require does: contents that do not parse throw Bun's
@@ -4928,7 +5047,11 @@ describe("require of a made key while an import of it is fetching", () => {
     const cap = result.cap();
     const key = `<dir>/subject.mjs?${Q}`;
     expect({ record: cap.record.record, compiled: cap.record.compiled, loads: cap.record.loads }).toEqual({
-      record: twin.record.record,
+      // The require requested the key, so its refusal names the key, as Bun's own require of an id names that id.
+      record: {
+        ...(twin.record.record as Rec),
+        required: { error: { name: "TypeError", message: `require() async module "${key}" is unsupported. use "await import()" instead.` } },
+      },
       compiled: [{ key, text: 1, reach: ["import", "js"] }],
       loads: [{ key, user: { contents: 'export default "hook";', loader: "js" }, text: 1 }],
     });

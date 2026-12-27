@@ -128,7 +128,7 @@ const CheckedAnswer* checkTableAnswer(Zig::GlobalObject*, const WTF::String& pat
 JSC::JSValue requireResultOf(Zig::GlobalObject*, JSC::JSValue served, JSCommonJSModule* target);
 
 // Serves once for native validation and interop; require mode returns the served record or source.
-JSC::JSValue serveForLiveRecord(Zig::GlobalObject*, const CheckedAnswer& answer, const WTF::String& path, BunString* referrer, bool require);
+JSC::JSValue serveForLiveRecord(Zig::GlobalObject*, const CheckedAnswer& answer, const WTF::String& key, BunString* referrer, bool require);
 JSC::JSValue deliverRequireDecision(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& key, JSC::JSValue servedResult);
 
 // The reads that fetchCommonJSModule's frame owns for a `require` of a path of the plain table (plainRequireDecision),

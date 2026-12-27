@@ -48,6 +48,11 @@ EncodedJSValue callWrappedHook(JSGlobalObject* globalObject, CallFrame* callFram
     RELEASE_AND_RETURN(scope, JSValue::encode(JSC::call(globalObject, callback, JSC::getCallData(callback), callFrame->thisValue(), arguments)));
 }
 
+JSC_DEFINE_HOST_FUNCTION(callLoadContinuation, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    return callWrappedHook(globalObject, callFrame);
+}
+
 namespace OwnHooks {
 
 // Its address marks the wrappers that ownHook made (wrappedHook).

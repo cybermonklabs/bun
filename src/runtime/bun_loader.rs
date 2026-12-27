@@ -71,12 +71,14 @@ extern "C" fn BunLoader__runOnResolve(
 /// Bun's own resolution of `specifier` from `source` once the `onResolve` hooks
 /// answered `answer` (null when none did), as `Zig__GlobalObject__resolve` gives it
 /// for an `import`, or as `Bun__resolveSync` gives it for a `require` (`require`);
-/// with `paths`, as `Bun__resolveSyncWithPaths` searches them. A resolution that
-/// fails sets `res` to its `ResolveMessage`; an answer of the hooks that Bun refuses
-/// is thrown, as a throw of theirs is.
+/// with `custom_paths`, as `Bun__resolveSyncWithPaths` searches `paths`, so an
+/// empty list searches nothing. A resolution that fails sets `res` to its
+/// `ResolveMessage`; an answer of the hooks that Bun refuses is thrown, as a throw
+/// of theirs is.
 ///
 /// # Safety
-/// `paths` must be null or point to `paths_len` initialized strings that outlive the call.
+/// When `paths_len` is nonzero, `paths` must point to `paths_len` initialized
+/// strings that outlive the call.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn BunLoader__resolveAfterOnResolve(
     res: &mut ErrorableString,
@@ -88,12 +90,16 @@ unsafe extern "C" fn BunLoader__resolveAfterOnResolve(
     require: bool,
     paths: *const bun_core::String,
     paths_len: usize,
+    custom_paths: bool,
 ) {
     bun_jsc::mark_binding();
-    let custom_paths = paths_len != 0;
     if custom_paths {
-        // SAFETY: the caller's `paths` holds `paths_len` strings for the duration of this call.
-        let paths = unsafe { core::slice::from_raw_parts(paths, paths_len) };
+        let paths: &[bun_core::String] = if paths_len == 0 {
+            &[]
+        } else {
+            // SAFETY: the caller's `paths` holds `paths_len` strings for the duration of this call.
+            unsafe { core::slice::from_raw_parts(paths, paths_len) }
+        };
         let vm = global.bun_vm().as_mut();
         debug_assert!(vm.transpiler.resolver.custom_dir_paths.is_none());
         // SAFETY: `paths` outlives the resolution below, and the slot is cleared before this returns.

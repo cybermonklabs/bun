@@ -101,11 +101,15 @@ public:
     uint64_t nextOrder() { return ++m_lastOrder; }
     bool holds(const WTF::String& query) const { return m_byQuery.contains(query); }
     bool splitsEveryKeyAtFirst() const { return m_madeKeys.isEmpty() && m_pathArgument.isNull(); }
-    // Records `key`, which Bun received as a table's answer or as a key given to a `bun:loader` function, as made by a
-    // load when the text after its final `?` is a query that a load of this realm registered: its path ends at that
-    // `?`, and the key is a load's for the realm (isOwnedKey). A key that ends in no such query carries no load's
-    // query, so it keeps Bun's own split at its first `?`.
+    // Records `key`, which Bun received as a table's answer that names no build.module() or mock.module() module
+    // (KeyedLoad::keyOfResolveAnswer) or as a key given to a `bun:loader` function, as made by a load when the text
+    // after its final `?` is a query that a load of this realm registered: its path ends at that `?`, and the key is a
+    // load's for the realm (isOwnedKey). A key that ends in no such query carries no load's query, so it keeps Bun's own
+    // split at its first `?`.
     void recordMadeKey(const WTF::String& key);
+    // Where recordMadeKey would end the path of `key`: at its final `?` when the text after it is a query that a load
+    // of this realm registered; notFound when it would record nothing.
+    size_t madeQueryStart(const WTF::String& key) const;
     bool isFileKey(const WTF::String& key, std::span<const WTF::String> resolvingQueries) const;
     // Where the query of `key` starts: where its record puts it for a key that a load made, also once the load is
     // dropped, nowhere for the path argument that requireStep is reading, and at its first `?` for any other string, as
@@ -170,9 +174,10 @@ public:
     void beginRecord(const WTF::String& key) { m_recordsInMaking.add(key); }
     void endRecord(const WTF::String& key) { m_recordsInMaking.remove(key); }
 
-    // The keys that Bun's own virtual-module path serves although a live load holds their query
-    // (servesVirtualModule). The fetch and a `require` of such a key, and the requests of its module's own text, read
-    // this record, as the key's text names the load.
+    // The keys that Bun's own virtual-module path serves although a live load holds their query: a name that a table
+    // answered while it was registered (KeyedLoad::keyOfResolveAnswer), or one that servesVirtualModule left to it.
+    // The fetch and a `require` of such a key, and the requests of its module's own text, read this record, as the
+    // key's text names the load.
     void recordVirtualKey(const WTF::String& key) { m_virtualKeys.add(key); }
     bool isVirtualKey(const WTF::String& key) const { return m_virtualKeys.contains(key); }
     // Every key that a load made (recordMadeKey), but one that Bun's own virtual-module path already serves, kept for
@@ -258,11 +263,15 @@ bool runUserResolveHooks(Zig::GlobalObject*, const WTF::String& specifier, const
 // request, the plain table's `record` answers first about a name that is one of its paths (BunLoaderPlainLoad.h).
 std::optional<WTF::String> virtualModuleOfAnswer(Zig::GlobalObject*, const WTF::String& user, const WTF::String& importer);
 
+// The `paths` that a `require` passed, which Bun searches in place of the importer's own; nullopt for none. An empty
+// list searches nothing, as Bun__resolveSyncWithPaths searches it.
+using RequirePaths = std::optional<std::span<const BunString>>;
+
 // Bun's own resolution of `specifier` from `importer`, in its `require` or `import` mode, once the user's hooks
-// answered `user` (null: none did), searching `paths` in place of the importer's own when there are any: the resolved
-// key with its query, or null with an exception thrown. A second offer of a changed name to the hooks skips the same
-// registrations as runUserResolveHooks.
-WTF::String resolveAfterUserHooks(Zig::GlobalObject*, const WTF::String& specifier, const WTF::String& importer, const WTF::String& user, bool require, std::span<const BunString> paths = {});
+// answered `user` (null: none did), searching `paths` in place of the importer's own when the request passed them: the
+// resolved key with its query, or null with an exception thrown. A second offer of a changed name to the hooks skips
+// the same registrations as runUserResolveHooks.
+WTF::String resolveAfterUserHooks(Zig::GlobalObject*, const WTF::String& specifier, const WTF::String& importer, const WTF::String& user, bool require, RequirePaths paths = std::nullopt);
 
 struct NativeResolution {
     WTF::String path;
@@ -270,8 +279,16 @@ struct NativeResolution {
     JSC::Strong<JSC::Unknown> failure;
 };
 
-NativeResolution resolvePathAfterUserHooks(Zig::GlobalObject*, const WTF::String& specifier, const WTF::String& importer, const WTF::String& user, bool require, std::span<const BunString> paths = {});
-void rejectMissingFileKey(Zig::GlobalObject*, const WTF::String& key, std::span<const WTF::String> resolvingQueries, const WTF::String& specifier, const WTF::String& importer, const WTF::String& user, bool require, std::span<const BunString> paths, std::optional<NativeResolution>&);
+NativeResolution resolvePathAfterUserHooks(Zig::GlobalObject*, const WTF::String& specifier, const WTF::String& importer, const WTF::String& user, bool require, RequirePaths paths = std::nullopt);
+// Whether Bun's own resolution of the written request decides about `key`, a table's answer: an absolute key under a
+// query of the resolving table or of another live load, which Bun's own virtual-module path does not serve and which,
+// with its plain path, names no build.module() or mock.module() module when the table answers.
+bool isAnsweredFileKey(Zig::GlobalObject*, const WTF::String& key, std::span<const WTF::String> resolvingQueries);
+void rejectMissingFileKey(Zig::GlobalObject*, const WTF::String& key, std::span<const WTF::String> resolvingQueries, const WTF::String& specifier, const WTF::String& importer, const WTF::String& user, bool require, RequirePaths paths, std::optional<NativeResolution>&);
+// For a `require` that passed `paths` and whose table answered `key` (isAnsweredFileKey): Bun's own `require`-mode
+// resolution of `specifier` from `importer`, once the user's hooks answered `user`, searching those paths. Its failure
+// is thrown; a file that is `key`'s own, with symlinks resolved, gives nullopt; any other target is given.
+std::optional<NativeResolution> resolveRequireUnderPaths(Zig::GlobalObject*, const WTF::String& key, const WTF::String& specifier, const WTF::String& importer, const WTF::String& user, std::span<const BunString> paths);
 
 // `table.compiled(key, text, source, by, loader)`: Bun is about to compile `source`, the text of `key` numbered `text`,
 // with the JavaScript loader `loader`, for an `import` or a `require` (`by`); with no loader for Bun's own `_compile`.
@@ -314,12 +331,14 @@ private:
     LoadTables* m_tables { nullptr };
 };
 
-// Whether Bun's own virtual-module path serves `key`, a key whose query a live load holds: `key` is the name of a
-// build.module() or mock.module() module, and a load did not make it and the load gives no file of its graph that key
-// (`table.keyOf` of its plain path answers another key or null). A key that a load made or that the load gives a file
-// of its graph is the load's, whatever module a user registered under that name. Either decision is kept for the key
-// for the realm (LoadTables::recordVirtualKey, recordMadeKey), also once the load's table is dropped, so the key gets
-// one module. A throw of `keyOf`, or a TypeError for an answer that is neither a string nor null, is left pending.
+// Whether Bun's own virtual-module path serves `key`, a key whose query a live load holds: `key` is a name that a table
+// answered while it was registered (LoadTables::isVirtualKey), or the name of a build.module() or mock.module() module
+// that a load did not make and that the load gives no file of its graph (`table.keyOf` of its plain path answers
+// another key or null). The table is never asked to claim a name that resolve already left to its registered
+// provider. Otherwise, a key that a load made or that the load gives a file of its graph is the load's, whatever
+// module a user registered under that name. Either decision is kept for the realm (LoadTables::recordVirtualKey,
+// recordMadeKey), also once the table is dropped. A throw of `keyOf`, or a TypeError for a non-string answer, is left
+// pending.
 bool servesVirtualModule(Zig::GlobalObject*, const WTF::String& key);
 
 // fetchESMSourceCode, before any table, for an untyped request of `key`, a key that a load made
@@ -343,13 +362,14 @@ JSC::JSValue fetchRequiredRecord(Zig::GlobalObject*, JSC::JSString* specifier, c
 // A nonempty result completes the require or binds its JavaScript entry; an acquired decision is never replayed.
 JSC::JSValue requireImportedRecord(Zig::GlobalObject*, JSC::JSModuleLoader*, JSCommonJSModule* target, const WTF::String& key, BunString* referrer);
 
-// For a `require` that met `answer`, a pending answer of the user's `file` `onLoad` hooks about `path`: throws Bun's own
-// TypeError for an async module, which names `path`, as Bun's own `require` refuses such an answer, and, as Bun's own
-// `require` still does, gives the answer to Bun's own handling of it (handlePendingVirtualModuleResult), with `referrer`
-// as Bun's own `require` passes it. Once the answer settles, that handling validates its value and compiles its
-// contents, and runs nothing; a refused value, contents that do not compile or the answer's rejection reject a promise
-// that nothing handles. No table is asked.
-void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF::String& path, BunString* referrer);
+// For a `require` of `id` that met `answer`, a pending answer of the user's `file` `onLoad` hooks, which may have been
+// asked about another path, the key's resolved file: throws Bun's own TypeError for an async module, which names `id`,
+// the id that the `require` requested, as Bun's own `require` refuses such an answer, and, as Bun's own `require` still
+// does, gives the answer to Bun's own handling of it (handlePendingVirtualModuleResult) under `id`, with `referrer` as
+// Bun's own `require` passes it. Once the answer settles, that handling validates its value and compiles its contents,
+// and runs nothing; a refused value, contents that do not compile or the answer's rejection reject a promise that
+// nothing handles. No table is asked.
+void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF::String& id, BunString* referrer);
 
 // fetchESMSourceCode: the source of a module under a registered key or of a load's own `node:module` record, or the
 // empty value when `specifier` is neither, or is a key that Bun's own virtual-module path serves (servesVirtualModule;
@@ -395,6 +415,9 @@ namespace KeyedLoad {
 // The module key of the load `tableId`'s own `node:module` record, which every `{ boundModule: true }` answer binds.
 WTF::String boundModuleKey(uint64_t tableId);
 // The key that `answer`, a non-null answer of the load `tableId`'s `table.resolve`, names; a TypeError for any other.
+// A key that, or whose plain path, is a build.module() or mock.module() name when the table answers gives that name, as
+// Bun's own resolution of the name gives it: the load makes no key of it, and the name is recorded as one that Bun's
+// own virtual-module path serves (LoadTables::recordVirtualKey). Any other key is recorded as made (recordMadeKey).
 WTF::String keyOfResolveAnswer(JSC::JSGlobalObject*, uint64_t tableId, JSC::JSValue answer);
 // Keeps what a key's text wrote, which BunLoader__transpileKeyed found (`written` of transpileKeyedText), for that key
 // of the load `tableId`, in place of what its previous text wrote.

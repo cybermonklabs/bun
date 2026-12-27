@@ -4,6 +4,7 @@
 
 #include "BunLoaderAnswer.h"
 #include "BunLoaderKeyedLoad.h"
+#include "BunLoaderOwnHooks.h"
 #include "helpers.h"
 #include "JSCommonJSModule.h"
 #include "ModuleGraph.h"
@@ -258,7 +259,10 @@ JSValue fetchPlainSource(Zig::GlobalObject* globalObject, BunString* specifier, 
         auto* continuation = JSNativeStdFunction::create(vm, globalObject, 1, String(), [fetch = WTF::move(fetch)](JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame) -> EncodedJSValue {
             return JSValue::encode(PlainLoad::loadPlainSettled(defaultGlobalObject(lexicalGlobalObject), fetch, callFrame->argument(0)));
         });
-        JSObject* loaded = uncheckedDowncast<JSPromise>(user.promise)->then(globalObject, continuation, jsUndefined());
+        Strong<JSObject> keptContinuation(vm, continuation);
+        auto* publicContinuation = wrapHook(globalObject, continuation, callLoadContinuation);
+        Strong<JSObject> keptPublicContinuation(vm, publicContinuation);
+        JSObject* loaded = uncheckedDowncast<JSPromise>(user.promise)->then(globalObject, publicContinuation, jsUndefined());
         RETURN_IF_EXCEPTION(scope, {});
         if (auto* loadedPromise = dynamicDowncast<JSPromise>(loaded))
             return loadedPromise;
@@ -325,7 +329,7 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
         return deliverRequireDecision(globalObject, target, key, source);
     };
     if (!entry)
-        return loadOwn();
+        RELEASE_AND_RETURN(scope, loadOwn());
     // Bun's own `require` asks its hooks before its registry check binds the module that an import fetched or is
     // fetching (fetchCommonJSModule): a pending answer is refused, and a settled one is served for the require's
     // record, so a refusal or a compile error is thrown, an object answer's __esModule default is the require's
@@ -337,12 +341,12 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     RETURN_IF_EXCEPTION(scope, {});
     if (user.state == UserHooksAnswer::State::Pending) {
         scope.release();
-        refusePendingRequire(globalObject, uncheckedDowncast<JSPromise>(user.promise), path, referrer);
+        refusePendingRequire(globalObject, uncheckedDowncast<JSPromise>(user.promise), key, referrer);
         return {};
     }
     if (user.settled) {
-        BunString pathZ = Bun::toString(path);
-        JSValue served = serveAnswer<true>(globalObject, *user.settled, { &pathZ, referrer, target, nullptr });
+        BunString keyZ = Bun::toString(key);
+        JSValue served = serveAnswer<true>(globalObject, *user.settled, { &keyZ, referrer, target, nullptr });
         RETURN_IF_EXCEPTION(scope, {});
         JSValue result = requireResultOf(globalObject, served, target);
         RETURN_IF_EXCEPTION(scope, {});
@@ -354,7 +358,7 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     // entry. With no hook deciding, the `require` reads the file as with no entry, as Bun's own `require` reads a file
     // whose entry is not past Fetching; the hooks it asks again match nothing, as here.
     if (entry->status() == ModuleRegistryEntry::Status::New)
-        return loadOwn();
+        RELEASE_AND_RETURN(scope, loadOwn());
     target->bindsUnread = true;
     target->hooksUnmatched = true;
     return jsNumber(-1);

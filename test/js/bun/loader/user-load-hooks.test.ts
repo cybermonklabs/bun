@@ -804,6 +804,87 @@ h.emit({ result, hookCalls, evals: globalThis.__evals ?? 0 });
     expect(got).toEqual(native);
   });
 
+  // With no live load holding the key's query, requireUnderKey is Bun's own require of the key, whatever the step: it
+  // reads no step, and the file loads once, under the key, as Bun's own require of the key loads it.
+  test("requireUnderKey of a key whose load is dropped, with nothing in Bun's require map: it gives Bun's own require of the key and reads no step", async () => {
+    const table = `{ queries: [h.QUERY], boundModule: {}, resolve: () => null, load: () => null, require: () => h.nodeRequire, compiled() {}, keyOf: () => null, builtin: () => false }`;
+    const cached = `Object.keys(h.nodeRequire.cache).filter(id => id.includes("es.js"))`;
+    const cap =
+      CAP +
+      String.raw`
+loader.registerLoad(${table})();
+let reads = 0;
+const step = {
+  get decision() {
+    reads++;
+    return undefined;
+  },
+  get loader() {
+    reads++;
+    return "js";
+  },
+};
+const result = await h.attempt(() => loader.requireUnderKey(h.key("es.js"), step).default.from);
+h.emit({ result, reads, evals: globalThis.__evals ?? 0, cached: ${cached} });
+`;
+    const twin =
+      TWIN +
+      String.raw`
+const result = await h.attempt(() => h.nodeRequire(h.key("es.js")).default.from);
+h.emit({ result, reads: 0, evals: globalThis.__evals ?? 0, cached: ${cached} });
+`;
+    const { cap: got, twin: native } = await run({ "es.js": IMPORTED_ES }, cap, twin);
+    expect(native).toEqual({ result: { value: "disk" }, reads: 0, evals: 1, cached: ["<dir>/es.js?omp-context=1"] });
+    expect(got).toEqual(native);
+  });
+
+  // Bun's own require of a key whose file is missing runs the onResolve hooks for the key once, then fails to resolve
+  // it. The step is not read.
+  test("requireUnderKey of a missing file's key whose load is dropped: it throws Bun's own resolution error, and the onResolve hook sees the key once", async () => {
+    const table = `{ queries: [h.QUERY], boundModule: {}, resolve: () => null, load: () => null, require: () => h.nodeRequire, compiled() {}, keyOf: () => null, builtin: () => false }`;
+    const program = (setup: string, request: string, reads: string) => String.raw`
+${setup}
+const hooks = [];
+Bun.plugin({
+  name: "resolve",
+  setup(build) {
+    build.onResolve({ filter: /gone\.js/ }, args => {
+      hooks.push(args.path);
+    });
+  },
+});
+let error = null;
+try {
+  ${request};
+} catch (caught) {
+  error = { name: caught?.name ?? null, code: caught?.code ?? null, message: String(caught?.message).split("\n")[0] };
+}
+h.emit({ error, hooks, reads: ${reads} });
+`;
+    const cap =
+      CAP +
+      program(
+        `loader.registerLoad(${table})();
+let reads = 0;
+const step = {
+  get loader() {
+    reads++;
+    return "js";
+  },
+};`,
+        `loader.requireUnderKey(h.key("gone.js"), step)`,
+        "reads",
+      );
+    const twin = TWIN + program("", `h.nodeRequire(h.key("gone.js"))`, "0");
+    const { cap: got, twin: native } = await run({}, cap, twin);
+    expect(native).toEqual({
+      error: { name: "ResolveMessage", code: "MODULE_NOT_FOUND", message: expect.any(String) },
+      hooks: ["<dir>/gone.js?omp-context=1"],
+      reads: 0,
+    });
+    expect(got).toEqual(native);
+  });
+
   test("a CommonJS file reached by import, with the hook calls counted: the hooks run once per record", async () => {
     const body = `globalThis.__evals = (globalThis.__evals ?? 0) + 1;\nmodule.exports = { value: "cjs" };\n`;
     const hook = String.raw`
@@ -2164,6 +2245,63 @@ h.emit({ dataFile: h.at("data.txt2"), plainFile: h.at("plain.cjs"), data, plain,
       resolve: ["node:module"],
     });
   });
+});
+
+test.concurrent("a static import whose table load requires its New entry serves the require's ES source once", async () => {
+  const source = `globalThis.__reentrantEvals = (globalThis.__reentrantEvals ?? 0) + 1;\nexport const value = "reentrant";\n`;
+  const observe = `
+const imported = await import(h.at(entry));
+h.emit({ imported: imported.value, required, evals: globalThis.__reentrantEvals });
+`;
+  const cap =
+    CAP +
+    `
+const entry = "cap-entry.mjs";
+let reentered = false;
+let required;
+h.recordingTable(loader, {
+  load(key) {
+    if (key !== h.key("target.js")) return null;
+    if (!reentered) {
+      reentered = true;
+      required = h.nodeRequire(key).value;
+    }
+    return { contents: ${JSON.stringify(source)}, loader: "js" };
+  },
+});
+` +
+    observe;
+  const twin =
+    TWIN +
+    `
+const entry = "twin-entry.mjs";
+let reentered = false;
+let required;
+Bun.plugin({
+  name: "reentrant-static-import",
+  setup(build) {
+    build.onLoad({ filter: /target\\.js$/ }, () => {
+      if (!reentered) {
+        reentered = true;
+        required = h.nodeRequire(h.at("target.js")).value;
+      }
+      return { contents: ${JSON.stringify(source)}, loader: "js" };
+    });
+  },
+});
+` +
+    observe;
+  const result = await run(
+    {
+      "target.js": TARGET,
+      "cap-entry.mjs": `export { value } from "./target.js?omp-context=1";\n`,
+      "twin-entry.mjs": `export { value } from "./target.js";\n`,
+    },
+    cap,
+    twin,
+  );
+  expect(result.twin).toEqual({ imported: "reentrant", required: "reentrant", evals: 1 });
+  expect(result.cap).toEqual(result.twin);
 });
 
 describe("require-route requireUnderKey controls", () => {

@@ -4203,7 +4203,9 @@ function expectedError<T extends Record<string, unknown>>(error: T, roles: reado
     if (out.sourceURL === role.native) out.sourceURL = role.keyed;
     if (typeof out.stack === "string")
       out.stack = out.stack.split("\n").map((line, n) =>
-        n === 0 ? line : line.replaceAll(`${role.native}:`, `${role.keyed}:`),
+        n === 0
+          ? withForkReferrer({ message: line }, role.native, role.keyed).message
+          : line.replaceAll(`${role.native}:`, `${role.keyed}:`),
       ).join("\n");
     const position = out.position;
     const errorClass = out.class;
@@ -6023,6 +6025,8 @@ function recordConfig(cell: RecordCell, role: "cap" | "twin") {
     scenario.error === "load-throws" ? "load threw" : scenario.error === "compiled-throws" ? "compiled threw" : null;
   const twinFails = !cap && !!fails;
   const filled = scenario.state === "filled";
+  const queriedId = cap || (scenario.family === "own" && scenario.route === "R13" &&
+    scenario.table === "live" && refusedDecision(scenario.decision));
   const later: HookStep["answer"] =
     scenario.decision === "hook-pending" ? (scenario.family === "meet" ? "decided-later" : "pending") : "rejected";
   const plan: HookStep[] = [];
@@ -6044,6 +6048,7 @@ function recordConfig(cell: RecordCell, role: "cap" | "twin") {
     plan.push({ answer: scenario.decision === "hook-settled" ? "decided" : later, fill: filled });
   return {
     cap,
+    queriedId,
     family: scenario.family,
     route: scenario.route,
     state: scenario.state,
@@ -6110,7 +6115,7 @@ const require = createRequire(import.meta.url);
 const dir = import.meta.dir;
 const Q = "omp-context=1";
 const plain = dir + "/" + c.file;
-const id = c.cap ? plain + "?" + Q : plain;
+const id = c.queriedId ? plain + "?" + Q : plain;
 const rel = value =>
   JSON.parse(JSON.stringify(value ?? null, (_, v) => (typeof v === "string" ? v.replaceAll(dir, "<dir>") : v)));
 ${OBSERVER}
@@ -6357,7 +6362,7 @@ console.log(JSON.stringify({ record: {
 function recordFiles(cell: RecordCell, role: "cap" | "twin"): Record<string, string> {
   const config = recordConfig(cell, role);
   const scenario = cell.of ?? cell;
-  const query = config.cap ? "?omp-context=1" : "";
+  const query = config.queriedId ? "?omp-context=1" : "";
   const subject =
     !config.cap && scenario.decision === "table-own" && (scenario.family === "meet" || scenario.error === "none")
       ? recordBody(ownTextFile(scenario), "table", scenario.route)
@@ -6389,6 +6394,13 @@ function recordFiles(cell: RecordCell, role: "cap" | "twin"): Record<string, str
 }
 
 export const recordMatrixCellList: readonly RecordCell[] = recordCells;
+
+/** One record cell's child files, without starting a runtime. */
+export function recordRecipe(id: string) {
+  const cell = recordCells.find(cell => cell.id === id);
+  if (!cell) throw new Error(`Unknown record cell: ${id}`);
+  return { cap: recordFiles(cell, "cap"), twin: recordFiles(cell, "twin") };
+}
 
 /** The table's `load` and `compiled` calls from the cell's request on that the rulings decide, keys as `<dir>/<file>?<query>`. */
 export function recordMatrixCalls(cell: RecordCell) {
@@ -6570,6 +6582,12 @@ async function runRecordCell(cell: RecordCell) {
   ]);
   judgeRecorded("", cell.id, { twin, cap }, () => recordJudge(cell, twin, cap));
 }
+function recordLiveR13(cell: RecordCell) {
+  return cell.family === "own" && cell.route === "R13" && cell.table === "live" &&
+    ["subject.cjs", "subject.mjs"].includes(cell.file) &&
+    ["filled", "waiting"].includes(cell.state) && ["made", "unmade"].includes(cell.key) &&
+    refusedDecision(cell.decision);
+}
 function recordDroppedR13(cell: RecordCell) {
   const scenario = cell.of ?? cell;
   return scenario.family === "own" && scenario.route === "R13" && recordConfig(cell, "cap").dropBefore &&
@@ -6580,8 +6598,9 @@ function recordDroppedR13(cell: RecordCell) {
 function recordPendingMessage(cell: RecordCell, message: unknown) {
   const scenario = cell.of ?? cell;
   const plain = `<dir>/${scenario.file}`;
-  const native = `require() async module "${plain}" is unsupported. use "await import()" instead.`;
-  same("twin self-check", "request.error.message", message, native, "the native plain-input diagnostic stage");
+  const input = recordConfig(cell, "twin").queriedId ? `${plain}?${Q}` : plain;
+  const native = `require() async module "${input}" is unsupported. use "await import()" instead.`;
+  same("twin self-check", "request.error.message", message, native, "the native requested-id diagnostic stage");
   return recordDroppedR13(cell)
     ? `require() async module "${plain}?${Q}" is unsupported. use "await import()" instead.`
     : native;
@@ -6593,6 +6612,7 @@ function recordJudge(cell: RecordCell, twin: ChildRun, cap: ChildRun) {
   const mappedTwin = expectedRecordFields(twinRecord, `<dir>/${cell.file}`, cell.family !== "native");
   if (cell.family !== "native" && Array.isArray(mappedTwin.hooks)) {
     const config = recordConfig(cell, "cap");
+    const liveR13 = recordLiveR13(cell);
     let live = true;
     let requestStarted = false;
     mappedTwin.hooks = mappedTwin.hooks.map((call: { phase: string; path: string }, n: number) => {
@@ -6600,13 +6620,15 @@ function recordJudge(cell: RecordCell, twin: ChildRun, cap: ChildRun) {
         requestStarted = true;
         if (config.dropBefore) live = false;
       }
-      const expected = !live && call.path === `<dir>/${cell.file}` ? { ...call, path: `${call.path}?${Q}` } : call;
+      const plain = `<dir>/${cell.file}`;
+      const expected = liveR13 && call.path === `${plain}?${Q}` ? { ...call, path: plain }
+        : !live && call.path === plain ? { ...call, path: `${plain}?${Q}` } : call;
       if (config.plan[Math.min(n, config.plan.length - 1)]?.drop) live = false;
       if (config.loadDrops && call.phase === "request") live = false;
       return expected;
     });
   }
-  if (recordDroppedR13(cell)) {
+  if (recordLiveR13(cell) || recordDroppedR13(cell)) {
     const request = mappedTwin.request as { error?: { class?: { name?: string }; message?: string } };
     same("twin self-check", "request.error.class.name", request.error?.class?.name, "TypeError", "native pending-answer refusal");
     request.error!.message = recordPendingMessage(cell, request.error?.message);
@@ -8647,7 +8669,7 @@ const embeddedRoot = c.launch === "compiled-commonjs" ? globalThis.rsCompiled.ro
 const plainRoute = c.named === "carrier/consumed/fetching-pending/plain-table" ||
   c.named === "carrier/consumed/fetching-pending/no-loader" ||
   c.named === "carrier/consumed/fetching-pending/isolation-cache";
-const keyed = c.cap && !plainRoute;
+const keyed = (c.cap || c.named === "carrier/consumed/provider/keyof-claimed") && !plainRoute;
 const id = keyed ? path + "?" + Q : path;
 const id2 = keyed ? path2 + "?" + Q : path2;
 const entryId = dir + "/e.mjs" + (keyed ? "?" + Q : "");
@@ -10402,7 +10424,7 @@ const RS_CROSS_STAGE: Record<string, string> = {
   "carrier/consumed/fetching-pending/table-data": "RS_CHILD consumedRequire/table-data: carrier-v8 sections 2.1 and 5; W JSModuleLoader.cpp:400-425,370-383 completes E1 from the loader refetch. BunLoaderKeyedLoad.cpp:1521-1531 fills A with parsed data and returns its bridge; JSCommonJSModule.cpp:1816-1852 and populateESMExports:1077-1257 give answer/default and exact A identities without a body.",
   "carrier/consumed/fetching-pending/lazy-cjs-text": "RS_CHILD consumedRequire/lazy-cjs-text: carrier-v8 sections 2.2 and 5 preserve the table-owned take; BunLoaderKeyedLoad.cpp:1534-1560 and JSCommonJSModule.cpp:1692-1730 install its text into A. The bridge at :1816-1852 runs that text once and W fetchSynchronously completes E1 before originalRelease.",
   "carrier/consumed/fetching-pending/lazy-cjs-throw": "RS_CHILD consumedRequire/lazy-cjs-throw: carrier-v8 sections 2.2 and 5; JSCommonJSModule.cpp:201-230 marks A loaded before its one body throws, :1830-1843 removes A and preserves that error. W JSMicrotask.cpp:1065-1068 and ModuleRegistryEntry.cpp:154-175,214-221 retain EvaluationFailed, so later require/import reject without rerunning. Exact rendered stack frames require the keyed compiler's generated source-map and stack formatter output; no native hook-text stack is substituted.",
-  "carrier/consumed/provider/keyof-claimed": "RS_CHILD provider/keyof-claimed: BunLoaderKeyedLoad.cpp:982-1014 asks keyOf once, records ownership and excludes the provider; freshLoad runs RS_R once. JSCommonJSModule.cpp:1733-1775, populateESMExports:1077-1257 and CommonJS.ts:289-299 give the cached CommonJS module, answer/default and later identities.",
+  "carrier/consumed/provider/keyof-claimed": "2d1e0cff: a name registered at answer time serves its provider, with no later keyOf claim. Official Bun 1.4.5+a7733435c parent-virtual-provider-keyed-native/provider-keyed-native.json supplies the complete same-K provider record, including cache.filename and cacheAtEnd.filename. Spec v71 line 62 maps only the live e2 onLoad path from K to P. Native has no table: extra.keyOfPaths=[], extra.keyOfAsked=false, e2 load/compiled callbacks only, and callback order [hook:e2.mjs] are fork table-protocol test limits, not native callback observations or saved-branch literals.",
   "carrier/consumed/provider/keyof-not-claimed": "RS_CHILD provider/keyof-not-claimed: BunLoaderKeyedLoad.cpp:982-1014 records a virtual key after keyOf returns null; BunPlugin.cpp:1121-1179 invokes the provider once. ObjectModule.cpp:24-40 exports only provider; CommonJS.ts:289-299 materializes the loaded namespace-backed cache wrapper on the observer's cache read.",
   "carrier/consumed/provider/owned-excluded": "RS_CHILD provider/owned-excluded: the initial table resolution records ownership (BunLoaderKeyedLoad.cpp:210-221,790-799), which survives cache deletion. servesVirtualModule:982-1014 skips keyOf and BunPlugin.cpp:1132-1134 skips the provider. Two freshLoad bodies produce distinct original/final exports; the final namespace and cache share only the second.",
   "carrier/persistent-provider-from-setup": "RS_CHILD persistentProvider(false): carrier-v8 sections 1 and 5 and repair-v6 section 2.5 retain removed E1 and acquired-source E2 separately, await both, then delete the settled record. BunPlugin.cpp:1132-1134 excludes the registered provider for an owned key; CommonJS.ts:289-317 deletes map/registry and materializes a loaded namespace wrapper only when no CommonJS map record exists. Non-null freshLoad runs RS_R once at the final reach; null-load hook text makes an empty ES namespace without running its wrapper.",
@@ -10526,6 +10548,22 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
           hookPromisesAliveAfterGc: { originalHook: false, claimedHook: false }, originalStateAfterGc: "pending" },
       },
     };
+  }
+  if (name === "carrier/consumed/provider/keyof-claimed") {
+    const provided = { namespace: [["provider", true]] };
+    const observed: Record<string, unknown> = native ? structuredClone(native) : {
+      request: result(through(provided)), inner: null, nested: null,
+      cache: { is: "other", ...module(provided) }, later: result(provided), importedAgain: result(provided),
+      cacheAtEnd: { is: "other", ...module(provided) }, modules: { A: null, B: null },
+      identity: pairs({ "later~entry:exports": true, "namespace~namespaceAgain": true }),
+      evaluations: 0, hookCalls: [{ path: "<dir>/e2.mjs" }], tableCalls: [],
+      extra: { stages: [{ at: "provider-installed-in-hook" }], getters: {},
+        providerCalls: ["<dir>/r.js"], providerAsked: true },
+    };
+    observed.hookCalls = (observed.hookCalls as Record<string, unknown>[]).map(call =>
+      call.path === `<dir>/e2.mjs?${Q}` ? { ...call, path: "<dir>/e2.mjs" } : call);
+    observed.extra = { ...observed.extra as Record<string, unknown>, keyOfPaths: [], keyOfAsked: false };
+    return observed;
   }
   const provider = name?.startsWith("carrier/consumed/provider/");
   if (provider) {
@@ -10753,13 +10791,12 @@ function rsCarrierExpectedCalls(cell: RsCell): Record<string, unknown>[] | undef
     return [...entry("e.mjs"), ...entry("e2.mjs"), load(1, null)];
   if (name?.startsWith("carrier/consumed/provider/")) {
     const owned = name.endsWith("/owned-excluded");
-    const claimed = !name.endsWith("/keyof-not-claimed");
     return [
       ...(owned ? [...entry("e.mjs"), load(1, null)] : []),
       { fn: "load", key: `<dir>/e2.mjs?${Q}`, text: 1, user: "js" },
       { fn: "compiled", key: `<dir>/e2.mjs?${Q}`, text: 1 },
-      ...(!owned ? [{ fn: "keyOf", path: "<dir>/r.js" }] : []),
-      ...(claimed ? [load(owned ? 2 : 1, null)] : []),
+      ...(name.endsWith("/keyof-not-claimed") ? [{ fn: "keyOf", path: "<dir>/r.js" }] : []),
+      ...(owned ? [load(2, null)] : []),
     ];
   }
   if (name?.startsWith("carrier/replaced-by-module-") || name?.startsWith("carrier/persistent-provider-"))
@@ -10801,7 +10838,7 @@ function rsCarrierOrder(cell: RsCell): string[] | undefined {
     return ["hook:r.js", "hook:r.js", "hook:r.js", "load:1"];
   if (name.startsWith("carrier/consumed/provider/")) {
     if (name.endsWith("/owned-excluded")) return ["load:1", "hook:e2.mjs", "load:2"];
-    return ["hook:e2.mjs", "keyOf", ...(name.endsWith("/keyof-claimed") ? ["load:1"] : [])];
+    return ["hook:e2.mjs", ...(name.endsWith("/keyof-not-claimed") ? ["keyOf"] : [])];
   }
   if (name.startsWith("carrier/replaced-by-module-") && !cell.nullLoad) return ["hook:r.js", "hook:r.js"];
   if (name.startsWith("carrier/persistent-provider-"))
@@ -11006,6 +11043,10 @@ function rsConsumedPremise(cell: RsCell, record: Record<string, unknown>, catego
       same(category, "extra.ownedSetup.value", extra.ownedSetup?.value !== undefined, true, "the initial owned-key request succeeded");
     if (category === "twin self-check")
       same(category, "extra.providerCalls.reached", extra.providerCalls!.length > 0, true, "the registered provider was invoked");
+    if (mode === "provider/keyof-claimed" && category === "twin self-check")
+      for (const field of ["cache", "cacheAtEnd"])
+        same(category, `${field}.filename`, (record[field] as Record<string, unknown> | null)?.filename,
+          `<dir>/r.js?${Q}`, "the observed same-K provider request, not a rewritten P filename");
     return;
   }
   const extra = record.extra as {
@@ -11573,10 +11614,13 @@ export function oracleCatalog() {
   const rsCatalog = rsCells.map(cell => {
     const name = cell.named ?? "";
     const lifecycle = rsConsumedLifecycle(cell);
+    const registeredProvider = name === "carrier/consumed/provider/keyof-claimed";
     const nativeReason = lifecycle
       ? "carrier-v8 sections 3,4,6: the same consumedRequire post-provide removal/A-restoration recipe reaches a new pending hook on both sides. rsConsumedLifecycleGuard checks serialized refusal/cache stages before Worker termination or release of every test-owned handle; no private claimed bit is asserted. Each refusal prefix's whole stack comes from that same prefix in rsPlain(native), with only exact twin.mjs-to-cap.mjs frame-location roles mapped. Position and sourceURL remain contract literals."
       : cell.launch === "compiled-commonjs"
         ? "N's embedded unread-probe import derives builtin bind-existing-without-text, failure/removal and zero body. The native disk pending/require/refetch gives the remaining observer fields. ModuleLoader.cpp:1248 precedes :1332, so cap omits only native refetch hook call 3; later native hook counts shift by one. rsPlain applies that source-ordered field mapping."
+      : registeredProvider
+        ? "2d1e0cff; official Bun 1.4.5+a7733435c parent-virtual-provider-keyed-native/provider-keyed-native.json: complete same-K provider request/cache/later/import/identity/body/hooks/stages record, including both cache filenames. Spec v71 line 62 maps only live hookCalls[0].path from e2 K to P. Native has no table, so keyOf and derived callback expectations are separately stated protocol test limits."
       : name.startsWith("carrier/consumed/")
       ? `consumedRequire/${name.slice("carrier/consumed/".length)}: the same named user hook acquisition and loader state on N, established by rsConsumedPremise; W JSModuleLoader.cpp:400-425 separates Pending refetch from settled reuse; carrier-v8 sections 1-4 retain this native operation and CommonJS.ts:132-176 completes require. Table-owned and provider stages use their separate field rules.`
       : name.startsWith("carrier/replaced-by-module-") || name.startsWith("carrier/persistent-provider-")
@@ -11614,7 +11658,9 @@ export function oracleCatalog() {
             append(child, Array.isArray(value) ? `${field}[${key}]` : field ? `${field}.${key}` : key);
           return;
         }
-        rule(field, "contract-literal", sourceReason, value);
+        const protocol = registeredProvider && (field === "extra.keyOfPaths" || field === "extra.keyOfAsked");
+        rule(field, registeredProvider && !protocol ? "native-twin" : "contract-literal",
+          protocol ? "2d1e0cff table-protocol test limit: a name registered at answer time serves its provider without a later keyOf claim. Native has no table or keyOf callback; no cap or saved-branch value supplies this expectation." : sourceReason, value);
         rsCatalogSet(expectedRecord, field, value);
       };
       for (const [field, value] of Object.entries(expected))
@@ -11625,7 +11671,7 @@ export function oracleCatalog() {
           "Observed-only raw ord metadata; rsJudge compares every other recorded hook property and exact callback count/order.");
         for (const [n, call] of hooks.entries())
           for (const [field, value] of Object.entries(call))
-            rule(`hookCalls[${n}].${field}`, "contract-literal", sourceReason, value);
+            rule(`hookCalls[${n}].${field}`, registeredProvider ? "native-twin" : "contract-literal", sourceReason, value);
       } else rule("hookCalls", "contract-literal", sourceReason, []);
       expectedRecord.hookCalls = hooks;
       const byKey = rsCallsByKey(rsCarrierExpectedCalls(cell)!);
@@ -11727,7 +11773,9 @@ export function oracleCatalog() {
       carrier ? contractReason : takes ? "Nonqualifying take: no CommonJS-answer notification; outer answer distinct from cached A." :
       worker ? "Worker close-code domain {0,1} from VirtualMachine.rs:5866-5878 and web_worker.rs:870-879." : nativeReason;
     const changedObservation = changed ? {
-      reason: name === "carrier/consumed/fetching-settled"
+      reason: registeredProvider
+        ? "2d1e0cff corrects provider suppression from complete official P and same-K records; both cache filenames come from the same-K observation. Historical suppressed-provider records remain unchanged and must fail the corrected fields."
+        : name === "carrier/consumed/fetching-settled"
         ? "Changed fixture: one trigger microtask separates fulfilled Fetching from its queued record-making reaction; old synchronous-trigger records do not establish this premise."
         : name.startsWith("carrier/consumed/fetching-pending/") && RS_CROSS_STAGE[name]
           ? "Changed fixture: the cap's synchronous require meets no user hook, so its table answers undecided; retained records measure a matched hook's refused undefined answer."
@@ -11746,6 +11794,7 @@ export function oracleCatalog() {
             : "rsConsumedPremise must establish the named native window; record hook/validator/default/export getters, entry removal and A restoration where applicable.",
           ...(name === "carrier/consumed/fetching-settled" ? ["extra.settledRequire: one acquisition, zero K table loads, and the exact outer namespace identity. The trigger schedules one microtask after the original fetch-promise forwarding job and before its record-making reaction; observe the changed fixture before claiming the settled-Fetching premise."] : []),
           ...(name.startsWith("carrier/consumed/provider/") ? ["First-hook provider installation, providerCalls/providerAsked, keyOfPaths/keyOfAsked and ownedSetup when applicable."] : []),
+          ...(registeredProvider ? ["Reuse parent-virtual-provider-keyed-native/provider-keyed-native.json: provider registered as K and static dependency, cache read, later require and later import all request K. Both cache filenames are observed K. Only the live onLoad path maps to P; table callbacks and keyOf remain explicit protocol test limits."] : []),
           ...(name.startsWith("carrier/consumed/fetching-pending/") ? ["extra.requireReturned cache/evaluation snapshot; retain original outer settlement and all later requests."] : []),
           ...(name.startsWith("carrier/consumed/claimed-pending/") ? ["claimed-pending-hook, synchronous refusal/cache snapshot, variant action and subsequent settlement or explicit teardown."] : []),
           ...(lifecycle === "worker" ? ["Exactly one serialized refusal handshake; messages/termination/close order; raw Worker error events, actual close code, needsArchitect for 1; successful later parent request."] : []),
@@ -11773,17 +11822,43 @@ export function oracleCatalog() {
   });
   const changedNonRsCells: Record<string, unknown>[] = [];
   for (const cell of mfCells) {
+    if (cell.id === "K3/key-in-virtual-keys")
+      changedNonRsCells.push({ family: "missing-file", id: cell.id,
+        reason: "Native twin's alias edge now requests the same registered K; compare its complete observed provider result instead of manufacturing a request from first.",
+        newObservationRequirements: ["Reuse parent-virtual-provider-native/K3/key-in-virtual-keys/same-native-K/native-run.json: first and request.ns0 are virtual:true; bodies are empty. Retain every existing compared field. Cap-only table-answer-site proof remains."],
+        provenance: "2d1e0cff same-native-K observation on e676f603; 6a43051f group 1 and 5dcb39b1: matching operations need no virtual-route label." });
     const nativeKey = cell.shape.programs.twin.config.ops.some(op => op.op === "owned" && op.nativeKey);
     if (nativeKey) {
       const premise = cell.id.split("/")[2] === "none";
       changedNonRsCells.push({ family: "missing-file", id: cell.id,
-        reason: "Two-phase native queried twin: owner.require.resolve(written, options) then owner.require(K, options).",
+        reason: cell.id.startsWith("R10/")
+          ? "Harness fault: the post-drop user extension handler receives K in both roles after owner.require.resolve(written)."
+          : "Two-phase native queried twin: owner.require.resolve(written, options) then owner.require(K, options).",
         newObservationRequirements: [
           "setup native-key-request with written, owner filename, resolvedWritten, requestedKey and the resolution's onResolve trace; requests, hooks with exact importers, children, identities.",
+          ...(cell.id.startsWith("R9/") || cell.id.startsWith("R10/")
+            ? ["The hook-drops cell widens only its existing user onResolve hook to retain written and K offers; its drop stays at the written offer. No hook registration is added to drop-between or resolve-drops. Retained hook-drops records whose filter hid K do not qualify; no-hook results keep their own native operation and child behavior."] : []),
           ...(premise ? ["A no-change present or unchanged query-dir twin without that successful setup entry fails its twin self-check."] : []),
         ],
-        provenance: "repair-v6 section 2.8 R11 exact-key routing; e751811d owner require.resolve validation; grouped disposition two-phase native queried twins." });
+        provenance: cell.id.startsWith("R9/") || cell.id.startsWith("R10/")
+          ? "aa9d91c9: R10 queried twin; 2d1e0cff and 124b4e63: native written resolution then full require(K), both onResolve offers retained."
+          : "repair-v6 section 2.8 R11 exact-key routing; e751811d owner require.resolve validation; grouped disposition two-phase native queried twins." });
     }
+    if (cell.shape.programs.cap.config.requestBodyCounts)
+      changedNonRsCells.push({ family: "missing-file", id: cell.id,
+        reason: "Count cap-only setup bodies only when a request outcome contains the exact setup record; other cells keep cumulative counts.",
+        newObservationRequirements: [
+          "Cap setup keeps raw bodies and mfDecided checks one decision evaluation with no published file. Each request records servedSetup from strict in-child namespace identity or its object default-export identity, never serialized value equality.",
+          "Cap request events keep their existing fields and add bodies at request start. Without a served setup record, compare the request delta; with one, compare cumulative bodies. Retained cap records without these witnesses do not qualify.",
+        ],
+        provenance: "bb97996a corrected K4 harness rule; setup-record identity decides whether its evaluation stands for native request evaluation." });
+    if (cell.id.startsWith("paths-other/"))
+      changedNonRsCells.push({ family: "missing-file", id: cell.id,
+        reason: "Caller paths selects other/sub/m.js inside or outside the load graph, not the table's initial K.",
+        newObservationRequirements: [
+          "New fixture: no retained observation qualifies. Both roles record fileLoads file/id, values, bodies, owner children and identities; an inside-graph first reach must share its record with the paths request.",
+        ],
+        provenance: "aa9d91c9 caller paths naming another file: graph keyOf route or native outside-graph require." });
     if (cell.id.split("/")[1] === "query-dir" && cell.pathMap)
       changedNonRsCells.push({ family: "missing-file", id: cell.id,
         reason: "Question-free native twin: a graph subject under a ? directory is compared with native Bun's same layout without ?, through an explicit path map.",
@@ -11824,11 +11899,34 @@ export function oracleCatalog() {
         newObservationRequirements: ["calls hook path, result/error, tableServed, exit and stderr under --preserve-symlinks."],
         provenance: "repair-v6 section 2.6 loader selection at a symlinked path, flag-specific twins." });
   }
+  for (const cell of recordCells) {
+    const scenario = cell.of ?? cell;
+    if (scenario.family === "own" && scenario.route === "R13" && scenario.table === "live" &&
+        refusedDecision(scenario.decision))
+      changedNonRsCells.push({ family: cell.family, id: cell.id.replace(new RegExp(`^${cell.family}/`), ""),
+        reason: "Live own/R13 refused-hook twin requests K for the complete record; only exact subject K hook paths map to P under the live table.",
+        newObservationRequirements: [
+          "Official Bun 1.4.5 K twin retains complete request, inflight, cache, children, bodies, hooks, identity, unhandled, exit, signal and stderr; sixteen pairs are recorded in member19-own-r13-corrected-native-pairs-json.",
+          "0fbbd4db authorizes only hooks[*].path K-to-P for live own/R13 refused hooks (spec v71 line 62). Message and stack first line stay native K (line 46); dropped rows keep their existing K expectation (line 84). Retained P-input twins do not qualify.",
+        ],
+        provenance: "aa9d91c9 corrected K twins; 0fbbd4db per-field ruling, spec v71 lines 46, 62 and 84." });
+    if (cell.family === "native" && scenario.family === "own" && scenario.route === "R13" &&
+        scenario.table === "dropped" && refusedDecision(scenario.decision))
+      changedNonRsCells.push({ family: "native", id: cell.id.replace(/^native\//, ""),
+        reason: "New native control ID: corrected live K twins no longer deduplicate with the unchanged dropped P twin program.",
+        newObservationRequirements: ["The dropped recipe's behavior is unchanged; the new native control ID needs its own record binding, with no overwrite or relabeling of historical live-control records."],
+        provenance: "aa9d91c9 live own/R13 K twin correction; existing native-program deduplication." });
+  }
   const comparatorOnly: Record<string, unknown>[] = [];
+  for (const cell of recordCells)
+    if (recordLiveR13(cell))
+      comparatorOnly.push({ family: "own", id: cell.id.replace(/^own\//, ""), fields: ["hooks[*].path"],
+        reason: "Only the corrected twin's exact subject K onLoad hook path maps to P while the table is live; the whole K diagnostic and every other field remain native.",
+        provenance: "0fbbd4db; spec v71 line 62 live graph-file onLoad path; line 46 native requested-id message/stack; line 84 preserves post-drop K." });
   for (const cell of recordCells)
     if (recordDroppedR13(cell))
       comparatorOnly.push({ family: "own", id: cell.id.replace(/^own\//, ""), fields: ["request.error.message"],
-        reason: "Dropped-table R13 post-drop require(K) names K; live-table keeps plain path.",
+        reason: "Dropped-table R13 post-drop require(K) names K; its retained plain-input twin mapping is unchanged.",
         provenance: "repair-v6 section 2.7 dropped-R13 diagnostics; 3fd5091c." });
   for (const cell of mfCells) {
     const config = cell.shape.programs.cap.config;
@@ -11848,7 +11946,9 @@ export function oracleCatalog() {
         provenance: RS_CARRIER_CONTRACT });
   const offlineControls = OBSERVER_QUERY_IDS.map(id => ({ family: "observer", id,
     reason: "Pure planted-fault comparator control; no child runtime.",
-    provenance: "repair-v6 sections 2.1 and 2.7 comparator controls." }));
+    provenance: id === "observer/R13-live-plain-message"
+      ? "0fbbd4db; spec v71 line 46 native K pending message and line 62 live P hook path."
+      : "repair-v6 sections 2.1 and 2.7 comparator controls." }));
   return {
     schemaVersion: 1,
     replayAliases: Object.entries(rsReplayAliases).map(([fromId, toId]) => ({ family: "rs", fromId, toId,
@@ -12706,7 +12806,7 @@ async function runWrongCodeControl() {
 
 const OBSERVER_QUERY_IDS = [
   "observer/plain-importer-missing-query", "observer/source-written-query-erased",
-  "observer/R13-dropped-plain-message", "observer/R13-live-keyed-message", "observer/R14-keyed-hook-path",
+  "observer/R13-dropped-plain-message", "observer/R13-live-plain-message", "observer/R14-keyed-hook-path",
 ];
 function queryCorruptionControl(id: string) {
   if (id === "observer/R14-keyed-hook-path") {
@@ -12725,9 +12825,9 @@ function queryCorruptionControl(id: string) {
       cell.decision === "hook-pending" && !!recordConfig(cell, "cap").dropBefore === dropped)!;
     const plain = 'require() async module "<dir>/subject.cjs" is unsupported. use "await import()" instead.';
     const keyed = `require() async module "<dir>/subject.cjs?${Q}" is unsupported. use "await import()" instead.`;
-    const want = { request: { error: { message: recordPendingMessage(cell, plain) } } };
-    same("cap", "provenance-specific message", want.request.error.message, dropped ? keyed : plain);
-    const wrong = { request: { error: { message: dropped ? plain : keyed } } };
+    const want = { request: { error: { message: recordPendingMessage(cell, dropped ? plain : keyed) } } };
+    same("cap", "requested-id message", want.request.error.message, keyed);
+    const wrong = { request: { error: { message: plain } } };
     same("cap", "unequal fields", differences(wrong, want), ["request.error.message"]);
     return;
   }
@@ -12802,6 +12902,9 @@ const events = [];
 const event = (what, detail = {}) => events.push({ ord: ++ord, what, ...detail });
 const requests = [];
 const setup = [];
+const setupRecords = [];
+const requestEvent = name => event("request", { name, ...(c.requestBodyCounts ? { bodies: { ...globalThis.bodies } } : {}) });
+if (c.observeFileLoads) globalThis.fileLoads = [];
 const hookCalls = [];
 const tableCalls = [];
 const loadKeyCalls = [];
@@ -12843,7 +12946,13 @@ function valueOf(value) {
 // op.see names the request's value, or with op.seeAt one export of it, for the identity pairs.
 function settle(name, outcome, op = {}) {
   const { raw, ...recorded } = outcome;
-  requests.push({ name, ...recorded });
+  const selected = op.setupRecordAt ? op.setupRecordAt.reduce((value, field) => value?.[field], raw) : raw;
+  requests.push({ name, ...recorded, ...(c.requestBodyCounts ? {
+    servedSetup: setupRecords.map(record => outcome.outcome === "value" &&
+      selected !== null && typeof selected === "object" &&
+      (selected === record.namespace || (record.default !== null && typeof record.default === "object" &&
+        selected.default === record.default))),
+  } : {}) });
   if (op.see && "raw" in outcome) seen.set(op.see, op.seeAt ? raw?.[op.seeAt] : raw);
   event("settled", { name });
 }
@@ -12861,7 +12970,7 @@ function outcomeOf(fn) {
   }
 }
 async function request(name, fn, op) {
-  event("request", { name });
+  requestEvent(name);
   settle(name, await outcomeOf(fn), op);
 }
 function identity() {
@@ -12879,6 +12988,7 @@ function printRecord(exiting) {
     table: tableCalls,
     loadKeys: loadKeyCalls,
     bodies: globalThis.bodies,
+    ...(c.observeFileLoads ? { fileLoads: globalThis.fileLoads } : {}),
     children,
     unhandled,
     identity: identity(),
@@ -12958,7 +13068,7 @@ function onResolve(h, args) {
     case "observe":
       return undefined;
     case "drop":
-      dropTable("onResolve");
+      if (!h.dropPath || args.path === h.dropPath) dropTable("onResolve");
       return undefined;
     case "throw":
       throw new ({ HookError, ResolveError }[h.error ?? "HookError"])(h.message ?? "onResolve threw");
@@ -13140,7 +13250,8 @@ if (c.cap && c.table) {
     },
     keyOf(path) {
       tableCalls.push({ fn: "keyOf", path });
-      return null;
+      const target = t.keys?.[path.startsWith(dir + "/") ? path.slice(dir.length + 1) : path];
+      return target ? keyOf(target) : null;
     },
   });
 }
@@ -13171,7 +13282,15 @@ function start(op) {
           setup.push({
             op: "native-key-request", written: op.spec, owner: owner(op.owner).module.filename, resolvedWritten, requestedKey,
             onResolve: hookCalls.slice(hooksBefore).filter(call => call.hook === "onResolve"),
+            ...(op.nativeDropStage ? { capDropStage: op.nativeDropStage } : {}),
           });
+          if (op.nativeReentry) {
+            const innerResolved = owner(op.owner).require.resolve(c.reentry, ...optionsOf(op.options));
+            const inner = outcomeOf(() => owner(op.owner).require(requestedKey, ...optionsOf(op.options)));
+            delete inner.raw;
+            setup.push({ op: "native-reentry", written: c.reentry, owner: owner(op.owner).module.filename,
+              resolvedWritten: innerResolved, requestedKey, ...inner });
+          }
           return owner(op.owner).require(requestedKey, ...optionsOf(op.options));
         }
         return owner(op.owner).require(op.spec, ...optionsOf(op.options));
@@ -13200,7 +13319,7 @@ async function run(op) {
       event("hook-mode", { mode: op.mode });
       return;
     case "settled": {
-      op.ops.forEach(o => event("request", { name: o.name }));
+      op.ops.forEach(o => requestEvent(o.name));
       const outcomes = await Promise.all(op.ops.map(o => outcomeOf(start(o))));
       outcomes.forEach((outcome, n) => settle(op.ops[n].name, outcome, op.ops[n]));
       return;
@@ -13242,15 +13361,17 @@ async function run(op) {
       if (!c.cap) return;
       const outcome = outcomeOf(() => L.requireUnderKey(keyOf(op.path), { decision: { contents: op.contents, loader: "js" } }));
       if (op.see) seen.set(op.see, outcome.raw);
+      if (outcome.outcome === "value")
+        setupRecords.push({ namespace: outcome.raw, default: outcome.raw?.default });
       delete outcome.raw;
-      setup.push({ op: "decision", ...outcome, file: existsSync(at(op.path)) });
+      setup.push({ op: "decision", ...outcome, file: existsSync(at(op.path)), bodies: { ...globalThis.bodies } });
       return;
     }
     case "children":
       children[op.owner] = owner(op.owner).module.children.map(child => child.id);
       return;
     case "held-import": {
-      event("request", { name: op.name });
+      requestEvent(op.name);
       const pending = outcomeOf(start({ op: "import", x: op.x }));
       const entered = await Promise.race([heldEntered.promise.then(() => true), Promise.resolve(pending).then(() => false)]);
       if (entered) {
@@ -13359,11 +13480,14 @@ type MfOp = {
   spec?: string;
   loadKey?: string;
   nativeKey?: string;
+  nativeReentry?: boolean;
+  nativeDropStage?: "loadKey" | "onResolve" | "resolve";
   mode?: string | null;
   options?: unknown;
   ops?: MfOp[];
   see?: string;
   seeAt?: string;
+  setupRecordAt?: string[];
   path?: string;
   contents?: string;
   dir?: string;
@@ -13382,6 +13506,7 @@ type MfHook = {
   message?: string;
   /** The class a throwing hook throws, by name: HookError by default, LoadError for a stand-in. */
   error?: string;
+  dropPath?: string;
 };
 type MfAnswer = { key?: string; drops?: true; throws?: true; publish?: string; bound?: true; namespace?: string };
 type MfConfig = {
@@ -13392,10 +13517,12 @@ type MfConfig = {
   hooks: MfHook[];
   extensions: Record<string, "user" | "saved">;
   virtual: { name: string; exports: unknown }[];
-  table: { map: Record<string, MfAnswer>; subject: string; load: string; text?: string; loader?: string } | null;
+  table: { map: Record<string, MfAnswer>; subject: string; load: string; text?: string; loader?: string; keys?: Record<string, string> } | null;
   reentry?: string;
   loadKeyBase?: string;
   makeTarget?: string;
+  requestBodyCounts?: boolean;
+  observeFileLoads?: boolean;
 };
 type MfProgram = { config: MfConfig; files: Record<string, string> };
 type MfRole = "cap" | "twin";
@@ -13749,7 +13876,7 @@ function mfPrograms(axes: MfAxes): MfShape {
   return { programs, referrers, site, capSpecs: capWritten };
 }
 
-type MfRequest = { name: string; outcome: string; value?: unknown; error?: Record<string, unknown> };
+type MfRequest = { name: string; outcome: string; value?: unknown; error?: Record<string, unknown>; servedSetup?: boolean[] };
 type MfRecord = {
   requests: MfRequest[];
   setup: Record<string, unknown>[];
@@ -13757,6 +13884,7 @@ type MfRecord = {
   table: { fn: string; key?: string; specifier?: string; [field: string]: unknown }[];
   loadKeys: string[];
   bodies: Record<string, number>;
+  fileLoads?: { file: string; id: string }[];
   children: Record<string, string[]>;
   unhandled: Record<string, unknown>[];
   identity: Record<string, boolean>;
@@ -14026,9 +14154,9 @@ const mfTwinUnresolved = (name: string) => (twin: MfRecord) =>
   );
 const mfDecided = (cap: MfRecord) => {
   const decision = cap.setup.find(step => step.op === "decision");
-  return decision?.outcome === "value" && decision.file === false
+  return decision?.outcome === "value" && decision.file === false && Bun.deepEquals(decision.bodies, { decision: 1 })
     ? null
-    : "the decision step made no record under K, or a file was published";
+    : "the decision step made no record under K, published a file, or did not execute its setup body exactly once";
 };
 const mfImports = (spec: string) => `import * as ns0 from ${JSON.stringify(spec)};\nexport { ns0 };\n`;
 const mfOwned = (name: string, spec: string, loadKey = "require", owner = "o.cjs"): MfOp => ({
@@ -14067,20 +14195,24 @@ mfVariant(
   "K3/key-in-virtual-keys",
   "control",
   mfAxes("R1", "absent"),
-  p => {
+  (p, role) => {
     p.config.virtual = [{ name: "K:sub/m.js", exports: { virtual: true } }];
-    p.config.ops = [{ op: "import", name: "first", x: "K:sub/m.js", same: true }, ...p.config.ops];
+    if (role === "twin") p.config.table = null;
+    const first: MfOp = { op: "import", name: "first", x: "K:sub/m.js", same: true };
+    p.config.ops = role === "twin" ? [
+      { op: "write", path: "e.mjs", contents: mfImports("@dir/sub/m.js?omp-context=1") },
+      first,
+      { op: "import", name: "request", x: "K:e.mjs", same: true },
+    ] : [first, ...p.config.ops];
   },
   {
-    label: {
-      name: "virtual route",
-      ruling:
-        "plan v2 2.3 K3: a key already in m_virtualKeys keeps the virtual route's contract, which design B does not change",
-      guard: mfEarlierValue("first"),
+    twinCheck: twin => {
+      same("twin self-check", "requests", twin.requests, [
+        { name: "first", outcome: "value", value: { "[namespace]": true, virtual: true } },
+        { name: "request", outcome: "value", value: { "[namespace]": true, ns0: { "[namespace]": true, virtual: true } } },
+      ], "the observed same-registered-K native record");
+      same("twin self-check", "bodies", twin.bodies, {}, "the native provider executes no file body");
     },
-    wantFrom: twin => [
-      { name: "request", outcome: "value", value: { "[namespace]": true, ns0: mfOutcome(twin, "first")?.value } },
-    ],
     proofs: [mfReachedSite([MF_W])],
   },
 );
@@ -14336,9 +14468,7 @@ mfVariant(
       role === "cap"
         ? [mfOwned("request", "./other.cjs"), { op: "children", owner: "o.cjs" }]
         : [
-            mfOwned("written", "./other.cjs", "require", "o2.cjs"),
-            // loadKey's own require of the key, whose failure an admitted request throws as it is.
-            { op: "require", name: "read", x: "K:sub/m.js", same: true },
+            { ...mfOwned("request", "./other.cjs"), nativeKey: "sub/m.js" },
             { op: "children", owner: "o.cjs" },
           ];
   },
@@ -14346,12 +14476,9 @@ mfVariant(
     label: {
       name: "unchanged",
       ruling:
-        "2459cad7 'Unchanged' with loader.d.ts requireWithOwner: an admitted request's loadKey throw is thrown as it is; the twin is loadKey's own require of the key",
+        "spec v71 line 62: the selected native operation uses the owner's require of K, including its missing-file resolution error",
       guard: mfAsked(["./other.cjs"]),
     },
-    twinOf: { request: "read" },
-    twinOnly: ["written"],
-    twinCheck: mfTwinValue("written"),
     proofs: [mfReachedSite(["./other.cjs"])],
   },
 );
@@ -14914,23 +15041,109 @@ for (const control of mfRevisitControls) {
     ],
   });
 }
+for (const route of ["R8", "R9"]) {
+  for (const graph of ["inside-graph", "outside-graph"]) {
+    const target = "other/sub/m.js";
+    mfVariant(`paths-other/${route}/${graph}`, "control", mfAxes(route, "present"), p => {
+      p.config.observeFileLoads = true;
+      for (const [file, from] of [["sub/m.js", "file"], [target, "other"]])
+        p.files[file] = `globalThis.fileLoads.push({ file: ${JSON.stringify(file)}, id: import.meta.url });\n${mfBody(from)}`;
+      const request = { ...mfOwned("request", MF_W, MF_ROUTES[route].loadKey), options: { paths: ["@other"] }, see: "request" };
+      p.config.ops = [
+        ...(graph === "inside-graph"
+          ? [{ ...mfOwned("first", `./${target}`, MF_ROUTES[route].loadKey), see: "first" }] : []),
+        request,
+        { op: "children", owner: "o.cjs" },
+      ];
+      if (graph === "inside-graph") {
+        p.config.table!.map[`./${target}`] = { key: target };
+        p.config.table!.keys = { [target]: target };
+      }
+    }, { proofs: [mfReachedSite([MF_W])],
+      twinCheck: twin => {
+        same("twin self-check", "bodies", twin.bodies, { other: 1 }, "one evaluation of the other file");
+        same("twin self-check", "fileLoads", twin.fileLoads, [{
+          file: target, id: `file://<dir>/${target}`,
+        }], "the native selected file's own module id");
+        if (graph === "inside-graph")
+          same("twin self-check", "identity", twin.identity, { "first~request": true }, "the preloaded other-file record");
+      },
+    });
+  }
+}
+for (const cell of mfCells) {
+  const config = cell.shape.programs.cap.config;
+  if (config.ops.some(op => op.op === "decision")) {
+    config.requestBodyCounts = true;
+    for (const op of config.ops)
+      if (op.op === "import") op.setupRecordAt = ["ns0"];
+  }
+}
+for (const route of ["R8", "R9"]) {
+  const cell = mfCells.find(cell => cell.id === `${route}/present/none/reentry/one/none`)!;
+  for (const op of cell.shape.programs.twin.config.ops)
+    if (op.op === "owned") {
+      op.nativeKey = cell.subject!;
+      op.nativeReentry = true;
+    }
+}
 for (const cell of mfCells) {
   const [route, state, change, user] = cell.id.split("/");
-  if (!["R11-js", "R11-json"].includes(route)) continue;
-  const linkQuery = state === "query-dir" && user === "none" && ["none", "vanish", "in-hook"].includes(change);
+  const savedHandler = ["R11-js", "R11-json"].includes(route);
+  const postDropRoute = ["R9", "R10"].includes(route);
+  if (!savedHandler && !postDropRoute) continue;
+  const linkQuery = savedHandler && state === "query-dir" && user === "none" && ["none", "vanish", "in-hook"].includes(change);
   const dropped = state === "present" && change === "none" && ["drop-between", "hook-drops", "resolve-drops"].includes(user);
   if (!linkQuery && !dropped) continue;
   const ops = cell.shape.programs.twin.config.ops;
-  for (const op of ops) if (op.op === "owned") op.nativeKey = cell.subject!;
+  const dropStage = postDropRoute && dropped
+    ? ({ "drop-between": "loadKey", "hook-drops": "onResolve", "resolve-drops": "resolve" } as const)[user] : undefined;
+  if (dropStage === "onResolve")
+    for (const role of ["cap", "twin"] as const)
+      for (const hook of cell.shape.programs[role].config.hooks)
+        if (hook.hook === "onResolve" && hook.mode === "drop") {
+          hook.filter = mfFilter(MF_ROUTES[route].subject);
+          hook.dropPath = `./${cell.subject}`;
+        }
+  for (const op of ops) if (op.op === "owned") {
+    op.nativeKey = cell.subject!;
+    if (dropStage) op.nativeDropStage = dropStage;
+  }
+  if (dropStage) cell.proofs.push(cap => {
+    const written = `./${cell.subject}`;
+    const key = `<dir>/${cell.subject}?${Q}`;
+    const stage = dropStage === "onResolve"
+      ? [(e: MfRecord["events"][number]) => e.what === "onResolve" && e.path === written &&
+          e.importer === "<dir>/o.cjs" && e.role === "user"]
+      : [(e: MfRecord["events"][number]) => e.what === "table.resolve" && e.specifier === written,
+        ...(dropStage === "loadKey" ? [(e: MfRecord["events"][number]) => e.what === "loadKey" && e.key === key] : [])];
+    return cap.events.filter(e => e.what === "drop").length === 1 && mfOrdered(cap.events, [
+      e => e.what === "request" && e.name === "request", ...stage,
+      e => e.what === "drop" && e.where === dropStage,
+      e => e.what === "settled" && e.name === "request",
+    ]) ? null : `the request did not drop its table at ${dropStage} before settling`;
+  });
   if (change !== "none") continue;
   const twinTarget = cell.shape.programs.twin.config.links.find(([link]) => link === cell.subject)?.[1];
   const premise = ops.filter(op => op.op === "owned").map(op => ({
     op: "native-key-request", written: op.spec, owner: `<dir>/${op.owner}`,
     resolvedWritten: `<dir>/${twinTarget ?? cell.subject}`, requestedKey: `<dir>/${cell.subject}?${Q}`,
+    ...(dropStage ? { capDropStage: dropStage } : {}),
   }));
-  // A no-change twin that never reached its queried-key load measures the fixture, not the product.
-  cell.twinCheck = twin => same("twin self-check", "setup", twin.setup.map(({ onResolve: _, ...entry }) => entry), premise,
-    "the successful native-key-request of the written specifier");
+  cell.twinCheck = twin => {
+    same("twin self-check", "setup", twin.setup.map(({ onResolve: _, ...entry }) => entry), premise,
+      "the successful native-key-request of the written specifier");
+    if (dropStage) {
+      const written = { hook: "onResolve", path: `./${cell.subject}`, importer: "<dir>/o.cjs", role: "user" };
+      same("twin self-check", "setup.onResolve", twin.setup.map(entry => entry.onResolve),
+        [dropStage === "onResolve" ? [written] : []],
+        "the written request's native owner-resolution hook trace");
+      if (route === "R9" && dropStage === "onResolve")
+        same("twin self-check", "hooks.onResolve", twin.hooks.filter(call => call.hook === "onResolve"),
+          [written, { ...written, path: `<dir>/${cell.subject}?${Q}` }],
+          "the recorded native hook-held written resolution followed by require(K)");
+    }
+  };
 }
 for (const route of ["R11-js", "R11-json"]) {
   const file = MF_ROUTES[route].subject;
@@ -14984,11 +15197,33 @@ function mfPhysicalError(error: Record<string, unknown>, pathMap: readonly [stri
   return out;
 }
 /** The compared part of a record: requests, user hook calls, body counts, owners' children, identities, rejections. */
-function mfCompared(record: MfRecord) {
+function mfCompared(cell: MfCell, record: MfRecord, category: "setup" | "twin self-check") {
+  let bodies = record.bodies;
+  if (cell.shape.programs.cap.config.requestBodyCounts && category === "setup") {
+    const baseline = record.events.find(event => event.what === "request")?.bodies;
+    const counts = (value: unknown): value is Record<string, number> => value !== null && typeof value === "object" &&
+      !Array.isArray(value) && Object.values(value).every(count => typeof count === "number" && Number.isInteger(count) && count >= 0);
+    same(category, "request.bodies", counts(baseline) && counts(record.bodies),
+      true, "nonnegative integer body counts at request start and at completion");
+    const decisions = record.setup.filter(step => step.op === "decision");
+    for (const request of record.requests)
+      same(category, "request.servedSetup", Array.isArray(request.servedSetup) &&
+        request.servedSetup.length === decisions.length && request.servedSetup.every(served =>
+          typeof served === "boolean" && (!served || request.outcome === "value")),
+        true, "strict in-child setup-record identity witnesses on each request outcome");
+    const served = record.requests.some(request => request.servedSetup?.some(sameRecord => sameRecord));
+    if (!served) {
+      const before = baseline as Record<string, number>;
+      bodies = Object.fromEntries([...new Set([...Object.keys(record.bodies), ...Object.keys(before)])]
+        .map(from => [from, (record.bodies[from] ?? 0) - (before[from] ?? 0)] as const)
+        .filter(([, count]) => count !== 0));
+    }
+  }
   return {
-    requests: record.requests,
+    requests: record.requests.map(({ servedSetup: _, ...request }) => request),
     hooks: record.hooks.filter(call => call.role === "user").map(({ role: _, ...call }) => call),
-    bodies: record.bodies,
+    bodies,
+    ...(cell.shape.programs.cap.config.observeFileLoads ? { fileLoads: record.fileLoads } : {}),
     children: record.children,
     identity: record.identity,
     unhandled: record.unhandled,
@@ -15005,7 +15240,7 @@ function mfJudge(cell: MfCell, twinRun: ChildRun, capRun: ChildRun) {
   }
   const roles = cell.shape.referrers.map(r => ({ native: `<dir>/${r}`, keyed: `<dir>/${r}?${Q}` }));
   const referred = (error: Record<string, unknown>) => expectedError(mfPhysicalError(error, cell.pathMap ?? []), roles);
-  const want = mfCompared(twin);
+  const want = mfCompared(cell, twin, "twin self-check");
   const twinName = Object.fromEntries(Object.entries(cell.twinOf ?? {}).map(([c, t]) => [t, c]));
   want.requests = twin.requests
     .filter(r => !cell.twinOnly?.includes(r.name))
@@ -15028,12 +15263,21 @@ function mfJudge(cell: MfCell, twinRun: ChildRun, capRun: ChildRun) {
     const target = cell.shape.programs.twin.config.links.find(([link]) => link === answer.key)?.[1];
     if (target) childKeys.set(physical(`<dir>/${target}`), `${keyPath}?${Q}`);
   }
+  if (cell.shape.programs.cap.config.observeFileLoads)
+    for (const [path, key] of Object.entries(cell.shape.programs.cap.config.table?.keys ?? {}))
+      childKeys.set(`<dir>/${path}`, `<dir>/${key}?${Q}`);
   for (const [owner, children] of Object.entries(wanted.children))
     wanted.children[owner] = children.map(child => {
       const path = physical(child);
       return childKeys.get(path) ?? path;
     });
-  const got = mfCompared(cap);
+  if (wanted.fileLoads)
+    wanted.fileLoads = wanted.fileLoads.map(load => {
+      const url = load.id.startsWith("file://") ? "file://" : "";
+      const path = url ? load.id.slice(url.length) : load.id;
+      return { ...load, id: url + (childKeys.get(path) ?? path) };
+    });
+  const got = mfCompared(cell, cap, "setup");
   const fields: Record<string, { cap: unknown; want: unknown }> = {};
   for (const [path, c, w] of mfLeaves(got, wanted)) fields[path] = { cap: c, want: w };
   if (capRun.exitCode !== twinRun.exitCode) fields.exitCode = { cap: capRun.exitCode, want: twinRun.exitCode };

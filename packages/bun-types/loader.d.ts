@@ -78,6 +78,12 @@ declare module "bun:loader" {
    */
   export interface OwnedLoad {
     require(): unknown;
+    /**
+     * {@link requireUnderKey} for this request, with its parent and arguments. While no live load holds the key's query,
+     * it is this request's own `require` of `key`, as the id the request wrote, which is a second operation: Bun reads
+     * the parent's `filename` again, then the request's `options.paths`. It resolves `key`, running the `onResolve`
+     * hooks, then loads it, whatever the step, and calls no supplier.
+     */
     requireUnderKey(key: string, step: OwnedStep | ((type: string | undefined, referrer: string) => OwnedStep)): unknown;
     /** Fills a caller-named record without publishing it, changing its parent or flags, or removing it on failure. */
     firstCommonJS(module: NodeJS.Module, evaluate: () => void): unknown;
@@ -106,7 +112,11 @@ declare module "bun:loader" {
    *
    * `nativeRequire` must be an unbound-argument require of this realm. No live owner, a virtual owner, a graph
    * parent, or a replaced Module.prototype.require keeps its native bypass. A missing-file resolution failure
-   * calls no callback. The owned-load capability replaces resolve-origin; mixed versions refuse by missing name.
+   * calls no callback. Where the owner's table answers a file key and the request passes `options.paths`, an empty
+   * array included, Bun resolves the specifier natively under those paths, once, with the request's one `onResolve`
+   * answer, before it admits the key: a failure throws that native error; the answered key's own file loads that key;
+   * any other file loads the key that the owner's `keyOf` gives it, or, where `keyOf` gives none, Bun's own `require`
+   * of that file. The owned-load capability replaces resolve-origin; mixed versions refuse by missing name.
    */
   export function requireWithOwner(
     ownerKey: string,
@@ -212,12 +222,22 @@ declare module "bun:loader" {
      * It is not asked about a request whose user `onResolve` hook answered another namespace or the name of a
      * `build.module()` or `mock.module()` module: that answer decides, as in Bun's own resolution.
      *
-     * Before loading an answered absolute file key, Bun rejects the request when both the key's plain path and the
-     * written specifier fail native resolution. The key's query must belong to this resolving table, captured before
-     * hooks run, or to another live load. Bun uses the request's import or require mode. Only the written specifier
-     * uses the captured `onResolve` answer and the require's `options.paths`. The error is that written request's
-     * native resolution error, with the importing key or the require's effective parent as its referrer.
-     * A registered virtual-module name, either the exact key or its plain path, is excluded.
+     * An answer whose key, or else whose key's plain path, is the name of a `build.module()` or `mock.module()` module
+     * when `resolve` answers resolves the request to that name, as Bun's own import of the name does, and that module
+     * serves it. Bun makes no key of that answer, and `keyOf` is not asked to claim it. A name registered after a load
+     * made a key never takes that key.
+     *
+     * Before loading any other answered absolute file key, Bun rejects the request when both the key's plain path and
+     * the written specifier fail native resolution. The key's query must belong to this resolving table, captured
+     * before hooks run, or to another live load. Bun uses the request's import or require mode. Only the written
+     * specifier uses the captured `onResolve` answer and the require's `options.paths`. The error is that written
+     * request's native resolution error, with the importing key or the require's effective parent as its referrer.
+     *
+     * When a require that passes `options.paths`, an empty array included, gets an answered file key, Bun resolves its
+     * written specifier natively under those paths, once, with the captured `onResolve` answer, before it admits the
+     * key. A failure throws that native error. A file that is the answered key's own loads the key. Any other file
+     * loads the key that `keyOf` gives it, or, where `keyOf` gives none, Bun's own `require` of that file. A require
+     * without `options.paths` keeps the rule above.
      *
      * For a rejected request, none of these later capabilities runs:
      * 1. `load` serving text, data or an object without a file. Use a plugin namespace provider, or publish the file
@@ -277,8 +297,10 @@ declare module "bun:loader" {
      * Bun does not ask about a key that is the name of a `build.module()` or `mock.module()` module, unless a load
      * made the key or `keyOf` gives it for its plain path: that module serves the key for every request, also where it
      * ends in one of `queries`, as in Bun's own load, and the module's own imports and `require` resolve as Bun's own
-     * do. A key that a load made or that this load gives a file of its graph stays the load's, whatever module a user
-     * registered under that name. Bun decides once for such a key, at its first fetch or `require`, and keeps the
+     * do. A `resolve` answer that is such a name when `resolve` answers makes no key, and that module serves it whatever
+     * `keyOf` gives (see `resolve`). A key that a load
+     * made or that this load gives a file of its graph stays the load's, whatever module a user registered under that
+     * name, before or after. Bun decides once for such a key, at its first fetch or `require`, and keeps the
      * decision for the realm, also once this table is dropped. Nor does Bun ask again about a key that a load made
      * while it keeps the record that a request of the key made (see {@link registerLoad}).
      */
@@ -321,7 +343,9 @@ declare module "bun:loader" {
      * The key of a plain path in this load's graph, or null outside it. A saved builtin extension handler asks when
      * its filename argument differs from the bound record's own path. Bun asks about the plain path of a key under one
      * of `queries` that is the name of a `build.module()` or `mock.module()` module, which serves it when the answer is
-     * not that key (see `load`).
+     * not that key (see `load`). An owned require asks about the file that its caller's `options.paths` resolve to
+     * when that file is not its answered key's own (see `resolve`); a key it gives must end in one of `queries` and
+     * have that file as its plain path.
      */
     keyOf(path: string): string | null;
 
@@ -344,15 +368,17 @@ declare module "bun:loader" {
    * answer under a key whose query no live table holds.
    *
    * Bun records each key that a load makes and whose text after its final `?` is a query that a load of the realm
-   * registered: each such key that a table answers, and each such key given to a `bun:loader` function. A recorded
-   * key's path ends at its final `?`. Bun splits a string equal to a recorded key there, also after the load is
-   * dropped: in loading, in resolution, in `import.meta`, in `require.cache`, in stack traces and in messages. It
-   * splits every other string at its first `?`, as its own loading does: a key whose final query no load of the realm
-   * registered, and every specifier that a source writes and that equals no recorded key.
+   * registered: each such key that a table answers, unless the key or its plain path is the name of a `build.module()`
+   * or `mock.module()` module when the table answers (see {@link LoadTable.resolve}), and each such key given to a
+   * `bun:loader` function. A recorded key's path ends at its final `?`. Bun splits a string equal to a recorded key
+   * there, also after the load is dropped: in loading, in resolution, in `import.meta`, in `require.cache`, in stack
+   * traces and in messages. It splits every other string at its first `?`, as its own loading does: a key whose final
+   * query no load of the realm registered, and every specifier that a source writes and that equals no recorded key.
    *
    * A recorded key is a load's for the realm, also once its table is dropped, and a `build.module()` or
-   * `mock.module()` module never serves it. While Bun's require cache or its module loader keeps the record that a
-   * request of the key made, every later request of the key with no `type` attribute gets that record, and no table
+   * `mock.module()` module never serves it, also one registered after Bun recorded the key. While Bun's require cache or
+   * its module loader keeps the record that a request of the key made, every later request of the key with no `type`
+   * attribute gets that record, and no table
    * is asked about it: neither the table that made it, nor a later table of the same query. A user's `file` `onLoad`
    * hooks still run where Bun's own load would run them, about the native resolved file while a live load holds its
    * query and about the key itself with none. The native symlink flag applies. Their answer goes through Bun's own
@@ -522,13 +548,18 @@ declare module "bun:loader" {
    * so a `require` of the key during that evaluation gets the module as it stands and a later one gets it from there,
    * running no hook; deleting `require.cache[key]` ends the record; a request that throws leaves nothing there.
    *
-   * The step's shape is checked first: a step with both `decision` and `loader`, or neither, throws a TypeError. Then,
-   * while Bun's require map holds a truthy entry for `key`, any `requireUnderKey` of the key, a nested one too, gives
-   * that entry's `exports`, as Bun's own `require` does, whatever the state of a load: it reads no decision and runs no
-   * hook, a module whose body has not run yet runs it first, as Bun's `require` runs it, and the entry need not be a
-   * module object; a falsy entry counts as none, as for Bun's `require`. With no such entry, a key whose query no live
-   * load holds throws a TypeError. Otherwise an ES record of the key that already exists serves the require, but a
-   * decision first goes to Bun's own handling of a hook's answer, as with Bun's `require`: a refusal, a compile error
+   * While no live load holds the key's query, `requireUnderKey` is Bun's own `require` of `key`, with no parent, and
+   * reads no step: Bun resolves `key`, running the `onResolve` hooks, then its `require` answers from its require map
+   * or loads the file, so a missing file throws Bun's own resolution error.
+   *
+   * While a live load holds the key's query, the step's shape is checked first: a step with both `decision` and
+   * `loader`, or neither, throws a TypeError. Then, while Bun's require map holds a truthy entry for `key`, any
+   * `requireUnderKey` of the key, a nested one too, gives that entry's `exports`, as Bun's own `require` does: it reads
+   * no decision and runs no hook, a module whose body has not run yet runs it first, as Bun's `require` runs it, and
+   * the entry need not be a module object; a falsy entry counts as none, as for Bun's `require`. Otherwise an ES record
+   * of the key that
+   * already exists serves the require, but a decision first goes to Bun's own handling of a hook's answer, as with
+   * Bun's `require`: a refusal, a compile error
    * or a throwing getter is thrown, and for a key that no load made an object answer's `__esModule` default is the
    * result, in a module of the `require`'s own, which an import of the key already loading does not get unless another
    * import of the key bound it first, as imports of one key share one module, as with Bun's `require`; for a key that a
@@ -539,7 +570,8 @@ declare module "bun:loader" {
    * into the key's module goes to `table.compiled` with `by` `"require"`, before that module runs; a text that does
    * not compile, a file's own CommonJS body, and a text that goes to an entry of the key still being loaded go
    * nowhere.
-   * This operation does not resolve a written specifier. A failed file read keeps Bun's original read error.
+   * With a live load, this operation does not resolve a written specifier. A failed file read keeps Bun's original read
+   * error.
    */
   export function requireUnderKey(
     key: string,
