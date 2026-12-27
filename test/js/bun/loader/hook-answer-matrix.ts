@@ -11173,7 +11173,10 @@ const NAMED = {
           S.reentered = true;
           innerRequire();
         }
-        return answerOf(runFile(path, { exports: {} }));
+        // Once the inner require filled the module, the outer load answers its exports, as Oh My Pi's
+        // evaluateGraphCommonJs returns cached.exports (consumer-c2 legacy-pi-compat.ts:5347-5349; d83acc2e).
+        S.filledExports ??= runFile(path, { exports: {} });
+        return answerOf(S.filledExports);
       };
     await requestImport(c.cap ? null : innerRequire, entryId);
   },
