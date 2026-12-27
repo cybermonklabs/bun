@@ -679,9 +679,11 @@ describe("@types/bun integration test", () => {
            requireWithOwner("/project/entry.mjs?owner=one", nativeRequire, "./dep.mjs", loadKey, { paths: ["/project"] });
            requireWithOwner("/project/entry.mjs?owner=one", nativeRequire, "./dep.mjs", (key, load: OwnedLoad) => {
              const record = {} as NodeJS.Module;
+             // @ts-expect-error - OwnedLoad has no require
              load.require();
              load.requireUnderKey(key, (type, referrer) => requireStep("/project/dep.mjs", type, referrer));
              load.requireUnderKey(key, { loader: "js", evaluate: module => () => { module.exports = 1; } });
+             // @ts-expect-error - OwnedLoad has no firstCommonJS
              load.firstCommonJS(record, () => {});
              load.cachedCommonJS(record);
              load.cachedCommonJS(record, () => {});
@@ -698,8 +700,6 @@ describe("@types/bun integration test", () => {
              const handler: OwnedStep = { handler() {}, evaluate: () => () => {} };
              // @ts-expect-error - evaluate requires a loader
              const alone: OwnedStep = { evaluate: () => () => {} };
-             // @ts-expect-error - firstCommonJS requires a callable continuation
-             load.firstCommonJS(record, 1);
              // @ts-expect-error - no compatibility capability remains
              capabilities.includes("resolve-origin");
              return key;

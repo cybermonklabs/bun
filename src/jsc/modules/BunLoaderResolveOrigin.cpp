@@ -56,9 +56,7 @@ void applyOwnedCommonJSChild(Zig::GlobalObject* globalObject, JSValue child, JSV
     JSC::call(globalObject, function, JSC::getCallData(function), jsUndefined(), arguments);
 }
 
-enum class OwnedOperation : uint8_t { Require,
-    UnderKey,
-    First,
+enum class OwnedOperation : uint8_t { UnderKey,
     Cached,
     NoChild };
 
@@ -78,8 +76,7 @@ static EncodedJSValue ownedOperation(JSGlobalObject* lexicalGlobalObject, CallFr
     JSValue evaluate = frame->argument(1);
     if (operation == OwnedOperation::UnderKey && (!module.isString() || !evaluate.isObject()))
         return throwVMTypeError(globalObject, scope, "requireUnderKey expects a key and step or supplier"_s);
-    if ((operation == OwnedOperation::First || operation == OwnedOperation::Cached)
-        && (!module.isObject() || (operation == OwnedOperation::First ? !evaluate.isCallable() : !evaluate.isUndefined() && !evaluate.isCallable())))
+    if (operation == OwnedOperation::Cached && (!module.isObject() || (!evaluate.isUndefined() && !evaluate.isCallable())))
         return throwVMTypeError(globalObject, scope, "CommonJS operation expects a module object and continuation"_s);
     cell->setState(JSOwnedLoad::State::Running);
     auto reset = WTF::makeScopeExit([&] {
@@ -94,23 +91,9 @@ static EncodedJSValue ownedOperation(JSGlobalObject* lexicalGlobalObject, CallFr
     ASSERT(!roots.hasOverflowed());
     JSValue result = jsUndefined();
     switch (operation) {
-    case OwnedOperation::Require:
-        result = callOwnedRequire(globalObject, request, request.id);
-        break;
     case OwnedOperation::UnderKey:
         result = requireUnderKeyImpl(globalObject, module, evaluate, &request);
         break;
-    case OwnedOperation::First: {
-        commonJSRequirePrelude(globalObject, request.parentFilename, request.argumentCount, request.options);
-        RETURN_IF_EXCEPTION(scope, {});
-        MarkedArgumentBuffer arguments;
-        JSC::call(globalObject, evaluate, JSC::getCallData(evaluate), jsUndefined(), arguments);
-        RETURN_IF_EXCEPTION(scope, {});
-        applyOwnedCommonJSChild(globalObject, module, request.parent, "completed-module"_s);
-        RETURN_IF_EXCEPTION(scope, {});
-        result = module.get(globalObject, WebCore::clientData(vm)->builtinNames().exportsPublicName());
-        break;
-    }
     case OwnedOperation::Cached:
         applyOwnedCommonJSChild(globalObject, module, request.parent, "consumer-cache-hit"_s, evaluate);
         RETURN_IF_EXCEPTION(scope, {});
@@ -124,17 +107,9 @@ static EncodedJSValue ownedOperation(JSGlobalObject* lexicalGlobalObject, CallFr
     return JSValue::encode(result);
 }
 
-JSC_DEFINE_HOST_FUNCTION(ownedRequire, (JSGlobalObject * globalObject, CallFrame* frame))
-{
-    return ownedOperation(globalObject, frame, OwnedOperation::Require);
-}
 JSC_DEFINE_HOST_FUNCTION(ownedUnderKey, (JSGlobalObject * globalObject, CallFrame* frame))
 {
     return ownedOperation(globalObject, frame, OwnedOperation::UnderKey);
-}
-JSC_DEFINE_HOST_FUNCTION(ownedFirst, (JSGlobalObject * globalObject, CallFrame* frame))
-{
-    return ownedOperation(globalObject, frame, OwnedOperation::First);
 }
 JSC_DEFINE_HOST_FUNCTION(ownedCached, (JSGlobalObject * globalObject, CallFrame* frame))
 {
@@ -158,9 +133,7 @@ JSOwnedLoad* JSOwnedLoad::create(Zig::GlobalObject* globalObject, const OwnedLoa
     if (!structure) {
         auto* prototype = constructEmptyObject(globalObject);
         tables.ownedLoadPrototype().set(vm, globalObject, prototype);
-        prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "require"_s), 0, ownedRequire, ImplementationVisibility::Private, NoIntrinsic, 0);
         prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "requireUnderKey"_s), 2, ownedUnderKey, ImplementationVisibility::Private, NoIntrinsic, 0);
-        prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "firstCommonJS"_s), 2, ownedFirst, ImplementationVisibility::Private, NoIntrinsic, 0);
         prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "cachedCommonJS"_s), 2, ownedCached, ImplementationVisibility::Private, NoIntrinsic, 0);
         prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "noChild"_s), 0, ownedNoChild, ImplementationVisibility::Private, NoIntrinsic, 0);
         structure.set(vm, globalObject, Structure::create(vm, globalObject, prototype, TypeInfo(ObjectType, StructureFlags), info()));

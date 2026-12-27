@@ -77,8 +77,6 @@ declare module "bun:loader" {
    * its native effects. Every retained selector refuses after its callback exits.
    */
   export interface OwnedLoad {
-    /** Native require of the captured written specifier, including its pending-hook refusal. */
-    require(): unknown;
     /**
      * {@link requireUnderKey} for this request, with its parent and arguments. While no live load holds the key's query,
      * it is this request's own `require` of `key`, as the id the request wrote, which is a second operation: Bun reads
@@ -86,8 +84,6 @@ declare module "bun:loader" {
      * hooks, then loads it, whatever the step, and calls no supplier.
      */
     requireUnderKey(key: string, step: OwnedStep | ((type: string | undefined, referrer: string) => OwnedStep)): unknown;
-    /** Fills a caller-named record without publishing it, changing its parent or flags, or removing it on failure. */
-    firstCommonJS(module: NodeJS.Module, evaluate: () => void): unknown;
     /** Captures native child state before the optional continuation and reads exports after the child phase. */
     cachedCommonJS(module: NodeJS.Module, evaluate?: () => void): unknown;
     noChild(): void;

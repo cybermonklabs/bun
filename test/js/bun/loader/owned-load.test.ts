@@ -1450,6 +1450,7 @@ describe.concurrent("owned-load explicit selection, supplier, flags, namespace a
         try { leaked.noChild(); } catch (e) { closedErr = e.message; }
         out.doubleErr = doubleErr;
         out.closedErr = closedErr;
+        out.ownedLoadMethods = Object.getOwnPropertyNames(Object.getPrototypeOf(leaked)).sort();
         console.log(JSON.stringify(out));
       `,
     });
@@ -1467,6 +1468,7 @@ describe.concurrent("owned-load explicit selection, supplier, flags, namespace a
       esSynSame: true,
       doubleErr: "owned load already selected",
       closedErr: "owned load is closed",
+      ownedLoadMethods: ["cachedCommonJS", "noChild", "requireUnderKey"],
     });
   });
 
@@ -1980,7 +1982,7 @@ describe.concurrent("an owned requireUnderKey after its key was admitted with no
   });
 });
 
-const DEBUG_PRIVATE_LOADER_FRAMES = ["requireWithOwner", "requireUnderKey", "firstCommonJS"];
+const DEBUG_PRIVATE_LOADER_FRAMES = ["requireWithOwner", "requireUnderKey"];
 
 test.concurrent(
   "private visibility keeps requireWithOwner, requireUnderKey and OwnedLoad methods out of thrown stacks",
@@ -2031,15 +2033,8 @@ test.concurrent(
        const directStack = runCase(() =>
          loader.requireUnderKey(esKey, loader.requireStep(h.at("boom.mjs"))),
        );
-       const firstStack = runCase(() =>
-         h.own(loader, h.key("owner.cjs"), o.require, "./boom.cjs", (answered, load) => {
-           const mod = loader.makeModuleRecord(answered, null);
-           o.require.cache[answered] = mod;
-           return load.firstCommonJS(mod, compileBody(answered, 'throw new Error("first-hop-boom");', mod));
-         }),
-       );
        const loaderNames = new Set([...Object.keys(loader).filter(name => typeof loader[name] === "function"), ...ownedMethods]);
-       const loaderFrames = [...new Set([ownedStack, directStack, firstStack].flatMap(s =>
+       const loaderFrames = [...new Set([ownedStack, directStack].flatMap(s =>
          s.split("\\n").slice(1).flatMap(line => {
            const name = /^\\s+at (\\S+) \\(/.exec(line)?.[1];
            return name && loaderNames.has(name) ? [name] : [];
@@ -2049,8 +2044,7 @@ test.concurrent(
          meta,
          hasBoom:
            ownedStack.includes("owned-hop-boom") && ownedStack.includes("boom.cjs") &&
-           directStack.includes("direct-hop-boom") && directStack.includes("boom.mjs") &&
-           firstStack.includes("first-hop-boom") && firstStack.includes("boom.cjs"),
+           directStack.includes("direct-hop-boom") && directStack.includes("boom.mjs"),
          loaderFrames,
        }, loader);`,
     );
