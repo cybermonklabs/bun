@@ -344,6 +344,18 @@ bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObject, JS
     return true;
 }
 
+// A module that failed and left the global require map stops being the load's current own module of `key`, also where
+// user code kept it and puts it back (LoadTables::recordOwnModule).
+static void clearFailedOwnModule(Zig::GlobalObject* globalObject, JSCommonJSModule* module, JSValue key)
+{
+    if (module->moduleGraph() || !key.isString())
+        return;
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    String keyString = asString(key)->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, );
+    globalObject->m_loadTables.clearOwnModuleIf(keyString, module);
+}
+
 bool JSCommonJSModule::load(JSC::VM& vm, Zig::GlobalObject* globalObject)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -371,6 +383,8 @@ bool JSCommonJSModule::load(JSC::VM& vm, Zig::GlobalObject* globalObject)
         // so that it can be re-evaluated on the next require.
         // The entry can already be gone: `delete require.cache[__filename]; throw ...`, or a graph's dispose().
         requireMapOf(globalObject, moduleGraph())->remove(globalObject, this->filename());
+        RETURN_IF_EXCEPTION(scope, false);
+        clearFailedOwnModule(globalObject, this, this->filename());
         RETURN_IF_EXCEPTION(scope, false);
 
         scope.throwException(globalObject, exception);
@@ -1463,6 +1477,8 @@ ALWAYS_INLINE EncodedJSValue finishRequireWithError(Zig::GlobalObject* globalObj
     // The entry can already be gone: `delete require.cache[__filename]; throw ...`, or a graph's dispose().
     requireMapOf(globalObject, child->moduleGraph())->remove(globalObject, specifierValue);
     RETURN_IF_EXCEPTION(throwScope, {});
+    clearFailedOwnModule(globalObject, child, specifierValue);
+    RETURN_IF_EXCEPTION(throwScope, {});
 
     throwScope.throwException(globalObject, exception);
     RELEASE_AND_RETURN(throwScope, {});
@@ -1713,8 +1729,12 @@ std::optional<JSC::SourceCode> createCommonJSModule(
 
     bool takes = takesText(moduleObject, binder);
     if (!moduleObject || takes) {
-        String keyedTextKey = loadTableId ? requireMapKey->value(globalObject) : String();
+        auto& tables = globalObject->m_loadTables;
+        // A key that a load made keeps its own module once the load is dropped, so a creation with no load's text
+        // records one for such a key too.
+        String key = loadTableId || (!graph && tables.hasOwnedKeys()) ? requireMapKey->value(globalObject) : String();
         RETURN_IF_EXCEPTION(scope, {});
+        bool ownModule = !graph && !key.isNull() && (loadTableId || tables.isOwnedKey(key));
         if (globalObject->hasOverriddenModuleWrapper) [[unlikely]] {
             auto concat = makeString(
                 globalObject->m_moduleWrapperStart,
@@ -1733,15 +1753,19 @@ std::optional<JSC::SourceCode> createCommonJSModule(
         sourceOrigin = sourceProvider->sourceOrigin();
         if (takes) {
             moduleObject->sourceCode = JSC::SourceCode(WTF::move(sourceProvider));
+            if (ownModule)
+                tables.recordOwnModule(key, moduleObject);
             globalObject->requireBinderTookResult(moduleObject, Zig::GlobalObject::RequireBinderTake::FileRead);
         } else {
             moduleObject = createRequireMapModule(globalObject, graph, requireMap, requireMapKey, sourceURL, JSC::SourceCode(WTF::move(sourceProvider)));
             RETURN_IF_EXCEPTION(scope, {});
+            if (ownModule)
+                tables.recordOwnModule(key, moduleObject);
         }
         moduleObject->fromOwnRead = ownRead;
         if (loadTableId) {
             moduleObject->m_keyedTextTableId = loadTableId;
-            moduleObject->m_keyedTextKey = WTF::move(keyedTextKey);
+            moduleObject->m_keyedTextKey = WTF::move(key);
         }
     } else {
         sourceOrigin = Zig::toSourceOrigin(sourceURL, isBuiltIn);
@@ -1760,6 +1784,7 @@ JSC::JSSourceCode* createCommonJSAnswerModule(Zig::GlobalObject* globalObject, J
     RETURN_IF_EXCEPTION(scope, nullptr);
     if (binder) {
         binder->setCommonJSAnswer(vm, exports, names, ignoreESModuleAnnotation);
+        globalObject->m_loadTables.recordOwnModule(key, binder);
         globalObject->requireBinderTookResult(binder, Zig::GlobalObject::RequireBinderTake::CommonJSAnswer);
         return JSSourceCode::create(vm, requiredCommonJSModuleSource(key));
     }
@@ -1791,6 +1816,7 @@ JSC::JSSourceCode* createCommonJSAnswerModule(Zig::GlobalObject* globalObject, J
         } else {
             module = createRequireMapModule(globalObject, nullptr, map, keyString, moduleKey.string(), JSC::SourceCode());
             RETURN_IF_EXCEPTION(scope, );
+            globalObject->m_loadTables.recordOwnModule(moduleKey.string(), module);
         }
         Strong<JSCommonJSModule> keptModule(vm, module);
         bool priorLoaded = module->hasEvaluated;
@@ -1869,6 +1895,8 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                                 if (!keep) {
                                     requireMap->remove(globalObject, moduleObject->filename());
                                     RETURN_IF_EXCEPTION(scope, void());
+                                    clearFailedOwnModule(globalObject, moduleObject, moduleObject->filename());
+                                    RETURN_IF_EXCEPTION(scope, void());
                                 }
 
                                 scope.throwException(globalObject, exception);
@@ -1933,12 +1961,25 @@ std::optional<JSC::SourceCode> createCommonJSModule(
         moduleObject = dynamicDowncast<JSCommonJSModule>(entry);
     }
 
-    if (takesText(moduleObject, binder)) {
+    bool takes = takesText(moduleObject, binder);
+    auto& tables = globalObject->m_loadTables;
+    String ownKey;
+    if ((!moduleObject || takes) && !graph && tables.hasOwnedKeys()) {
+        ownKey = requireMapKey->value(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (!tables.isOwnedKey(ownKey))
+            ownKey = String();
+    }
+    if (takes) {
         moduleObject->sourceCode = JSC::SourceCode(WTF::move(sourceProvider));
+        if (!ownKey.isNull())
+            tables.recordOwnModule(ownKey, moduleObject);
         globalObject->requireBinderTookResult(moduleObject, Zig::GlobalObject::RequireBinderTake::FileRead);
     } else if (!moduleObject) {
         moduleObject = createRequireMapModule(globalObject, graph, requireMap, requireMapKey, sourceURL, JSC::SourceCode(WTF::move(sourceProvider)));
         RETURN_IF_EXCEPTION(scope, {});
+        if (!ownKey.isNull())
+            tables.recordOwnModule(ownKey, moduleObject);
     }
 
     moduleObject->ignoreESModuleAnnotation = ignoreESModuleAnnotation;

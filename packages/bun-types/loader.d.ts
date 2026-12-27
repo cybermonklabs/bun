@@ -181,6 +181,13 @@ declare module "bun:loader" {
    * through a static importer it settles inside a `require` that made an ES module; otherwise it waits for its hook,
    * whose error fails it, and then a record of the key that stands answers, a body's error included, as
    * {@link registerLoad} says, or else the hook's answer does. CommonJS text, data and handler takes do not qualify.
+   * For a made key, a module in Bun's require cache that is not the load's current own module follows this order at
+   * the reach: the user's hook; then, for a module already placed before the request, Bun's own read of the file, which
+   * takes that module where the file is CommonJS, as Bun's own import does; then the table. This includes a
+   * module user code made or moved from another key. A user's decision gives way where a `require` finished the
+   * pending import's entry. It also gives way to the load's current own module, by identity, also once the import's
+   * registry entry is gone. That record answers while the hook still runs and its errors fail the reach. An empty cache
+   * entry follows the delete case. See {@link registerLoad}.
    * A typed entry, removed replacement entry or retired lease receives no other entry's take; a provisional untyped
    * dynamic root receives only a qualifying take for its key. An already-captured live entry can still receive its own
    * take after removal.
@@ -420,10 +427,15 @@ declare module "bun:loader" {
    * path as its own loading does, cut at its first `?`, and the `require` fails as Bun's own read of that path fails.
    *
    * A recorded key is a load's for the realm, also once its table is dropped, and a `build.module()` or
-   * `mock.module()` module never serves it, also one registered after Bun recorded the key. While Bun's require cache or
-   * its module loader keeps the record that a request of the key made, every later request of the key with no `type`
-   * attribute gets that record, and no table
-   * is asked about it: neither the table that made it, nor a later table of the same query. A user's `file` `onLoad`
+   * `mock.module()` module never serves it, also one registered after Bun recorded the key. While Bun's module loader
+   * keeps the key's record, or Bun's require cache holds the load's current own CommonJS record for the key, every
+   * later request without a `type` attribute gets that record, and no table is asked about it: neither the table that
+   * made it, nor a later table of the same query. The current own CommonJS record is the latest record Bun published
+   * for the key, the fresh target of its no-decision require, or a `require` target that the table's own answer
+   * filled. It excludes a module merely adopted from the cache, one that user code made or moved there, and a record
+   * that `makeModuleRecord` returned. A second genuine run replaces the current own record. Replacing that earlier
+   * record afterward does not restore current own identity.
+   * The made-key selection rule is stated above in {@link TableAnswer}. A user's `file` `onLoad`
    * hooks still run where Bun's own load would run them, about the native resolved file while a live load holds its
    * query and about the key itself with none. The native symlink flag applies. Their answer goes through Bun's own
    * handling for that request. Any error fails the request as it fails Bun's own: a throw, a rejected answer,
@@ -433,20 +445,20 @@ declare module "bun:loader" {
    * that a `require` of the key has not filled yet, one that a replaced `Module._extensions` handler finished without
    * running the file, or one that user code marked not loaded, fails an import that a hook decided with Bun's error;
    * Bun's require cache keeps the record only when Bun's own `require` placed it, so a record user code made leaves the
-   * cache on failure, as in Bun's own import. A request with a `type` attribute gets its
-   * asset, as `table.load` says. Once the record is deleted, as from `require.cache`, the next request of the key loads
-   * it again, through the table of its query or Bun's own load. Where nothing answered, an import is the exception: when
-   * the record is a CommonJS record that Bun's own read of the file gave, through the load's null answer or Bun's own
-   * `require`, one that Bun's own `require` placed and that neither ran a body nor got a text or exports from Bun,
-   * whatever `module.loaded` says, or one that is not marked loaded and holds no text, and no hook decides the import,
-   * the import reads the file for itself, still asking no table, as Bun's own import of the file does: a CommonJS
-   * result gets that record, which fails the import and leaves Bun's require cache where it is not marked loaded and
-   * holds no text, and any other result is the import's own module. A record that user code made and put in
+   * cache on failure, as in Bun's own import. A request with a `type` attribute gets its asset, as `table.load` says.
+   * Once a record is deleted, the next request loads the key again through its query's table or Bun's own load. Where
+   * no hook decides the import, Bun reads the file for itself where the cache holds a record that is not the load's
+   * current own CommonJS record, or holds that record and one of these conditions holds: Bun's own read produced it, it
+   * is a require-placed record with neither a body nor source, or it is not marked loaded and holds no text. The import
+   * asks no table. A CommonJS result gets that record, which fails the import and leaves the cache if it is not marked
+   * loaded and holds no text. Any other result is the import's own module. The load's own record that meets none of
+   * these conditions binds the import.
+   * A record that user code made and put in
    * `require.cache` before an import of an unmade key follows the same native order: a matching user `onLoad` hook
    * wins without asking the table and leaves the placed module unchanged, and with no matching hook the placed module
-   * binds or fails without asking the table; a plain object in `require.cache` is ignored by `import`. An answer that
-   * made the record, a hook's or a load's, and a later writer of it, such as `mock.module()` or `module._compile()`,
-   * leave the import that record.
+   * binds or fails without asking the table; a plain object in `require.cache` is ignored by `import`. A load's answer
+   * that made the record, and a later writer of it, such as `mock.module()` or `module._compile()`, leave the import
+   * that record; a record that a hook's answer made follows Bun's own read of the file, as above.
    */
   export function registerLoad(table: LoadTable): () => void;
 

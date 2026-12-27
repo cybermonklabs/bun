@@ -514,6 +514,9 @@ JSValue requireUnderKeyImpl(Zig::GlobalObject* globalObject, JSValue keyValue, J
             validate();
             RETURN_IF_EXCEPTION(fillScope, {});
         }
+        // Once the step's decision and the request's type are known: a supplier's own step is known only here.
+        if (!hasDecision && prelude.type.isNull())
+            globalObject->m_loadTables.recordOwnModule(key, module);
         if (attribution && !prelude.type.isNull() && !evaluate.isUndefined()) {
             throwTypeError(globalObject, fillScope, "evaluate is not valid for a typed request"_s);
             return {};
@@ -654,6 +657,7 @@ JSValue requireUnderKeyImpl(Zig::GlobalObject* globalObject, JSValue keyValue, J
                 RETURN_IF_EXCEPTION(scope, {});
             }
         }
+        globalObject->m_loadTables.clearOwnModuleIf(key, module);
         throwException(globalObject, scope, original.get());
         return {};
     }

@@ -2347,5 +2347,743 @@ describe.concurrent("a static import that a user's hook holds, a require that re
   }
 });
 
+// Only the load's current own CommonJS module of a made key answers in place of a user hook's decision, by identity
+// (loader.d.ts, TableAnswer and registerLoad). Any other module in Bun's require cache, one that user code made, moved
+// from another key or let an answer adopt, or one that makeModuleRecord gave, follows Bun's own order: the hook's
+// module answers and that module stays. The cap's table forwards a user decision and otherwise answers the commonjs
+// shape of the key's file, which it runs itself; each case installs its user hook after the requests that make its
+// modules, so that no hook decides them.
+const ownHook = String.raw`
+export const rFilter = /\/r\.cjs(?:\?omp-context=1)?$/;
+export const dFilter = /\/d\.json(?:\?omp-context=1)?$/;
+export const tFilter = /\/t\.(?:cjs|mjs)(?:\?omp-context=1)?$/;
+export const hookPaths = [];
+export function decide(answer, filter = rFilter) {
+  Bun.plugin({
+    name: "deciding hook",
+    setup(build) {
+      build.onLoad({ filter }, args => {
+        hookPaths.push(args.path);
+        return answer();
+      });
+    },
+  });
+}
+export const failure = error => ({ error: { name: error?.name ?? null, message: error?.message ?? String(error) } });
+export async function outcome(promise) {
+  try {
+    const ns = await promise;
+    return { names: Object.keys(ns).sort(), from: ns.from ?? null, value: ns.default };
+  } catch (error) {
+    return failure(error);
+  }
+}
+`;
+const ownTable = String.raw`
+import { registerLoad } from "bun:loader";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+export const calls = [];
+export function evaluate(path) {
+  const module = { exports: {} };
+  new Function("module", "exports", readFileSync(path, "utf8"))(module, module.exports);
+  return module.exports;
+}
+export function register(answer = key => ({ loader: "commonjs", exports: evaluate(key.split("?")[0]) }), resolve = () => null) {
+  return registerLoad({
+    queries: ["omp-context=1"],
+    boundModule: { default: {} },
+    resolve,
+    load(key, user, text) {
+      calls.push({ fn: "load", key, text, user: user ? (user.loader ?? "decision") : null });
+      return user !== null ? user : answer(key, text);
+    },
+    require: key => createRequire(key.split("?")[0]),
+    compiled(key, text) {
+      calls.push({ fn: "compiled", key, text });
+      globalThis.atCompiled?.();
+    },
+    keyOf: () => null,
+    builtin: () => false,
+  });
+}
+`;
+const ownFiles = {
+  "r.cjs": `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\nmodule.exports = { from: "file", run: globalThis.evaluations };\n`,
+  "o.cjs": `module.exports = { from: "other" };\n`,
+  "hook.mjs": ownHook,
+  "own-table.mjs": ownTable,
+};
+type OwnLoadCall = { fn: "load"; key: string; text: number; user: string | null };
+const ownLoad = (file: string, text: number, user: string | null = null): OwnLoadCall => ({
+  fn: "load",
+  key: `<dir>/${file}?${Q}`,
+  text,
+  user,
+});
+
+/** Runs cap.mjs alone, for a case of the load's contract that Bun's own requests, which have no table, cannot make. */
+async function capAlone(files: Record<string, string>) {
+  using dir = tempDir("commonjs-answer", { "observe.mjs": observe, "table.mjs": capTable, ...files });
+  return await run(String(dir), "cap.mjs", bunExe());
+}
+
+describe.concurrent("a made key's hook-decided import beside another module than the load's own", () => {
+  type OtherModuleCase = {
+    name: string;
+    prepare: (cap: boolean) => string;
+    during?: string;
+    table?: string;
+    evaluations: number;
+    loaded: boolean;
+    calls: OwnLoadCall[];
+  };
+  const cases: OtherModuleCase[] = [
+    {
+      name: "a module user code made, marked loaded and placed before the import",
+      prepare: () => "require(id);\nplaced = placeB(true);",
+      evaluations: 1,
+      loaded: true,
+      calls: [ownLoad("r.cjs", 1)],
+    },
+    {
+      name: "a module user code made, not marked loaded and placed before the import",
+      prepare: () => "require(id);\nplaced = placeB(false);",
+      evaluations: 1,
+      loaded: false,
+      calls: [ownLoad("r.cjs", 1)],
+    },
+    {
+      name: "a module user code made, marked loaded and placed over the load's own while the hook's answer is pending",
+      prepare: () => "require(id);",
+      during: "placed = placeB(true);",
+      evaluations: 1,
+      loaded: true,
+      calls: [ownLoad("r.cjs", 1)],
+    },
+    {
+      name: "a module user code made, not marked loaded and placed over the load's own while the hook's answer is pending",
+      prepare: () => "require(id);",
+      during: "placed = placeB(false);",
+      evaluations: 1,
+      loaded: false,
+      calls: [ownLoad("r.cjs", 1)],
+    },
+    {
+      name: "a module user code made and placed after the load's own was deleted, while the hook's answer is pending",
+      prepare: () => "require(id);\ndelete require.cache[id];",
+      during: "placed = placeB(true);",
+      evaluations: 1,
+      loaded: true,
+      calls: [ownLoad("r.cjs", 1), ownLoad("r.cjs", 2, "object")],
+    },
+    {
+      name: "another key's require-made module moved under the key after the load's own was deleted, while the hook's answer is pending",
+      prepare: () => "require(id);\nrequire(otherId);\ndelete require.cache[id];",
+      during: "placed = require.cache[otherId];\nrequire.cache[id] = placed;",
+      evaluations: 1,
+      loaded: true,
+      calls: [ownLoad("r.cjs", 1), ownLoad("o.cjs", 1), ownLoad("r.cjs", 2, "object")],
+    },
+    {
+      name: "the load's first module put back after the key was deleted and a second require made another",
+      prepare: () =>
+        "require(id);\nconst first = require.cache[id];\ndelete require.cache[id];\nrequire(id);\nplaced = first;\nrequire.cache[id] = first;",
+      evaluations: 2,
+      loaded: true,
+      calls: [ownLoad("r.cjs", 1), ownLoad("r.cjs", 2)],
+    },
+    {
+      name: "another key's require-made module that an import's matching exports adopted, deleted and put back",
+      prepare: () =>
+        "require(otherId);\nplaced = require.cache[otherId];\nrequire.cache[id] = placed;\nawait import(id);\ndelete require.cache[id];\nrequire.cache[id] = placed;",
+      table: 'key => ({ loader: "commonjs", exports: key === id ? require.cache[id].exports : evaluate(key.split("?")[0]) })',
+      evaluations: 0,
+      loaded: true,
+      calls: [ownLoad("o.cjs", 1), ownLoad("r.cjs", 1)],
+    },
+    {
+      name: "a makeModuleRecord record, marked loaded and placed (the twin places a module user code made)",
+      prepare: cap =>
+        cap
+          ? "placed = makeModuleRecord(id, null);\nplaced.exports = { stale: true };\nplaced.loaded = true;\nrequire.cache[id] = placed;"
+          : "placed = placeB(true);",
+      evaluations: 0,
+      loaded: true,
+      calls: [],
+    },
+  ];
+  const child = (cap: boolean, c: OtherModuleCase) => `
+    import Module, { createRequire } from "node:module";
+    import { report } from "./observe.mjs";
+    import { decide, hookPaths, outcome } from "./hook.mjs";
+    ${cap ? 'import { makeModuleRecord } from "bun:loader";\nimport { calls, evaluate, register } from "./own-table.mjs";' : ""}
+    const require = createRequire(import.meta.url);
+    const query = ${JSON.stringify(cap ? `?${Q}` : "")};
+    const path = import.meta.dir + "/r.cjs";
+    const id = path + query;
+    const otherId = import.meta.dir + "/o.cjs" + query;
+    ${cap ? `register(${c.table ?? ""});` : ""}
+    let placed = null;
+    const placeB = loaded => {
+      const B = new Module(id);
+      B.filename = path;
+      B.exports = { stale: true };
+      B.loaded = loaded;
+      require.cache[id] = B;
+      return B;
+    };
+    ${c.prepare(cap)}
+    const entered = Promise.withResolvers();
+    const answer = Promise.withResolvers();
+    decide(() => {
+      entered.resolve();
+      return ${c.during ? "answer.promise" : '{ loader: "object", exports: { from: "hook" } }'};
+    });
+    const request = outcome(import(id));
+    ${c.during ? `await entered.promise;\n${c.during}\nanswer.resolve({ loader: "object", exports: { from: "hook" } });` : ""}
+    const result = await request;
+    report({
+      names: result.names ?? null,
+      from: result.from ?? null,
+      error: result.error ?? null,
+      hookCalls: hookPaths.length,
+      evaluations: globalThis.evaluations ?? 0,
+      cacheIsPlaced: require.cache[id] === placed,
+      placedLoaded: placed?.loaded ?? null,
+      ${cap ? "calls," : ""}
+    });
+  `;
+  for (const c of cases) {
+    test(`${c.name}: the hook's module answers and the placed module stays, as in Bun`, async () => {
+      const result = await pair({ ...ownFiles, "twin.mjs": child(false, c), "cap.mjs": child(true, c) });
+      const expected = {
+        names: ["from"],
+        from: "hook",
+        error: null,
+        hookCalls: 1,
+        evaluations: c.evaluations,
+        cacheIsPlaced: true,
+        placedLoaded: c.loaded,
+      };
+      const twin = result.twin();
+      expect(twin.record).toEqual(expected);
+      const cap = result.cap();
+      const { calls, ...got } = cap.record;
+      expect(got).toEqual(expected);
+      expect(calls).toEqual(c.calls);
+      expect({ stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    });
+  }
+});
+
+// Where the record is the load's current own module, the hook still runs and its errors fail the import, but the record
+// answers and no table is asked; Bun's own import, which has no load, gets the hook's module.
+describe.concurrent("a made key's hook-decided import of the load's current own CommonJS module", () => {
+  const hooks = {
+    "an object answer": {
+      answer: '({ loader: "object", exports: { from: "hook" } })',
+      native: { names: ["from"], from: "hook", error: null },
+    },
+    "ES module text": {
+      answer: `({ contents: 'export const from = "hook";', loader: "js" })`,
+      native: { names: ["from"], from: "hook", error: null },
+    },
+    "a throw": {
+      answer: '(() => { throw new Error("hook threw"); })()',
+      native: { names: null, from: null, error: { name: "Error", message: "hook threw" } },
+    },
+  } as const;
+  type OwnRecordCase = {
+    name: string;
+    prepare: (cap: boolean) => string;
+    evaluations: number;
+    hooks: (keyof typeof hooks)[];
+  };
+  const cases: OwnRecordCase[] = [
+    {
+      name: "the record of a require that no hook decided",
+      prepare: () => "require(id);\nown = require.cache[id];",
+      evaluations: 1,
+      hooks: ["an object answer", "ES module text", "a throw"],
+    },
+    {
+      name: "that record deleted from require.cache and put back",
+      prepare: () => "require(id);\nown = require.cache[id];\ndelete require.cache[id];\nrequire.cache[id] = own;",
+      evaluations: 1,
+      hooks: ["an object answer"],
+    },
+    {
+      name: "that record after makeModuleRecord made a record of the key that it did not place",
+      prepare: cap => `require(id);\nown = require.cache[id];${cap ? "\nmakeModuleRecord(id, null);" : ""}`,
+      evaluations: 1,
+      hooks: ["an object answer"],
+    },
+    {
+      name: "the record of Bun's own require of the key once the load was dropped and the key deleted",
+      prepare: cap =>
+        `require(id);\n${cap ? "drop();\n" : ""}delete require.cache[id];\nrequire(id);\nown = require.cache[id];`,
+      evaluations: 2,
+      hooks: ["an object answer"],
+    },
+    {
+      name: "the record of Bun's own import of the key once the load was dropped and the key deleted, deleted and put back",
+      prepare: cap =>
+        `require(id);\n${cap ? "drop();\n" : ""}delete require.cache[id];\nawait import(id);\nown = require.cache[id];\ndelete require.cache[id];\nrequire.cache[id] = own;`,
+      evaluations: 2,
+      hooks: ["an object answer"],
+    },
+  ];
+  const child = (cap: boolean, prepare: string, answer: string) => `
+    import { createRequire } from "node:module";
+    import { report } from "./observe.mjs";
+    import { decide, hookPaths, outcome } from "./hook.mjs";
+    ${cap ? 'import { makeModuleRecord } from "bun:loader";\nimport { calls, register } from "./own-table.mjs";' : ""}
+    const require = createRequire(import.meta.url);
+    const path = import.meta.dir + "/r.cjs";
+    const id = path + ${JSON.stringify(cap ? `?${Q}` : "")};
+    ${cap ? "const drop = register();" : ""}
+    let own = null;
+    ${prepare}
+    decide(() => ${answer});
+    const result = await outcome(import(id));
+    report({
+      names: result.names ?? null,
+      from: result.from ?? null,
+      error: result.error ?? null,
+      ownDefault: result.value !== undefined && result.value === own?.exports,
+      ownStays: require.cache[id] === own,
+      hookCalls: hookPaths.length,
+      evaluations: globalThis.evaluations ?? 0,
+      ${cap ? "calls," : ""}
+    });
+  `;
+  for (const c of cases) {
+    for (const hookName of c.hooks) {
+      test(`${c.name}, ${hookName}: the record answers the import, or the hook's error fails it, and no table is asked`, async () => {
+        const hook = hooks[hookName];
+        const result = await pair({
+          ...ownFiles,
+          "twin.mjs": child(false, c.prepare(false), hook.answer),
+          "cap.mjs": child(true, c.prepare(true), hook.answer),
+        });
+        const shared = { hookCalls: 1, evaluations: c.evaluations, ownStays: true };
+        const twin = result.twin();
+        expect(twin.record).toEqual({ ...hook.native, ownDefault: false, ...shared });
+        const cap = result.cap();
+        const { calls, ...got } = cap.record;
+        expect(got).toEqual(
+          hook.native.error
+            ? { ...hook.native, ownDefault: false, ...shared }
+            : { names: ["default", "from", "run"], from: "file", error: null, ownDefault: true, ...shared },
+        );
+        expect(calls).toEqual([ownLoad("r.cjs", 1)]);
+        expect({ stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+        expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      });
+    }
+  }
+
+  test("the record that a require binding a waiting import of a made data key read once the load was dropped, deleted and put back, with an object answer: the record answers the import", async () => {
+    const child = (cap: boolean) => `
+      import { createRequire } from "node:module";
+      import { report } from "./observe.mjs";
+      import { dFilter, decide, hookPaths, outcome } from "./hook.mjs";
+      ${cap ? 'import { runText } from "bun:loader";\nimport { calls, register } from "./own-table.mjs";' : ""}
+      const require = createRequire(import.meta.url);
+      const id = import.meta.dir + "/d.json" + ${JSON.stringify(cap ? `?${Q}` : "")};
+      ${cap ? "const drop = register(() => null);\nrunText(id, 1);" : ""}
+      const entered = Promise.withResolvers();
+      const settle = Promise.withResolvers();
+      Bun.plugin({
+        name: "pending hook",
+        setup(build) {
+          build.onLoad({ filter: dFilter }, () => {
+            entered.resolve();
+            return settle.promise;
+          });
+        },
+      });
+      const importing = import("./parent-${cap ? "cap" : "twin"}.mjs").catch(() => null);
+      await entered.promise;
+      Bun.plugin.clearAll();
+      ${cap ? "drop();" : ""}
+      require(id);
+      settle.resolve({ loader: "object", exports: { from: "pending" } });
+      await importing;
+      const own = require.cache[id];
+      delete require.cache[id];
+      require.cache[id] = own;
+      decide(() => ({ loader: "object", exports: { from: "hook" } }), dFilter);
+      const result = await outcome(import(id));
+      report({
+        names: result.names ?? null,
+        from: result.from ?? null,
+        error: result.error ?? null,
+        ownDefault: result.value !== undefined && result.value === own?.exports,
+        hookCalls: hookPaths.length,
+        ${cap ? "calls," : ""}
+      });
+    `;
+    const result = await pair({
+      "d.json": `{ "d": 1 }\n`,
+      "parent-twin.mjs": `import value from "./d.json";\nexport { value };\n`,
+      "parent-cap.mjs": `import value from "./d.json?${Q}";\nexport { value };\n`,
+      "hook.mjs": ownHook,
+      "own-table.mjs": ownTable,
+      "twin.mjs": child(false),
+      "cap.mjs": child(true),
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({
+      names: ["from"],
+      from: "hook",
+      error: null,
+      ownDefault: false,
+      hookCalls: 1,
+    });
+    const cap = result.cap();
+    const { calls, ...got } = cap.record;
+    expect(got).toEqual({ names: ["d", "default"], from: null, error: null, ownDefault: true, hookCalls: 1 });
+    expect(calls).toEqual([]);
+    expect({ stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  });
+});
+
+// A request of a made key while the load's own require fills its record meets that record: the require's own fetch,
+// an owned direct step and an owned supplier's step record it as soon as they know that no hook decided, before `load`,
+// its answer's validation, `table.compiled`, a handler or the body runs. A deciding hook is asked for its errors, then
+// a record whose body has not run fails with Bun's error, and a running body's record answers with its exports so far.
+const windowFiles = {
+  "r.cjs": `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\nmodule.exports = { early: true };\nglobalThis.atBody?.(module);\n`,
+  "importer.mjs": `import * as ns from "./r.cjs?${Q}";\nexport const names = Object.keys(ns).sort();\nexport const from = ns.from ?? null;\nexport const value = ns.default;\n`,
+  "owner.cjs": "exports.require = require;\nexports.module = module;\n",
+  "hook.mjs": ownHook,
+  "own-table.mjs": ownTable,
+};
+const windowChild = (setup: string) => `
+  import { createRequire } from "node:module";
+  import * as loader from "bun:loader";
+  import { report } from "./observe.mjs";
+  import { decide, failure, hookPaths, rFilter } from "./hook.mjs";
+  import { calls, evaluate, register } from "./own-table.mjs";
+  const require = createRequire(import.meta.url);
+  const path = import.meta.dir + "/r.cjs";
+  const id = path + "?${Q}";
+  let seen = null;
+  let asks = 0;
+  const importKey = module => {
+    try {
+      const imported = require("./importer.mjs");
+      seen = { names: imported.names, from: imported.from, own: module ? imported.value === module.exports : null };
+    } catch (error) {
+      seen = failure(error);
+    }
+  };
+  globalThis.atWindow = module => {
+    if (seen) return;
+    decide(() => ({ loader: "object", exports: { from: "hook" } }));
+    importKey(module);
+    Bun.plugin.clearAll();
+  };
+  const owned = step => {
+    const native = createRequire(import.meta.dir + "/entry.mjs");
+    const owner = native("./owner.cjs");
+    register(() => null, specifier => (specifier === "./r.cjs" ? { key: id } : null));
+    return loader.requireWithOwner(import.meta.dir + "/owner.cjs?${Q}", owner.require, "./r.cjs", (key, load) => load.requireUnderKey(key, step));
+  };
+  let request = null;
+  try {
+    ${setup}
+  } catch (error) {
+    request = failure(error);
+  }
+  report({ seen, request, hookCalls: hookPaths.length + asks, calls });
+`;
+
+describe.concurrent("a made key's hook-decided import while the load's own require fills its record", () => {
+  const unfilled = { error: { name: "Error", message: "Failed to evaluate module" } };
+  const running = { names: ["default", "early"], from: null, own: true };
+  const body = "module.exports = { early: true };\nglobalThis.atWindow(module);";
+  const cases = [
+    {
+      name: "inside table.load",
+      setup: `register(() => {\nglobalThis.atWindow(null);\nreturn { loader: "commonjs", exports: evaluate(path) };\n});\nloader.runText(id, 1);\nrequire(id);`,
+      seen: unfilled,
+      calls: [ownLoad("r.cjs", 1)],
+    },
+    {
+      name: "inside the validation of load's answer",
+      setup: `register(() => ({\nget loader() {\nglobalThis.atWindow(null);\nreturn "commonjs";\n},\nexports: evaluate(path),\n}));\nloader.runText(id, 1);\nrequire(id);`,
+      seen: unfilled,
+      calls: [ownLoad("r.cjs", 1)],
+    },
+    {
+      name: "inside table.compiled",
+      setup: "register(() => null);\nglobalThis.atCompiled = () => globalThis.atWindow(null);\nloader.runText(id, 1);\nrequire(id);",
+      seen: unfilled,
+      calls: [ownLoad("r.cjs", 1), { fn: "compiled", key: `<dir>/r.cjs?${Q}`, text: 1 }],
+    },
+    {
+      name: "inside the running body",
+      setup: "register(() => null);\nglobalThis.atBody = module => globalThis.atWindow(module);\nloader.runText(id, 1);\nrequire(id);",
+      seen: running,
+      calls: [ownLoad("r.cjs", 1), { fn: "compiled", key: `<dir>/r.cjs?${Q}`, text: 1 }],
+    },
+    {
+      name: "inside the handler of an owned direct step",
+      setup: "owned({ handler(module) {\nglobalThis.atWindow(null);\nmodule.exports = { handled: true };\n} });",
+      seen: unfilled,
+      calls: [],
+    },
+    {
+      name: "inside the body of an owned direct step's evaluate",
+      setup: `owned({ loader: "js", evaluate: module => () => {\n${body}\n} });`,
+      seen: running,
+      calls: [],
+    },
+    {
+      name: "inside the body of an owned supplier step's evaluate",
+      setup: `owned(() => ({ loader: "js", evaluate: module => () => {\n${body}\n} }));`,
+      seen: running,
+      calls: [],
+    },
+  ];
+  for (const c of cases) {
+    test(`${c.name}: the import meets the require's record as the key's own`, async () => {
+      const cap = await capAlone({ ...windowFiles, "cap.mjs": windowChild(c.setup) });
+      expect(cap.record).toEqual({ seen: c.seen, request: null, hookCalls: 1, calls: c.calls });
+      expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    });
+  }
+});
+
+// Until a require's own decision is known, its placed record is not yet the load's own: an import of the key from the
+// require's own user hook, or from an owned supplier before it gives its step, gets the deciding hook's module, and no
+// table is asked for it.
+describe.concurrent("a made key's hook-decided import before the load's own require knows its decision", () => {
+  const hooked = { names: ["from"], from: "hook", own: null };
+  test("inside an owned supplier, before it gives its step: the hook's module answers", async () => {
+    const cap = await capAlone({
+      ...windowFiles,
+      "cap.mjs": windowChild(
+        'owned(() => {\nglobalThis.atWindow(null);\nreturn { loader: "js", evaluate: module => () => {\nmodule.exports = { late: true };\n} };\n});',
+      ),
+    });
+    const { request, ...got } = cap.record;
+    expect(got).toEqual({ seen: hooked, hookCalls: 1, calls: [] });
+    expect(cap.exitCode).toBe(0);
+  });
+  test("inside the require's own user hook, which then decides the require: the hook's module answers", async () => {
+    const cap = await capAlone({
+      ...windowFiles,
+      "cap.mjs": windowChild(`register();
+loader.runText(id, 1);
+Bun.plugin({
+  name: "acquiring hook",
+  setup(build) {
+    build.onLoad({ filter: rFilter }, () => {
+      asks++;
+      if (asks === 1) importKey(null);
+      return { loader: "object", exports: { from: "hook" } };
+    });
+  },
+});
+require(id);`),
+    });
+    const { request, ...got } = cap.record;
+    expect(got).toEqual({ seen: hooked, hookCalls: 2, calls: [ownLoad("r.cjs", 1, "object")] });
+    expect(cap.exitCode).toBe(0);
+  });
+});
+
+// A module that failed and left Bun's require cache stops being the load's current own module (loader.d.ts
+// registerLoad), also where user code kept it and puts it back: a made key's hook-decided import then gets the hook's
+// module and the module stays, as in Bun. Bun's own require and import of a CommonJS body that throws, a require of an
+// ES module whose body throws, and an owned require whose loadKey throws each remove the module.
+const failedFiles = {
+  "t.cjs": `globalThis.saved = module;\nif (!globalThis.threw) {\n  globalThis.threw = true;\n  throw new Error("body threw");\n}\nmodule.exports = { from: "file" };\n`,
+  "t.mjs": `globalThis.atESBody?.();\nthrow new Error("body threw");\n`,
+  "hook.mjs": ownHook,
+  "own-table.mjs": ownTable,
+};
+describe.concurrent("a made key's hook-decided import of a failed module put back in Bun's require cache", () => {
+  const cases = [
+    { name: "a require whose CommonJS body threw", file: "t.cjs", fail: "require(id);" },
+    { name: "an import whose CommonJS body threw while Bun made its record", file: "t.cjs", fail: "await import(id);" },
+    { name: "a require of an ES module whose body threw", file: "t.mjs", fail: "require(id);" },
+  ];
+  const child = (cap: boolean, file: string, fail: string) => `
+    import { createRequire } from "node:module";
+    import { report } from "./observe.mjs";
+    import { decide, hookPaths, outcome, tFilter } from "./hook.mjs";
+    ${cap ? 'import { runText } from "bun:loader";\nimport { register } from "./own-table.mjs";' : ""}
+    const require = createRequire(import.meta.url);
+    const id = import.meta.dir + ${JSON.stringify(`/${file}${cap ? `?${Q}` : ""}`)};
+    ${cap ? "register(() => null);\nrunText(id, 1);" : ""}
+    globalThis.atESBody = () => {
+      globalThis.saved = require.cache[id];
+    };
+    let failure = null;
+    try {
+      ${fail}
+    } catch (error) {
+      failure = error.message;
+    }
+    const saved = globalThis.saved;
+    delete require.cache[id];
+    require.cache[id] = saved;
+    decide(() => ({ loader: "object", exports: { from: "hook" } }), tFilter);
+    const result = await outcome(import(id));
+    report({
+      failure,
+      kept: !!saved,
+      names: result.names ?? null,
+      from: result.from ?? null,
+      error: result.error ?? null,
+      savedStays: require.cache[id] === saved,
+      hookCalls: hookPaths.length,
+    });
+  `;
+  const expected = {
+    failure: "body threw",
+    kept: true,
+    names: ["from"],
+    from: "hook",
+    error: null,
+    savedStays: true,
+    hookCalls: 1,
+  };
+  for (const c of cases) {
+    test(`${c.name}: the hook's module answers and the module stays, as in Bun`, async () => {
+      const result = await pair({
+        ...failedFiles,
+        "twin.mjs": child(false, c.file, c.fail),
+        "cap.mjs": child(true, c.file, c.fail),
+      });
+      const twin = result.twin();
+      expect(twin.record).toEqual(expected);
+      const cap = result.cap();
+      expect(cap.record).toEqual(expected);
+      expect({ stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    });
+  }
+
+  test("an owned require whose loadKey threw after a nested owned require of the key placed its module: the hook's module answers and the module stays", async () => {
+    const cap = await capAlone({
+      ...failedFiles,
+      "r.cjs": ownFiles["r.cjs"],
+      "owner.cjs": "exports.require = require;\nexports.module = module;\n",
+      "cap.mjs": `
+        import { createRequire } from "node:module";
+        import { requireWithOwner } from "bun:loader";
+        import { report } from "./observe.mjs";
+        import { decide, hookPaths, outcome } from "./hook.mjs";
+        import { register } from "./own-table.mjs";
+        const require = createRequire(import.meta.url);
+        const id = import.meta.dir + "/r.cjs?${Q}";
+        const ownerId = import.meta.dir + "/owner.cjs?${Q}";
+        const owner = createRequire(import.meta.dir + "/entry.mjs")("./owner.cjs");
+        register(() => null, specifier => (specifier === "./r.cjs" ? { key: id } : null));
+        let saved = null;
+        let failure = null;
+        try {
+          requireWithOwner(ownerId, owner.require, "./r.cjs", () => {
+            requireWithOwner(ownerId, owner.require, "./r.cjs", () => ({ nested: true }));
+            saved = require.cache[id];
+            throw new Error("loadKey threw");
+          });
+        } catch (error) {
+          failure = error.message;
+        }
+        const removed = !(id in require.cache);
+        require.cache[id] = saved;
+        decide(() => ({ loader: "object", exports: { from: "hook" } }));
+        const result = await outcome(import(id));
+        report({
+          failure,
+          nested: saved?.exports?.nested ?? null,
+          removed,
+          names: result.names ?? null,
+          from: result.from ?? null,
+          error: result.error ?? null,
+          savedStays: require.cache[id] === saved,
+          hookCalls: hookPaths.length,
+        });
+      `,
+    });
+    expect(cap.record).toEqual({
+      failure: "loadKey threw",
+      nested: true,
+      removed: true,
+      names: ["from"],
+      from: "hook",
+      error: null,
+      savedStays: true,
+      hookCalls: 1,
+    });
+    expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  });
+});
+
+// With no hook, an import of a made key whose cache holds a record that is not the load's own reads the file for
+// itself, as Bun's own import does: an ES module file gets its own module, and the record that a hook's answer to a
+// `require` placed stays in the cache.
+test.concurrent("a made key's import with no hook of an .mjs file whose key holds the CommonJS record that a hook's object answer to a require placed: Bun's own read gives the file's ES module, as in Bun", async () => {
+  const child = (cap: boolean) => `
+    import { createRequire } from "node:module";
+    import { report } from "./observe.mjs";
+    import { decide, hookPaths, outcome, tFilter } from "./hook.mjs";
+    ${cap ? 'import { runText } from "bun:loader";\nimport { calls, register } from "./own-table.mjs";' : ""}
+    const require = createRequire(import.meta.url);
+    const id = import.meta.dir + ${JSON.stringify(`/t.mjs${cap ? `?${Q}` : ""}`)};
+    ${cap ? "register(() => null);\nrunText(id, 1);" : ""}
+    decide(() => ({ loader: "object", exports: { __esModule: true, default: { decided: true } } }), tFilter);
+    const required = require(id);
+    const placed = require.cache[id];
+    Bun.plugin.clearAll();
+    const result = await outcome(import(id));
+    report({
+      required,
+      placedLoaded: placed?.loaded ?? null,
+      names: result.names ?? null,
+      value: result.value ?? null,
+      error: result.error ?? null,
+      valueIsRequired: result.value === required,
+      placedStays: require.cache[id] === placed,
+      hookCalls: hookPaths.length,
+      ${cap ? "calls," : ""}
+    });
+  `;
+  const result = await pair({
+    "t.mjs": `export default { from: "file" };\n`,
+    "hook.mjs": ownHook,
+    "own-table.mjs": ownTable,
+    "twin.mjs": child(false),
+    "cap.mjs": child(true),
+  });
+  const expected = {
+    required: { decided: true },
+    placedLoaded: true,
+    names: ["default"],
+    value: { from: "file" },
+    error: null,
+    valueIsRequired: false,
+    placedStays: true,
+    hookCalls: 1,
+  };
+  const twin = result.twin();
+  expect(twin.record).toEqual(expected);
+  const cap = result.cap();
+  const { calls, ...got } = cap.record;
+  expect(got).toEqual(expected);
+  expect(calls).toEqual([{ fn: "load", key: `<dir>/t.mjs?${Q}`, text: 1, user: "object" }]);
+  expect({ stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+});
+
 require("./hook-answer-matrix").rsMatrixCells();
 require("./hook-answer-matrix").rfMatrixCells(["cjs-answer"]);

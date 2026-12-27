@@ -590,6 +590,11 @@ public:
                 globalObject->requireMap()->remove(globalObject, key);
                 RETURN_IF_EXCEPTION(scope, );
             }
+            if (made) {
+                String keyString = key->value(globalObject);
+                RETURN_IF_EXCEPTION(scope, );
+                globalObject->m_loadTables.clearOwnModuleIf(keyString, made);
+            }
         }
         scope.throwException(globalObject, exception);
     }
@@ -822,11 +827,11 @@ static bool keepsOwnDecision(Zig::GlobalObject* globalObject, const KeyedFetch& 
     return !captured || captured != globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(globalObject->vm(), fetch.key), ScriptFetchParameters::Type::JavaScript);
 }
 
-// Contract (loader.d.ts TableAnswer): pre-table reuse follows native cache predicates. A take is a table's CommonJS
-// answer to a `require`, which makes a CommonJS module, so it selects the cache module, or Bun's own keyed read under
-// load's text number when the cache is empty, only for a fetch that no user hook decided; an import that a hook holds
-// takes its hook's answer. A made key's record that stands when a decided import settles answers, also once that
-// import's registry entry is gone: no plugin can remove the entry and leave the record.
+// Contract (loader.d.ts TableAnswer): pre-table reuse of a made key's record needs the load's current own module. A
+// take is a table's CommonJS answer to a `require`, which makes a CommonJS module, so it selects the cache module, or
+// Bun's own keyed read under load's text number when the cache is empty, only for a fetch that no user hook decided; an
+// import that a hook holds takes its hook's answer. The load's current own record that stands when a decided import
+// settles answers, also once that import's registry entry is gone: no plugin can remove the entry and leave the record.
 static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject, const KeyedFetch& fetch, const CheckedAnswer* decision, bool commonJSAnswer, bool* ownRead = nullptr)
 {
     if (fetch.require || fetch.binder)
@@ -855,7 +860,7 @@ static std::optional<JSValue> supersedingRecord(Zig::GlobalObject* globalObject,
     } else if (!commonJSAnswer && !fetch.refetchOwned && fetch.type.isNull() && globalObject->m_loadTables.isOwnedKey(fetch.key)) {
         auto* required = requiredCommonJSModule(globalObject, jsString(vm, fetch.key));
         RETURN_IF_EXCEPTION(scope, std::nullopt);
-        if (required && required->decidedUnmadeAt <= fetch.began && (decision || !readsFileForItself(required)))
+        if (required && required->decidedUnmadeAt <= fetch.began && globalObject->m_loadTables.isLoadsOwnModule(fetch.key, required) && (decision || !readsFileForItself(required)))
             superseding = JSValue(JSSourceCode::create(vm, requiredCommonJSModuleSource(fetch.key)));
     } else if (!commonJSAnswer && !fetch.refetchOwned && fetch.type.isNull() && !decision && fetch.placedBeforeFetch && !globalObject->m_loadTables.isOwnedKey(fetch.key)) {
         auto* required = requiredCommonJSModule(globalObject, jsString(vm, fetch.key));
@@ -945,6 +950,10 @@ static JSValue loadUnderTable(Zig::GlobalObject* globalObject, const KeyedFetch&
         auto* entry = globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(vm, fetch.key), ScriptFetchParameters::Type::JavaScript);
         globalObject->m_keyedFetchIndex->took(entry, fetch.key, order);
     }
+    // The table's own answer filled the target of a `require` that a user hook decided, which fetchKeyedSource did not
+    // record; without a decision that record already stands, and a nested require may have made a newer own module.
+    if (decision && target && served != decision && result == JSValue(target))
+        globalObject->m_loadTables.recordOwnModule(fetch.key, target);
     // A table's own answer installs the key's record, which every later request meets as a made key's; an answer
     // that Bun refuses or that does not compile installs none.
     auto* promise = result ? dynamicDowncast<JSPromise>(result) : nullptr;
@@ -1034,6 +1043,36 @@ void LoadTables::recordMadeKey(const String& key)
         m_madeKeys.add(key, static_cast<unsigned>(last));
     if (!m_virtualKeys.contains(key))
         m_ownedKeys.add(key);
+}
+
+void LoadTables::recordOwnModule(const String& key, JSCommonJSModule* module)
+{
+    if (!module)
+        return;
+    m_ownModules.set(key, JSC::Weak<JSCommonJSModule>(module));
+}
+
+void LoadTables::clearOwnModuleIf(const String& key, const JSCommonJSModule* module)
+{
+    auto own = m_ownModules.find(key);
+    if (own != m_ownModules.end() && own->value.get() == module)
+        m_ownModules.remove(own);
+}
+
+bool LoadTables::isLoadsOwnModule(const String& key, const JSCommonJSModule* record)
+{
+    if (!record)
+        return false;
+    auto own = m_ownModules.find(key);
+    if (own == m_ownModules.end())
+        return false;
+    auto* module = own->value.get();
+    // No weak handle owner removes the entry of a collected module, so a lookup that finds one drops it.
+    if (!module) {
+        m_ownModules.remove(own);
+        return false;
+    }
+    return module == record;
 }
 
 bool LoadTables::isFileKey(const String& key, std::span<const String> resolvingQueries) const
@@ -1249,19 +1288,21 @@ JSValue fetchRequiredRecord(Zig::GlobalObject* globalObject, JSString* specifier
     RETURN_IF_EXCEPTION(scope, {});
     if (!record)
         return {};
+    bool ownModule = globalObject->m_loadTables.isLoadsOwnModule(key, record);
     String path = madeKeyHookPath(globalObject, key, false, file);
     RETURN_IF_EXCEPTION(scope, {});
     UserHooksAnswer user = askUserHooks(globalObject, path, callFailure);
     RETURN_IF_EXCEPTION(scope, {});
-    // Where no hook answers, the import reads the file for itself for a record that is no answer for it
-    // (readsFileForItself), as Bun's own import does, so a CommonJS file binds that record and any other file gets a
-    // module of its own.
-    if (user.state == UserHooksAnswer::State::None && readsFileForItself(record)) {
+    // Where no hook answers, the import reads the file for itself, as Bun's own import does, for a record that is not
+    // the load's own and for the load's own record that is no answer for it (readsFileForItself): a CommonJS result
+    // takes the placed record, and any other file gets a module of its own.
+    if (user.state == UserHooksAnswer::State::None && (!ownModule || readsFileForItself(record))) {
         ownRead = true;
         return {};
     }
     if (user.state == UserHooksAnswer::State::Pending) {
-        // A pending or rejected answer of the user's hook is awaited, as Bun's own import awaits it.
+        // A pending or rejected answer of the user's hook is awaited, as Bun's own import awaits it; the record that
+        // the cache holds once it settles decides.
         auto* continuation = JSNativeStdFunction::create(vm, globalObject, 1, String(), [path, key, referrer = referrer->toWTFString(), file = WTF::move(file)](JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame) -> EncodedJSValue {
             auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
             auto& vm = globalObject->vm();
@@ -1270,8 +1311,19 @@ JSValue fetchRequiredRecord(Zig::GlobalObject* globalObject, JSString* specifier
             CheckedAnswer answer = settleUserHooks(globalObject, hookPath, callFrame->argument(0));
             RETURN_IF_EXCEPTION(scope, {});
             BunString referrerZ = Bun::toString(referrer);
-            serveForLiveRecord(globalObject, answer, key, &referrerZ, false);
+            JSValue served = serveForLiveRecord(globalObject, answer, key, &referrerZ, false);
             RETURN_IF_EXCEPTION(scope, {});
+            auto* current = requiredCommonJSModule(globalObject, jsString(vm, key));
+            RETURN_IF_EXCEPTION(scope, {});
+            if (!globalObject->m_loadTables.isLoadsOwnModule(key, current)) {
+                // A `require` that finished the import's entry while the hook waited gave the entry its record.
+                auto* entry = globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(vm, key), ScriptFetchParameters::Type::JavaScript);
+                if (entry && entry->status() > ModuleRegistryEntry::Status::Fetching) {
+                    auto* existing = entry->record();
+                    return JSValue::encode(existing ? JSValue(existing) : jsUndefined());
+                }
+                return JSValue::encode(served);
+            }
             if (answer.checked.type == OnLoadResultTypeObject)
                 return JSValue::encode(requiredCommonJSModuleSourceReadingAnswer(globalObject, key, answer.checked.value.object.getObject()));
             return JSValue::encode(JSSourceCode::create(vm, requiredCommonJSModuleSource(key)));
@@ -1288,8 +1340,10 @@ JSValue fetchRequiredRecord(Zig::GlobalObject* globalObject, JSString* specifier
         RELEASE_AND_RETURN(scope, JSPromise::resolvedPromise(globalObject, loaded));
     }
     if (user.settled) {
-        serveForLiveRecord(globalObject, *user.settled, key, referrer, false);
+        JSValue served = serveForLiveRecord(globalObject, *user.settled, key, referrer, false);
         RETURN_IF_EXCEPTION(scope, {});
+        if (!ownModule)
+            return served;
         // Bun's own import reads an object answer's exports when it makes that answer's module record; here the
         // bridge's record stands in for it, so the bridge reads them when it is made.
         if (user.settled->checked.type == OnLoadResultTypeObject)
@@ -2051,6 +2105,9 @@ JSValue fetchKeyedSource(Zig::GlobalObject* globalObject, BunString* specifier, 
         RELEASE_AND_RETURN(scope, JSPromise::resolvedPromise(globalObject, loaded));
     }
     const CheckedAnswer* decision = user.settled ? &*user.settled : nullptr;
+    // Before `table.load` or any fill: an import from a callback or the body meets this record as the key's own.
+    if (!decision && fetch.type.isNull())
+        tables.recordOwnModule(key, target ? target : Bun::fileReadBinder(globalObject, fetch.binder));
     auto superseding = supersedingRecord(globalObject, fetch, decision, false);
     RETURN_IF_EXCEPTION(scope, {});
     if (superseding)

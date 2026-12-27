@@ -185,12 +185,24 @@ public:
     bool isVirtualKey(const WTF::String& key) const { return m_virtualKeys.contains(key); }
     // Every key that a load made (recordMadeKey), but one that Bun's own virtual-module path already serves, kept for
     // the realm, also once no live load holds its query: Bun's own virtual-module path never serves such a key, and
-    // while Bun's require cache or the module loader holds the record that a request of the key made, every later
-    // untyped request gets that record and no table is asked about it (fetchRequiredRecord, requireImportedRecord),
-    // since a table's answer could make a second module of the key; an import that nothing answered reads the file for
-    // itself instead (fetchRequiredRecord's `ownRead`).
+    // while the module loader holds the key's record, or Bun's require cache holds the load's current own CommonJS
+    // module of the key (isLoadsOwnModule), every later untyped request gets that record and no table is asked about
+    // it (fetchRequiredRecord, requireImportedRecord), since a table's answer could make a second module of the key;
+    // an import that nothing answered reads the file for itself instead (fetchRequiredRecord's `ownRead`).
     bool hasOwnedKeys() const { return !m_ownedKeys.isEmpty(); }
     bool isOwnedKey(const WTF::String& key) const { return m_ownedKeys.contains(key); }
+    // The load's current own CommonJS module of `key`: the latest module that Bun published for the key, the record
+    // of the key's latest untyped `require` that no hook decided, before anything fills it, or a `require` target that
+    // the table's own answer filled. A module adopted from the cache, made or moved there by user code, filled by a
+    // user hook's answer, or returned by makeModuleRecord never becomes one, and a later own module replaces it;
+    // deleting it from the cache and putting it back keeps it. A producer with a table's provenance records before the
+    // key is made, as serveAnswer fills a module before loadUnderTable records the key; one without it records only
+    // for a made key. A module that failed and left the require cache stops being own.
+    void recordOwnModule(const WTF::String& key, JSCommonJSModule*);
+    void clearOwnModuleIf(const WTF::String& key, const JSCommonJSModule*);
+    // fetchRequiredRecord's and supersedingRecord's one identity test: whether `record`, a module that Bun's require
+    // cache holds for `key`, is the load's current own module of the key.
+    bool isLoadsOwnModule(const WTF::String& key, const JSCommonJSModule* record);
 
     // requireStep keeps its read of a decision with the step it gives, under this private name, in a cell of this
     // structure, for requireUnderKey (BunLoaderUserLoadHooks.cpp).
@@ -228,6 +240,7 @@ private:
     // that its first require made.
     WTF::HashSet<WTF::String> m_virtualKeys;
     WTF::HashSet<WTF::String> m_ownedKeys;
+    WTF::HashMap<WTF::String, JSC::Weak<JSCommonJSModule>> m_ownModules;
     JSC::PrivateName m_stepReadName { JSC::PrivateName::PrivateSymbol, "stepRead"_s };
     JSC::WriteBarrier<JSC::Structure> m_stepReadStructure;
     JSC::WriteBarrier<JSC::Structure> m_bodyThrewStructure;
@@ -346,21 +359,25 @@ private:
 bool servesVirtualModule(Zig::GlobalObject*, const WTF::String& key);
 
 // fetchESMSourceCode, before any table, for an untyped request of `key`, a key that a load made
-// (LoadTables::isOwnedKey): while Bun's require cache holds the CommonJS record that a `require` made for it, the
-// source that binds the request to that record, or a promise of it while a user hook's answer is pending; the empty
-// value when the cache holds no such record. No table is asked. File hooks use the resolved file while a live load
-// holds the query and keep the key itself with none. Their settled answer keeps native import handling: a throw, a
-// rejected answer, one that Bun refuses or code that does not compile fails the request, as it fails Bun's own load;
-// otherwise the record answers. A bodyless record not marked loaded fails with Bun's error; only a record Bun's
-// own require placed stays in its require cache. An object answer's exports are read when the
-// request's module record is made, as Bun's own import reads them, so a getter's error fails that record and the key
-// keeps it, as natively (requiredCommonJSModuleSourceReadingAnswer). `referrer` is the importer, as Bun's own import
-// passes it. Where nothing answered, no hook deciding the import and the record being Bun's own read of the file
+// (LoadTables::isOwnedKey), while Bun's require cache holds a CommonJS record for it; the empty value when the cache
+// holds none. No table is asked. File hooks use the resolved file while a live load holds the query and keep the key
+// itself with none. Where the record is the load's current own module (LoadTables::isLoadsOwnModule), the source binds
+// the request to that record, or a promise of it while a user hook's answer is pending, and the hook's settled answer
+// keeps native import handling: a throw, a rejected answer, one that Bun refuses or code that does not compile fails
+// the request, as it fails Bun's own load; otherwise the record answers. A bodyless record not marked loaded fails
+// with Bun's error; only a record Bun's own require placed stays in its require cache. An object answer's exports are
+// read when the request's module record is made, as Bun's own import reads them, so a getter's error fails that record
+// and the key keeps it, as natively (requiredCommonJSModuleSourceReadingAnswer). Any other record, such as one that
+// user code made, moved or let an answer adopt, follows Bun's own order: a hook's answer is the request's own module
+// and the record stays in the cache, and with no hook the import reads the file for itself (`ownRead`). A pending
+// answer looks at the record that the cache holds when it settles. `referrer` is the importer, as Bun's own import
+// passes it. Where nothing answered, no hook deciding the import, `ownRead` is set and the empty value given for a
+// record that is not the load's current own module, and for an own record that is Bun's own read of the file
 // (JSCommonJSModule::fromOwnRead), one that Bun's own `require` placed and that neither ran a body nor got a text or
-// exports from Bun (hasNoBody), such as one that its `require` has not filled yet, or one that is not marked loaded and
-// holds no text, `ownRead` is set and the empty value given: the import reads the file for itself and asks no table,
-// as Bun's own import of the file does, so a CommonJS result binds the record, which fails the import where it is not
-// marked loaded and holds no text, and any other result is the import's own module.
+// exports from Bun (hasNoBody), such as one that its `require` has not filled yet, or one that is not marked loaded
+// and holds no text: the import reads the file for itself and asks no table, as Bun's own import of the file does, so a
+// CommonJS result binds the record, which fails the import where it is not marked loaded and holds no text, and any
+// other result is the import's own module.
 JSC::JSValue fetchRequiredRecord(Zig::GlobalObject*, JSC::JSString* specifier, const WTF::String& key, BunString* referrer, bool& ownRead, std::optional<ResolvedFile>&, HookCallFailure* = nullptr);
 
 // A nonempty result completes the require or binds its JavaScript entry; an acquired decision is never replayed.
@@ -392,6 +409,9 @@ void refusePendingRequire(Zig::GlobalObject*, JSC::JSPromise* answer, const WTF:
 // `binder` what Bun's own `require` keeps in its record, a CommonJS text (createCommonJSModule), a data value or a
 // replaced handler's exports (requireBinderTakes), reading the file first as Bun's own `require` does where that
 // `require` bound the entry without reading it (GlobalObject::requireBinderReads), and gives the entry anything else.
+// An untyped `require` that no hook decided records its `target`, or its `binder` where that fetch reads the file
+// (fileReadBinder), as the load's own module of the key (LoadTables::recordOwnModule) before `table.load` runs, so an
+// import from `load`, its answer's validation, `table.compiled` or the body meets that record as the key's.
 // An import's fetch gives a record of the key that supersedes it in place of its answer (supersedingRecord), or falls
 // back to Bun's own keyed read under load's text number when a qualifying take leaves an undecided import's cache
 // empty. For an untyped import of an unmade key with a non-require-placed JSCommonJSModule already in `require.cache`,

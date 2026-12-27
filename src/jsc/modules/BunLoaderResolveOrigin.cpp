@@ -470,9 +470,10 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
         (void)scope.tryClearException();
         JSValue entry = requireMap->get(globalObject, id);
         RETURN_IF_EXCEPTION(scope, {});
-        if (ownedEntry(entry)) {
+        if (auto* written = ownedEntry(entry)) {
             requireMap->remove(globalObject, id);
             RETURN_IF_EXCEPTION(scope, {});
+            tables.clearOwnModuleIf(resolved, written);
         }
         throwException(globalObject, scope, original.get());
         return {};
@@ -493,6 +494,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
         module->putDirect(vm, ownedEntryName, jsBoolean(true));
         requireMap->set(globalObject, id, module);
         RETURN_IF_EXCEPTION(scope, {});
+        tables.recordOwnModule(resolved, module);
     }
     if (!selected && syntheticDefault) {
         applyOwnedCommonJSChild(globalObject, syntheticDefault, parent, "completed-module"_s);

@@ -802,6 +802,14 @@ JSValue fetchCommonJSModule(
 
     bool wasModuleMock = false;
 
+    // Past every table, Bun's own require of a key that a load made fills its target as the load's own module of the
+    // key, also once the load is dropped (BunLoaderKeyedLoad.h LoadTables::recordOwnModule).
+    auto recordOwnTarget = [&] {
+        auto& tables = globalObject->m_loadTables;
+        if (!typeAttribute && !target->moduleGraph() && tables.hasOwnedKeys() && tables.isOwnedKey(specifierWtfString))
+            tables.recordOwnModule(specifierWtfString, target);
+    };
+
     // When "bun test" is enabled, allow users to override builtin modules
     // This is important for being able to trivially mock things like the filesystem.
     if (isBunTest) {
@@ -866,6 +874,7 @@ JSValue fetchCommonJSModule(
         // never give it its source); only ES modules go through the loader, which
         // fetches its own copy — this one is released with `res`.
         if (res->result.value.isCommonJSModule) {
+            recordOwnTarget();
             target->evaluate(globalObject, specifierWtfString, res->result.value);
             RETURN_IF_EXCEPTION(scope, {});
             RELEASE_AND_RETURN(scope, target);
@@ -933,6 +942,8 @@ JSValue fetchCommonJSModule(
             }
         }
     }
+
+    recordOwnTarget();
 
     bool hasAlreadyLoadedESMVersionSoWeShouldntTranspileItTwice = [&]() -> bool {
         auto* entry = loader->registryEntry(JSC::Identifier::fromString(vm, specifierWtfString));
@@ -1424,6 +1435,13 @@ static JSValue fetchESMSourceCodeBody(
                 BunLoader__transpileFile(globalObject, specifier, &*file, referrer, typeAttribute, BunLoaderTypeNone, &required, false, true);
             else
                 Bun__transpileFile(bunVM, globalObject, specifier, referrer, typeAttribute, &required, false, true, BunLoaderTypeNone);
+            // Only a require that no hook decided binds unread, so with no live table its record is the load's own
+            // module of a key that a load made (BunLoaderKeyedLoad.h LoadTables::recordOwnModule).
+            if (required.success && !graph && !typeAttribute && globalObject->m_loadTables.hasOwnedKeys()) {
+                String key = specifier->toWTFString();
+                if (globalObject->m_loadTables.isOwnedKey(key))
+                    globalObject->m_loadTables.recordOwnModule(key, binder);
+            }
             JSValue taken;
             if (!required.success)
                 throwException(scope, required.result.err, globalObject);

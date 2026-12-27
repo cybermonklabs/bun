@@ -942,6 +942,14 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
     bool requireReads = requireRecord && std::exchange(requireRecord->bindsUnread, false);
     bool hooksUnmatched = requireRecord && std::exchange(requireRecord->hooksUnmatched, false);
     bool decisionConsumed = requireRecord && std::exchange(requireRecord->decisionConsumed, false);
+    // CommonJS.ts require deletes the record that it passes apart from its requirer when this throws, so that failed
+    // record stops being the load's own module of the key; the other callers pass one module as both and remove it
+    // themselves (finishRequireWithError, requireUnderKey's rollback).
+    auto clearFailedOwn = WTF::makeScopeExit([&] {
+        auto* exception = scope.exception();
+        if (requireRecord && requireRecord != requirer && exception && !vm.isTerminationException(exception))
+            globalObject->m_loadTables.clearOwnModuleIf(keyString, requireRecord);
+    });
     JSC::JSModuleLoader* loader = Bun::moduleLoaderOf(globalObject, scope, requirer ? requirer->moduleGraph() : nullptr);
     RETURN_IF_EXCEPTION(scope, {});
     bool entryExistedBefore = false;

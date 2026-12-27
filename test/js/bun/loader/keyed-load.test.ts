@@ -6088,7 +6088,7 @@ console.log(JSON.stringify(out));
   const loadOfKey = { fn: "load", key: `<dir>/v.mjs?${Q}`, text: 1 };
 
   test.concurrent(
-    "(a) an import that began before the decision shares the module that a later import, which binds the record, already bound",
+    "(a) an import that began before the decision shares the module of a later import, whose own hook answers it once runText made the key, as in Bun",
     async () => {
       const { twin, cap } = await runBoth("a");
       expect(twin).toEqual({
@@ -6100,15 +6100,15 @@ console.log(JSON.stringify(out));
         hookCalls: ["<dir>/v.mjs", "<dir>/v.mjs", "<dir>/v.mjs"],
         tableCalls: [],
       });
-      // record-reuse: B, which began after the decision, binds the record of a key that runText made before B settled.
+      // A hook decided the require's record, so it is not the load's own (loader.d.ts, registerLoad): B, which began
+      // after that decision, asks load with its hook's answer once runText made the key, and A binds B's module.
       expect(cap).toEqual({
-        required: "answer[2].default",
-        importedB: "answer[2].default",
-        importedA: "answer[2].default",
-        sameNamespace: true,
-        evaluations: [],
-        hookCalls: ["<dir>/v.mjs", "<dir>/v.mjs", "<dir>/v.mjs"],
-        tableCalls: [loadOfKey],
+        ...twin,
+        tableCalls: [
+          loadOfKey,
+          { fn: "load", key: `<dir>/v.mjs?${Q}`, text: 2 },
+          { fn: "compiled", key: `<dir>/v.mjs?${Q}`, text: 2 },
+        ],
       });
     },
   );
@@ -6133,7 +6133,7 @@ console.log(JSON.stringify(out));
   );
 
   test.concurrent(
-    "(c) an import that began after a load made the key binds the hook-decided record, also once every table is dropped",
+    "(c) an import that began after a load made the key gets its hook's module, also once every table is dropped, as the hook-decided record is not the load's own",
     async () => {
       const { twin, cap } = await runBoth("c");
       expect(twin).toEqual({
@@ -6143,12 +6143,10 @@ console.log(JSON.stringify(out));
         hookCalls: ["<dir>/v.mjs", "<dir>/v.mjs"],
         tableCalls: [],
       });
-      // record-reuse: a load made the key before the import began, so the import binds the require's record
-      // (fetchRequiredRecord) with no table live, and the code that the hook answers about the key itself never runs.
+      // A hook decided the require's record, so it is not the load's own (loader.d.ts, registerLoad): with no table
+      // live, the hook asked about the key itself answers the import.
       expect(cap).toEqual({
         ...twin,
-        imported: "answer[1].default",
-        evaluations: [],
         hookCalls: ["<dir>/v.mjs", `<dir>/v.mjs?${Q}`],
         tableCalls: [loadOfKey],
       });
