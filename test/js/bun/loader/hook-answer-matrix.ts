@@ -13860,15 +13860,29 @@ export function oracleCatalog() {
         newObservationRequirements: ["The twin under the question-free layout: requests, user hooks, bodies, children, identities, unhandled rejections, exit code, signal and stderr. Its observation alone supplies the expectation; no retained twin or cap value stands for it."],
         provenance: "33e1c6b1 commit-1 oracle (spec v71 R1's eighth difference); repair-v6 sections 2.6 and 2.8 question-free twins with an explicit path map." });
     if (/^R11-(js|json)\/query-dir\/[^/]+\/none\//.test(cell.id))
-      changedNonRsCells.push({ family: "missing-file", id: cell.id,
-        reason: "Plain-path twin: Bun's own require of the written path in the ?-free layout, with the same extension handler, gives the handler call and the recorded child; only the child's name is the catalogued K, since native cannot load a real path holding ?.",
-        newObservationRequirements: ["The twin makes no native-key-request and calls the handler once, on the ?-free real path, and its owner records that child. Requests, user hooks, bodies, children, identities and unhandled rejections are compared through the path map."],
-        provenance: "7690eebc (the R11-js query-dir rows: a new plain-path twin with the same handler, by f97092c8's rule; the 9 query-dir rows' name is the catalogued K); 15659f19 (the R11-json query-dir twin with the user wrapper); 6d8798f1; member19-not-explained-67-same-k-evidence.tar.gz@v1." });
+      changedNonRsCells.push({
+        family: "missing-file",
+        id: cell.id,
+        reason:
+          "Plain-path twin: Bun's own require of the written path in the ?-free layout, with the same extension handler, gives the handler call and the recorded child; only the child's name is the catalogued K, since native cannot load a real path holding ?.",
+        newObservationRequirements: [
+          "The twin makes no native-key-request and calls the handler once, on the ?-free real path, and its owner records that child. Requests, user hooks, bodies, children, identities and unhandled rejections are compared through the path map.",
+        ],
+        provenance:
+          "7690eebc (the R11-js query-dir rows: a new plain-path twin with the same handler, by f97092c8's rule; the 9 query-dir rows' name is the catalogued K); 15659f19 (the R11-json query-dir twin with the user wrapper); 6d8798f1; member19-not-explained-67-same-k-evidence.tar.gz@v1.",
+      });
     if (cell.id.startsWith("R11-canonical/"))
-      changedNonRsCells.push({ family: "missing-file", id: cell.id,
-        reason: "Canonical saved-handler control: requireStep/requireUnderKey on the real-path key containing physical ?.",
-        newObservationRequirements: ["loadKeys canonical key; extension hook real-path filename; requests, bodies; the child's id and its require.cache key."],
-        provenance: "repair-v6 section 2.8 R11 canonical saved-handler controls; OMP canonical query routing account; 7690eebc check 1: module.id, the cache key and the child id compared for .js and .json." });
+      changedNonRsCells.push({
+        family: "missing-file",
+        id: cell.id,
+        reason:
+          "Canonical saved-handler control: requireStep/requireUnderKey on the real-path key containing physical ?.",
+        newObservationRequirements: [
+          "loadKeys canonical key; extension hook real-path filename; requests, bodies; the child's id and its require.cache key.",
+        ],
+        provenance:
+          "repair-v6 section 2.8 R11 canonical saved-handler controls; OMP canonical query routing account; 7690eebc check 1: module.id, the cache key and the child id compared for .js and .json.",
+      });
     if (cell.family === "flag-twin")
       changedNonRsCells.push({ family: "missing-file", id: cell.id,
         reason: "New --preserve-symlinks twin for file onLoad hook paths.",
@@ -17549,8 +17563,13 @@ for (const cell of mfCells) {
     const real = `<dir>/${cell.shape.programs.twin.config.links.find(([link]) => link === cell.subject)![1]}`;
     cell.twinCheck = twin => {
       same("twin self-check", "setup", twin.setup, [], "Bun's own require of the written path, with no request of K");
-      same("twin self-check", "hooks.extension", twin.hooks.filter(call => call.hook === "extension"),
-        [{ hook: "extension", path: real, role: "user" }], "the handler runs on the file's real path");
+      same(
+        "twin self-check",
+        "hooks.extension",
+        twin.hooks.filter(call => call.hook === "extension"),
+        [{ hook: "extension", path: real, role: "user" }],
+        "the handler runs on the file's real path",
+      );
       same("twin self-check", "children", twin.children, { "o.cjs": [real] }, "the owner records that child");
     };
     continue;
@@ -17609,25 +17628,36 @@ for (const cell of mfCells) {
 }
 for (const route of ["R11-js", "R11-json"]) {
   const file = MF_ROUTES[route].subject;
-  mfVariant(`R11-canonical/${file}/physical-question-mark`, "control", mfAxes(route, "present"), (p, role, shape) => {
-    const physical = role === "cap" ? `real/q?x/${file}` : `real/qx/${file}`;
-    p.files[physical] = mfText(file, "canonical");
-    p.config.table!.subject = physical;
-    p.config.table!.map[`./sub/${file}`] = { key: physical };
-    p.config.ops = [mfOwned("request", `./sub/${file}`, "saved-step"), { op: "children", owner: "o.cjs" }];
-    p.config.observeCacheKeys = true;
-    if (role === "twin") p.config.ops = [
-      { op: "owned", name: "request", owner: "o.cjs", spec: `./${physical}`, loadKey: "saved-step" },
-      { op: "children", owner: "o.cjs" },
-    ];
-    if (role === "cap") shape.capSpecs = [`./sub/${file}`];
-  }, {
-    subject: `real/q?x/${file}`,
-    pathMap: [[`<dir>/real/qx/${file}`, `<dir>/real/q?x/${file}`]],
-    proofs: [cap => cap.loadKeys.includes(`<dir>/real/q?x/${file}?${Q}`) &&
-      cap.hooks.some(call => call.hook === "extension" && call.path === `<dir>/real/q?x/${file}`)
-      ? null : "the canonical saved-handler route did not receive the real-path key and filename"],
-  });
+  mfVariant(
+    `R11-canonical/${file}/physical-question-mark`,
+    "control",
+    mfAxes(route, "present"),
+    (p, role, shape) => {
+      const physical = role === "cap" ? `real/q?x/${file}` : `real/qx/${file}`;
+      p.files[physical] = mfText(file, "canonical");
+      p.config.table!.subject = physical;
+      p.config.table!.map[`./sub/${file}`] = { key: physical };
+      p.config.ops = [mfOwned("request", `./sub/${file}`, "saved-step"), { op: "children", owner: "o.cjs" }];
+      p.config.observeCacheKeys = true;
+      if (role === "twin")
+        p.config.ops = [
+          { op: "owned", name: "request", owner: "o.cjs", spec: `./${physical}`, loadKey: "saved-step" },
+          { op: "children", owner: "o.cjs" },
+        ];
+      if (role === "cap") shape.capSpecs = [`./sub/${file}`];
+    },
+    {
+      subject: `real/q?x/${file}`,
+      pathMap: [[`<dir>/real/qx/${file}`, `<dir>/real/q?x/${file}`]],
+      proofs: [
+        cap =>
+          cap.loadKeys.includes(`<dir>/real/q?x/${file}?${Q}`) &&
+          cap.hooks.some(call => call.hook === "extension" && call.path === `<dir>/real/q?x/${file}`)
+            ? null
+            : "the canonical saved-handler route did not receive the real-path key and filename",
+      ],
+    },
+  );
 }
 for (const route of ["R1", "R2", "R3", "R7"]) {
   const absent = mfCells.find(cell => cell.id === `${route}/absent/none/load-throws/one/none`)!;
