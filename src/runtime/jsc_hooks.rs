@@ -3986,22 +3986,50 @@ pub(crate) struct LoaderResult<'a> {
     pub(crate) package_json: Option<&'a bun_resolver::package_json::PackageJSON>,
 }
 
+pub(crate) struct FilePath<'a>(pub(crate) &'a [u8]);
+
+pub(crate) enum LoaderInput<'a> {
+    Key(&'a [u8]),
+    File {
+        path: FilePath<'a>,
+        query: &'a [u8],
+        package_json: Option<&'a bun_resolver::package_json::PackageJSON>,
+    },
+}
+
+impl<'a> From<&'a [u8]> for LoaderInput<'a> {
+    fn from(key: &'a [u8]) -> Self {
+        Self::Key(key)
+    }
+}
+
 /// `options.getLoaderAndVirtualSource` — high-tier body.
 ///
 /// # Safety
 /// `jsc_vm` is the live per-thread VM; the returned borrows live as long as
-/// the input `specifier_str` / the VM's resolver caches.
+/// the input path storage / the VM's resolver caches.
 pub(crate) unsafe fn get_loader_and_virtual_source<'a>(
-    specifier_str: &'a [u8],
+    input: impl Into<LoaderInput<'a>>,
     jsc_vm: *mut VirtualMachine,
     global: &JSGlobalObject,
     virtual_source_to_use: &'a mut Option<bun_ast::Source>,
     blob_to_deinit: &mut Option<crate::webcore::Blob>,
     type_attribute_str: Option<&[u8]>,
 ) -> crate::Result<LoaderResult<'a>> {
-    let (normalized_file_path_from_specifier, specifier, query) =
-        // SAFETY: per fn contract.
-        unsafe { normalize_specifier_for_loader(jsc_vm, global, specifier_str) };
+    let (normalized_file_path_from_specifier, specifier, query, package_facts) = match input.into()
+    {
+        LoaderInput::Key(key) => {
+            // SAFETY: per fn contract.
+            let (path, specifier, query) =
+                unsafe { normalize_specifier_for_loader(jsc_vm, global, key) };
+            (path, specifier, query, None)
+        }
+        LoaderInput::File {
+            path,
+            query,
+            package_json,
+        } => (path.0, path.0, query, Some(package_json)),
+    };
     let mut path = Fs::Path::init(normalized_file_path_from_specifier);
 
     // SAFETY: per fn contract — `transpiler.options` is a value field of the VM.
@@ -4107,7 +4135,11 @@ pub(crate) unsafe fn get_loader_and_virtual_source<'a>(
     // package.json sniff for `.js`/`.ts` module-type.
     let dir = path.name().dir;
     let is_js_like = loader.map(|l| l.is_java_script_like()).unwrap_or(true);
-    let package_json = if is_js_like && bun_paths::is_absolute(dir) {
+    let package_json = if !is_js_like {
+        None
+    } else if let Some(package_json) = package_facts {
+        package_json
+    } else if bun_paths::is_absolute(dir) {
         // SAFETY: per fn contract — `transpiler.resolver` is a value field of
         // the VM; `read_dir_info` is re-entrant on the JS thread.
         match unsafe { (*jsc_vm).transpiler.resolver.read_dir_info(dir) } {
@@ -4332,9 +4364,46 @@ pub(crate) unsafe extern "C" fn Bun__transpileFile(
     // `Bun.ModuleGraph`'s), else empty: handed back to `Bun__onFulfillAsyncModule`.
     module_loader: JSValue,
 ) -> *mut c_void {
+    bun_jsc::mark_binding();
+    let specifier_utf8 = specifier.to_utf8();
+    // SAFETY: the caller supplies the live VM and the input bytes outlive the synchronous call.
+    unsafe {
+        transpile_file(
+            jsc_vm,
+            global,
+            specifier,
+            LoaderInput::Key(specifier_utf8.slice()),
+            referrer,
+            type_attribute,
+            ret,
+            allow_promise,
+            is_commonjs_require,
+            force_loader,
+            module_loader,
+        )
+    }
+}
+
+pub(crate) unsafe fn transpile_file(
+    jsc_vm: *mut VirtualMachine,
+    global: &JSGlobalObject,
+    specifier: &bun_core::String,
+    input: LoaderInput<'_>,
+    referrer: &bun_core::String,
+    type_attribute: Option<&bun_core::String>,
+    ret: &mut ErrorableResolvedSource,
+    allow_promise: bool,
+    is_commonjs_require: bool,
+    force_loader: u8,
+    module_loader: JSValue,
+) -> *mut c_void {
     use bun_jsc::resolved_source::Tag as ResolvedSourceTag;
 
     bun_jsc::mark_binding();
+    let require_specifier = match &input {
+        LoaderInput::Key(key) => *key,
+        LoaderInput::File { path, .. } => path.0,
+    };
     let force_loader_type: Option<Loader> = force_loader_from_api_u8(force_loader);
 
     // Create a fresh parse log.
@@ -4345,7 +4414,6 @@ pub(crate) unsafe extern "C" fn Bun__transpileFile(
         l.msgs.clear();
     });
 
-    let _specifier = specifier.to_utf8();
     let referrer_slice = referrer.to_utf8();
     let type_attribute_str: Option<&[u8]> = type_attribute.and_then(|s| s.as_utf8());
 
@@ -4354,7 +4422,7 @@ pub(crate) unsafe extern "C" fn Bun__transpileFile(
     // SAFETY: per fn contract — `jsc_vm` is the live per-thread VM.
     let mut lr = match unsafe {
         get_loader_and_virtual_source(
-            _specifier.slice(),
+            input,
             jsc_vm,
             global,
             &mut virtual_source_to_use,
@@ -4392,7 +4460,7 @@ pub(crate) unsafe extern "C" fn Bun__transpileFile(
         lr.loader = Some(loader_type);
     } else if is_commonjs_require {
         // SAFETY: per fn contract.
-        match require_loader(unsafe { &*jsc_vm }, _specifier.slice(), &lr) {
+        match require_loader(unsafe { &*jsc_vm }, require_specifier, &lr) {
             RequireLoader::Loader(loader) => lr.loader = Some(loader),
             RequireLoader::Handler(handler) => {
                 *ret = ErrorableResolvedSource::ok(ResolvedSource {
@@ -4423,8 +4491,6 @@ pub(crate) unsafe extern "C" fn Bun__transpileFile(
         has_user_plugins,
     ) {
         // SAFETY: per fn contract — `jsc_vm` is the live per-thread VM.
-        // `lr.path` borrows `_specifier`, which the store immediately
-        // heap-duplicates inside `transpile()`.
         return unsafe {
             (*jsc_vm).transpiler_store.transpile(
                 jsc_vm,
@@ -4483,11 +4549,7 @@ pub(crate) unsafe extern "C" fn Bun__transpileFile(
     // ── `ModuleLoader.transpileSourceCode(...)` ─────────────────────────────
     let mut promise: *mut JSInternalPromise = ptr::null_mut();
     let mut extra = TranspileExtra {
-        // SAFETY: `TranspileExtra::path` is typed `'static` (cross-crate
-        // struct); the borrow actually lives only for this synchronous call
-        // (the `extra` struct is consumed by `transpile_source_code_inner`
-        // before `_specifier` / `virtual_source_to_use` drop). Same erasure as
-        // `Bun__transpileVirtualModule` below.
+        // SAFETY: the input owner and virtual source outlive this synchronous transpile.
         path: unsafe { lr.path.into_static() },
         loader: synchronous_loader,
         module_type,
@@ -4603,6 +4665,7 @@ pub(crate) extern "C" fn Bun__transpileVirtualModule(
     if transpile_virtual_source(
         global,
         specifier_str,
+        specifier_str,
         referrer_str,
         source_code,
         loader,
@@ -4643,6 +4706,7 @@ pub(crate) fn empty_commonjs_source(source_url: bun_core::String) -> ResolvedSou
 pub(crate) fn transpile_virtual_source(
     global: &JSGlobalObject,
     specifier_str: &bun_core::String,
+    error_specifier: &bun_core::String,
     referrer_str: &bun_core::String,
     source_code: &bun_core::EncodedSlice,
     loader: Loader,
@@ -4700,7 +4764,7 @@ pub(crate) fn transpile_virtual_source(
         }
         Err(err) => {
             if let Some(value) =
-                transpile_error_value(global, specifier_str, referrer_str, &mut log, err)
+                transpile_error_value(global, error_specifier, referrer_str, &mut log, err)
             {
                 *ret = ErrorableResolvedSource::err(value);
             }

@@ -5,6 +5,7 @@
 #include <span>
 #include <wtf/Vector.h>
 #include <wtf/text/WTFString.h>
+#include <JavaScriptCore/JSDestructibleObject.h>
 
 namespace Zig {
 class GlobalObject;
@@ -12,6 +13,50 @@ class GlobalObject;
 
 namespace Bun {
 
+struct OwnedLoadRequest {
+    JSC::JSValue parent;
+    JSC::JSValue id;
+    JSC::JSValue specifier;
+    JSC::JSValue parentFilename;
+    JSC::JSValue options;
+    JSC::JSValue requireResolved;
+    int32_t argumentCount;
+};
+
+class JSOwnedLoad final : public JSC::JSDestructibleObject {
+public:
+    using Base = JSC::JSDestructibleObject;
+    static constexpr unsigned StructureFlags = Base::StructureFlags;
+    static constexpr DestructionMode needsDestruction = NeedsDestruction;
+    template<typename CellType, JSC::SubspaceAccess>
+    static JSC::CompleteSubspace* subspaceFor(JSC::VM& vm) { return &vm.destructibleObjectSpace(); }
+    DECLARE_INFO;
+    DECLARE_VISIT_CHILDREN;
+    enum class State : uint8_t { Unselected,
+        Running,
+        Selected,
+        Closed };
+    static JSOwnedLoad* create(Zig::GlobalObject*, const OwnedLoadRequest&);
+    static void destroy(JSC::JSCell* cell) { static_cast<JSOwnedLoad*>(cell)->~JSOwnedLoad(); }
+    State state() const { return m_state; }
+    void setState(State state) { m_state = state; }
+    OwnedLoadRequest request() const;
+    bool close();
+
+private:
+    JSOwnedLoad(JSC::VM&, JSC::Structure*);
+    State m_state { State::Unselected };
+    int32_t m_argumentCount { 0 };
+    JSC::WriteBarrier<JSC::Unknown> m_parent;
+    JSC::WriteBarrier<JSC::Unknown> m_id;
+    JSC::WriteBarrier<JSC::Unknown> m_specifier;
+    JSC::WriteBarrier<JSC::Unknown> m_parentFilename;
+    JSC::WriteBarrier<JSC::Unknown> m_options;
+    JSC::WriteBarrier<JSC::Unknown> m_requireResolved;
+};
+
+JSC::JSValue callOwnedRequire(Zig::GlobalObject*, const OwnedLoadRequest&, JSC::JSValue key);
+void applyOwnedCommonJSChild(Zig::GlobalObject*, JSC::JSValue child, JSC::JSValue parent, ASCIILiteral phase, JSC::JSValue evaluate = JSC::jsUndefined());
 // One `requireWithOwner` call of a live owner. resolveOwnedRequire takes the owner's table, by its id and object, before
 // the user's hooks run, so a table that a hook drops or replaces still finishes the request.
 struct OwnedRequire {
@@ -19,9 +64,6 @@ struct OwnedRequire {
     uint64_t tableId { 0 };
     JSC::JSObject* table { nullptr };
     WTF::Vector<WTF::String> queries;
-
-    // Whether `key` is the key of a file in a load: an absolute path and a query of the owner's table or of a live table.
-    bool isFileKey(Zig::GlobalObject*, const WTF::String& key) const;
 };
 
 // The callback an `onResolve` registration of `callback` registers in its place when `callback` is a wrapper that

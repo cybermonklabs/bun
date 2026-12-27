@@ -10,6 +10,8 @@
 #include <JavaScriptCore/JSCJSValueInlines.h>
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSInternalFieldObjectImpl.h>
+#include <JavaScriptCore/Strong.h>
+#include <wtf/SetForScope.h>
 
 #include "ZigSourceProvider.h"
 
@@ -51,7 +53,7 @@ using namespace Zig;
 using namespace WebCore;
 
 extern "C" BunLoaderType Bun__getDefaultLoader(JSC::JSGlobalObject*, const BunString* specifier);
-extern "C" bool BunLoader__packageTypeModule(JSC::JSGlobalObject*, const BunString* key);
+extern "C" bool BunLoader__packageTypeModule(JSC::JSGlobalObject*, const ResolvedFile*);
 
 static JSC::JSPromise* rejectedInternalPromise(JSC::JSGlobalObject* globalObject, JSC::JSValue value)
 {
@@ -237,14 +239,14 @@ PendingVirtualModuleResult* PendingVirtualModuleResult::create(JSC::JSGlobalObje
     return virtualModule;
 }
 
-OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject* globalObject, JSC::JSValue objectValue, BunString* specifier, bool wasModuleMock, bool loadTableAnswer)
+OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject* globalObject, JSC::JSValue objectValue, BunString* specifier, bool wasModuleMock, bool loadTableAnswer, BunLoaderType defaultLoader)
 {
     OnLoadResult result = {};
     result.type = OnLoadResultTypeError;
     auto& vm = JSC::getVM(globalObject);
     result.value.error = JSC::jsUndefined();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    BunLoaderType loader = Bun__getDefaultLoader(globalObject, specifier);
+    BunLoaderType loader = defaultLoader == BunLoaderTypeNone ? Bun__getDefaultLoader(globalObject, specifier) : defaultLoader;
 
     if (JSC::Exception* exception = dynamicDowncast<JSC::Exception>(objectValue)) {
         result.value.error = exception->value();
@@ -526,14 +528,12 @@ JSValue serveOnLoadResult(
         RELEASE_AND_RETURN(scope, handlePendingVirtualModuleResult(globalObject, uncheckedDowncast<JSC::JSPromise>(onLoadResult.value.promise), specifier, referrer, wasModuleMock));
     }
 
-    // The loader already ran the body. A `require`'s own record takes the answer. For any other request,
-    // createCommonJSAnswerModule picks the record, first the module that Bun's require map held for the key when `load`
-    // was asked (KeyedText::heldAtLoad), as Bun's own record of a CommonJS file is the module that Bun placed before the
-    // body ran, whatever the body puts in the require cache. The record takes an `__esModule` marker as Bun's own record
-    // of the key's plain path does, from its package type.
+    // Only the require's binder takes before record making; other requests choose in the generator.
     case OnLoadResultTypeCommonJS: {
         const auto& answer = onLoadResult.value.commonJS;
-        bool ignoreESModuleAnnotation = BunLoader__packageTypeModule(globalObject, specifier);
+        ASSERT(keyed);
+        ASSERT(keyed->file);
+        bool ignoreESModuleAnnotation = BunLoader__packageTypeModule(globalObject, keyed->file);
         if (scope.exception()) [[unlikely]] {
             return rejectOrResolve({});
         }
@@ -541,7 +541,7 @@ JSValue serveOnLoadResult(
             commonJSModule->setCommonJSAnswer(vm, answer.exports, answer.names, ignoreESModuleAnnotation);
             return commonJSModule;
         }
-        auto* source = createCommonJSAnswerModule(globalObject, jsString(vm, specifier->toWTFString()), answer.exports, answer.names, ignoreESModuleAnnotation, keyed ? keyed->heldAtLoad : nullptr);
+        auto* source = createCommonJSAnswerModule(globalObject, jsString(vm, specifier->toWTFString()), answer.exports, answer.names, ignoreESModuleAnnotation, keyed->binder);
         if (scope.exception()) [[unlikely]] {
             return rejectOrResolve({});
         }
@@ -780,10 +780,10 @@ JSValue fetchCommonJSModule(
     // A key that a load made keeps the ES record that an import made: a table's answer could give the `require` another
     // module (BunLoaderKeyedLoad.h requireImportedRecord).
     if (!typeAttribute && !target->moduleGraph() && globalObject->m_loadTables.hasOwnedKeys() && globalObject->m_loadTables.isOwnedKey(specifierWtfString)) {
-        bool imported = Bun::requireImportedRecord(globalObject, loader, target, specifierWtfString, referrer);
+        JSValue imported = Bun::requireImportedRecord(globalObject, loader, target, specifierWtfString, referrer);
         RETURN_IF_EXCEPTION(scope, {});
         if (imported)
-            RELEASE_AND_RETURN(scope, jsNumber(-1));
+            RELEASE_AND_RETURN(scope, imported);
     }
 
     // A key of a registered load, such as the one the plain table's `record` named for a plain path, is made through
@@ -997,7 +997,8 @@ JSValue requireTranspiledSource(
     JSC::JSValue specifierValue,
     BunString* typeAttribute,
     const LoadTextIdentity* keyed,
-    JSC::ThrowScope& scope)
+    JSC::ThrowScope& scope,
+    const ResolvedFile* file)
 {
     if (res->success && res->result.value.isCommonJSModule) {
         if constexpr (isExtension) {
@@ -1058,10 +1059,22 @@ JSValue requireTranspiledSource(
             JSC::throwException(globalObject, scope, JSC::createSyntaxError(globalObject, "Recursive extension. This is a bug in Bun"_s));
             RELEASE_AND_RETURN(scope, {});
         }
+        const ResolvedFile* readFile = keyed ? keyed->file : file;
         if (keyed) {
             target->m_loadTableId = keyed->tableId;
             target->m_loadKey = specifierWtfString;
-            String path = globalObject->m_loadTables.plainPathOfKey(specifierWtfString);
+            String path = readFile ? readFile->path.toWTFString() : globalObject->m_loadTables.plainPathOfKey(specifierWtfString);
+            if (readFile) {
+                [[maybe_unused]] auto* previousFile = target->m_keyedReadFile;
+                {
+                    SetForScope readScope { target->m_keyedReadFile, readFile };
+                    evaluateCommonJSCustomExtension(globalObject, target, path, jsString(vm, path), JSC::JSValue::decode(res->result.value.cjsCustomExtension));
+                }
+                ASSERT(target->m_keyedReadFile == previousFile);
+            } else
+                evaluateCommonJSCustomExtension(globalObject, target, path, jsString(vm, path), JSC::JSValue::decode(res->result.value.cjsCustomExtension));
+        } else if (readFile) {
+            String path = readFile->path.toWTFString();
             evaluateCommonJSCustomExtension(globalObject, target, path, jsString(vm, path), JSC::JSValue::decode(res->result.value.cjsCustomExtension));
         } else
             evaluateCommonJSCustomExtension(globalObject, target, specifierWtfString, specifierValue, JSC::JSValue::decode(res->result.value.cjsCustomExtension));
@@ -1131,13 +1144,13 @@ template JSValue fetchCommonJSModuleNonBuiltin<false>(
     String specifierWtfString,
     BunLoaderType forceLoaderType,
     JSC::ThrowScope& scope);
-template JSValue requireTranspiledSource<false>(void*, JSC::VM&, Zig::GlobalObject*, JSC::JSModuleLoader*, ErrorableResolvedSource*, JSCommonJSModule*, const String&, JSC::JSValue, BunString*, const LoadTextIdentity*, JSC::ThrowScope&);
-template JSValue requireTranspiledSource<true>(void*, JSC::VM&, Zig::GlobalObject*, JSC::JSModuleLoader*, ErrorableResolvedSource*, JSCommonJSModule*, const String&, JSC::JSValue, BunString*, const LoadTextIdentity*, JSC::ThrowScope&);
+template JSValue requireTranspiledSource<false>(void*, JSC::VM&, Zig::GlobalObject*, JSC::JSModuleLoader*, ErrorableResolvedSource*, JSCommonJSModule*, const String&, JSC::JSValue, BunString*, const LoadTextIdentity*, JSC::ThrowScope&, const ResolvedFile*);
+template JSValue requireTranspiledSource<true>(void*, JSC::VM&, Zig::GlobalObject*, JSC::JSModuleLoader*, ErrorableResolvedSource*, JSCommonJSModule*, const String&, JSC::JSValue, BunString*, const LoadTextIdentity*, JSC::ThrowScope&, const ResolvedFile*);
 
 extern "C" bool isBunTest;
 
 template<bool allowPromise>
-static JSValue fetchESMSourceCode(
+static JSValue fetchESMSourceCodeBody(
     Zig::GlobalObject* globalObject,
     Bun::JSModuleGraph* graph,
     JSC::JSString* specifierJS,
@@ -1145,7 +1158,9 @@ static JSValue fetchESMSourceCode(
     BunString* specifier,
     BunString* referrer,
     BunString* typeAttribute,
-    JSCommonJSModule* binder)
+    ScriptFetchParameters::Type rawType,
+    JSCommonJSModule* binder,
+    Zig::GlobalObject::KeyedNewClaimFrame& claim)
 {
     void* bunVM = globalObject->bunVM();
     auto& vm = JSC::getVM(globalObject);
@@ -1190,11 +1205,17 @@ static JSValue fetchESMSourceCode(
     // gets what Bun's own `require` keeps there also where no table serves the key and Bun's own fetch below reads the
     // file: a CommonJS text, a data value or a replaced handler's exports.
     bool ownRead = false;
+    HookCallFailure callFailure { HookCallFailure::None };
+    std::optional<ResolvedFile> file;
     if (!binder && globalObject->m_loadTables.hasOwnedKeys() && !graph && !typeAttribute) {
         WTF::String key = specifier->toWTFString();
         if (globalObject->m_loadTables.isOwnedKey(key)) {
-            JSValue required = Bun::fetchRequiredRecord(globalObject, specifierJS, key, referrer, ownRead);
+            JSValue required = Bun::fetchRequiredRecord(globalObject, specifierJS, key, referrer, ownRead, file, &callFailure);
             if (auto* exception = scope.exception()) {
+                if (callFailure == HookCallFailure::CallThrew) {
+                    scope.release();
+                    return {};
+                }
                 (void)scope.tryClearException();
                 RELEASE_AND_RETURN(scope, reject(exception));
             }
@@ -1208,8 +1229,15 @@ static JSValue fetchESMSourceCode(
 
     // A module under a registered key is loaded through its load's table (BunLoaderKeyedLoad.h).
     if (!ownRead && globalObject->m_loadTables.hasTables() && !graph) {
-        JSValue keyed = Bun::fetchKeyedSource<allowPromise>(globalObject, specifier, referrer, typeAttribute, nullptr, binder);
+        bool retiredToVirtual = false;
+        JSValue keyed = Bun::fetchKeyedSource<allowPromise>(globalObject, specifier, referrer, typeAttribute, nullptr, binder, &file, &callFailure, &retiredToVirtual, rawType);
+        if (retiredToVirtual)
+            claim.cleanupEligible = false;
         if (auto* exception = scope.exception()) {
+            if (callFailure == HookCallFailure::CallThrew) {
+                scope.release();
+                return {};
+            }
             (void)scope.tryClearException();
             RELEASE_AND_RETURN(scope, reject(exception));
         }
@@ -1250,7 +1278,7 @@ static JSValue fetchESMSourceCode(
 
         // This can happen if it's a `bun build --compile`'d CommonJS file
         if (res->result.value.isCommonJSModule) {
-            auto created = Bun::createCommonJSModule(globalObject, graph, specifierJS, res->result.value, binder);
+            auto created = Bun::createCommonJSModule(globalObject, graph, specifierJS, res->result.value, Bun::fileReadBinder(globalObject, binder));
             EXCEPTION_ASSERT(created.has_value() == !scope.exception());
             if (created.has_value()) {
                 RELEASE_AND_RETURN(scope, rejectOrResolve(JSSourceCode::create(vm, WTF::move(created.value()))));
@@ -1347,7 +1375,7 @@ static JSValue fetchESMSourceCode(
             // affects CJS evaluation, so don't serve a cached Program-type provider
             // when one is active in this global — fall through to re-transpile.
             if (!globalObject->hasOverriddenModuleWrapper) {
-                auto created = Bun::createCommonJSModule(globalObject, graph, specifierJS, Ref(*cached), cached->m_tag == ResolvedSourceTagPackageJSONTypeModule, binder);
+                auto created = Bun::createCommonJSModule(globalObject, graph, specifierJS, Ref(*cached), cached->m_tag == ResolvedSourceTagPackageJSONTypeModule, Bun::fileReadBinder(globalObject, binder));
                 EXCEPTION_ASSERT(created.has_value() == !scope.exception());
                 if (created.has_value()) {
                     RELEASE_AND_RETURN(scope, rejectOrResolve(JSSourceCode::create(vm, WTF::move(created.value()))));
@@ -1364,8 +1392,17 @@ static JSValue fetchESMSourceCode(
         }
     }
 
+    if (!file && !graph && globalObject->m_loadTables.hasOwnedKeys()) {
+        String key = specifier->toWTFString();
+        if (globalObject->m_loadTables.isOwnedKey(key)) {
+            file.emplace(resolveFile(globalObject, key, binder && globalObject->requireBinderReads(binder)));
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+    }
     if constexpr (allowPromise) {
-        auto* pendingCtx = Bun__transpileFile(bunVM, globalObject, specifier, referrer, typeAttribute, res, true, false, BunLoaderTypeNone, graph ? JSValue::encode(graph->loader()) : JSC::EncodedJSValue {});
+        auto* pendingCtx = file
+            ? BunLoader__transpileFile(globalObject, specifier, &*file, referrer, typeAttribute, BunLoaderTypeNone, res, true)
+            : Bun__transpileFile(bunVM, globalObject, specifier, referrer, typeAttribute, res, true, false, BunLoaderTypeNone, graph ? JSValue::encode(graph->loader()) : JSC::EncodedJSValue {});
         if (pendingCtx) {
             return pendingCtx;
         }
@@ -1377,7 +1414,10 @@ static JSValue fetchESMSourceCode(
         bool read = false;
         if (binder && globalObject->requireBinderReads(binder)) {
             ErrorableResolvedSource required;
-            Bun__transpileFile(bunVM, globalObject, specifier, referrer, typeAttribute, &required, false, true, BunLoaderTypeNone);
+            if (file)
+                BunLoader__transpileFile(globalObject, specifier, &*file, referrer, typeAttribute, BunLoaderTypeNone, &required, false, true);
+            else
+                Bun__transpileFile(bunVM, globalObject, specifier, referrer, typeAttribute, &required, false, true, BunLoaderTypeNone);
             JSValue taken;
             if (!required.success)
                 throwException(scope, required.result.err, globalObject);
@@ -1387,7 +1427,7 @@ static JSValue fetchESMSourceCode(
                     taken = JSSourceCode::create(vm, WTF::move(created.value()));
             } else {
                 String key = specifier->toWTFString();
-                if (Bun::requireBinderTakes(globalObject, binder, key, required, nullptr))
+                if (Bun::requireBinderTakes(globalObject, binder, key, required, nullptr, file ? &*file : nullptr))
                     taken = JSSourceCode::create(vm, Bun::requiredCommonJSModuleSource(key));
             }
             if (auto* exception = scope.exception()) {
@@ -1404,12 +1444,16 @@ static JSValue fetchESMSourceCode(
                 read = true;
             }
         }
-        if (!read)
-            Bun__transpileFile(bunVM, globalObject, specifier, referrer, typeAttribute, res, false, false, BunLoaderTypeNone);
+        if (!read) {
+            if (file)
+                BunLoader__transpileFile(globalObject, specifier, &*file, referrer, typeAttribute, BunLoaderTypeNone, res);
+            else
+                Bun__transpileFile(bunVM, globalObject, specifier, referrer, typeAttribute, res, false, false, BunLoaderTypeNone);
+        }
     }
 
     if (res->success && res->result.value.isCommonJSModule) {
-        auto created = Bun::createCommonJSModule(globalObject, graph, specifierJS, res->result.value, binder);
+        auto created = Bun::createCommonJSModule(globalObject, graph, specifierJS, res->result.value, Bun::fileReadBinder(globalObject, binder));
         EXCEPTION_ASSERT(created.has_value() == !scope.exception());
         if (created.has_value()) {
             RELEASE_AND_RETURN(scope, rejectOrResolve(JSSourceCode::create(vm, WTF::move(created.value()))));
@@ -1481,6 +1525,70 @@ static JSValue fetchESMSourceCode(
     RELEASE_AND_RETURN(scope, rejectOrResolve(JSC::JSSourceCode::create(vm, JSC::SourceCode(WTF::move(provider)))));
 }
 
+template<bool allowPromise>
+static JSValue fetchESMSourceCode(
+    Zig::GlobalObject* globalObject,
+    Bun::JSModuleGraph* graph,
+    JSC::JSString* specifierJS,
+    ErrorableResolvedSource* res,
+    BunString* specifier,
+    BunString* referrer,
+    BunString* typeAttribute,
+    ScriptFetchParameters::Type rawType,
+    JSCommonJSModule* binder)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    Zig::GlobalObject::KeyedNewClaimFrame frame;
+    bool linked = false;
+    if (!graph && !binder) {
+        Identifier identifier = Bun::toIdentifier(vm, *specifier);
+        auto* entry = globalObject->moduleLoader()->getRegisteredMayBeNull(identifier, rawType);
+        if (entry && entry->status() == ModuleRegistryEntry::Status::New) {
+            auto* existing = globalObject->m_keyedNewClaimFrames;
+            while (existing && existing->entry != entry)
+                existing = existing->prev;
+            if (!existing) {
+                auto& tables = globalObject->m_loadTables;
+                frame.entry = entry;
+                frame.key = identifier.string();
+                frame.rawType = rawType;
+                frame.prev = globalObject->m_keyedNewClaimFrames;
+                frame.cleanupEligible = (tables.hasOwnedKeys() || tables.hasTables())
+                    && !tables.isVirtualKey(frame.key)
+                    && (tables.isOwnedKey(frame.key) || tables.tableOfKey(frame.key) || tables.tableOfBoundModuleKey(frame.key));
+                globalObject->m_keyedNewClaimFrames = &frame;
+                linked = true;
+            }
+        }
+    }
+    // Registry replacement must not let an optimized build recycle the captured cell before the identity check.
+    EnsureStillAliveScope keepEntryAlive(frame.entry);
+    JSValue result = fetchESMSourceCodeBody<allowPromise>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute, rawType, binder, frame);
+    if (scope.exception() && !vm.hasPendingTerminationException() && frame.cleanupEligible) {
+        JSC::Strong<JSC::Exception> originalException(vm, scope.exception());
+        JSValue errorValue = originalException->value();
+        (void)scope.tryClearException();
+        auto* loader = globalObject->moduleLoader();
+        auto* current = loader->getRegisteredMayBeNull(Identifier::fromString(vm, frame.key), frame.rawType);
+        if (current == frame.entry && current->status() == ModuleRegistryEntry::Status::New) {
+            EXCEPTION_ASSERT(!scope.exception());
+            current->setFetchError(globalObject, errorValue);
+            EXCEPTION_ASSERT(!scope.exception());
+            loader->removeFailedFetchEntry(current);
+            EXCEPTION_ASSERT(!scope.exception());
+        }
+        scope.throwException(globalObject, originalException.get());
+    }
+    bool failed = scope.exception();
+    if (linked) {
+        ASSERT(globalObject->m_keyedNewClaimFrames == &frame);
+        globalObject->m_keyedNewClaimFrames = frame.prev;
+    }
+    scope.release();
+    return failed ? JSValue {} : result;
+}
+
 JSValue fetchESMSourceCodeSync(
     Zig::GlobalObject* globalObject,
     Bun::JSModuleGraph* graph,
@@ -1489,9 +1597,10 @@ JSValue fetchESMSourceCodeSync(
     BunString* specifier,
     BunString* referrer,
     BunString* typeAttribute,
+    ScriptFetchParameters::Type rawType,
     JSCommonJSModule* binder)
 {
-    return fetchESMSourceCode<false>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute, binder);
+    return fetchESMSourceCode<false>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute, rawType, binder);
 }
 
 JSValue fetchESMSourceCodeAsync(
@@ -1501,9 +1610,10 @@ JSValue fetchESMSourceCodeAsync(
     ErrorableResolvedSource* res,
     BunString* specifier,
     BunString* referrer,
-    BunString* typeAttribute)
+    BunString* typeAttribute,
+    ScriptFetchParameters::Type rawType)
 {
-    return fetchESMSourceCode<true>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute, nullptr);
+    return fetchESMSourceCode<true>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute, rawType, nullptr);
 }
 }
 

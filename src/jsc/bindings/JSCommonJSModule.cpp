@@ -362,37 +362,41 @@ bool JSCommonJSModule::load(JSC::VM& vm, Zig::GlobalObject* globalObject)
     return true;
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionEvaluateCommonJSModule, (JSGlobalObject * lexicalGlobalObject, CallFrame* callframe))
+JSValue beginCommonJSChild(VM& vm, JSValue child, JSValue parent)
 {
-    auto& vm = JSC::getVM(lexicalGlobalObject);
-    auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
-    auto throwScope = DECLARE_THROW_SCOPE(vm);
-    // These casts are jsDynamicCast because require.cache pollution + invalid
-    // this calls can put arbitrary values here instead of JSCommonJSModule*
-    ASSERT(callframe->argumentCount() == 2);
-    JSCommonJSModule* moduleObject = dynamicDowncast<JSCommonJSModule>(callframe->uncheckedArgument(0));
-    JSCommonJSModule* referrer = dynamicDowncast<JSCommonJSModule>(callframe->uncheckedArgument(1));
-    if (!moduleObject) [[unlikely]] {
-        RELEASE_AND_RETURN(throwScope, JSValue::encode(jsUndefined()));
-    }
-
-    JSValue returnValue = jsNull();
-    if (referrer) [[likely]] {
-        if (referrer->m_childrenValue) [[unlikely]] {
-            // It's too hard to append from native code:
-            // referrer.children.indexOf(moduleObject) === -1 && referrer.children.push(moduleObject)
-            returnValue = referrer->m_childrenValue.get();
-        } else {
+    auto* moduleObject = dynamicDowncast<JSCommonJSModule>(child);
+    if (!moduleObject)
+        return jsUndefined();
+    JSValue children = jsNull();
+    if (auto* referrer = dynamicDowncast<JSCommonJSModule>(parent)) {
+        if (referrer->m_childrenValue)
+            children = referrer->m_childrenValue.get();
+        else {
             WTF::Locker locker { referrer->cellLock() };
             referrer->m_children.append(WriteBarrier<Unknown>());
             referrer->m_children.last().set(vm, referrer, moduleObject);
         }
     }
+    return children;
+}
 
-    moduleObject->load(vm, globalObject);
-    RETURN_IF_EXCEPTION(throwScope, {});
+JSC_DEFINE_HOST_FUNCTION(jsFunctionBeginCommonJSChild, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    return JSValue::encode(beginCommonJSChild(globalObject->vm(), callFrame->argument(0), callFrame->argument(1)));
+}
 
-    RELEASE_AND_RETURN(throwScope, JSValue::encode(returnValue));
+JSC_DEFINE_HOST_FUNCTION(jsFunctionEvaluateCommonJSModule, (JSGlobalObject * lexicalGlobalObject, CallFrame* callframe))
+{
+    auto& vm = JSC::getVM(lexicalGlobalObject);
+    auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
+    auto throwScope = DECLARE_THROW_SCOPE(vm);
+    ASSERT(callframe->argumentCount() == 2);
+    JSValue children = beginCommonJSChild(vm, callframe->uncheckedArgument(0), callframe->uncheckedArgument(1));
+    if (auto* moduleObject = dynamicDowncast<JSCommonJSModule>(callframe->uncheckedArgument(0))) {
+        moduleObject->load(vm, globalObject);
+        RETURN_IF_EXCEPTION(throwScope, {});
+    }
+    RELEASE_AND_RETURN(throwScope, JSValue::encode(children));
 }
 
 JSC_DEFINE_HOST_FUNCTION(requireResolvePathsFunction, (JSGlobalObject * globalObject, CallFrame* callframe))
@@ -1445,6 +1449,31 @@ ALWAYS_INLINE EncodedJSValue finishRequireWithError(Zig::GlobalObject* globalObj
     throwScope.throwException(globalObject, exception);
     RELEASE_AND_RETURN(throwScope, {});
 }
+
+CommonJSRequirePrelude commonJSRequirePrelude(Zig::GlobalObject* globalObject, JSValue parentFilename, int32_t argumentCount, JSValue options)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    CommonJSRequirePrelude result;
+    result.referrer = parentFilename.toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (argumentCount >= 2 && options.isObject()) {
+        JSValue value = options.getObject()->getIfPropertyExists(globalObject, vm.propertyNames->type);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (value && value.isString()) {
+            result.type = value.toWTFString(globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (result.type.isEmpty())
+                result.type = String();
+        }
+    }
+    return result;
+}
+
+JSCommonJSModule* fileReadBinder(Zig::GlobalObject* globalObject, JSCommonJSModule* binder)
+{
+    return binder && globalObject->requireBinderReads(binder) ? binder : nullptr;
+}
 #define REQUIRE_CJS_RETURN_IF_EXCEPTION      \
     if (throwScope.exception()) [[unlikely]] \
     return finishRequireWithError(globalObject, child, throwScope, specifierValue)
@@ -1464,35 +1493,10 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionRequireCommonJS, (JSGlobalObject * lexicalGlo
     // If Module._resolveFilename is overridden, this could cause this to be a non-string
     WTF::String specifier = specifierValue.toWTFString(globalObject);
     REQUIRE_CJS_RETURN_IF_EXCEPTION;
-    // If this.filename is overridden, this could cause this to be a non-string
-    WTF::String referrer = callframe->uncheckedArgument(2).toWTFString(globalObject);
+    auto prelude = commonJSRequirePrelude(globalObject, callframe->uncheckedArgument(2), callframe->argument(3).asInt32(), callframe->uncheckedArgument(4));
     REQUIRE_CJS_RETURN_IF_EXCEPTION;
-
-    BunString referrerStr = Bun::toString(referrer);
-    BunString typeAttributeStr = { BunStringTag::Dead };
-    String typeAttribute = String();
-
-    // We need to be able to wire in the "type" import attribute from bundled code..
-    // So we do it via CommonJS require().
-    // $argumentCount() always returns a Int32 JSValue
-    int32_t userArgumentCount = callframe->argument(3).asInt32();
-    // If they called require(id), skip the check for the type attribute
-    if (userArgumentCount >= 2) [[unlikely]] {
-        JSValue options = callframe->uncheckedArgument(4);
-        if (options.isObject()) {
-            JSObject* obj = options.getObject();
-            // This getter is expensive and rare.
-            auto typeValue = obj->getIfPropertyExists(globalObject, vm.propertyNames->type);
-            REQUIRE_CJS_RETURN_IF_EXCEPTION;
-            if (typeValue) {
-                if (typeValue.isString()) {
-                    typeAttribute = typeValue.toWTFString(globalObject);
-                    REQUIRE_CJS_RETURN_IF_EXCEPTION;
-                    typeAttributeStr = Bun::toString(typeAttribute);
-                }
-            }
-        }
-    }
+    BunString referrerStr = Bun::toString(prelude.referrer);
+    BunString typeAttributeStr = Bun::toString(prelude.type);
 
     // Load the module
     JSValue fetchResult = Bun::fetchCommonJSModule(
@@ -1501,7 +1505,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionRequireCommonJS, (JSGlobalObject * lexicalGlo
         specifierValue,
         specifier,
         &referrerStr,
-        typeAttribute.isEmpty()
+        prelude.type.isEmpty()
             ? nullptr
             : &typeAttributeStr);
     REQUIRE_CJS_RETURN_IF_EXCEPTION;
@@ -1730,49 +1734,55 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     return commonJSModuleSyntheticSourceCode(sourceOrigin, sourceURL, graph);
 }
 
-JSC::JSSourceCode* createCommonJSAnswerModule(Zig::GlobalObject* globalObject, JSString* requireMapKey, JSValue exports, JSObject* names, bool ignoreESModuleAnnotation, JSCommonJSModule* heldAtLoad)
+JSC::JSSourceCode* createCommonJSAnswerModule(Zig::GlobalObject* globalObject, JSString* requireMapKey, JSValue exports, JSObject* names, bool ignoreESModuleAnnotation, JSCommonJSModule* binder)
 {
-    auto& vm = JSC::getVM(globalObject);
+    auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     String key = requireMapKey->value(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);
-    JSMap* requireMap = globalObject->requireMap();
-    JSValue entry = requireMap->get(globalObject, requireMapKey);
-    RETURN_IF_EXCEPTION(scope, nullptr);
-    // The key's one record, as Bun's own record of a CommonJS file is the module that Bun placed under its path before
-    // the body ran, whatever the body puts in the require cache: the module that Bun's require map held for the key when
-    // `load` was asked, published there or placed by a `require` in progress, also where `load` put another one there.
-    // Else the module there now whose module.exports is the answer's exports, which the loader published while `load`
-    // ran and ran the body into. Else a module that `load` left there keeps its place, its exports and its `loaded`,
-    // and the answer goes to a record of its own outside the map. With no module there, a new one replaces whatever
-    // value is there, as createCommonJSModule puts one there.
-    JSCommonJSModule* mapped = entry ? dynamicDowncast<JSCommonJSModule>(entry) : nullptr;
-    JSCommonJSModule* moduleObject = heldAtLoad;
-    if (!moduleObject && mapped) {
-        JSValue mappedExports = mapped->exportsObject();
-        RETURN_IF_EXCEPTION(scope, nullptr);
-        moduleObject = mappedExports == exports ? mapped : JSCommonJSModule::create(globalObject, requireMapKey, JSC::constructEmptyObject(globalObject), false, JSValue());
-        RETURN_IF_EXCEPTION(scope, nullptr);
+    if (binder) {
+        binder->setCommonJSAnswer(vm, exports, names, ignoreESModuleAnnotation);
+        globalObject->requireBinderTookResult(binder, true);
+        return JSSourceCode::create(vm, requiredCommonJSModuleSource(key));
     }
-    if (!moduleObject) {
-        moduleObject = createRequireMapModule(globalObject, nullptr, requireMap, requireMapKey, key, JSC::SourceCode());
-        RETURN_IF_EXCEPTION(scope, nullptr);
-        mapped = moduleObject;
-    }
-    moduleObject->setCommonJSAnswer(vm, exports, names, ignoreESModuleAnnotation);
-    if (moduleObject == mapped)
-        return JSC::JSSourceCode::create(vm, commonJSModuleSyntheticSourceCode(Zig::toSourceOrigin(key, false), key, nullptr));
-    // A record outside the map is one that no read of the map finds, so the source holds it. The generator references
-    // it without rooting it, and the weak map keeps it as long as the source, as an object answer's module source keeps
-    // its value (ObjectModule.cpp createSourceCode).
-    auto* sourceCode = JSC::JSSourceCode::create(vm,
-        JSC::SourceCode(JSC::SyntheticSourceProvider::create(
-            [moduleObject](JSC::JSGlobalObject* lexicalGlobalObject, const JSC::Identifier& moduleKey, Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues) -> void {
-                moduleObject->toSyntheticSource(lexicalGlobalObject, moduleKey, exportNames, exportValues);
-            },
-            Zig::toSourceOrigin(key, false), key)));
-    globalObject->moduleSourceValueMap()->set(vm, sourceCode, moduleObject);
-    return sourceCode;
+    MarkedArgumentBuffer roots;
+    roots.append(exports);
+    roots.append(names ? JSValue(names) : jsUndefined());
+    ASSERT(!roots.hasOverflowed());
+    auto* source = JSSourceCode::create(vm, SourceCode(SyntheticSourceProvider::create([exports, names, ignoreESModuleAnnotation](JSGlobalObject* lexicalGlobalObject, const Identifier& moduleKey, Vector<Identifier, 4>& exportNames, MarkedArgumentBuffer& exportValues) {
+        auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+        auto& vm = globalObject->vm();
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        JSString* keyString = jsString(vm, moduleKey.string());
+        auto* map = globalObject->requireMap();
+        JSValue entry = map->get(globalObject, keyString);
+        RETURN_IF_EXCEPTION(scope, );
+        auto* mapped = entry ? dynamicDowncast<JSCommonJSModule>(entry) : nullptr;
+        JSCommonJSModule* module = nullptr;
+        if (mapped) {
+            JSValue currentExports = mapped->exportsObject();
+            RETURN_IF_EXCEPTION(scope, );
+            module = currentExports == exports
+                ? mapped
+                : JSCommonJSModule::create(globalObject, keyString, constructEmptyObject(globalObject), false, JSValue());
+            RETURN_IF_EXCEPTION(scope, );
+        } else {
+            module = createRequireMapModule(globalObject, nullptr, map, keyString, moduleKey.string(), JSC::SourceCode());
+            RETURN_IF_EXCEPTION(scope, );
+        }
+        Strong<JSCommonJSModule> keptModule(vm, module);
+        module->setCommonJSAnswer(vm, exports, names, ignoreESModuleAnnotation);
+        module->toSyntheticSource(globalObject, moduleKey, exportNames, exportValues);
+        RETURN_IF_EXCEPTION(scope, );
+    },
+                                                Zig::toSourceOrigin(key, false), key)));
+    roots.append(source);
+    auto* retained = constructEmptyObject(globalObject);
+    retained->putDirect(vm, vm.propertyNames->defaultKeyword, exports);
+    if (names)
+        retained->putDirect(vm, vm.propertyNames->name, names);
+    globalObject->moduleSourceValueMap()->set(vm, source, retained);
+    return source;
 }
 
 // The module is the entry for the record's key in the require cache of the loader that fetched

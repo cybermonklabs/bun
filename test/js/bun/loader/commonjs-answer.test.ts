@@ -337,9 +337,9 @@ test.concurrent(
   },
 );
 
-// The key's one record: where Bun's require map already holds a module of the key, as one the loader published under
-// the key or one that a require in progress placed, the answer fills that module, as Bun's own load of a CommonJS file
-// fills the module its require map holds, and the answered value becomes its module.exports.
+// The key's one record: where Bun's require map holds a module of the key whose module.exports is the answered value,
+// as one that the loader published under the key once it ran the body, or a module that a require in progress placed,
+// the answer fills that module, as Bun's own load of a CommonJS file fills the module it placed.
 describe.concurrent("a commonjs answer for a key whose module Bun's require map holds", () => {
   const twinAfterRequire = `
     import { cacheEntryOf, describe, namespaceOf, report } from "./observe.mjs";
@@ -353,8 +353,8 @@ describe.concurrent("a commonjs answer for a key whose module Bun's require map 
       evaluations: globalThis.evaluations ?? 0,
     });
   `;
-  // The loader's own module of the key, as it publishes it under the key: once the body ran (loaded), or before.
-  const published = (exports: string, loaded = true) => `
+  // The loader's own module of the key, as it publishes it under the key once the body ran.
+  const published = (exports: string) => `
     import Module from "node:module";
     import { cacheEntryOf, describe, namespaceOf, report } from "./observe.mjs";
     import { calls, evaluate, register } from "./table.mjs";
@@ -365,7 +365,7 @@ describe.concurrent("a commonjs answer for a key whose module Bun's require map 
     const module = new Module(key);
     module.filename = path;
     module.id = path;
-    ${loaded ? "module.loaded = true;" : ""}
+    module.loaded = true;
     module.exports = ${exports};
     require.cache[key] = module;
     register(() => ({
@@ -391,32 +391,6 @@ describe.concurrent("a commonjs answer for a key whose module Bun's require map 
     const result = await pair({ ...files, "cap.mjs": published("answered") });
     const twin = result.twin();
     expect(twin.record.evaluations).toBe(1);
-    const cap = result.cap();
-    const { calls, same, answeredIsRequired, ...got } = cap.record;
-    expect(unkeyed(got)).toEqual(twin.record);
-    expect({ calls, same, answeredIsRequired }).toEqual({
-      calls: [{ fn: "load", key: `<dir>/r.cjs?${Q}`, text: 1 }],
-      same: true,
-      answeredIsRequired: true,
-    });
-  });
-
-  test("a module that the loader published under the key, whose exports is another value: the answered value becomes that module's module.exports, as an assignment to module.exports does, and it stays the key's one record", async () => {
-    const result = await pair({ ...files, "cap.mjs": published(`{ from: "before the answer" }`) });
-    const twin = result.twin();
-    const cap = result.cap();
-    const { calls, same, answeredIsRequired, ...got } = cap.record;
-    expect(unkeyed(got)).toEqual(twin.record);
-    expect({ calls, same, answeredIsRequired }).toEqual({
-      calls: [{ fn: "load", key: `<dir>/r.cjs?${Q}`, text: 1 }],
-      same: true,
-      answeredIsRequired: true,
-    });
-  });
-
-  test("a module that the loader published under the key before the body ran, not loaded yet: the answer fills that module and loads it, and it stays the key's one record, as Bun's own import of the file after its require gives", async () => {
-    const result = await pair({ ...files, "cap.mjs": published("{}", false) });
-    const twin = result.twin();
     const cap = result.cap();
     const { calls, same, answeredIsRequired, ...got } = cap.record;
     expect(unkeyed(got)).toEqual(twin.record);
@@ -468,284 +442,6 @@ describe.concurrent("a commonjs answer for a key whose module Bun's require map 
     const { calls, ...got } = cap.record;
     expect(unkeyed(got)).toEqual(twin.record);
     expect(calls).toEqual([{ fn: "load", key: `<dir>/r.cjs?${Q}`, text: 1 }]);
-  });
-});
-
-// While a request of the key is in progress, user code puts B, a module of its own as `new Module` makes one, under the
-// key in Bun's require map. Module._extensions has a built-in handler for .js and none for .cjs, so the file is r.js,
-// in a package with no type. Each child's `entryOf` names what the map holds: B, the module that the request placed,
-// or another.
-type Replacement = { loaded: boolean; filenameIsKey: boolean };
-const replace = ({ loaded, filenameIsKey }: Replacement, notKey: string) => `
-          B = new Module(id);
-          B.filename = ${filenameIsKey ? "id" : notKey};
-          B.loaded = ${loaded};
-          B.exports = stale = { stale: true };
-          require.cache[id] = B;`;
-const mapEntryOf = `
-          function entryOf(entry) {
-            if (!entry) return null;
-            return {
-              is: entry === B ? "B" : entry === placed ? "placed" : "other",
-              filenameIsKey: entry.filename === id,
-              loaded: entry.loaded,
-              exports: describe(entry.exports),
-              staleKept: B !== null && entry.exports === stale,
-              holdsAnswer: entry.exports === globalThis.answered,
-            };
-          }`;
-const replaced = `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\nglobalThis.beforeBody?.(module);\nmodule.exports = { answer: true };\nglobalThis.answered = module.exports;\n`;
-const replacements: Record<string, Replacement & { outcome: string }> = {
-  "marked loaded, whose filename is the key": {
-    loaded: true,
-    filenameIsKey: true,
-    outcome: "an import gets that module's exports",
-  },
-  "marked loaded, whose filename is not the key": {
-    loaded: true,
-    filenameIsKey: false,
-    outcome: "an import gets that module's exports",
-  },
-  "not marked loaded, whose filename is the key": {
-    loaded: false,
-    filenameIsKey: true,
-    outcome: "an import fails with Bun's error and takes that module out of the require cache",
-  },
-  // Bun takes a failed module out of its require map by the module's filename.
-  "not marked loaded, whose filename is not the key": {
-    loaded: false,
-    filenameIsKey: false,
-    outcome: "an import fails with Bun's error and leaves that module in the require cache",
-  },
-};
-
-// A require in progress has placed its own module under the key when `load` runs, and that module takes the answer
-// whatever `load` puts in the require cache, as Bun's own require fills the module it placed and returns its
-// module.exports, and a later request reads the require cache (CommonJS.ts). The twin's Module._extensions handler puts
-// B under the file's path while Bun's own require of the file runs, then calls the original handler.
-describe.concurrent("a commonjs answer for a require of the key while load puts another module under the key", () => {
-  const child = (cap: boolean, swap: string) => `
-        import Module from "node:module";
-        import { describe, failure, namespaceOf, report } from "./observe.mjs";
-        ${cap ? `import { calls, evaluate, register } from "./table.mjs";` : ""}
-        const path = import.meta.dir + "/r.js";
-        const id = path${cap ? ` + "?${Q}"` : ""};
-        let placed = null;
-        let B = null;
-        let stale;
-        ${mapEntryOf}
-        ${
-          cap
-            ? `register(() => {
-          if (placed === null) {
-            placed = require.cache[id];
-            ${swap}
-          }
-          return { loader: "commonjs", exports: evaluate(path) };
-        });`
-            : `const original = Module._extensions[".js"];
-        Module._extensions[".js"] = function (module, filename) {
-          if (filename === path && placed === null) {
-            placed = require.cache[id];
-            ${swap}
-          }
-          return original(module, filename);
-        };`
-        }
-        const required = require(id);
-        const later = require(id);
-        const cache = entryOf(require.cache[id]);
-        let ns;
-        const imported = await failure(async () => {
-          ns = await import(id);
-        });
-        report({
-          required: describe(required),
-          requiredIsPlaced: required === placed.exports,
-          later: describe(later),
-          laterIsB: B !== null && later === B.exports,
-          laterIsRequired: later === required,
-          cache,
-          placed: { loaded: placed.loaded, exports: describe(placed.exports) },
-          imported,
-          namespace: ns === undefined ? null : namespaceOf(ns, required),
-          defaultIsB: ns !== undefined && B !== null && ns.default === B.exports,
-          cacheAfterImport: entryOf(require.cache[id]),
-          evaluations: globalThis.evaluations ?? 0,
-          ${cap ? "calls," : ""}
-        });
-  `;
-  const cell = async (twinSwap: string, capSwap: string) => {
-    const result = await pair({
-      "package.json": "{}",
-      "r.js": replaced,
-      "twin.mjs": child(false, twinSwap),
-      "cap.mjs": child(true, capSwap),
-    });
-    const twin = result.twin();
-    expect(twin.exitCode).toBe(0);
-    const cap = result.cap();
-    const { calls, ...got } = cap.record;
-    expect(unkeyed(got)).toEqual(twin.record);
-    expect(calls).toEqual([{ fn: "load", key: `<dir>/r.js?${Q}`, text: 1 }]);
-    expect(cap.exitCode).toBe(0);
-    return twin.record;
-  };
-
-  test("load puts nothing under the key: the require and a later require get the answer, which the module that the require placed holds in the require cache, and an import gets its namespace, as Bun's own require of the file gives", async () => {
-    const twin = await cell("", "");
-    expect(twin).toMatchObject({ requiredIsPlaced: true, laterIsRequired: true, cache: { is: "placed" } });
-  });
-
-  for (const [shapeName, shape] of Object.entries(replacements)) {
-    test(`load puts a module of its own under the key, ${shapeName}: the require gets the answer from the module that it placed, which leaves the require cache, a later require gets that other module's exports, unchanged, and ${shape.outcome}, as Bun's own require of the file gives where a Module._extensions handler puts that module there`, async () => {
-      const twin = await cell(replace(shape, `path + ".b"`), replace(shape, "path"));
-      expect(twin).toMatchObject({
-        requiredIsPlaced: true,
-        laterIsB: true,
-        cache: { is: "B", loaded: shape.loaded, staleKept: true },
-        defaultIsB: shape.loaded,
-        cacheAfterImport: shape.loaded || !shape.filenameIsKey ? { is: "B", staleKept: true } : null,
-      });
-    });
-  }
-});
-
-// The first request of the key is an import, and the answer stands for the file's body, which the loader ran. The
-// record is the module that Bun's require map held for the key when `load` began, as Bun's own record of a CommonJS
-// file is the module that Bun placed before the body ran: what the body puts in the require cache stays there, with its
-// exports and `loaded`, and a later require gets it. The twin is Bun's own import of r.js, whose body runs
-// `beforeBody` with the module that Bun placed, then sets module.exports.
-describe.concurrent("a commonjs answer for an import of the key while load puts another module under the key", () => {
-  // `before` runs before the import; `swap` runs in the twin's body before module.exports is set, and in the cap's
-  // `load` before its answer, which `answer` returns.
-  type Side = { before?: string; swap?: string; answer?: string };
-  const child = (cap: boolean, { before = "", swap = "", answer = "" }: Side) => `
-        import Module from "node:module";
-        import { readFileSync } from "node:fs";
-        import { describe, failure, namespaceOf, report } from "./observe.mjs";
-        ${cap ? `import { calls, evaluate, register } from "./table.mjs";` : ""}
-        const path = import.meta.dir + "/r.js";
-        const id = path${cap ? ` + "?${Q}"` : ""};
-        const placed = null;
-        let B = null;
-        let stale;
-        ${mapEntryOf}
-        ${before}
-        ${
-          cap
-            ? `register(() => {
-          ${swap}
-          ${answer || 'return { loader: "commonjs", exports: evaluate(path) };'}
-        });`
-            : swap
-              ? `globalThis.beforeBody = () => {
-          ${swap}
-        };`
-              : ""
-        }
-        let ns;
-        const imported = await failure(async () => {
-          ns = await import(id);
-        });
-        const cache = entryOf(require.cache[id]);
-        let later;
-        const required = await failure(async () => {
-          later = require(id);
-        });
-        let again;
-        const importedAgain = await failure(async () => {
-          again = await import(id);
-        });
-        report({
-          imported,
-          namespace: ns === undefined ? null : namespaceOf(ns, globalThis.answered),
-          cache,
-          bHoldsAnswer: B !== null && B.exports === globalThis.answered,
-          required,
-          later: describe(later),
-          laterIsB: B !== null && later === B.exports,
-          laterIsAnswer: later === globalThis.answered,
-          importedAgain,
-          sameNamespace: again !== undefined && again === ns,
-          cacheAtEnd: entryOf(require.cache[id]),
-          evaluations: globalThis.evaluations ?? 0,
-          ${cap ? "calls," : ""}
-        });
-  `;
-  const cell = async (twinSide: Side, capSide: Side) => {
-    const result = await pair({
-      "package.json": "{}",
-      "r.js": replaced,
-      "twin.mjs": child(false, twinSide),
-      "cap.mjs": child(true, capSide),
-    });
-    const twin = result.twin();
-    expect(twin.exitCode).toBe(0);
-    const cap = result.cap();
-    const { calls, ...got } = cap.record;
-    expect(calls).toEqual([{ fn: "load", key: `<dir>/r.js?${Q}`, text: 1 }]);
-    expect(cap.exitCode).toBe(0);
-    return { twin: twin.record, cap: unkeyed(got) };
-  };
-  // The answer's names, which an import gets exactly in place of the names of Bun's own import of the file.
-  const handed = `return { loader: "commonjs", exports: evaluate(path), namespace: { answer: true } };`;
-
-  for (const loaded of [true, false]) {
-    const marked = loaded ? "marked loaded" : "not marked loaded";
-    const shape = { loaded, filenameIsKey: true };
-    test(`load puts a module of its own under the key, ${marked}; the answer hands no namespace: the import gets the namespace of Bun's own import of the file from a record outside the require cache, which keeps that module with its exports and loaded unchanged, and a later require gets that module's exports, as Bun's own import of the file gives where its body puts that module under its filename`, async () => {
-      const { twin, cap } = await cell({ swap: replace(shape, "") }, { swap: replace(shape, "") });
-      expect(twin).toMatchObject({ cache: { is: "B", loaded, staleKept: true }, bHoldsAnswer: false, laterIsB: true });
-      expect(cap).toEqual(twin);
-    });
-
-    test(`load puts a module of its own under the key, ${marked}; the answer hands names: the import gets exactly the handed names from a record outside the require cache, which keeps that module with its exports and loaded unchanged, and a later require gets that module's exports, as Bun's own import of the file gives where its body puts that module under its filename`, async () => {
-      const { twin, cap } = await cell({ swap: replace(shape, "") }, { swap: replace(shape, ""), answer: handed });
-      const { namespace, ...got } = cap;
-      expect(namespace).toEqual([["answer", { type: "boolean", value: true }, false]]);
-      const { namespace: _, ...native } = twin;
-      expect(got).toEqual(native);
-    });
-  }
-
-  test("a module that the loader published under the key before the import, which load replaces with a module of its own: the published module takes the answer outside the require cache, which keeps the other module, and a later require gets that module's exports, as Bun's own import of the file gives where its body puts that module under its filename", async () => {
-    const shape = { loaded: true, filenameIsKey: true };
-    const { twin, cap } = await cell(
-      { swap: replace(shape, "") },
-      {
-        before: `const published = new Module(id);\n        published.filename = id;\n        require.cache[id] = published;`,
-        swap: replace(shape, ""),
-      },
-    );
-    expect(cap).toEqual(twin);
-  });
-
-  test("a module that the loader publishes under the key while load runs and runs the body into, so that its module.exports is the answer's exports: it stays the key's one record in the require cache, which the import and a later require get, as Bun's own import of the file gives", async () => {
-    const { twin, cap } = await cell(
-      {},
-      {
-        answer: `const module = new Module(id);
-          module.filename = id;
-          require.cache[id] = module;
-          new Function("module", "exports", readFileSync(path, "utf8"))(module, module.exports);
-          return { loader: "commonjs", exports: module.exports };`,
-      },
-    );
-    expect(twin).toMatchObject({ cache: { is: "other", holdsAnswer: true }, laterIsAnswer: true });
-    expect(cap).toEqual(twin);
-  });
-
-  test("nothing under the key: the answer's record goes in the require cache, which the import and a later require get, as Bun's own import of the file gives", async () => {
-    const { twin, cap } = await cell({}, {});
-    expect(cap).toEqual(twin);
-  });
-
-  test("a value under the key that is no module, put there before the import: the answer's record replaces it in the require cache, as Bun's own import of the file replaces it with the module it makes", async () => {
-    const before = `require.cache[id] = { from: "user" };`;
-    const { twin, cap } = await cell({ before }, { before });
-    expect(twin).toMatchObject({ cache: { is: "other", holdsAnswer: true } });
-    expect(cap).toEqual(twin);
   });
 });
 
@@ -1264,11 +960,12 @@ function answerCells(
               evaluations: globalThis.evaluations ?? 0,
               ${id === "key" ? "same: placed === null || require.cache[key] === placed," : ""}
             });`;
+          const fileBody = `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\n${shape.body}`;
           test(`${routeName}; load leaves ${leaveName}; module.exports with ${shapeName}; ${handed ? "the answer hands names" : "the answer hands no namespace"}: an import gets ${handed ? "exactly the handed names" : "the names Bun's own import of the file gives"}, the body runs once, and ${resolvesToKey ? "a require gets the import's record" : "Bun's require map holds the import's record under the key"}, as official Bun 1.4.5 gives`, async () => {
             const result = await pair(
               {
                 ...layout.packages,
-                [layout.file]: `globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;\n${shape.body}`,
+                [layout.file]: fileBody,
                 "copy.cjs": shape.body,
                 "names.mjs": handedNamesModule,
                 "e.mjs": entryOf(`./${layout.at}`, shape.named),
@@ -1360,11 +1057,12 @@ function answerCells(
 }
 
 // A key that the table's resolve made is a made key before `load` answers: the cap requests e.mjs under the key, whose
-// imports of ./r.cjs the table resolves to r.cjs's key, and `load` runs r.cjs's body and answers commonjs. Whatever
-// `load` leaves in Bun's require map for the key, the answer fills that module, or a new one where there is none, as
-// the key's one record (loader.d.ts, TableAnswer). The routes reach `load` from an import, from a require of an ES
-// module that imports the key (the module loader's synchronous fetch), each with a user onLoad hook of r.cjs deciding
-// or not, from an import whose hook's answer is pending, and from a require of the key before the import.
+// imports of ./r.cjs the table resolves to r.cjs's key, and `load` runs r.cjs's body and answers commonjs. Each leave
+// puts in Bun's require map for the key a module whose module.exports is the answer's exports, or none, and the answer
+// fills that module, or a new one where there is none, as the key's one record (loader.d.ts, TableAnswer). The routes
+// reach `load` from an import, from a require of an ES module that imports the key (the module loader's synchronous
+// fetch), each with a user onLoad hook of r.cjs deciding or not, from an import whose hook's answer is pending, and from
+// a require of the key before the import.
 describe.concurrent("a commonjs answer for a key that the table's resolve made", () => {
   const entry = `e.mjs?${Q}`;
   answerCells(
@@ -1430,3 +1128,5 @@ describe.concurrent("a commonjs answer for a key that the table's resolve made, 
     [false],
   );
 });
+require("./hook-answer-matrix").rsMatrixCells();
+require("./hook-answer-matrix").rfMatrixCells(["cjs-answer"]);

@@ -5,6 +5,7 @@
 #include "BunClientData.h"
 #include "BunLoaderAnswer.h"
 #include "BunLoaderKeyedLoad.h"
+#include "BunLoaderResolveOrigin.h"
 #include "helpers.h"
 #include "JSCommonJSModule.h"
 #include "ModuleLoader.h"
@@ -26,7 +27,7 @@
 #include <wtf/SetForScope.h>
 #include <wtf/text/MakeString.h>
 
-extern "C" int32_t BunLoader__requireStep(JSC::JSGlobalObject*, const BunString* path, JSC::EncodedJSValue* handler, BunString* loader);
+extern "C" int32_t BunLoader__requireStep(JSC::JSGlobalObject*, const Bun::ResolvedFile*, const BunString* typeAttribute, JSC::EncodedJSValue* handler, BunString* loader);
 extern "C" BunLoaderType BunLoader__loaderNamed(const BunString* name);
 extern "C" bool BunLoader__readFile(JSC::JSGlobalObject*, const BunString* path, BunString* source, ErrorableResolvedSource*);
 
@@ -145,30 +146,65 @@ void provideKeyedSource(Zig::GlobalObject* globalObject, const String& key, JSSo
     scope.release();
 }
 
-// The key's ES record as Bun's own require of an ES module gives it: `module.exports ?? namespace`, with `__esModule`
-// set, which CommonJS.ts requireESMFromHijackedExtension writes to `exports` of its `this`. A `holder` that Bun's
-// require map holds under the key is the require's own record, so where an import is still fetching the key, the
-// module loader's fetch for this require is the require's own (functionEsmLoadSync): no record reuse answers it, and a
-// CommonJS text goes to `holder`.
+enum class KeyedCompletionKind : uint8_t { CommonJSExports,
+    CommonJSValue,
+    NamespacePending };
+struct KeyedCompletion {
+    KeyedCompletionKind kind { KeyedCompletionKind::CommonJSExports };
+    JSValue value;
+};
+
+static KeyedCompletion fillKeyedRecord(Zig::GlobalObject* globalObject, const String& key, JSObject* holder)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    MarkedArgumentBuffer roots;
+    roots.append(jsString(vm, key));
+    roots.append(holder);
+    roots.append(holder);
+    ASSERT(!roots.hasOverflowed());
+    JSValue function = globalObject->get(globalObject, WebCore::clientData(vm)->builtinNames().requireESMPrivateName());
+    RETURN_IF_EXCEPTION(scope, {});
+    Strong<Unknown> keptFunction(vm, function);
+    JSValue result = JSC::call(globalObject, function, JSC::getCallData(function), jsUndefined(), roots);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (result == JSValue(holder))
+        return {};
+    return { KeyedCompletionKind::NamespacePending, result };
+}
+
+static JSValue assignNamespace(Zig::GlobalObject* globalObject, JSObject* holder, JSValue value)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    MarkedArgumentBuffer arguments;
+    arguments.append(holder);
+    arguments.append(value);
+    ASSERT(!arguments.hasOverflowed());
+    JSValue function = globalObject->get(globalObject, WebCore::clientData(vm)->builtinNames().assignCommonJSNamespacePrivateName());
+    RETURN_IF_EXCEPTION(scope, {});
+    Strong<Unknown> keptFunction(vm, function);
+    RELEASE_AND_RETURN(scope, JSC::call(globalObject, function, JSC::getCallData(function), jsUndefined(), arguments));
+}
+
 JSValue requireKeyedRecord(Zig::GlobalObject* globalObject, const String& key, JSObject* holder)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (!holder)
         holder = constructEmptyObject(globalObject);
-    JSFunction* requireESM = globalObject->requireESMFromHijackedExtension();
-    MarkedArgumentBuffer arguments;
-    arguments.append(jsString(vm, key));
-    ASSERT(!arguments.hasOverflowed());
-    JSC::call(globalObject, requireESM, JSC::getCallData(requireESM), holder, arguments);
+    Strong<JSObject> keptHolder(vm, holder);
+    auto completion = fillKeyedRecord(globalObject, key, holder);
     RETURN_IF_EXCEPTION(scope, {});
+    Strong<Unknown> keptValue(vm, completion.value ? completion.value : jsUndefined());
+    if (completion.kind == KeyedCompletionKind::NamespacePending) {
+        assignNamespace(globalObject, holder, completion.value);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
     RELEASE_AND_RETURN(scope, holder->get(globalObject, WebCore::clientData(vm)->builtinNames().exportsPublicName()));
 }
 
-// What Bun's require gives for a file that it transpiled under the key, into `module`, the key's module in Bun's
-// require map. A file's own CommonJS body is refused: the load compiles each one itself. A file's data becomes its
-// exports (fetchCommonJSModuleNonBuiltin). An ES module is served from the key's ES record.
-static JSValue serveTranspiled(Zig::GlobalObject* globalObject, const String& key, ErrorableResolvedSource& res, uint64_t tableId, unsigned text, JSCommonJSModule* module)
+static KeyedCompletion serveTranspiled(Zig::GlobalObject* globalObject, const String& key, ErrorableResolvedSource& res, uint64_t tableId, unsigned text, JSCommonJSModule* module, bool owned)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -183,79 +219,75 @@ static JSValue serveTranspiled(Zig::GlobalObject* globalObject, const String& ke
     }
     JSValue data;
     switch (source.tag) {
-    case SyntheticModuleType::JSONForObjectLoader: {
-        String json = source.source_code.toWTFString(BunString::NonNull);
-        data = JSONParseWithException(globalObject, json);
+    case SyntheticModuleType::JSONForObjectLoader:
+        data = JSONParseWithException(globalObject, source.source_code.toWTFString(BunString::NonNull));
         RETURN_IF_EXCEPTION(scope, {});
         break;
-    }
     case SyntheticModuleType::ExportsObject:
-    case SyntheticModuleType::ExportDefaultObject: {
+    case SyntheticModuleType::ExportDefaultObject:
         data = JSValue::decode(source.jsvalue_for_export);
         if (!data) {
             throwException(globalObject, scope, createSyntaxError(globalObject, "Failed to parse Object"_s));
             return {};
         }
         break;
-    }
     default:
         break;
     }
     if (data) {
         module->setExportsObject(data);
         module->hasEvaluated = true;
-        return data;
+        if (owned)
+            module->fromOwnRead = true;
+        return { KeyedCompletionKind::CommonJSValue, data };
     }
     auto provider = Zig::SourceProvider::create(globalObject, source);
     provider->setLoadIdentity(tableId, text);
     provideKeyedSource(globalObject, key, JSSourceCode::create(vm, SourceCode(WTF::move(provider))));
     RETURN_IF_EXCEPTION(scope, {});
-    RELEASE_AND_RETURN(scope, requireKeyedRecord(globalObject, key, module));
+    RELEASE_AND_RETURN(scope, fillKeyedRecord(globalObject, key, module));
 }
 
-static JSValue serveLoader(Zig::GlobalObject* globalObject, const String& key, uint64_t tableId, BunLoaderType loader, JSCommonJSModule* module)
+static KeyedCompletion serveLoader(Zig::GlobalObject* globalObject, const String& key, uint64_t tableId, BunLoaderType loader, JSCommonJSModule* module, const String& referrerString, const String& typeString, bool owned, bool& needsFill)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
+    ResolvedFile file = resolveFile(globalObject, key, true);
+    RETURN_IF_EXCEPTION(scope, {});
+    BunString referrer = Bun::toString(referrerString);
+    BunString type = Bun::toString(typeString);
     ErrorableResolvedSource res;
     if (!isJavaScriptLoader(loader)) {
         BunString keyZ = Bun::toString(key);
-        BunString referrer = Zig::BunStringEmpty;
-        Bun__transpileFile(globalObject->bunVM(), globalObject, &keyZ, &referrer, nullptr, &res, false, false, loader);
+        BunLoader__transpileFile(globalObject, &keyZ, &file, &referrer, typeString.isNull() ? nullptr : &type, loader, &res);
         RETURN_IF_EXCEPTION(scope, {});
-        if (!res.success) {
-            EncodedJSValue failure = absentFileFailure(globalObject, key);
-            RETURN_IF_EXCEPTION(scope, {});
-            if (failure)
-                res.result.err = failure;
-        }
-        RELEASE_AND_RETURN(scope, serveTranspiled(globalObject, key, res, tableId, 0, module));
+        RELEASE_AND_RETURN(scope, serveTranspiled(globalObject, key, res, tableId, 0, module, owned));
     }
-
-    String plainPathString = globalObject->m_loadTables.plainPathOfKey(key);
-    BunString plainPath = Bun::toString(plainPathString);
     BunString read = Zig::BunStringEmpty;
     ErrorableResolvedSource readError;
-    if (!BunLoader__readFile(globalObject, &plainPath, &read, &readError)) {
-        EncodedJSValue failure = absentFileFailure(globalObject, key);
+    if (!BunLoader__readFile(globalObject, &file.path, &read, &readError)) {
+        Zig::throwException(scope, readError.result.err, globalObject);
+        return {};
+    }
+    if (!typeString.isNull()) {
+        JSValue result = KeyedLoad::compileSelectedTypedText(globalObject, key, WTF::move(file), referrerString, typeString, tableId, read, loader, module);
         RETURN_IF_EXCEPTION(scope, {});
-        Zig::throwException(scope, failure ? failure : readError.result.err, globalObject);
+        if (result == JSValue(module))
+            return {};
+        needsFill = true;
         return {};
     }
     String source = read.transferToWTFString();
     String written;
-    transpileKeyedText(globalObject, key, tableId, String(), Zig::toEncodedSlice(source.impl()), loader, res, KeyedModuleType::Path, String(), &written);
+    transpileKeyedText(globalObject, key, &file, tableId, referrerString, Zig::toEncodedSlice(source.impl()), loader, res, KeyedModuleType::Path, String(), &written);
     RETURN_IF_EXCEPTION(scope, {});
-    // The text takes a number, is reported and keeps what its imports wrote only once the key's ES entry takes it: not
-    // a text that does not compile, a file's own CommonJS body, which serveTranspiled refuses, or a text for an entry
-    // that an import is already loading.
     unsigned text = 0;
     if (res.success && !res.result.value.isCommonJSModule && KeyedLoad::requireEntryTakes(globalObject, key)) {
         text = tellCompiled(globalObject, key, tableId, jsString(vm, source), loader);
         RETURN_IF_EXCEPTION(scope, {});
         KeyedLoad::keepWrittenSpecifiers(globalObject, key, tableId, WTF::move(written));
     }
-    RELEASE_AND_RETURN(scope, serveTranspiled(globalObject, key, res, tableId, text, module));
+    RELEASE_AND_RETURN(scope, serveTranspiled(globalObject, key, res, tableId, text, module, owned));
 }
 
 } // namespace UserLoadHooks
@@ -272,6 +304,18 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireStep, (JSGlobalObject * lexicalGloba
         return throwVMTypeError(globalObject, scope, "requireStep expects a path"_s);
     String path = pathValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
+    String type;
+    if (callFrame->argument(1).isString()) {
+        type = callFrame->argument(1).toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (type.isEmpty())
+            type = String();
+    }
+    String referrerString = emptyString();
+    if (callFrame->argument(2).isString()) {
+        referrerString = callFrame->argument(2).toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
 
     // Bun's require loads a native addon with process.dlopen, which no hook or handler takes part in
     // (CommonJS.ts overridableRequire).
@@ -281,8 +325,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireStep, (JSGlobalObject * lexicalGloba
     UserHooksAnswer user = askUserHooks(globalObject, path);
     RETURN_IF_EXCEPTION(scope, {});
     if (user.state == UserHooksAnswer::State::Pending) {
-        // requireStep is not given the requiring module, which Bun's own `require` passes.
-        BunString referrer = Zig::BunStringEmpty;
+        BunString referrer = Bun::toString(referrerString);
         scope.release();
         refusePendingRequire(globalObject, uncheckedDowncast<JSPromise>(user.promise), path, &referrer);
         return {};
@@ -293,169 +336,296 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireStep, (JSGlobalObject * lexicalGloba
         return JSValue::encode(step);
     }
 
-    BunString pathZ = Bun::toString(path);
-
+    ResolvedFile file;
+    {
+        SetForScope pathOnly { globalObject->m_loadTables.pathArgument(), path };
+        file = resolveFile(globalObject, path, true);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
     EncodedJSValue handler = JSValue::encode(jsUndefined());
     BunString loader = Zig::BunStringEmpty;
-    // Only Bun's own read below takes the argument as all path: an import that a user hook above started split the
-    // same string as Bun splits any string.
-    SetForScope pathOnly { globalObject->m_loadTables.pathArgument(), path };
-    int32_t step = BunLoader__requireStep(globalObject, &pathZ, &handler, &loader);
+    BunString typeAttribute = Bun::toString(type);
+    int32_t step = BunLoader__requireStep(globalObject, &file, type.isNull() ? nullptr : &typeAttribute, &handler, &loader);
     RETURN_IF_EXCEPTION(scope, {});
     if (step == stepHandler)
         return JSValue::encode(stepOf(globalObject, "handler"_s, JSValue::decode(handler)));
     return JSValue::encode(stepOf(globalObject, "loader"_s, jsString(vm, loader.transferToWTFString())));
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+JSValue requireUnderKeyImpl(Zig::GlobalObject* globalObject, JSValue keyValue, JSValue stepValue, const OwnedLoadRequest* attribution)
 {
-    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue keyValue = callFrame->argument(0);
-    JSObject* step = callFrame->argument(1).getObject();
-    if (!keyValue.isString() || !step)
-        return throwVMTypeError(globalObject, scope, "requireUnderKey expects a key and the step that requireStep gave"_s);
+    JSObject* step = stepValue.getObject();
+    bool supplier = attribution && stepValue.isCallable();
+    if (!keyValue.isString() || !step || (!attribution && stepValue.isCallable())) {
+        throwTypeError(globalObject, scope, "requireUnderKey expects a key and the step that requireStep gave"_s);
+        return {};
+    }
     String key = keyValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     bool made = globalObject->m_loadTables.isOwnedKey(key);
     globalObject->m_loadTables.recordMadeKey(key);
-
-    // The two keys give different results, so a step holds exactly one. It is read before Bun's require map and the
-    // registry, so a bad step is refused also for a key whose module the map holds or whose record exists.
-    JSValue decision = step->get(globalObject, Identifier::fromString(vm, "decision"_s));
-    RETURN_IF_EXCEPTION(scope, {});
-    JSValue loaderValue = step->get(globalObject, Identifier::fromString(vm, "loader"_s));
-    RETURN_IF_EXCEPTION(scope, {});
-    bool hasDecision = !decision.isUndefined();
+    MarkedArgumentBuffer roots;
+    roots.append(keyValue);
+    roots.append(stepValue);
+    roots.append(attribution ? attribution->parent : jsUndefined());
+    ASSERT(!roots.hasOverflowed());
+    JSValue decision;
+    JSValue handler;
+    JSValue evaluate;
     BunLoaderType loader = BunLoaderTypeNone;
-    if (!hasDecision && loaderValue.isString()) {
-        String name = loaderValue.toWTFString(globalObject);
+    bool hasDecision = false;
+    auto validate = [&]() {
+        auto validationScope = DECLARE_THROW_SCOPE(vm);
+        decision = step->get(globalObject, Identifier::fromString(vm, "decision"_s));
+        RETURN_IF_EXCEPTION(validationScope, );
+        roots.append(decision);
+        JSValue loaderValue = step->get(globalObject, Identifier::fromString(vm, "loader"_s));
+        RETURN_IF_EXCEPTION(validationScope, );
+        roots.append(loaderValue);
+        hasDecision = !decision.isUndefined();
+        loader = BunLoaderTypeNone;
+        if (!hasDecision && loaderValue.isString()) {
+            String name = loaderValue.toWTFString(globalObject);
+            RETURN_IF_EXCEPTION(validationScope, );
+            BunString nameZ = Bun::toString(name);
+            loader = BunLoader__loaderNamed(&nameZ);
+        }
+        if (!attribution) {
+            if (hasDecision ? !loaderValue.isUndefined() : loader == BunLoaderTypeNone)
+                throwTypeError(globalObject, validationScope, "requireUnderKey expects a { decision } or { loader } step"_s);
+            return;
+        }
+        handler = step->get(globalObject, Identifier::fromString(vm, "handler"_s));
+        RETURN_IF_EXCEPTION(validationScope, );
+        roots.append(handler);
+        evaluate = step->get(globalObject, Identifier::fromString(vm, "evaluate"_s));
+        RETURN_IF_EXCEPTION(validationScope, );
+        roots.append(evaluate);
+        ASSERT(!roots.hasOverflowed());
+        unsigned arms = hasDecision + !loaderValue.isUndefined() + !handler.isUndefined();
+        if (arms != 1 || (!loaderValue.isUndefined() && loader == BunLoaderTypeNone)
+            || (!handler.isUndefined() && !handler.isCallable())
+            || (!evaluate.isUndefined() && (loader == BunLoaderTypeNone || !evaluate.isCallable())))
+            throwTypeError(globalObject, validationScope, "requireUnderKey expects one decision, loader or handler, with evaluate only beside a loader"_s);
+    };
+    if (!supplier) {
+        validate();
         RETURN_IF_EXCEPTION(scope, {});
-        BunString nameZ = Bun::toString(name);
-        loader = BunLoader__loaderNamed(&nameZ);
     }
-    if (hasDecision ? !loaderValue.isUndefined() : loader == BunLoaderTypeNone)
-        return throwVMTypeError(globalObject, scope, "requireUnderKey expects a { decision } or { loader } step"_s);
-
-    // Bun's own require puts the key's module in its require map when that module's evaluation starts (CommonJS.ts
-    // requireResolved), and answers from a truthy entry there before any hook, whatever a load's state: a require of
-    // the key while it evaluates gets the module as it stands, a later one gets it from there, and a request that
-    // throws leaves nothing there. Like Bun's, the read takes a truthy entry that user code put in require.cache, and
-    // counts a falsy one as none.
     JSMap* requireMap = globalObject->requireMap();
-    JSString* keyString = jsString(vm, key);
-    JSValue placed = requireMap->get(globalObject, keyString);
+    JSValue placed = requireMap->get(globalObject, keyValue);
     RETURN_IF_EXCEPTION(scope, {});
     if (placed.toBoolean(globalObject)) {
-        if (auto* existing = dynamicDowncast<JSCommonJSModule>(placed)) {
+        if (attribution) {
+            applyOwnedCommonJSChild(globalObject, placed, attribution->parent, "native-cache-hit"_s);
+            RETURN_IF_EXCEPTION(scope, {});
+        } else if (auto* existing = dynamicDowncast<JSCommonJSModule>(placed)) {
             existing->load(vm, globalObject);
             RETURN_IF_EXCEPTION(scope, {});
         }
-        RELEASE_AND_RETURN(scope, JSValue::encode(placed.get(globalObject, WebCore::clientData(vm)->builtinNames().exportsPublicName())));
+        RELEASE_AND_RETURN(scope, placed.get(globalObject, WebCore::clientData(vm)->builtinNames().exportsPublicName()));
     }
-
+    if (attribution) {
+        size_t query = globalObject->m_loadTables.queryStart(key);
+        if (StringView(key).left(query == notFound ? key.length() : query).endsWith(".node"_s))
+            RELEASE_AND_RETURN(scope, callOwnedRequire(globalObject, *attribution, keyValue));
+    }
     uint64_t tableId = globalObject->m_loadTables.idOfKey(key);
-    if (!tableId)
-        return throwVMTypeError(globalObject, scope, makeString("No live load of this realm holds the query of "_s, key));
-    auto* module = JSCommonJSModule::create(globalObject, key, constructEmptyObject(globalObject), false, jsUndefined());
+    if (!tableId) {
+        throwTypeError(globalObject, scope, makeString("No live load of this realm holds the query of "_s, key));
+        return {};
+    }
+    auto* module = JSCommonJSModule::create(globalObject, key, constructEmptyObject(globalObject), false, attribution ? attribution->parent : jsUndefined());
     RETURN_IF_EXCEPTION(scope, {});
+    roots.append(module);
     module->placedByRequire = true;
-    requireMap->set(globalObject, keyString, module);
-    RETURN_IF_EXCEPTION(scope, {});
-
-    auto exports = [&]() -> JSValue {
-        auto exportsScope = DECLARE_THROW_SCOPE(vm);
+    KeyedCompletion completion;
+    auto fill = [&]() -> JSValue {
+        auto fillScope = DECLARE_THROW_SCOPE(vm);
+        requireMap->set(globalObject, keyValue, module);
+        RETURN_IF_EXCEPTION(fillScope, {});
+        CommonJSRequirePrelude prelude;
+        prelude.referrer = emptyString();
+        if (attribution) {
+            prelude = commonJSRequirePrelude(globalObject, attribution->parentFilename, attribution->argumentCount, attribution->options);
+            RETURN_IF_EXCEPTION(fillScope, {});
+        }
+        if (supplier) {
+            MarkedArgumentBuffer arguments;
+            arguments.append(prelude.type.isNull() ? jsUndefined() : jsString(vm, prelude.type));
+            arguments.append(jsString(vm, prelude.referrer));
+            ASSERT(!arguments.hasOverflowed());
+            JSValue supplied = JSC::call(globalObject, stepValue, JSC::getCallData(stepValue), jsUndefined(), arguments);
+            RETURN_IF_EXCEPTION(fillScope, {});
+            roots.append(supplied);
+            step = supplied.getObject();
+            if (!step || supplied.isCallable()) {
+                throwTypeError(globalObject, fillScope, "owned load supplier must return a step"_s);
+                return {};
+            }
+            validate();
+            RETURN_IF_EXCEPTION(fillScope, {});
+        }
+        if (attribution && !prelude.type.isNull() && !evaluate.isUndefined()) {
+            throwTypeError(globalObject, fillScope, "evaluate is not valid for a typed request"_s);
+            return {};
+        }
         String plainPathString = globalObject->m_loadTables.plainPathOfKey(key);
         BunString plainPath = Bun::toString(plainPathString);
         BunString keyZ = Bun::toString(key);
-        // requireUnderKey is not given the requiring module, which Bun's own `require` passes.
-        BunString referrer = Zig::BunStringEmpty;
-        // A decision that requireStep gave is served from requireStep's read of it; a step built by hand is read here.
+        BunString referrer = Bun::toString(prelude.referrer);
         std::optional<CheckedAnswer> ownRead;
+        const CheckedAnswer* read = nullptr;
         auto readDecision = [&]() -> const CheckedAnswer* {
+            if (read)
+                return read;
             JSValue kept = step->getDirect(vm, Identifier::fromUid(globalObject->m_loadTables.stepReadName()));
-            // getDirect gives the empty value for a step built by hand, which a cast would read as a cell.
-            auto* stepRead = kept ? dynamicDowncast<JSStepRead>(kept) : nullptr;
-            if (stepRead && stepRead->read().answer == decision)
-                return &stepRead->read();
-            ownRead.emplace(checkUserAnswer(globalObject, plainPathString, decision));
-            return &*ownRead;
+            auto* token = kept ? dynamicDowncast<JSStepRead>(kept) : nullptr;
+            if (token && token->read().answer == decision)
+                read = &token->read();
+            else {
+                ownRead.emplace(checkUserAnswer(globalObject, plainPathString, decision));
+                read = &*ownRead;
+            }
+            return read;
         };
-
-        // An ES record of the key that the module loader already fetched serves the require, as Bun's own require
-        // returns at its registry check (fetchCommonJSModule). Bun's own require gives a decision of its hooks to its
-        // own handling of a hook's answer before that check, which throws a refusal or a compile error and makes an
-        // object answer's __esModule default the require's exports. For a key that a load made, whose entry answers
-        // every later request of it, also while an import still loads it, the decision gets that handling only for
-        // its errors (serveForLiveRecord); an entry whose record the module loader is making now answers none
-        // (LoadTables::recordInMaking), nor does one still New, whose first fetch, a static import's, is the one
-        // running now: the module loader marks it Fetching only once that fetch returns
-        // (JSModuleLoader::hostLoadImportedModule), so the decision goes to that entry below, as for a key that no load
-        // made.
+        auto fillRecord = [&]() {
+            completion = fillKeyedRecord(globalObject, key, module);
+        };
         auto* entry = globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(vm, key), ScriptFetchParameters::Type::JavaScript);
         bool fetched = entry && entry->status() >= ModuleRegistryEntry::Status::Fetched;
         bool started = entry && entry->status() != ModuleRegistryEntry::Status::New;
-        if (made && !globalObject->m_loadTables.recordInMaking(key) && (fetched || (started && hasDecision))) {
-            if (hasDecision) {
-                const CheckedAnswer* read = readDecision();
-                RETURN_IF_EXCEPTION(exportsScope, {});
-                serveForLiveRecord(globalObject, *read, plainPathString, &referrer, true);
-                RETURN_IF_EXCEPTION(exportsScope, {});
+        if (hasDecision && !prelude.type.isNull()) {
+            const CheckedAnswer* answer = readDecision();
+            RETURN_IF_EXCEPTION(fillScope, {});
+            JSValue result = KeyedLoad::serveTypedDecision<false>(globalObject, key, nullptr, prelude.referrer, tableId, *answer, module, nullptr);
+            RETURN_IF_EXCEPTION(fillScope, {});
+            roots.append(result);
+            if (result != JSValue(module)) {
+                provideKeyedSource(globalObject, key, uncheckedDowncast<JSSourceCode>(result));
+                RETURN_IF_EXCEPTION(fillScope, {});
+                fillRecord();
             }
-            RELEASE_AND_RETURN(exportsScope, requireKeyedRecord(globalObject, key, module));
-        }
-        if (fetched) {
+        } else if (made && !globalObject->m_loadTables.recordInMaking(key) && (fetched || (started && hasDecision))) {
             if (hasDecision) {
-                const CheckedAnswer* read = readDecision();
-                RETURN_IF_EXCEPTION(exportsScope, {});
-                JSValue served = serveAnswer<true>(globalObject, *read, { &plainPath, &referrer, module, nullptr });
-                RETURN_IF_EXCEPTION(exportsScope, {});
+                const CheckedAnswer* answer = readDecision();
+                RETURN_IF_EXCEPTION(fillScope, {});
+                serveForLiveRecord(globalObject, *answer, plainPathString, &referrer, true);
+                RETURN_IF_EXCEPTION(fillScope, {});
+            }
+            fillRecord();
+        } else if (fetched) {
+            bool completed = false;
+            if (hasDecision) {
+                const CheckedAnswer* answer = readDecision();
+                RETURN_IF_EXCEPTION(fillScope, {});
+                JSValue served = serveAnswer<true>(globalObject, *answer, { &plainPath, &referrer, module, nullptr });
+                RETURN_IF_EXCEPTION(fillScope, {});
                 JSValue result = requireResultOf(globalObject, served, module);
-                RETURN_IF_EXCEPTION(exportsScope, {});
-                if (result == JSValue(module)) {
-                    if (!made)
-                        module->decidedUnmadeAt = globalObject->m_loadTables.nextOrder();
-                    RELEASE_AND_RETURN(exportsScope, module->exportsObject());
-                }
+                RETURN_IF_EXCEPTION(fillScope, {});
+                completed = result == JSValue(module);
+                if (completed && !made)
+                    module->decidedUnmadeAt = globalObject->m_loadTables.nextOrder();
             }
-            RELEASE_AND_RETURN(exportsScope, requireKeyedRecord(globalObject, key, module));
+            if (!completed)
+                fillRecord();
+        } else if (attribution && !handler.isUndefined()) {
+            ResolvedFile file = resolveFile(globalObject, key, true);
+            RETURN_IF_EXCEPTION(fillScope, {});
+            module->m_loadTableId = tableId;
+            module->m_loadKey = key;
+            String filename = file.path.toWTFString();
+            SetForScope<const ResolvedFile*> readScope { module->m_keyedReadFile, &file };
+            evaluateCommonJSCustomExtension(globalObject, module, filename, jsString(vm, filename), handler);
+        } else if (attribution && !evaluate.isUndefined() && isJavaScriptLoader(loader)) {
+            MarkedArgumentBuffer arguments;
+            arguments.append(module);
+            ASSERT(!arguments.hasOverflowed());
+            JSValue callable = JSC::call(globalObject, evaluate, JSC::getCallData(evaluate), jsUndefined(), arguments);
+            RETURN_IF_EXCEPTION(fillScope, {});
+            roots.append(callable);
+            if (!callable.isCallable()) {
+                throwTypeError(globalObject, fillScope, "owned graph evaluate must return a function"_s);
+                return {};
+            }
+            module->hasEvaluated = true;
+            module->hasBody = true;
+            MarkedArgumentBuffer bodyArguments;
+            JSC::call(globalObject, callable, JSC::getCallData(callable), jsUndefined(), bodyArguments);
+        } else if (!hasDecision) {
+            bool needsFill = false;
+            completion = serveLoader(globalObject, key, tableId, loader, module, prelude.referrer, prelude.type, !!attribution, needsFill);
+            RETURN_IF_EXCEPTION(fillScope, {});
+            if (needsFill)
+                fillRecord();
+        } else {
+            const CheckedAnswer* answer = readDecision();
+            RETURN_IF_EXCEPTION(fillScope, {});
+            KeyedText keyed { key, nullptr, tableId, 0, "require"_s, KeyedModuleType::Text, prelude.referrer, !entry || entry->status() == ModuleRegistryEntry::Status::New, nullptr };
+            JSValue served = serveAnswer<true>(globalObject, *answer, { &keyZ, &referrer, module, &keyed });
+            RETURN_IF_EXCEPTION(fillScope, {});
+            JSValue result = requireResultOf(globalObject, served, module);
+            RETURN_IF_EXCEPTION(fillScope, {});
+            roots.append(result);
+            if (result == JSValue(module)) {
+                if (!made)
+                    module->decidedUnmadeAt = globalObject->m_loadTables.nextOrder();
+            } else {
+                provideKeyedSource(globalObject, key, uncheckedDowncast<JSSourceCode>(result));
+                RETURN_IF_EXCEPTION(fillScope, {});
+                fillRecord();
+            }
         }
-        if (!hasDecision)
-            RELEASE_AND_RETURN(exportsScope, serveLoader(globalObject, key, tableId, loader, module));
-
-        const CheckedAnswer* read = readDecision();
-        RETURN_IF_EXCEPTION(exportsScope, {});
-        // The module loader takes a source only for an entry that no import started loading (provideFetch), so a
-        // decision for an entry still being loaded is compiled for its errors alone.
-        KeyedText keyed { key, tableId, 0, "require"_s, KeyedModuleType::Text, String(), !entry || entry->status() == ModuleRegistryEntry::Status::New, nullptr };
-        JSValue served = serveAnswer<true>(globalObject, *read, { &keyZ, &referrer, module, &keyed });
-        RETURN_IF_EXCEPTION(exportsScope, {});
-        JSValue result = requireResultOf(globalObject, served, module);
-        RETURN_IF_EXCEPTION(exportsScope, {});
-        if (result == JSValue(module)) {
-            if (!made)
-                module->decidedUnmadeAt = globalObject->m_loadTables.nextOrder();
-            RELEASE_AND_RETURN(exportsScope, module->exportsObject());
+        RETURN_IF_EXCEPTION(fillScope, {});
+        if (completion.value)
+            roots.append(completion.value);
+        ASSERT(!roots.hasOverflowed());
+        if (attribution)
+            return jsUndefined();
+        if (completion.kind == KeyedCompletionKind::CommonJSValue)
+            return completion.value;
+        if (completion.kind == KeyedCompletionKind::NamespacePending) {
+            assignNamespace(globalObject, module, completion.value);
+            RETURN_IF_EXCEPTION(fillScope, {});
         }
-        provideKeyedSource(globalObject, key, uncheckedDowncast<JSSourceCode>(result));
-        RETURN_IF_EXCEPTION(exportsScope, {});
-        RELEASE_AND_RETURN(exportsScope, requireKeyedRecord(globalObject, key, module));
-    }();
+        RELEASE_AND_RETURN(fillScope, module->exportsObject());
+    };
+    JSValue result = fill();
     if (auto* exception = scope.exception()) {
         if (vm.isTerminationException(exception))
             return {};
+        Strong<Exception> original(vm, exception);
         (void)scope.tryClearException();
-        JSValue current = requireMap->get(globalObject, keyString);
-        RETURN_IF_EXCEPTION(scope, {});
-        if (current == JSValue(module)) {
-            requireMap->remove(globalObject, keyString);
+        if (attribution) {
+            requireMap->remove(globalObject, keyValue);
             RETURN_IF_EXCEPTION(scope, {});
+        } else {
+            JSValue current = requireMap->get(globalObject, keyValue);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (current == JSValue(module)) {
+                requireMap->remove(globalObject, keyValue);
+                RETURN_IF_EXCEPTION(scope, {});
+            }
         }
-        throwException(globalObject, scope, exception);
+        throwException(globalObject, scope, original.get());
         return {};
     }
-    return JSValue::encode(exports);
+    if (!attribution)
+        return result;
+    if (completion.kind == KeyedCompletionKind::NamespacePending)
+        RELEASE_AND_RETURN(scope, assignNamespace(globalObject, module, completion.value));
+    applyOwnedCommonJSChild(globalObject, module, attribution->parent, "native-cache-hit"_s);
+    RETURN_IF_EXCEPTION(scope, {});
+    RELEASE_AND_RETURN(scope, module->exportsObject());
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireUnderKey, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    RELEASE_AND_RETURN(scope, JSValue::encode(requireUnderKeyImpl(globalObject, callFrame->argument(0), callFrame->argument(1))));
 }
 
 } // namespace Bun

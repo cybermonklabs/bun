@@ -20,6 +20,7 @@ class AbstractModuleRecord;
 namespace Bun {
 class JSModuleGraph;
 struct LoadTextIdentity;
+struct ResolvedFile;
 
 using namespace JSC;
 
@@ -29,6 +30,7 @@ static constexpr ASCIILiteral commonJSDefaultWrapperEnd = "})"_s;
 
 JSC_DECLARE_HOST_FUNCTION(jsFunctionCreateCommonJSModule);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionEvaluateCommonJSModule);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionBeginCommonJSChild);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionRequireCommonJS);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionRequireNativeModule);
 JSC_DECLARE_HOST_FUNCTION(functionJSCommonJSModule_compile);
@@ -86,6 +88,8 @@ public:
     // `m_loadKey` while the table `m_loadTableId` is registered.
     uint64_t m_loadTableId { 0 };
     WTF::String m_loadKey;
+    /// Borrowed from the keyed reader only during its synchronous custom-extension call; nested calls restore it.
+    const ResolvedFile* m_keyedReadFile { nullptr };
     // A load's CommonJS text of `m_keyedTextKey`, which an import's fetch (createCommonJSModule) or a `require`
     // (evaluate) of the key gave the record: its body's `require` is the load's `table.require(key)` at each evaluation
     // while the table `m_keyedTextTableId` is registered.
@@ -120,6 +124,7 @@ public:
     // so that require's own fetch of the entry does not ask them again, as Bun's own `require` asks them once before it
     // reads the file. Where a hook decided, that fetch asks them (functionEsmLoadSync takes the mark for its frame).
     bool hooksUnmatched { false };
+    bool decisionConsumed { false };
     // Where, in its realm's order of fetch starts and decisions (LoadTables::nextOrder), a user hook's decision filled
     // the record for its `require` while no load had made the key (requireUnderKey, markDecidedUnmade); 0 for none.
     // Bun's own `require` fills such a record apart from an import of the file already loading, so an import of the key
@@ -217,6 +222,13 @@ JSC::Structure* createCommonJSModuleStructure(
 
 bool evaluateCommonJSModuleOnce(JSC::VM&, Zig::GlobalObject*, JSCommonJSModule*, JSC::JSString* dirname, JSC::JSValue filename, JSC::JSValue require = {});
 
+JSC::JSValue beginCommonJSChild(JSC::VM&, JSC::JSValue child, JSC::JSValue parent);
+struct CommonJSRequirePrelude {
+    WTF::String referrer;
+    WTF::String type;
+};
+CommonJSRequirePrelude commonJSRequirePrelude(Zig::GlobalObject*, JSC::JSValue parentFilename, int32_t argumentCount, JSC::JSValue options);
+
 // The text Bun's `_compile` evaluates for `source`: Bun's wrapper around it, or an overriding `Module.wrapper`. With
 // `startLength`, the length of the start it put before `source`.
 WTF::String wrapCommonJSForCompile(Zig::GlobalObject*, const WTF::String& source, unsigned* startLength = nullptr);
@@ -235,6 +247,8 @@ inline bool takesText(const JSCommonJSModule* record, const JSCommonJSModule* ta
 {
     return record && record == target && !record->hasEvaluated && record->sourceCode.isNull();
 }
+
+JSCommonJSModule* fileReadBinder(Zig::GlobalObject*, JSCommonJSModule*);
 
 // Whether `record` is one that Bun's own require placed (placedByRequire) and that neither ran a body nor got a text or
 // exports from Bun, as one that its `require` has not filled yet, or one that a replaced `Module._extensions` handler
@@ -283,12 +297,8 @@ JSC::SourceCode requiredCommonJSModuleSource(const WTF::String& key);
 // the making of the import's module record, which the module loader then keeps for the key.
 JSC::JSSourceCode* requiredCommonJSModuleSourceReadingAnswer(Zig::GlobalObject*, const WTF::String& key, JSC::JSObject* answerExports);
 
-// The record of a `bun:loader` table's commonjs answer for a request of `requireMapKey` that is no `require`'s own, given
-// the answer (setCommonJSAnswer): `heldAtLoad`, the module that the global require map held under that key when `load`
-// was asked; else the module there whose module.exports is `exports`; else, where `load` left another module there, a
-// new module outside the map; else a new one put there as createCommonJSModule puts one. Returns the module source that
-// binds the request to it, or null with an exception pending.
-JSC::JSSourceCode* createCommonJSAnswerModule(Zig::GlobalObject*, JSC::JSString* requireMapKey, JSC::JSValue exports, JSC::JSObject* names, bool ignoreESModuleAnnotation, JSCommonJSModule* heldAtLoad);
+// The binder alone takes an answer before record making; otherwise the generator chooses from the then-current cache.
+JSC::JSSourceCode* createCommonJSAnswerModule(Zig::GlobalObject*, JSC::JSString* requireMapKey, JSC::JSValue exports, JSC::JSObject* names, bool ignoreESModuleAnnotation, JSCommonJSModule* binder);
 
 inline std::optional<JSC::SourceCode> createCommonJSModule(
     Zig::GlobalObject* globalObject,

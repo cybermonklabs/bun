@@ -306,6 +306,15 @@ declare function $requireResolved(
   argumentCount: number,
   options: unknown,
 ): unknown;
+declare function $moduleQueryStart(id: string): number;
+declare function $assignCommonJSNamespace(module: JSCommonJSModule, namespace: object): unknown;
+declare function $beginCommonJSChild(child: JSCommonJSModule, parent: JSCommonJSModule): JSCommonJSModule[];
+declare function $applyOwnedCommonJSChild(
+  child: JSCommonJSModule,
+  parent: JSCommonJSModule,
+  phase: "native-cache-hit" | "consumer-cache-hit" | "completed-module",
+  evaluate?: () => void,
+): void;
 declare function $requireNativeModule(id: string): any;
 declare const $requireMap: Map<string, JSCommonJSModule>;
 declare const $internalModuleRegistry: InternalFieldObject<any[]>;

@@ -630,14 +630,14 @@ describe("@types/bun integration test", () => {
       await mkdir(checkDir, { recursive: true });
       await makeTree(checkDir, {
         "tsconfig.json": JSON.stringify(tsconfig, null, 2),
-        "bun-loader.ts": `import { capabilities, nativeOnlyResolveHook, ownHook, requireWithOwner, runText, type BunLoaderName, type ImportSite, type LoadTable, type PlainTable, type TableAnswer } from "bun:loader";
+        "bun-loader.ts": `import { capabilities, nativeOnlyResolveHook, ownHook, requireWithOwner, requireStep, runText, type OwnedLoad, type OwnedStep, type BunLoaderName, type ImportSite, type LoadTable, type PlainTable, type TableAnswer } from "bun:loader";
            import type { OnResolveArgs } from "bun";
            import { createRequire } from "node:module";
 
            const names: BunLoaderName[] = ["js", "jsx", "ts", "tsx", "css", "html", "json", "jsonc", "json5", "toml", "yaml", "md", "xml", "text", "file", "napi", "wasm", "base64", "dataurl", "bunsh", "sqlite", "sqlite_embedded"];
            // @ts-expect-error - a misspelled loader name is not a BunLoaderName
            const misspelled: BunLoaderName = "jsonn";
-           const advertised: boolean = capabilities.includes("resolve-origin") && capabilities.includes("plain-record") && capabilities.includes("key-split") && capabilities.includes("mixed-form") && capabilities.includes("commonjs-answer") && capabilities.includes("own-hooks");
+           const advertised: boolean = capabilities.includes("owned-load") && capabilities.includes("plain-record") && capabilities.includes("key-split") && capabilities.includes("mixed-form") && capabilities.includes("commonjs-answer") && capabilities.includes("own-hooks");
 
            const callback = Object.assign(function (this: { root: string }, path: string, depth: number) {
              return { path: this.root + path, depth };
@@ -677,6 +677,33 @@ describe("@types/bun integration test", () => {
            const loadKey = (resolvedKey: string): number => resolvedKey.length;
            const owned: unknown = requireWithOwner("/project/entry.mjs?owner=one", nativeRequire, "./dep.mjs", loadKey);
            requireWithOwner("/project/entry.mjs?owner=one", nativeRequire, "./dep.mjs", loadKey, { paths: ["/project"] });
+           requireWithOwner("/project/entry.mjs?owner=one", nativeRequire, "./dep.mjs", (key, load: OwnedLoad) => {
+             const record = {} as NodeJS.Module;
+             load.require();
+             load.requireUnderKey(key, (type, referrer) => requireStep("/project/dep.mjs", type, referrer));
+             load.requireUnderKey(key, { loader: "js", evaluate: module => () => { module.exports = 1; } });
+             load.firstCommonJS(record, () => {});
+             load.cachedCommonJS(record);
+             load.cachedCommonJS(record, () => {});
+             load.noChild();
+             requireStep("/project/dep.mjs");
+             requireStep("/project/dep.mjs", "text", "/project/entry.mjs");
+             // @ts-expect-error - type is a string
+             requireStep("/project/dep.mjs", 1);
+             // @ts-expect-error - referrer is a string
+             requireStep("/project/dep.mjs", "js", 1);
+             // @ts-expect-error - a decision cannot carry evaluate
+             const decision: OwnedStep = { decision: {}, evaluate: () => () => {} };
+             // @ts-expect-error - a handler cannot carry evaluate
+             const handler: OwnedStep = { handler() {}, evaluate: () => () => {} };
+             // @ts-expect-error - evaluate requires a loader
+             const alone: OwnedStep = { evaluate: () => () => {} };
+             // @ts-expect-error - firstCommonJS requires a callable continuation
+             load.firstCommonJS(record, 1);
+             // @ts-expect-error - no compatibility capability remains
+             capabilities.includes("resolve-origin");
+             return key;
+           });
            // @ts-expect-error - ownerKey is a string
            requireWithOwner(1, nativeRequire, "./dep.mjs", loadKey);
            // @ts-expect-error - nativeRequire is a require function

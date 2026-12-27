@@ -304,6 +304,7 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     RETURN_IF_EXCEPTION(scope, {});
     if (virtualModule || !globalObject->m_loadTables.tableOfKey(key))
         return {};
+    std::optional<ResolvedFile> file;
     auto* loader = globalObject->moduleLoader();
     Identifier keyIdentifier = Identifier::fromString(vm, key);
     // Bun's own typed `require` asks the user's hooks before its registry check (fetchKeyedSource). That check finds
@@ -312,30 +313,16 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     auto* entry = typeAttribute ? nullptr : loader->registryEntry(keyIdentifier);
     if (entry && entry->moduleType() != ScriptFetchParameters::Type::JavaScript && entry->status() < ModuleRegistryEntry::Status::Fetched)
         entry = nullptr;
-    // The module loader takes a source only for a New entry of the key, as Bun's own `require` hands it one.
-    auto provide = [&](JSValue source) -> JSValue {
-        JSC::VM::SynchronousModuleQueue queue;
-        queue.prev = vm.m_synchronousModuleQueue;
-        vm.m_synchronousModuleQueue = &queue;
-        loader->provideFetch(globalObject, keyIdentifier, ScriptFetchParameters::Type::JavaScript, source);
-        if (!scope.exception())
-            JSModuleLoader::drainSynchronousModuleQueue(globalObject);
-        vm.m_synchronousModuleQueue = queue.prev;
-        RETURN_IF_EXCEPTION(scope, {});
-        return jsNumber(-1);
-    };
     auto loadOwn = [&]() -> JSValue {
         BunString keyZ = Bun::toString(key);
-        JSValue source = fetchKeyedSource<true>(globalObject, &keyZ, referrer, typeAttribute, target, nullptr);
+        JSValue source = fetchKeyedSource<true>(globalObject, &keyZ, referrer, typeAttribute, target, nullptr, &file);
         RETURN_IF_EXCEPTION(scope, {});
         // The require is done: `target` holds what Bun's own `require` gives (requireTranspiledSource), or -1 binds an
         // ES module that the module loader took.
         if (!source || source == JSValue(target) || source.isNumber())
             return source;
-        // Any other module goes to the module loader, as Bun's own `require` hands it a hook's text. A CommonJS text
-        // that the hooks decided on is an ES module there (fetchKeyedSource), which never calls its wrapper, so its
-        // body does not run, as natively, and a later import gets it without asking the hooks again.
-        return provide(source);
+        ASSERT(source.inherits<JSSourceCode>());
+        return deliverRequireDecision(globalObject, target, key, source);
     };
     if (!entry)
         return loadOwn();
@@ -343,7 +330,9 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
     // fetching (fetchCommonJSModule): a pending answer is refused, and a settled one is served for the require's
     // record, so a refusal or a compile error is thrown, an object answer's __esModule default is the require's
     // exports, and any other answer leaves the import's entry to bind.
-    String path = globalObject->m_loadTables.plainPathOfKey(key);
+    file.emplace(resolveFile(globalObject, key, true));
+    RETURN_IF_EXCEPTION(scope, {});
+    String path = file->path.toWTFString();
     UserHooksAnswer user = askUserHooks(globalObject, path);
     RETURN_IF_EXCEPTION(scope, {});
     if (user.state == UserHooksAnswer::State::Pending) {
@@ -357,14 +346,7 @@ JSValue requireLoadRecord(Zig::GlobalObject* globalObject, JSCommonJSModule* tar
         RETURN_IF_EXCEPTION(scope, {});
         JSValue result = requireResultOf(globalObject, served, target);
         RETURN_IF_EXCEPTION(scope, {});
-        if (result == JSValue(target)) {
-            markDecidedUnmade(globalObject, target, key);
-            RELEASE_AND_RETURN(scope, target);
-        }
-        // The key's JavaScript entry takes the decision only while it is New: where the entry found was a typed asset
-        // of the key, or the JavaScript entry whose first fetch, a static import's, is running now, as Bun's own
-        // `require` hands such an entry a hook's text (fetchCommonJSModule).
-        return provide(result);
+        RELEASE_AND_RETURN(scope, deliverRequireDecision(globalObject, target, key, result));
     }
     // A JavaScript entry still New, whose first fetch, a static import's, is the one running now, has no fetch that the
     // `require` could make its own: the module loader marks it Fetching only once that fetch returns

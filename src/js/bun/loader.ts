@@ -13,10 +13,10 @@ const installPlainTable: (table: object) => number = $newCppFunction(
   1,
 );
 const dropPlainTable: (id: number) => void = $newCppFunction("BunLoaderPlainLoad.cpp", "jsBunLoader_dropPlainTable", 1);
-const requireStep: (path: string) => object = $newCppFunction(
+const requireStep: (path: string, type?: string, referrer?: string) => object = $newCppFunction(
   "BunLoaderUserLoadHooks.cpp",
   "jsBunLoader_requireStep",
-  1,
+  3,
 );
 const requireUnderKey: (key: string, step: object) => unknown = $newCppFunction(
   "BunLoaderUserLoadHooks.cpp",
@@ -48,7 +48,7 @@ const requireWithOwner: (
   ownerKey: string,
   nativeRequire: Function,
   specifier: string,
-  loadKey: (resolvedKey: string) => unknown,
+  loadKey: (resolvedKey: string, load: object) => unknown,
   options?: unknown,
 ) => unknown = $newCppFunction("BunLoaderResolveOrigin.cpp", "jsBunLoader_requireWithOwner", 4);
 const runText: (
@@ -83,7 +83,7 @@ export default {
     "module-wrapper",
     "plain-load",
     "call-site",
-    "resolve-origin",
+    "owned-load",
     "plain-record",
     "key-split",
     "mixed-form",

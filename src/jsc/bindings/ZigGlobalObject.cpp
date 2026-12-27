@@ -941,10 +941,13 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
     auto* requireRecord = dynamicDowncast<Bun::JSCommonJSModule>(callFrame->argument(2));
     bool requireReads = requireRecord && std::exchange(requireRecord->bindsUnread, false);
     bool hooksUnmatched = requireRecord && std::exchange(requireRecord->hooksUnmatched, false);
+    bool decisionConsumed = requireRecord && std::exchange(requireRecord->decisionConsumed, false);
     JSC::JSModuleLoader* loader = Bun::moduleLoaderOf(globalObject, scope, requirer ? requirer->moduleGraph() : nullptr);
     RETURN_IF_EXCEPTION(scope, {});
     bool entryExistedBefore = false;
     RefPtr<JSC::ScriptFetchParameters> binderParameters;
+    JSC::ModuleRegistryEntry* capturedEntry = nullptr;
+    bool claimed = false;
     if (auto* entry = loader->registryEntry(key)) {
         entryExistedBefore = true;
         if (isModuleEvaluated(entry->record()) || isModuleEvaluatingSync(entry->record())) {
@@ -970,25 +973,34 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         if (scriptEntry && scriptEntry->status() == JSC::ModuleRegistryEntry::Status::Fetching && (requireReads || !globalObject->m_loadTables.recordInMaking(keyString))) {
             JSValue placed = globalObject->requireMap()->get(globalObject, keyValue);
             RETURN_IF_EXCEPTION(scope, {});
-            if (placed == JSValue(requireRecord))
+            if (placed == JSValue(requireRecord)) {
                 binderParameters = JSC::ScriptFetchParameters::createUnique(JSC::ScriptFetchParameters::JavaScript);
+                capturedEntry = scriptEntry;
+            }
         }
     }
 
-    Zig::GlobalObject::RequireBinderFrame frame { binderParameters.get(), requireRecord, keyString, globalObject->m_requireBinderFrames, requireReads, hooksUnmatched };
+    if (decisionConsumed && !binderParameters && requireRecord && !requireRecord->moduleGraph()) {
+        auto* scriptEntry = loader->getRegisteredMayBeNull(key, JSC::ScriptFetchParameters::Type::JavaScript);
+        if (!scriptEntry || scriptEntry->fetchError() || scriptEntry->status() == JSC::ModuleRegistryEntry::Status::New) {
+            JSValue placed = globalObject->requireMap()->get(globalObject, keyValue);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (placed == JSValue(requireRecord)) {
+                binderParameters = JSC::ScriptFetchParameters::createUnique(JSC::ScriptFetchParameters::JavaScript);
+                claimed = true;
+            }
+        }
+    }
+    EnsureStillAliveScope keepCapturedEntry(capturedEntry);
+    Zig::GlobalObject::RequireBinderFrame frame { binderParameters.get(), requireRecord, keyString, globalObject->m_requireBinderFrames, requireReads, hooksUnmatched, claimed, capturedEntry };
     if (binderParameters)
         globalObject->m_requireBinderFrames = &frame;
     auto removeFrame = WTF::makeScopeExit([&] {
         if (binderParameters)
             globalObject->m_requireBinderFrames = frame.prev;
     });
-    // The require's own fetch of a load's key is made here first. Where it gave the record what Bun's own require
-    // keeps there, a CommonJS text, whose body runs in the record now, a data value or a replaced handler's exports,
-    // the module loader never gets it, as Bun's own require gives a file to its own record while an import of the file
-    // is only Fetching (fetchCommonJSModule): the import in flight is answered on its own, with this record where a
-    // load made the key by then (supersedingRecord). Any other result is what the loader's fetch for this require
-    // gives the import's entry (moduleLoaderFetch). A key of no load keeps that fetch where the loader makes it.
-    if (binderParameters && (globalObject->m_loadTables.tableOfKey(keyString) || globalObject->m_loadTables.isOwnedKey(keyString))) {
+    // Only an undecided require performs the explicit native read; a consumed decision leaves refetch to the loader.
+    if (!decisionConsumed && binderParameters && (globalObject->m_loadTables.tableOfKey(keyString) || globalObject->m_loadTables.isOwnedKey(keyString))) {
         JSC::VM::SynchronousModuleQueue queue;
         queue.prev = vm.m_synchronousModuleQueue;
         vm.m_synchronousModuleQueue = &queue;
@@ -1262,6 +1274,7 @@ GlobalObject::GlobalObject(JSC::VM& vm, JSC::Structure* structure, WebCore::Scri
 
 GlobalObject::~GlobalObject()
 {
+    m_keyedFetchIndex->detach();
     m_scriptExecutionContext->globalObjectDestroyed();
     m_scriptExecutionContext->deref();
 }
@@ -2934,6 +2947,8 @@ BUN_DEFINE_LAZY_GLOBAL_BUILTIN_GETTER(getRequireESMBuiltin, commonJSRequireESMCo
 BUN_DEFINE_LAZY_GLOBAL_BUILTIN_GETTER(getLoadEsmIntoCjsBuiltin, commonJSLoadEsmIntoCjsCodeGenerator, PropertyAttribute::Builtin | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly)
 BUN_DEFINE_LAZY_GLOBAL_BUILTIN_GETTER(getInternalRequireBuiltin, commonJSInternalRequireCodeGenerator, PropertyAttribute::Builtin | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly)
 BUN_DEFINE_LAZY_GLOBAL_BUILTIN_GETTER(getRequireResolvedBuiltin, commonJSRequireResolvedCodeGenerator, PropertyAttribute::Builtin | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly)
+BUN_DEFINE_LAZY_GLOBAL_BUILTIN_GETTER(getApplyOwnedCommonJSChildBuiltin, commonJSApplyOwnedCommonJSChildCodeGenerator, PropertyAttribute::Builtin | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly)
+BUN_DEFINE_LAZY_GLOBAL_BUILTIN_GETTER(getAssignCommonJSNamespaceBuiltin, commonJSAssignCommonJSNamespaceCodeGenerator, PropertyAttribute::Builtin | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly)
 #undef BUN_DEFINE_LAZY_GLOBAL_BUILTIN_GETTER
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionToClass, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
@@ -3114,6 +3129,8 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
         { BuiltinName::k_esmRegistryEvaluatedKeys, 1, functionEsmRegistryEvaluatedKeys },
         { BuiltinName::k_esmRegistryHasEvaluated, 2, functionEsmRegistryHasEvaluated },
         { BuiltinName::k_esmLoadSync, 3, functionEsmLoadSync },
+        { BuiltinName::k_moduleQueryStart, 1, Bun::jsFunctionModuleQueryStart },
+        { BuiltinName::k_beginCommonJSChild, 2, Bun::jsFunctionBeginCommonJSChild },
         { BuiltinName::k_makeErrorWithCode, 2, jsFunctionMakeErrorWithCode },
         { BuiltinName::k_toClass, 1, jsFunctionToClass },
         { BuiltinName::k_inherits, 1, jsFunctionInherits },
@@ -3142,6 +3159,8 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
     putDirectCustomAccessor(vm, builtinNames.loadEsmIntoCjsPrivateName(), JSC::CustomGetterSetter::create(vm, getLoadEsmIntoCjsBuiltin, nullptr), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | PropertyAttribute::CustomValue);
     putDirectCustomAccessor(vm, builtinNames.internalRequirePrivateName(), JSC::CustomGetterSetter::create(vm, getInternalRequireBuiltin, nullptr), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | PropertyAttribute::CustomValue);
     putDirectCustomAccessor(vm, builtinNames.requireResolvedPrivateName(), JSC::CustomGetterSetter::create(vm, getRequireResolvedBuiltin, nullptr), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | PropertyAttribute::CustomValue);
+    putDirectCustomAccessor(vm, builtinNames.applyOwnedCommonJSChildPrivateName(), JSC::CustomGetterSetter::create(vm, getApplyOwnedCommonJSChildBuiltin, nullptr), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | PropertyAttribute::CustomValue);
+    putDirectCustomAccessor(vm, builtinNames.assignCommonJSNamespacePrivateName(), JSC::CustomGetterSetter::create(vm, getAssignCommonJSNamespaceBuiltin, nullptr), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | PropertyAttribute::CustomValue);
 
     putDirectBuiltinFunction(vm, this, builtinNames.overridableRequirePrivateName(), commonJSOverridableRequireCodeGenerator(vm), 0);
 
@@ -3883,11 +3902,13 @@ static JSC::JSPromise* resolvedInternalPromise(JSC::JSGlobalObject* globalObject
     return promise;
 }
 
-void GlobalObject::requireBinderTookResult(Bun::JSCommonJSModule* record)
+void GlobalObject::requireBinderTookResult(Bun::JSCommonJSModule* record, bool commonJSAnswer)
 {
     for (auto* frame = m_requireBinderFrames; frame; frame = frame->prev) {
         if (frame->record == record) {
             frame->tookResult = true;
+            if (commonJSAnswer && frame->capturedEntry)
+                m_keyedFetchIndex->took(frame->capturedEntry, m_loadTables.nextOrder());
             return;
         }
     }
@@ -3907,6 +3928,15 @@ bool GlobalObject::requireBinderAsksNoHooks(const Bun::JSCommonJSModule* record)
     for (auto* frame = m_requireBinderFrames; frame; frame = frame->prev) {
         if (frame->record == record)
             return frame->hooksUnmatched;
+    }
+    return false;
+}
+
+bool GlobalObject::requireBinderClaimed(const Bun::JSCommonJSModule* record) const
+{
+    for (auto* frame = m_requireBinderFrames; frame; frame = frame->prev) {
+        if (frame->record == record)
+            return frame->claimed;
     }
     return false;
 }
@@ -3974,6 +4004,7 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
             &moduleKeyBun,
             &source,
             typeAttributeString.isEmpty() ? nullptr : &typeAttribute,
+            parameters ? parameters->type() : ScriptFetchParameters::Type::JavaScript,
             binder);
         RETURN_IF_EXCEPTION(scope, rejectedInternalPromise(globalObject, scope.exception()->value()));
         if (auto* promise = dynamicDowncast<JSC::JSPromise>(result))
@@ -3990,7 +4021,8 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
         &res,
         &moduleKeyBun,
         &source,
-        typeAttributeString.isEmpty() ? nullptr : &typeAttribute);
+        typeAttributeString.isEmpty() ? nullptr : &typeAttribute,
+        parameters ? parameters->type() : ScriptFetchParameters::Type::JavaScript);
 
     RETURN_IF_EXCEPTION(scope, rejectedInternalPromise(globalObject, scope.exception()->value()));
     ASSERT(result);
@@ -4012,7 +4044,7 @@ static JSSourceCode* fetchSourceSync(Zig::GlobalObject* globalObject, JSModuleLo
     ErrorableResolvedSource res;
     auto keyBun = Bun::toString(key.string());
     auto source = Bun::toString(vm.propertyNames->undefinedKeyword.string());
-    JSValue result = Bun::fetchESMSourceCodeSync(globalObject, Bun::moduleGraphOfLoader(globalObject, loader), jsString(vm, key.string()), &res, &keyBun, &source, nullptr, nullptr);
+    JSValue result = Bun::fetchESMSourceCodeSync(globalObject, Bun::moduleGraphOfLoader(globalObject, loader), jsString(vm, key.string()), &res, &keyBun, &source, nullptr, ScriptFetchParameters::Type::JavaScript, nullptr);
     RETURN_IF_EXCEPTION(scope, nullptr);
     return result ? dynamicDowncast<JSSourceCode>(result) : nullptr;
 }

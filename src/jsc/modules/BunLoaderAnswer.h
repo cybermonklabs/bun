@@ -3,6 +3,7 @@
 #include "root.h"
 #include "BunLoaderKeyedLoad.h"
 #include "ModuleLoader.h"
+#include "BunLoaderResolvedFile.h"
 #include <optional>
 
 namespace Bun {
@@ -33,21 +34,20 @@ struct UserHooksAnswer {
     std::optional<CheckedAnswer> settled;
 };
 
-// Runs the user's `file` `onLoad` hooks about `path` once (Bun__runVirtualModule): no hook, a settled answer that Bun's
-// validator accepted, or a pending one. A throw of a hook and the runner's refusal propagate, and the validator's
-// refusal of a settled answer is thrown with Bun's own error.
-UserHooksAnswer askUserHooks(Zig::GlobalObject*, const WTF::String& path);
+enum class HookCallFailure : uint8_t { None,
+    CallThrew };
+
+UserHooksAnswer askUserHooks(Zig::GlobalObject*, const WTF::String& path, HookCallFailure* = nullptr);
 // The validator's read of a pending answer's value, once it settled; its refusal is thrown.
 CheckedAnswer settleUserHooks(Zig::GlobalObject*, const WTF::String& path, JSC::JSValue value);
 // The validator's read of an answer of the user's hooks that Bun's own `require` asked for (fetchCommonJSModule); its
 // refusal is thrown.
 CheckedAnswer checkUserAnswer(Zig::GlobalObject*, const WTF::String& path, JSC::JSValue value);
 
-// A text that serveOnLoadResult compiles under a key in place of Bun__transpileVirtualModule (keyedTranspile). Its
-// constructor has no default, so each construction names `binder`, and one that leaves it out does not compile.
 struct KeyedText {
-    KeyedText(const WTF::String& key, uint64_t tableId, unsigned text, ASCIILiteral report, KeyedModuleType moduleType, const WTF::String& referrer, bool entryTakes, JSCommonJSModule* binder)
+    KeyedText(const WTF::String& key, const ResolvedFile* file, uint64_t tableId, unsigned text, ASCIILiteral report, KeyedModuleType moduleType, const WTF::String& referrer, bool entryTakes, JSCommonJSModule* binder)
         : key(key)
+        , file(file)
         , tableId(tableId)
         , text(text)
         , report(report)
@@ -59,6 +59,7 @@ struct KeyedText {
     }
 
     WTF::String key;
+    const ResolvedFile* file;
     uint64_t tableId;
     // The number `load` was asked with; 0: the next number of the key's table, taken when an entry takes the text.
     unsigned text;
@@ -73,10 +74,6 @@ struct KeyedText {
     // A `require`'s own fetch of the import entry it binds: the record that it placed takes a CommonJS text, or a data
     // value of a table's own answer (KeyedFetch::binder); null for every other text.
     JSCommonJSModule* binder;
-    // The CommonJS module that Bun's require cache held for the key when `table.load` was asked for this text, which a
-    // commonjs answer fills even where `load` replaced it (createCommonJSAnswerModule); null for none, and for a text
-    // that no `load` was asked for. Only loadUnderTable sets it.
-    JSCommonJSModule* heldAtLoad { nullptr };
 };
 
 // Bun's transpile of `code` as the keyed text `keyed` (transpileKeyedText): the module source of what Bun printed, or
@@ -123,19 +120,16 @@ JSC::JSValue serveAnswer(Zig::GlobalObject*, const CheckedAnswer& answer, const 
 // synchronously; else the read to serve. That is `user`, the read of the user's hooks' answer, when the table answered
 // that object; otherwise the validator's read of the table's answer, which `owned` holds, with its refusal thrown. Null
 // with an exception pending. Only a load table's answer (`loadTable`), not the plain table's, may be a commonjs answer.
-const CheckedAnswer* checkTableAnswer(Zig::GlobalObject*, const WTF::String& path, JSC::JSValue answer, const CheckedAnswer* user, std::optional<CheckedAnswer>& owned, bool loadTable);
+const CheckedAnswer* checkTableAnswer(Zig::GlobalObject*, const WTF::String& path, JSC::JSValue answer, const CheckedAnswer* user, std::optional<CheckedAnswer>& owned, bool loadTable, BunLoaderType defaultLoader = BunLoaderTypeNone);
 
 // What Bun's own `require` makes of `served`, which serveAnswer<true> gave for `target` (fetchCommonJSModule): `target`
 // when an object answer gave it its exports or a commonjs answer filled it, the module source to provide, or a refusal
 // or a compile error thrown.
 JSC::JSValue requireResultOf(Zig::GlobalObject*, JSC::JSValue served, JSCommonJSModule* target);
 
-// Record reuse: `answer`, the user's hooks' answer for a later request of a key that a load made, whose live record
-// answers that request, served as Bun serves it for the request's target (for a `require`, a record of its own, so
-// that the interop reads of an object leave the request's record alone), so that an error of that handling fails the
-// request as natively. Its value is not used, and it leaves no keyed trace: no text number, `compiled` report or table
-// call.
-void serveForLiveRecord(Zig::GlobalObject*, const CheckedAnswer& answer, const WTF::String& path, BunString* referrer, bool require);
+// Serves once for native validation and interop; require mode returns the served record or source.
+JSC::JSValue serveForLiveRecord(Zig::GlobalObject*, const CheckedAnswer& answer, const WTF::String& path, BunString* referrer, bool require);
+JSC::JSValue deliverRequireDecision(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& key, JSC::JSValue servedResult);
 
 // The reads that fetchCommonJSModule's frame owns for a `require` of a path of the plain table (plainRequireDecision),
 // and the one it serves: `user` or `table`, or null for Bun's own load of the file.

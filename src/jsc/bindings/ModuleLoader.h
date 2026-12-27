@@ -4,6 +4,7 @@
 #include "headers-handwritten.h"
 
 #include <JavaScriptCore/JSCInlines.h>
+#include <JavaScriptCore/ScriptFetchParameters.h>
 #include "BunClientData.h"
 
 BUN_DECLARE_HOST_FUNCTION(jsFunctionOnLoadObjectResultResolve);
@@ -21,6 +22,7 @@ class JSPromise;
 
 namespace Bun {
 class JSModuleGraph;
+struct ResolvedFile;
 
 using namespace JSC;
 
@@ -68,7 +70,7 @@ struct OnLoadResult {
 
 // What Bun makes of a settled `onLoad` answer for `specifier`: its code and loader, its `exports`, or the error it
 // refuses the answer with. Only a `bun:loader` table's `load` answer (`loadTableAnswer`) may be a commonjs answer.
-OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject*, JSC::JSValue, BunString* specifier, bool wasModuleMock, bool loadTableAnswer = false);
+OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject*, JSC::JSValue, BunString* specifier, bool wasModuleMock, bool loadTableAnswer = false, BunLoaderType defaultLoader = BunLoaderTypeNone);
 
 // What Bun makes of a pending `onLoad` answer for `specifier` (handleVirtualModuleResult): a promise that, once the answer
 // settles, takes what Bun makes of its value, which is validated and, for contents, compiled, but not run
@@ -124,6 +126,7 @@ JSValue fetchESMSourceCodeSync(
     BunString* specifier,
     BunString* referrer,
     BunString* typeAttribute,
+    JSC::ScriptFetchParameters::Type rawType,
     JSCommonJSModule* binder);
 
 JSValue fetchESMSourceCodeAsync(
@@ -133,7 +136,8 @@ JSValue fetchESMSourceCodeAsync(
     ErrorableResolvedSource* res,
     BunString* specifier,
     BunString* referrer,
-    BunString* typeAttribute);
+    BunString* typeAttribute,
+    JSC::ScriptFetchParameters::Type rawType);
 
 JSValue fetchCommonJSModule(
     Zig::GlobalObject* globalObject,
@@ -142,6 +146,8 @@ JSValue fetchCommonJSModule(
     String specifier,
     BunString* referrer,
     BunString* typeAttribute);
+
+void evaluateCommonJSCustomExtension(Zig::GlobalObject*, JSCommonJSModule*, WTF::String filename, JSC::JSValue filenameValue, JSC::JSValue extension);
 
 template<bool isExtension>
 JSValue fetchCommonJSModuleNonBuiltin(
@@ -164,15 +170,17 @@ struct LoadTextIdentity {
     uint64_t tableId;
     unsigned text;
     bool ownRead;
+    const ResolvedFile* file;
 };
 
 // What Bun's own `require` makes of `res`, its transpile for `target` (fetchCommonJSModuleNonBuiltin): `target` once a
 // CommonJS body ran in it or a data value, file value or extension handler gave its exports, else -1 once `loader` holds
 // the module. A data or file value in `target` is Bun's own read of the file (JSCommonJSModule::fromOwnRead) unless
 // `keyed` holds a load's text. `keyed` gives a load's source its number under the key, keeps it out of the --isolate
-// cache, makes a CommonJS body's `require` the table's, and calls an extension handler with the key's plain path and
+// cache, makes a CommonJS body's `require` the table's, and calls an extension handler with the resolved file and
 // `target` bound to the load, so that a saved builtin handler or `_compile` that it calls compiles under the key,
 // reports to `table.compiled` and gives the body `table.require`.
+// A carried file alone does not grant table identity to a native fallback.
 template<bool isExtension>
 JSValue requireTranspiledSource(
     void* bunVM,
@@ -185,7 +193,8 @@ JSValue requireTranspiledSource(
     JSC::JSValue specifierValue,
     BunString* typeAttribute,
     const LoadTextIdentity* keyed,
-    JSC::ThrowScope& scope);
+    JSC::ThrowScope& scope,
+    const ResolvedFile* file = nullptr);
 
 JSValue resolveAndFetchBuiltinModule(
     Zig::GlobalObject* globalObject,
