@@ -4717,6 +4717,24 @@ function expectedDiagnostics<T>(value: T, roles: readonly PathRole[]): T {
     [key, ["value", "payload", "exports"].includes(key) ? item : expectedDiagnostics(item, roles)],
   )) as T;
 }
+/**
+ * `error` with the file whose code Bun ran or parsed named as the load names it (spec line 46, 6d8798f1 point 1): its
+ * `sourceURL`, which only code has, and a code parse's `BuildMessage` `position.file` take the name that `names` gives
+ * the path. A JSON, TOML or text asset's `BuildMessage` keeps its plain path, and every other field keeps its value.
+ */
+function codeFileNamed(error: Record<string, unknown>, names: ReadonlyMap<string, string>, parsedAsCode: boolean) {
+  const out = { ...error };
+  const sourceURL = typeof out.sourceURL === "string" ? names.get(out.sourceURL) : undefined;
+  if (sourceURL) out.sourceURL = sourceURL;
+  const position = out.position;
+  const file =
+    position && typeof position === "object" && "file" in position && typeof position.file === "string"
+      ? names.get(position.file)
+      : undefined;
+  const errorClass = out.class as { name?: unknown } | null | undefined;
+  if (parsedAsCode && errorClass?.name === "BuildMessage" && file) out.position = { ...position, file };
+  return out;
+}
 function expectedRecordFields(
   record: Record<string, unknown>,
   subject: string,
@@ -17664,6 +17682,30 @@ function mfHasCompetingStaticImporters(cell: MfCell) {
     route => cell.id === `${route}/absent/none/none/two-modules/none`,
   );
 }
+/**
+ * The names that a file the cap's table answers with `key` gets: K for the key's own path, and for the twin's link
+ * target, its real path with the load's query. Native cannot represent a real path holding `?`, so that target keeps
+ * the catalogued K.
+ */
+function mfAnswerNames(cell: MfCell, key: string, physical: (path: string) => string): [string, string][] {
+  const keyPath = `<dir>/${key}`;
+  const names: [string, string][] = [[keyPath, `${keyPath}?${Q}`]];
+  const target = cell.shape.programs.twin.config.links.find(([link]) => link === key)?.[1];
+  if (target) {
+    const targetPath = physical(`<dir>/${target}`);
+    names.push([targetPath, targetPath.includes("?") ? `${keyPath}?${Q}` : `${targetPath}?${Q}`]);
+  }
+  return names;
+}
+/**
+ * Whether Bun's own parse of the subject reads it as code: by the loader that a user onLoad hook or the table answers,
+ * else by its extension's.
+ */
+function mfSubjectParsedAsCode(cell: MfCell) {
+  const config = cell.shape.programs.cap.config;
+  const answered = config.hooks.find(hook => hook.hook === "onLoad" && hook.role === "user" && hook.loader)?.loader;
+  return !["json", "toml", "text"].includes(answered ?? config.table?.loader ?? mfLoader(cell.subject ?? ""));
+}
 function mfJudge(cell: MfCell, twinRun: ChildRun, capRun: ChildRun, importerTwins: (ChildRun | undefined)[] = []) {
   const twin = twinRun.record as unknown as MfRecord;
   const cap = capRun.record as unknown as MfRecord;
@@ -17674,10 +17716,13 @@ function mfJudge(cell: MfCell, twinRun: ChildRun, capRun: ChildRun, importerTwin
     if (failed) throw new Unequal("setup", "proof", failed, "the cell's setup", "expected");
   }
   const roles = cell.shape.referrers.map(r => ({ native: `<dir>/${r}`, keyed: `<dir>/${r}?${Q}` }));
+  const physical = (path: string) => cell.pathMap?.find(([from]) => from === path)?.[1] ?? path;
+  const subjectNames = new Map(cell.subject ? mfAnswerNames(cell, cell.subject, physical) : []);
+  const subjectAsCode = mfSubjectParsedAsCode(cell);
   const referred = (error: Record<string, unknown>) => {
-    const physical = mfPhysicalError(error, cell.pathMap ?? []);
-    if (!cell.resolutionDiagnostics) return expectedError(physical, roles);
-    let mapped = physical;
+    const physicalError = codeFileNamed(mfPhysicalError(error, cell.pathMap ?? []), subjectNames, subjectAsCode);
+    if (!cell.resolutionDiagnostics) return expectedError(physicalError, roles);
+    let mapped = physicalError;
     for (const role of roles) {
       mapped = withForkReferrer(mapped, role.native, role.keyed);
       mapped = { ...mapped, stack: mapStack(mapped.stack, stack => {
@@ -17706,21 +17751,11 @@ function mfJudge(cell: MfCell, twinRun: ChildRun, capRun: ChildRun, importerTwin
   }
   want.unhandled = twin.unhandled.map(referred);
   const wanted = structuredClone(want);
-  const physical = (path: string) => cell.pathMap?.find(([from]) => from === path)?.[1] ?? path;
   wanted.hooks = wanted.hooks.map(call => call.hook === "onResolve" ? call :
     { ...call, path: mfHookPath(cell, call.hook, physical(call.path)) });
   const childKeys = new Map<string, string>();
-  for (const answer of Object.values(cell.shape.programs.cap.config.table?.map ?? {})) {
-    if (!answer.key) continue;
-    const keyPath = `<dir>/${answer.key}`;
-    childKeys.set(keyPath, `${keyPath}?${Q}`);
-    const target = cell.shape.programs.twin.config.links.find(([link]) => link === answer.key)?.[1];
-    if (target) {
-      const targetPath = physical(`<dir>/${target}`);
-      // Native cannot represent a real path holding `?`; those cells keep their catalogued made key.
-      childKeys.set(targetPath, targetPath.includes("?") ? `${keyPath}?${Q}` : `${targetPath}?${Q}`);
-    }
-  }
+  for (const answer of Object.values(cell.shape.programs.cap.config.table?.map ?? {}))
+    if (answer.key) for (const [path, name] of mfAnswerNames(cell, answer.key, physical)) childKeys.set(path, name);
   if (cell.shape.programs.cap.config.observeFileLoads)
     for (const [path, key] of Object.entries(cell.shape.programs.cap.config.table?.keys ?? {}))
       childKeys.set(`<dir>/${path}`, `<dir>/${key}?${Q}`);
