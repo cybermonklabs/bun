@@ -38,6 +38,7 @@ const boundaryCalls: BoundaryRule[] = [
   callRule("transpileKeyedText(", [
     "BunLoaderKeyedLoad.cpp: keyedTranspile",
     "BunLoaderKeyedLoad.cpp: compileReadText",
+    "BunLoaderKeyedLoad.cpp: readGivesCommonJS",
     "BunLoaderUserLoadHooks.cpp: serveLoader",
     "BunLoaderCompileCommonJS.cpp: builtinLoaderUnderLoad",
     "BunLoaderCompileCommonJS.cpp: jsBunLoader_compileCommonJS",
