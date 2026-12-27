@@ -8293,11 +8293,15 @@ function reentryLabel(cell: ReentryCell): ReentryCell["label"] {
   // hook's answer fills the record, which is then the load's own.
   if (cell.state === "decided" && cell.route === "R13" && cell.does !== "make-fill") return null;
   // With no hook answer, the import reads the file for itself where an import of a made key would
-  // (fetchRequiredRecord): for Bun's own read of the file, which the saved builtin of a JSON file is, and for a record
-  // that Bun's own `require` placed with no body, text or exports.
+  // (fetchRequiredRecord): for Bun's own read of the file, which the saved builtin of a JSON file is, and so is an
+  // owned requireUnderKey's data value, its parent's own `require` of the file (serveTranspiled), and for a record that
+  // Bun's own `require` placed with no body, text or exports. The parentless requireUnderKey of U13 is not Bun's own
+  // read, so its record answers the import.
   if (
     cell.decision === "none" &&
-    (cell.state === "handler" || cell.route === "SB" || (cell.state === "file" && cell.route === "R13"))
+    (cell.state === "handler" ||
+      cell.route === "SB" ||
+      (cell.state === "file" && (cell.route === "R13" || cell.route === "O19-step")))
   )
     return null;
   return "record-reuse";
