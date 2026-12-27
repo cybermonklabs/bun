@@ -9770,7 +9770,7 @@ const embeddedRoot = c.launch === "compiled-commonjs" ? globalThis.rsCompiled.ro
 const plainRoute = c.named === "carrier/consumed/fetching-pending/plain-table" ||
   c.named === "carrier/consumed/fetching-pending/no-loader" ||
   c.named === "carrier/consumed/fetching-pending/isolation-cache";
-const keyed = (c.cap || c.nativeKey || c.nativeKeyedCache || c.named === "carrier/consumed/provider/keyof-claimed") && !plainRoute;
+const keyed = (c.cap || c.nativeKeyedCache || c.named === "carrier/consumed/provider/keyof-claimed") && !plainRoute;
 const id = keyed ? path + "?" + Q : path;
 const id2 = keyed ? path2 + "?" + Q : path2;
 const entryId = dir + "/e.mjs" + (keyed ? "?" + Q : "");
@@ -10941,31 +10941,30 @@ const NAMED = {
     releaseAll();
     S.extra.refetch = refetch ? await outcomeOf(refetch) : null;
   },
-  // Both cells' twins are an onLoad hook doing exactly what the cap's table load does, answering its exports (fdc48ccf).
+  // The twin of a commonjs table answer is Bun's own read of the CommonJS file (9838d6bf): here the twin requires the
+  // key in the same turn as the import's start, where the cap's table load requires it before it answers.
   async "carrier/reentry-while-new"() {
-    const load = () => {
-      captureA();
-      if (!S.innerRequiring && !S.reentered) {
-        S.reentered = true;
-        innerRequire();
-      }
-      return runFile(path, { exports: {} });
-    };
-    if (c.cap) S.load = (key, user, n) => (key === id ? answerOf(load()) : null);
-    else hook(/\/r\.js$/, () => ({ exports: load(), loader: "object" }));
-    await requestImport(null, entryId);
+    if (c.cap)
+      S.load = (key, user, n) => {
+        if (key !== id) return null;
+        captureA();
+        if (!S.innerRequiring && !S.reentered) {
+          S.reentered = true;
+          innerRequire();
+        }
+        return answerOf(runFile(path, { exports: {} }));
+      };
+    await requestImport(c.cap ? null : innerRequire, entryId);
   },
   // Oh My Pi's evaluateGraphCommonJs order: a loaded module goes under the key before the body runs into it, so the
-  // body's own require of the key returns that module's exports.
+  // body's own require of the key returns that module's exports. The twin is Bun's own read of the file (9838d6bf).
   async "carrier/reentry-record-first"() {
     globalThis.atBody = () => {
       if (S.reentered) return;
       S.reentered = true;
       innerRequire();
     };
-    const load = () => runFile(path, placeP(true, {}));
-    if (c.cap) S.load = (key, user, n) => (key === id ? answerOf(load()) : null);
-    else hook(/\/r\.js$/, () => ({ exports: load(), loader: "object" }));
+    if (c.cap) S.load = (key, user, n) => (key === id ? answerOf(runFile(path, placeP(true, {}))) : null);
     await requestImport(null, entryId);
   },
   "carrier/drop-while-pending": () =>
@@ -11598,7 +11597,7 @@ console.log(JSON.stringify({ record: {
 `;
 
 const RS_ENTRY = 'import * as ns from "./r.js";\nexport { ns };\n';
-function rsFiles(cell: RsCell, cap: boolean, physical = false, nativeKey = false): Record<string, string> {
+function rsFiles(cell: RsCell, cap: boolean, physical = false): Record<string, string> {
   if (cell.named === "metadata/body-paths")
     return {
       "body.cjs": "module.exports = { __filename, __dirname, moduleId: module.id, moduleFilename: module.filename };\n",
@@ -11609,13 +11608,17 @@ function rsFiles(cell: RsCell, cap: boolean, physical = false, nativeKey = false
     "package.json": "{}",
     "r.js": RS_R,
     "r2.js": RS_R2,
-    "e.mjs": nativeKey ? `import * as ns from "./r.js?${Q}";\nexport { ns };\n` : RS_ENTRY,
+    "e.mjs": RS_ENTRY,
     "e2.mjs": RS_ENTRY,
     "e3.mjs": 'import * as ns from "./r2.js";\nexport { ns };\n',
     "realm.mjs": RS_REALM,
-    "cell.json": JSON.stringify({ ...cell, cap, nativeKey,
+    "cell.json": JSON.stringify({
+      ...cell,
+      cap,
       nativeKeyedCache: !cap && rsPublishTwinKeyed(cell),
-      sizeBatches: RS_SIZE_BATCHES, sizeFetches: RS_SIZE_FETCHES }),
+      sizeBatches: RS_SIZE_BATCHES,
+      sizeFetches: RS_SIZE_FETCHES,
+    }),
     [`${cap ? "cap" : "twin"}.mjs`]: RS_CHILD,
   };
   if (cell.launch === "compiled-commonjs") {
@@ -11643,7 +11646,6 @@ export function rsRecipe(id: string) {
   return {
     cap: rsFiles(cell, true), twin: rsFiles(cell, false), userHooks: RS_USER_HOOKS,
     ...(cell.named === "metadata/body-paths" ? { physicalTwin: rsFiles(cell, false, true) } : {}),
-    ...(RS_HOOK_TWINS[cell.named ?? ""] ? { namesTwin: rsFiles(cell, false, false, true) } : {}),
   };
 }
 type RsObservation = {
@@ -11896,13 +11898,10 @@ const RS_REMOVED_BINDER_LIMIT =
   "22d329db fields with no native counterpart: native has no table, so tableCalls and derived.tableCallsByKey (e.mjs and e2.mjs load and compiled, no r.js call) come from keepsOwnDecision's source walk (loadSettled skips the table for an own-decision fetch, the require serves the hook text through deliverRequireDecision, E2 gets provided text), not from a native run; sizeAssertion (keyedFetchIndexSize) is cap only; hook ord values are observation metadata, and only the count, paths and order of hook calls are compared; the hook path <dir>/r.js while the table is live is spec S62h, compared with the P twin through rsPlain, not a native K observation (native K shows the queried path).";
 const RS_COMPILED_BUILTIN_LIMIT =
   "2dd97805 and bccf00c8 (Condition 1): no field is compared. The cell must run to its end with no crash and no hang: the cap prints its record with exitCode 0, empty stderr and signalCode null, and no twin runs. Native forms no such state under either naming: (1) native-embedded-single-subject-01 (member19-native-embedded-plain-records-tar-gz@v1): with plain naming, e.mjs and the require both name <embedded>/r.js; native asks no hook, runs the compiled body once and settles the import before the require, so no pending import is refetched. (2) 89ea0ded (member19-native-embedded-query-named-evidence-tar-gz@v1): with query naming, out-query-named-01's literal import fails bun build --compile (Could not resolve \"/$bunfs/root/r.js?omp-context=1\"), and out-query-named-runtime-01's runtime import rejects with ResolveMessage ERR_MODULE_NOT_FOUND and 0 hook calls. (3) diag-check-01 and diag-check-02 in the same archive isolate that: the query-named import succeeds without plugins and fails ERR_MODULE_NOT_FOUND with ANY onLoad plugin registered, even one filtering /\\.never$/. Oh My Pi's loader cannot reach the state, by its code, not its comments (cybermonklabs/oh-my-pi 6733353aab67404f3e68d10fc9608701de69ce89, packages/coding-agent/src/extensibility/plugins/legacy-pi-compat.ts, as read in member19-omp-canonical-query-routing-md@v1): resolveForLoad:6268-6291 and resolveRequireInLoad:6374-6384 answer a load key only when the load's own graph holds the target; unownedRequireAnswer:6393-6395 returns null for a target outside the graph, so Bun resolves it; and a graph holds only an extension's files on disk, which the walk reads at collectExtensionModules:7137 -> ExtensionGraphSources.read:4222-4238 (Bun.file(modulePath).text()). So the table answers no key for an embedded file.";
-const RS_HOOK_TWINS: Record<string, true> = { "carrier/reentry-while-new": true, "carrier/reentry-record-first": true };
 const RS_REENTRY_NATIVE =
-  "fdc48ccf: official Bun 1.4.5 (reentry-load-hook-probe-md@v1) runs a self-requiring CommonJS body twice and asks the hook twice when an onLoad hook runs it with nothing in require.cache, as this cell's table load does, and the inner require gets other exports; so evaluations 2 is native. The P twin is an onLoad hook doing exactly the table load's runFile and answering its exports with loader object; behaviour comes from that P run and names (module filenames and children) from its K form (f97092c8). Every record field is compared; the twin's onLoad asks stand where the cap's r.js loads run and compare by count.";
+  "9838d6bf and f7a47b40: the twin of a commonjs table answer is Bun's own read of the CommonJS file, so the twin imports e.mjs with no hook and requires the key in the same turn as the import's start (commonjs-answer-native-twin-probe-md@v1 part 2), where the cap's table load requires the key before it answers. Every record field is compared with that plain-path run; a field that still differs goes to INFRA-7799's architect with both records.";
 const RS_RECORD_FIRST_NATIVE =
-  "fdc48ccf item 4 and dc4e56fe: Oh My Pi's order. evaluateGraphCommonJs (cybermonklabs/oh-my-pi 6733353aab67404f3e68d10fc9608701de69ce89, packages/coding-agent/src/extensibility/plugins/legacy-pi-compat.ts) puts the module in require.cache[K] (:5606-5610), marks it loaded (:5615) and caches it in its context (:5616) before the body runs (:5628, :5631); a re-entrant require returns that module's exports (cached.exports :5582-5583; BunLoaderResolveOrigin.cpp:449-452, CommonJS.ts:60-84). That is why extensions see the probe's third row: one body run and the same exports inside. The twin is the onLoad hook doing the same, behaviour from its P form and names from its K form (f97092c8); every record field is compared.";
-const RS_HOOK_TWIN_LIMIT =
-  "6a43051f section 3 and fdc48ccf: only the table has its own calls. The cap has no user hook, so its hookCalls is []; the twin's onLoad stand-in is asked where the cap's table load runs, so the count of the cap's <dir>/r.js?omp-context=1 load calls is compared with the count of the P twin's onLoad calls. Load numbering follows rsTableContract; keyedFetchIndexSize is cap only.";
+  "fdc48ccf item 4 and dc4e56fe: Oh My Pi's order. evaluateGraphCommonJs (cybermonklabs/oh-my-pi 6733353aab67404f3e68d10fc9608701de69ce89, packages/coding-agent/src/extensibility/plugins/legacy-pi-compat.ts) puts the module in require.cache[K] (:5606-5610), marks it loaded (:5615) and caches it in its context (:5616) before the body runs (:5628, :5631); a re-entrant require returns that module's exports (cached.exports :5582-5583; BunLoaderResolveOrigin.cpp:449-452, CommonJS.ts:60-84). The twin is Bun's own read of the CommonJS file whose body requires itself (9838d6bf, f7a47b40), and every record field is compared with that plain-path run.";
 function rsPendingAssertions(cell: RsCell): { native: Record<string, true>; literal: Record<string, unknown> } {
   const expected = rsCarrierWant(cell);
   if (!expected) return { native: {}, literal: {} };
@@ -12737,27 +12736,7 @@ function rsCleanRun(cap: ChildRun) {
   same("cap", "stderr", cap.stderr, "", "a clean run");
   same("cap", "signalCode", cap.signalCode, null, "a recorded absence of a signal");
 }
-function rsHookTwinWant(expected: Record<string, unknown>, plain: Record<string, unknown>, names: ChildRun | undefined) {
-  same("twin self-check", "names-twin.recorded", !!names?.record, true, "the K form of the onLoad-hook twin");
-  same("twin self-check", "names-twin.exitCode", names!.exitCode, 0, "a clean exit");
-  const keyed = names!.record as unknown as Record<string, unknown>;
-  same("twin self-check", "names-twin.tableCalls", keyed.tableCalls, [], "no table");
-  for (const field of ["evaluations", "identity"])
-    same("twin self-check", `names-twin.${field}`, keyed[field], plain[field], "the P form's operation");
-  same("twin self-check", "names-twin.hookCalls", (keyed.hookCalls as unknown[]).length,
-    (plain.hookCalls as unknown[]).length, "the P form's onLoad asks");
-  const want = structuredClone(expected);
-  for (const path of ["cache", "cacheAtEnd", "modules.A", "modules.B"]) {
-    const from = rsAt(keyed, path) as Record<string, unknown> | null;
-    const to = rsAt(want, path) as Record<string, unknown> | null;
-    same("twin self-check", `names-twin.${path}`, !!from, !!to, "the P form's records");
-    if (from && to) Object.assign(to, { filename: from.filename, children: from.children });
-  }
-  // The cap has no user hook: the twin's onLoad stands where the cap's table load runs, compared by count.
-  want.hookCalls = [];
-  return want;
-}
-function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: ChildRun, namesTwin?: ChildRun, messageTwin?: ChildRun) {
+function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: ChildRun, messageTwin?: ChildRun) {
   if (cell.launch === "compiled-commonjs") {
     rsCleanRun(cap);
     return;
@@ -12835,8 +12814,6 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
   let expected = rsPlain(cell, t);
   if (!cell.nullLoad)
     expected = rsCarrierWant(cell, rsPlain(cell, t)) ?? rsTakeWant(cell, t);
-  const hookTwin = !!RS_HOOK_TWINS[cell.named ?? ""];
-  if (hookTwin) expected = rsHookTwinWant(expected, t, namesTwin);
   if (rsPendingLaterMessage(t)) {
     const message = nativeKeyMessage(messageTwin, cell.id, `<dir>/r.js?${Q}`);
     const laterError = (expected.later as { error?: { class?: { name?: string }; message?: string; stack?: unknown } } | undefined)?.error;
@@ -12878,12 +12855,6 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
   if (cell.named === "carrier/abandoned-rejected") graphStack(want);
   const left = new Set(label?.fields ?? []);
   const unequal: Record<string, { cap: unknown; want: unknown }> = { ...rsCarrierCalls(cell, k), ...lifecycleUnequal };
-  if (hookTwin) {
-    const loads = (k.tableCalls as { fn: string; key?: string }[])
-      .filter(call => call.fn === "load" && call.key === `<dir>/r.js?${Q}`).length;
-    const standIns = (t.hookCalls as unknown[]).length;
-    if (loads !== standIns) unequal["tableCalls.r.loads"] = { cap: loads, want: standIns };
-  }
   const lifecycle = rsConsumedLifecycle(cell);
   if (lifecycle)
     for (const prefix of lifecycle === "worker"
@@ -13088,7 +13059,6 @@ export function replayMatrixCell(family: string, id: string, input: Record<strin
       if (cell.launch === "compiled-commonjs") return rsCleanRun(runs.cap);
       rsJudge(cell, resolveRsObservations("twin", runs.twin, runs),
         resolveRsObservations("cap", runs.cap, runs), runs["physical-twin"],
-        runs["names-twin"] ? resolveRsObservations("names-twin", runs["names-twin"], runs) : undefined,
         runs["message-twin"]);
       rsWorkerObservers(cell, runs);
     };
@@ -13217,15 +13187,22 @@ async function runRsCell(cell: RsCell) {
   ]);
   const physicalTwin = cell.named === "metadata/body-paths"
     ? await runChild(twinExe, rsFiles(cell, false, true), "twin", false) : undefined;
-  const namesTwin = RS_HOOK_TWINS[cell.named ?? ""]
-    ? await runChild(twinExe, rsFiles(cell, false, false, true), "twin", false) : undefined;
   const messageTwin = rsPendingLaterMessage(twin.record)
     ? await runChild(twinExe, rsPendingMessageRecipe(cell.id), "twin", false) : undefined;
-  const runs: Record<string, ChildRun> = { twin, cap, ...(physicalTwin ? { "physical-twin": physicalTwin } : {}),
-    ...(namesTwin ? { "names-twin": namesTwin } : {}), ...(messageTwin ? { "message-twin": messageTwin } : {}) };
-  for (const role of ["twin", "cap", ...(namesTwin ? ["names-twin"] : [])])
-    await runRsObservers(runs, role, role === "cap" ? harness().bunExe() : twinExe,
-      rsFiles(cell, role === "cap", false, role === "names-twin"), role === "names-twin" ? undefined : cell.launch);
+  const runs: Record<string, ChildRun> = {
+    twin,
+    cap,
+    ...(physicalTwin ? { "physical-twin": physicalTwin } : {}),
+    ...(messageTwin ? { "message-twin": messageTwin } : {}),
+  };
+  for (const role of ["twin", "cap"])
+    await runRsObservers(
+      runs,
+      role,
+      role === "cap" ? harness().bunExe() : twinExe,
+      rsFiles(cell, role === "cap"),
+      cell.launch,
+    );
   if (cap.record && (cell.named === "carrier/abandonment-without-take" || rsConsumedLifecycle(cell) === "unreferenced"))
     writeCellRecords("rs", cell.id, {
       sizeAssertion: { id: cell.id, ...rsSizeVerdict(cell, cap.record as unknown as Record<string, unknown>) },
@@ -13234,11 +13211,13 @@ async function runRsCell(cell: RsCell) {
     () => {
       const resolvedTwin = resolveRsObservations("twin", twin, runs);
       const resolvedCap = resolveRsObservations("cap", cap, runs);
-      const resolvedNames = namesTwin ? resolveRsObservations("names-twin", namesTwin, runs) : undefined;
-      writeCellRecords("rs", cell.id, { "observer-status": {
-        twin: resolvedTwin.rsObservationStatus, cap: resolvedCap.rsObservationStatus, names: resolvedNames?.rsObservationStatus,
-      } });
-      rsJudge(cell, resolvedTwin, resolvedCap, physicalTwin, resolvedNames, messageTwin);
+      writeCellRecords("rs", cell.id, {
+        "observer-status": {
+          twin: resolvedTwin.rsObservationStatus,
+          cap: resolvedCap.rsObservationStatus,
+        },
+      });
+      rsJudge(cell, resolvedTwin, resolvedCap, physicalTwin, messageTwin);
       rsWorkerObservers(cell, runs);
     }, () => {
       same("twin self-check", "exitCode", twin.exitCode, 0);
@@ -13486,13 +13465,6 @@ export function oracleCatalog() {
       rsCatalogSet(expectedRecord, "derived.tableCallsByKey", byKey);
       rule("hookCalls[*].ord", "excluded-unmatched-stage", RS_REMOVED_BINDER_LIMIT);
     }
-    if (RS_HOOK_TWINS[name]) {
-      const prior = fieldRules.findIndex(entry => entry.field === "hookCalls");
-      if (prior >= 0) fieldRules.splice(prior, 1);
-      rule("hookCalls", "contract-literal", RS_HOOK_TWIN_LIMIT, []);
-      rsCatalogSet(expectedRecord, "hookCalls", []);
-      rule("derived.rLoads.count", "native-twin", `${nativeReason} ${RS_HOOK_TWIN_LIMIT}`);
-    }
     if (u3KeyedCache) {
       const kReason = "Rule 3 (e874dd1a): native's import generator removes a failed module by its own filename (N-JSCommonJSModule.cpp:1692,:339). In the P form key and filename are one path, so a keyed cache entry with a plain-path filename is a state no plain-path request can make; native K runs (8129dcca native-placed-body/summary.json, cb8cddcb publish-before-load/K/not-loaded) set cache/cacheAtEnd.";
       for (const field of cell.route === "import" ? ["cache", "cacheAtEnd"] : ["cacheAtEnd"]) {
@@ -13590,8 +13562,8 @@ export function oracleCatalog() {
           ? "Changed fixture in both roles: clear hooks inside decided call 2 and reinstall after require; rsPlain drops no native hook call and refetchProbe native fields compare with the twin."
         : removedBinder
           ? "Oracle change (22d329db): the expectation is the native P twin; the retained commit10 cap record predates keepsOwnDecision and carries the table CommonJS answer's values, so only a run of a build with keepsOwnDecision qualifies."
-        : name === "carrier/reentry-while-new"
-          ? "Changed twin (fdc48ccf): the bare native twin's values go; the onLoad-hook twin's P and K runs supply every compared field."
+        : name === "carrier/reentry-while-new" || name === "carrier/reentry-record-first"
+          ? "Changed twin (9838d6bf, f7a47b40): the onLoad-hook twin's values go; Bun's own read of the CommonJS file supplies every compared field."
         : RS_REFETCH_NO_MATCH.some(mode => name === `carrier/consumed/${mode}`)
           ? "Changed fixture in both roles: clear hooks inside decided call 2 and reinstall after require; the refetch meets no callback. Historical refused-answer records do not establish either corrected post-ask route. Only hook-dependent fields change; every non-hook native comparison remains."
         : rsHookEsTwin(cell)
@@ -14012,11 +13984,6 @@ export function oracleCatalog() {
         family: "rs", id: "named/carrier/consumed/fetching-pending/compiled-builtin",
         fields: ["record.*"],
         reason: RS_COMPILED_BUILTIN_LIMIT,
-      },
-      {
-        family: "rs", ids: Object.keys(RS_HOOK_TWINS).map(name => `named/${name}`),
-        fields: ["tableCalls", "hookCalls", "sizeAssertion"],
-        reason: RS_HOOK_TWIN_LIMIT,
       },
       {
         family: "rs", id: "named/carrier/entry-removed-before-binder-selection",
