@@ -14830,7 +14830,12 @@ function rfWant(cell: RfCell, twin: Record<string, unknown>) {
     for (const field of ["referrer", "sourceURL"]) if (field in error) error[field] = mapped(error[field]);
     if (error.position && typeof error.position === "object" && "file" in error.position)
       error.position = { ...error.position, file: mapped(error.position.file) };
-    want.error = expectedError(error, roles);
+    // A request of a link runs its target, which the load names by its real path with the load's query (6d8798f1).
+    const target = config.links[config.at] ?? config.links[config.at.slice(0, config.at.lastIndexOf("?"))];
+    const query = config.key.slice(config.key.lastIndexOf("?"));
+    const targetNames = new Map(target ? [[`<dir>/${target}`, `<dir>/${target}${query}`]] : []);
+    const loader = cell.hook?.loader ?? cell.table?.loader ?? cell.attr ?? mfLoader(target ?? config.at);
+    want.error = expectedError(codeFileNamed(error, targetNames, !["json", "toml", "text"].includes(loader)), roles);
   }
   return want;
 }
