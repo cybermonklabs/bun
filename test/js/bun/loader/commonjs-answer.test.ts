@@ -1232,23 +1232,29 @@ describe.concurrent("a commonjs answer for a key that the table's resolve made, 
   );
 });
 
-type PendingTake = "invalid-json" | "success" | "delete-success" | "throw" | "delete-throw" | "file-read" | "es-text";
+type PendingTake =
+  "invalid-json" | "success" | "delete-success" | "throw" | "delete-throw" | "file-read" | "es-text" | "es-parse-fail";
 
 function pendingTakeFiles(
   mode: PendingTake,
   cap = true,
   release: "answers" | "fails" = "answers",
+  via: "static" | "direct" = "static",
 ): Record<string, string> {
   const fileRead = mode === "file-read";
   const throws = mode === "throw" || mode === "delete-throw";
   const deletes = mode === "delete-success" || mode === "delete-throw";
   const esText = mode === "es-text";
-  const text = esText
-    ? `
+  const parseFail = mode === "es-parse-fail";
+  const ns = via === "direct" ? "" : ".ns";
+  const text = parseFail
+    ? "globalThis.evaluations++;\nexport const broken = ;\n"
+    : esText
+      ? `
     globalThis.evaluations++;
     export default { answer: true };
   `
-    : `
+      : `
     globalThis.evaluations++;
     globalThis.bodyModule = module;
     module.exports = { ${throws ? 'partial: "kept"' : "answer: true"} };
@@ -1311,7 +1317,7 @@ function pendingTakeFiles(
       let state = "pending";
       let request;
       let requestErr;
-      const outer = import(import.meta.dir + "/e.mjs${cap ? `?${Q}` : ""}").then(
+      const outer = import(import.meta.dir + "/${via === "direct" ? "r.js" : "e.mjs"}${cap ? `?${Q}` : ""}").then(
         value => { state = "fulfilled"; request = value; },
         error => { state = "rejected"; requestErr = error; },
       );
@@ -1348,7 +1354,7 @@ function pendingTakeFiles(
       await setImmediate();
       let later = null;
       ${
-        throws
+        throws || parseFail
           ? `let laterReqErr;
       let laterImpErr;
       try { requirer.load(id); } catch (error) { laterReqErr = error; }
@@ -1372,8 +1378,8 @@ function pendingTakeFiles(
           errorName: requestErr?.name ?? null,
           syntaxError: requestErr instanceof SyntaxError,
           errorIsInner: requestErr !== undefined && Object.is(requestErr, innerErr),
-          value: request?.ns.default ?? null,
-          defaultIsRequired: request !== undefined && request.ns.default === required,${esText ? "\n          nsIsRequired: request !== undefined && request.ns === required," : ""}${
+          value: request?${ns}.default ?? null,
+          defaultIsRequired: request !== undefined && request${ns}.default === required,${esText ? "\n          nsIsRequired: request !== undefined && request.ns === required," : ""}${
             release === "fails"
               ? `
           errorIsHookError: requestErr !== undefined && Object.is(requestErr, globalThis.hookError),
@@ -1397,8 +1403,12 @@ function pendingTakeFiles(
   };
 }
 
-async function runPendingTake(mode: PendingTake, release: "answers" | "fails" = "answers") {
-  using dir = tempDir("commonjs-answer-pending-take", pendingTakeFiles(mode, true, release));
+async function runPendingTake(
+  mode: PendingTake,
+  release: "answers" | "fails" = "answers",
+  via: "static" | "direct" = "static",
+) {
+  using dir = tempDir("commonjs-answer-pending-take", pendingTakeFiles(mode, true, release, via));
   return await run(String(dir), "cap.mjs", bunExe());
 }
 
@@ -1408,6 +1418,15 @@ async function runPendingTake(mode: PendingTake, release: "answers" | "fails" = 
 const pendingChildren = [{ id: `<dir>/r.js?${Q}`, isA: true }];
 const pendingImmediate = {
   "invalid-json": { errorName: "SyntaxError", syntaxError: true, cacheAbsent: true, evaluations: 0, children: [] },
+  "es-parse-fail": {
+    errorName: "BuildMessage",
+    syntaxError: false,
+    errorIsBodyError: false,
+    required: null,
+    cacheAbsent: true,
+    evaluations: 0,
+    children: [],
+  },
   "success": {
     errorName: null,
     syntaxError: false,
@@ -1452,7 +1471,7 @@ const pendingImmediate = {
       },
     ]),
   ),
-} as Record<Exclude<PendingTake, "file-read">, Rec>;
+} as Record<string, Rec>;
 const hookAnswer = {
   state: "fulfilled",
   errorName: null,
@@ -1544,6 +1563,32 @@ describe.concurrent("carrier N2 table text and data during Fetching/Pending", ()
         loads: hookAnswerLoads,
         hookCalls: 1,
       });
+      expect(cap.stderr).toBe("");
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+
+  for (const via of ["static", "direct"] as const) {
+    test(`table ES text that fails to parse, ${via === "static" ? "imported through a static importer" : "imported directly"}: the require throws BuildMessage and makes no record, and the outer import stays pending until originalRelease and takes the hook's answer with no later error, as official Bun does`, async () => {
+      const cap = await runPendingTake("es-parse-fail", "answers", via);
+      expect(cap.record.premise).toEqual({ state: "pending", hookCalls: 1, cacheAbsent: true, loads: [] });
+      expect(cap.record.immediate).toMatchObject(pendingImmediate["es-parse-fail"]);
+      expect(cap.record.beforeRelease).toBe("pending");
+      expect(cap.record.request).toEqual(hookAnswer);
+      expect(cap.record.later).toEqual({
+        requireErrorName: null,
+        importErrorName: null,
+        requireIsInner: false,
+        importIsInner: false,
+      });
+      expect(cap.record.after).toMatchObject({
+        cacheAbsent: false,
+        evaluations: 0,
+        children: [],
+        loads: hookAnswerLoads,
+        hookCalls: 1,
+      });
+      expect(cap.record.loadsAtRequireReturn).toEqual([{ user: null, text: 1 }]);
       expect(cap.stderr).toBe("");
       expect(cap.exitCode).toBe(0);
     });

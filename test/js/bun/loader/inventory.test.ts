@@ -1174,6 +1174,12 @@ const rows: Record<string, readonly Case[]> = {
       "leaves the outer import pending until originalRelease",
       "takes the hook's answer with no later error and no other evaluation",
     ]),
+    ...["imported through a static importer", "imported directly"].map(route => [
+      "carrier N2 table text and data during Fetching/Pending",
+      `table ES text that fails to parse, ${route}`,
+      "the require throws BuildMessage and makes no record",
+      "the outer import stays pending until originalRelease and takes the hook's answer",
+    ]),
     ...["invalid-json", "success", "delete-success", "throw", "delete-throw"].map(mode => [
       "carrier N2 table text and data during Fetching/Pending",
       `${mode} with a failing hook`,
