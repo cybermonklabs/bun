@@ -3351,6 +3351,48 @@ export function rsPendingMessageRecipe(id: string): Record<string, string> {
   return nativePendingMessageRecipe(id, "r.js");
 }
 
+/** The message of the separate native require(K) observation (nativePendingMessageRecipe), once checked. */
+function nativeKeyMessage(messageTwin: ChildRun | undefined, id: string, requested: string): string {
+  const observed = messageTwin?.record as unknown as {
+    id?: string;
+    requested?: string;
+    hookPath?: string;
+    outcome?: string;
+    error?: { class?: { constructor?: string; name?: string }; message?: string };
+  } | null;
+  same("twin self-check", "message-twin.recorded", !!observed, true, "a separate native require(K) observation");
+  same("twin self-check", "message-twin.exitCode", messageTwin?.exitCode, 0, "a clean official-Bun exit");
+  same("twin self-check", "message-twin.id", observed?.id, id);
+  same("twin self-check", "message-twin.requested", observed?.requested, requested);
+  same("twin self-check", "message-twin.hookPath", observed?.hookPath, requested);
+  same("twin self-check", "message-twin.outcome", observed?.outcome, "throw");
+  same("twin self-check", "message-twin.error.class", observed?.error?.class, {
+    constructor: "TypeError",
+    name: "TypeError",
+  });
+  same(
+    "twin self-check",
+    "message-twin.error.message",
+    typeof observed?.error?.message === "string" && observed.error.message.length > 0,
+    true,
+    "a recorded native message",
+  );
+  return observed!.error!.message!;
+}
+
+/** `error` with `message` in place of its own message, in its stack's headline too. */
+function replaceMessage(error: { class?: unknown; message?: unknown; stack?: unknown }, message: string) {
+  const prior = error.message;
+  const name = (error.class as { name?: string } | undefined)?.name;
+  error.message = message;
+  if (typeof prior === "string" && name)
+    error.stack = mapStack(error.stack, stack => {
+      const lines = stack.split("\n");
+      if (lines[0] === `${name}: ${prior}`) lines[0] = `${name}: ${message}`;
+      return lines.join("\n");
+    });
+}
+
 
 // ---------- The error observer that every family's child embeds ----------
 
@@ -4714,34 +4756,11 @@ function expectedRv11Twin(cell: Cell, program: Program, twin: ChildRecord, messa
   const messageSteps = pendingMessageSteps(cell, program, twin);
   if (messageSteps.length) {
     const target = rv11PendingRequireSteps(cell, program).find(entry => entry.step === messageSteps[0])!.target;
-    const requested = `<dir>/${target.slice(2)}?${Q}`;
-    const observed = messageTwin?.record as unknown as {
-      id?: string; requested?: string; hookPath?: string; outcome?: string;
-      error?: { class?: { constructor?: string; name?: string }; message?: string };
-    } | null;
-    same("twin self-check", "message-twin.recorded", !!observed, true, "a separate native require(K) observation");
-    same("twin self-check", "message-twin.exitCode", messageTwin?.exitCode, 0, "a clean official-Bun exit");
-    same("twin self-check", "message-twin.id", observed?.id, cell.id);
-    same("twin self-check", "message-twin.requested", observed?.requested, requested);
-    same("twin self-check", "message-twin.hookPath", observed?.hookPath, requested);
-    same("twin self-check", "message-twin.outcome", observed?.outcome, "throw");
-    same("twin self-check", "message-twin.error.class", observed?.error?.class,
-      { constructor: "TypeError", name: "TypeError" });
-    same("twin self-check", "message-twin.error.message", typeof observed?.error?.message === "string" &&
-      observed.error.message.length > 0, true, "a recorded native message");
+    const message = nativeKeyMessage(messageTwin, cell.id, `<dir>/${target.slice(2)}?${Q}`);
     for (const name of messageSteps) {
       const step = stepOf(want, name, "twin self-check");
       same("twin self-check", `${name}.error (P source)`, !!step.error, true, "the existing P-twin error");
-      const priorMessage = step.error!.message;
-      const nextMessage = observed!.error!.message!;
-      step.error!.message = nextMessage;
-      if (typeof priorMessage === "string")
-        step.error!.stack = mapStack(step.error!.stack, stack => {
-          const lines = stack.split("\n");
-          const errorName = (step.error!.class as { name?: string } | undefined)?.name;
-          if (errorName && lines[0] === `${errorName}: ${priorMessage}`) lines[0] = `${errorName}: ${nextMessage}`;
-          return lines.join("\n");
-        });
+      replaceMessage(step.error!, message);
     }
   }
   return want;
@@ -7584,7 +7603,16 @@ async function runRecordCell(cell: RecordCell) {
     runChild(twinExe, recordFiles(cell, "twin"), "twin", false),
     runChild(harness().bunExe(), recordFiles(cell, "cap"), "cap", false),
   ]);
-  await judgeRecorded("", cell.id, { twin, cap }, () => recordJudge(cell, twin, cap));
+  const messageTwin = recordKeyMessage(cell)
+    ? await runChild(twinExe, nativePendingMessageRecipe(cell.id, cell.file), "twin", false)
+    : undefined;
+  const runs = { twin, cap, ...(messageTwin ? { "message-twin": messageTwin } : {}) };
+  await judgeRecorded("", cell.id, runs, () => recordJudge(cell, twin, cap, messageTwin));
+}
+// requireUnderKey's route requests the key itself, as RECORD_CHILD writes it, so the message of its pending refusal is
+// native require(K)'s; every other field keeps the plain-path twin.
+function recordKeyMessage(cell: RecordCell) {
+  return cell.family === "own" && cell.route === "U13" && refusedDecision(cell.decision);
 }
 function recordLiveR13(cell: RecordCell) {
   return cell.family === "own" && cell.route === "R13" && cell.table === "live" &&
@@ -7623,7 +7651,7 @@ function recordHarnessFrames(value: unknown): unknown {
   ]));
 }
 
-function recordJudge(cell: RecordCell, twin: ChildRun, cap: ChildRun) {
+function recordJudge(cell: RecordCell, twin: ChildRun, cap: ChildRun, messageTwin?: ChildRun) {
   const twinRecord = structuredClone(twin.record) as unknown as Record<string, unknown>;
   const capRecord = structuredClone(cap.record) as unknown as Record<string, unknown>;
   if (recordDroppedR13(cell)) {
@@ -7657,6 +7685,11 @@ function recordJudge(cell: RecordCell, twin: ChildRun, cap: ChildRun) {
     const request = mappedTwin.request as { error?: { class?: { name?: string }; message?: string } };
     same("twin self-check", "request.error.class.name", request.error?.class?.name, "TypeError", "native pending-answer refusal");
     request.error!.message = recordPendingMessage(cell, request.error?.message);
+  }
+  if (recordKeyMessage(cell)) {
+    const request = mappedTwin.request as { error?: { class?: unknown; message?: unknown; stack?: unknown } };
+    recordPendingMessage(cell, request.error?.message);
+    replaceMessage(request.error!, nativeKeyMessage(messageTwin, cell.id, `<dir>/${cell.file}?${Q}`));
   }
   const want = recordWant(
     cell,
@@ -8186,15 +8219,35 @@ async function runReentryCell(cell: ReentryCell) {
     runChild(twinExe, reentryFiles(cell, "twin"), "twin", false),
     runChild(harness().bunExe(), reentryFiles(cell, "cap"), "cap", false),
   ]);
-  await judgeRecorded("re-entry", cell.id, { twin, cap }, () => reentryJudge(cell, twin, cap));
+  const messageTwin = reentryKeyMessage(cell)
+    ? await runChild(twinExe, nativePendingMessageRecipe(cell.id, cell.file), "twin", false)
+    : undefined;
+  const runs = { twin, cap, ...(messageTwin ? { "message-twin": messageTwin } : {}) };
+  await judgeRecorded("re-entry", cell.id, runs, () => reentryJudge(cell, twin, cap, messageTwin));
 }
-function reentryJudge(cell: ReentryCell, twin: ChildRun, cap: ChildRun) {
+// The R13 route's require is Bun's own require of the key itself, as REENTRY_CHILD writes it, so the message of its
+// pending refusal is native require(K)'s; every other field keeps the plain-path twin.
+function reentryKeyMessage(cell: ReentryCell) {
+  return cell.route === "R13" && cell.state === "deferred";
+}
+function reentryJudge(cell: ReentryCell, twin: ChildRun, cap: ChildRun, messageTwin?: ChildRun) {
   same("twin self-check", "exit code", twin.exitCode, 0, "a clean exit");
   same("cap", "exit code", cap.exitCode, 0, "a clean exit");
   const twinRecord = expectedRecordFields(structuredClone(twin.record) as unknown as Record<string, unknown>, `<dir>/${cell.file}`, true);
   const capRecord = structuredClone(cap.record) as unknown as Record<string, unknown>;
   same("twin self-check", "acted", twinRecord.acted, true, "user code at the twin's point");
   same("setup", "acted", capRecord.acted, true, "user code at the cell's point");
+  if (reentryKeyMessage(cell)) {
+    const required = twinRecord.required as { error?: { class?: unknown; message?: unknown; stack?: unknown } } | null;
+    same(
+      "twin self-check",
+      "required.error.message",
+      required?.error?.message,
+      `require() async module "<dir>/${cell.file}" is unsupported. use "await import()" instead.`,
+      "the plain-path refusal",
+    );
+    replaceMessage(required!.error!, nativeKeyMessage(messageTwin, cell.id, `<dir>/${cell.file}?${Q}`));
+  }
   const want = reentryWant(cell, twinRecord, capRecord);
   const fields: Record<string, { cap: unknown; want: unknown }> = {};
   // The twin runs keyOf's, load's and compiled's code in the hook, so only the set of hook calls compares; a keyOf that
@@ -12665,33 +12718,9 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
   const hookTwin = !!RS_HOOK_TWINS[cell.named ?? ""];
   if (hookTwin) expected = rsHookTwinWant(expected, t, namesTwin);
   if (rsPendingLaterMessage(t)) {
-    const requested = `<dir>/r.js?${Q}`;
-    const observed = messageTwin?.record as unknown as {
-      id?: string; requested?: string; hookPath?: string; outcome?: string;
-      error?: { class?: { constructor?: string; name?: string }; message?: string };
-    } | null;
-    same("twin self-check", "message-twin.recorded", !!observed, true, "a separate native require(K) observation");
-    same("twin self-check", "message-twin.exitCode", messageTwin?.exitCode, 0, "a clean official-Bun exit");
-    same("twin self-check", "message-twin.id", observed?.id, cell.id);
-    same("twin self-check", "message-twin.requested", observed?.requested, requested);
-    same("twin self-check", "message-twin.hookPath", observed?.hookPath, requested);
-    same("twin self-check", "message-twin.outcome", observed?.outcome, "throw");
-    same("twin self-check", "message-twin.error.class", observed?.error?.class,
-      { constructor: "TypeError", name: "TypeError" });
-    same("twin self-check", "message-twin.error.message", typeof observed?.error?.message === "string" &&
-      observed.error.message.length > 0, true, "a recorded native message");
+    const message = nativeKeyMessage(messageTwin, cell.id, `<dir>/r.js?${Q}`);
     const laterError = (expected.later as { error?: { class?: { name?: string }; message?: string; stack?: unknown } } | undefined)?.error;
-    if (laterError) {
-      const priorMessage = laterError.message;
-      const nextMessage = observed!.error!.message!;
-      laterError.message = nextMessage;
-      if (typeof priorMessage === "string" && typeof laterError.stack === "string") {
-        const lines = laterError.stack.split("\n");
-        const errorName = laterError.class?.name;
-        if (errorName && lines[0] === `${errorName}: ${priorMessage}`) lines[0] = `${errorName}: ${nextMessage}`;
-        laterError.stack = lines.join("\n");
-      }
-    }
+    if (laterError) replaceMessage(laterError, message);
   }
   const dropAfter = cell.named === "carrier/consumed/fetching-pending/drop-before-refetch" ? 2 :
     cell.named === "carrier/consumed/claimed-pending/drop-table" ? 3 : null;
@@ -12974,12 +13003,12 @@ export function replayMatrixCell(family: string, id: string, input: Record<strin
   } else if (["meet", "own", "native"].includes(family)) {
     const cell = recordCells.find(cell => cell.id === `${family}/${id}` || (cell.id === id && cell.family === family));
     if (!cell) throw new Error(`Unknown ${family} cell: ${id}`);
-    judgement = () => recordJudge(cell, runs.twin, runs.cap);
+    judgement = () => recordJudge(cell, runs.twin, runs.cap, runs["message-twin"]);
     selfCheck = () => same("twin self-check", "exitCode", runs.twin.exitCode, 0);
   } else if (family === "re-entry") {
     const cell = reentryCells.find(cell => cell.id === id);
     if (!cell) throw new Error(`Unknown re-entry cell: ${id}`);
-    judgement = () => reentryJudge(cell, runs.twin, runs.cap);
+    judgement = () => reentryJudge(cell, runs.twin, runs.cap, runs["message-twin"]);
     selfCheck = () => same("twin self-check", "exitCode", runs.twin.exitCode, 0);
   } else if (family === "window") {
     if (!(id in WINDOW_FILES)) throw new Error(`Unknown window cell: ${id}`);
@@ -13740,6 +13769,24 @@ export function oracleCatalog() {
           cell.decision === "hook-pending").map(cell => cell.id),
         sourceClass: "literal-key", caller: "RECORD_CHILD requirer.load(id); requirer.cjs require(id)",
         messageSource: "existing K twin", otherFieldsSource: "existing twin",
+      },
+      {
+        family: "own",
+        ids: recordCells.filter(recordKeyMessage).map(cell => cell.id),
+        sourceClass: "literal-key",
+        caller: "RECORD_CHILD L.requireUnderKey(id, L.requireStep(plain)); id is the key",
+        messageSource: "message-twin: native require(K)",
+        otherFieldsSource: "existing P twin",
+        provenance: "0f1ddc3e; 3258ea71",
+      },
+      {
+        family: "re-entry",
+        ids: reentryCells.filter(reentryKeyMessage).map(cell => cell.id),
+        sourceClass: "literal-key",
+        caller: "REENTRY_CHILD routeRequire requirer.load(id); requirer.cjs require(id)",
+        messageSource: "message-twin: native require(K)",
+        otherFieldsSource: "existing P twin",
+        provenance: "0f1ddc3e; 3258ea71",
       },
       {
         family: "real-consumer", sourceClass: "ordinary-specifier",
