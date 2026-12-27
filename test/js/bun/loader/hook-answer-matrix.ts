@@ -10372,8 +10372,7 @@ async function consumedRequire(mode, lifetime = null) {
       if (mode === "hook-error") throw new Error("consumed hook error");
       if (mode.startsWith("fetching-pending/") && calls > 2) {
         if (fileReadControl) refetchProbe = { hookOrd: ord, hookCall: calls };
-        if (tableAnswer && !c.cap)
-          return { contents: tableAnswer === "data" ? '{ "answer": true }' : tableText, loader: tableAnswer === "data" ? "json" : "js" };
+        if (tableAnswer === "data" && !c.cap) return { contents: '{ "answer": true }', loader: "json" };
         return undefined;
       }
       if (mode === "fetching-pending/no-decision") return undefined;
@@ -10397,12 +10396,15 @@ async function consumedRequire(mode, lifetime = null) {
     }
     return file;
   });
-  const tableText = tableAnswer === "throw"
+  // The body names A as the cap's table load does, before it runs; the cap's table and the twin's r.js hold this text.
+  const tableText = "globalThis.captureA?.();\n" + (tableAnswer === "throw"
     ? 'globalThis.evaluations++; module.exports = {}; throw new Error("consumed body error");\n'
-    : 'globalThis.evaluations++; module.exports = { answer: true };\n';
+    : 'globalThis.evaluations++; module.exports = { answer: true };\n');
+  // The table's data has no twin of the cap's operation, since r.js is read as JavaScript.
+  const tableTwin = !c.cap && (tableAnswer === "text" || tableAnswer === "throw");
   if (c.cap && tableAnswer)
     S.load = (key, user, n) => {
-      if (key !== id) return null;
+      if (key !== id || user !== null) return null;
       captureA();
       return tableAnswer === "data" ? { contents: '{ "answer": true }', loader: "json" } : { contents: tableText, loader: "js" };
     };
@@ -10478,12 +10480,14 @@ async function consumedRequire(mode, lifetime = null) {
     failedOuter = await settled(outer);
     stages.push({ at: "initial-fetch-failed", error: failedOuter.out });
   }
-  // A table-owned answer needs user null, which a matched callback cannot supply.
-  if (c.cap && tableAnswer) Bun.plugin.clearAll();
+  // A table-owned answer needs user null, which a matched callback cannot supply; the twin's require meets no hook
+  // either, and reads the table's text from r.js.
+  if (tableTwin) writeFileSync(path, tableText);
+  if ((c.cap && tableAnswer) || tableTwin) Bun.plugin.clearAll();
   syncRequire = true;
   innerRequire();
   syncRequire = false;
-  if (noMatchRefetch || mode === "fetching-pending/file-read" || (c.cap && tableAnswer))
+  if (noMatchRefetch || mode === "fetching-pending/file-read" || (c.cap && tableAnswer) || tableTwin)
     for (const install of installers) install();
   if (fileReadControl) refetchProbe = { ...refetchProbe, returnedOrd: ord, hooksAtReturn: calls,
     evaluations: globalThis.evaluations, cacheAbsent: !(id in require.cache) };
@@ -11719,16 +11723,18 @@ export function resolveRsObservations(role: string, run: ChildRun, probes: Recor
 
 const RS_CARRIER_CONTRACT =
   "repair v6 section 2.5; d6c2d5d8 and cfc3fb2b: ordinary pre-table reuse; exact captured-entry CommonJS take selects post-table reuse even with an empty cache; 956f7990: consume each acquired require decision once, preserving native refetch";
+const RS_N2_CELLS = ["carrier/consumed/fetching-pending/table-data", "carrier/consumed/fetching-pending/lazy-cjs-text",
+  "carrier/consumed/fetching-pending/lazy-cjs-throw"];
 const RS_N2_RULE =
-  "67f8ba29: repair-plan lines 246 and 250 (the Pending table-data case completes E1 through the lazy bridge; a table's own data or CommonJS answer has no whole-record native twin, its table-specific fields follow the existing contract, while matching require, error and settlement stages retain native comparisons). loader.d.ts:160-161 in the ruling's copy (current source :164-165): CommonJS text, data and handler takes do not qualify as CommonJS-answer takes, so this take sends no lease notification.";
-const rsN2OtherOperation = (run: string, native: string) =>
-  `Same-K native run ${run} is another operation: there the onLoad hook stays registered and answers hook text on call 3 (${native}); here the cap calls Bun.plugin.clearAll() before innerRequire and the table answers.`;
+  "3dd4441f (passed with e3110b04): in this operation no user hook answers the require, since Bun.plugin.clearAll() comes first and the table's text or data answers, so the waiting import stays pending until its own hook ends, as official Bun's does: the hook's answer is its value and the hook's error rejects it. Where the require's module still stands (table-data, lazy-cjs-text), R1 (131f155b exception 2) makes that module the import's value in place of the hook's answer; where none stands (lazy-cjs-throw), every field is the twin's. loader.d.ts:167-168: CommonJS text, data and handler takes do not qualify as CommonJS-answer takes, so this take sends no lease notification.";
+const RS_N2_TWIN =
+  "The twin runs the cap's operation (e3110b04 condition 1): Bun.plugin.clearAll() before innerRequire, r.js holding the table's text, whose first line names A as the cap's table load does, and the hooks reinstalled after the require. Official Bun 1.4.5+a7733435c records of that twin: m19-n2-removal-runs/rs-records.";
 const RS_CROSS_STAGE: Record<string, string> = {
   "carrier/replaced-by-module-from-setup": "RS_CHILD replacedByModule(false): carrier-v8 section 1 supplies acquired hook text to E2 once. N ModuleLoader.cpp:408-415,1263-1298 supplies removed E1 its own hook text as Module source: its namespace is empty and distinct from E2. W JSMicrotask.cpp:1024-1031 calls makeModule for E1, unlike the root-only record bypass (:1183-1193); wrapping E2's record via JSModuleLoader.cpp:1467-1474 is a product mismatch, not an approved default-export oracle. CommonJS.ts:132-176 leaves A unloaded with E2's empty namespace.",
   "carrier/replaced-by-module-through-kept-build": "RS_CHILD replacedByModule(true): the retained builder uses BunPlugin.cpp module()'s same cache/registry removal. Carrier-v8 section 1 supplies acquired text to E2 once; N ModuleLoader.cpp:408-415,1263-1298 and W JSMicrotask.cpp:1024-1031 independently make removed E1 from its hook source, with no exports or body run. CommonJS.ts:132-176 assigns E2's distinct empty namespace to unloaded A. Returning E2's module-loader record for removed E1 is not native-equivalent.",
-  "carrier/consumed/fetching-pending/table-data": `RS_CHILD consumedRequire/table-data: ${RS_N2_RULE} carrier-v8 sections 2.1 and 5; W JSModuleLoader.cpp:400-425,370-383 completes E1 from the loader refetch. BunLoaderKeyedLoad.cpp:1521-1531 fills A with parsed data and returns its bridge; JSCommonJSModule.cpp:1816-1852 and populateESMExports:1077-1257 give answer/default and exact A identities without a body. ${rsN2OtherOperation("0578c22d62e26121", "native compiles hook JSON text as code and rejects with SyntaxError")}`,
-  "carrier/consumed/fetching-pending/lazy-cjs-text": `RS_CHILD consumedRequire/lazy-cjs-text: ${RS_N2_RULE} carrier-v8 sections 2.2 and 5 preserve the table-owned take; BunLoaderKeyedLoad.cpp:1534-1560 and JSCommonJSModule.cpp:1692-1730 install its text into A. The bridge at :1816-1852 runs that text once and W fetchSynchronously completes E1 before originalRelease. ${rsN2OtherOperation("cae9f4b6ef082a47", "native compiles hook CommonJS text as one ES record whose body does not run")}`,
-  "carrier/consumed/fetching-pending/lazy-cjs-throw": `RS_CHILD consumedRequire/lazy-cjs-throw: ${RS_N2_RULE} carrier-v8 sections 2.2 and 5; JSCommonJSModule.cpp:201-230 marks A loaded before its one body throws, :1830-1843 removes A and preserves that error. W JSMicrotask.cpp:1065-1068 and ModuleRegistryEntry.cpp:154-175,214-221 retain EvaluationFailed, so later require/import reject without rerunning. Exact rendered stack frames require the keyed compiler's generated source-map and stack formatter output; no native hook-text stack is substituted, and the four .error.stack leaves stay pending to gate 2 under plan line 283 (a8edeed7). ${rsN2OtherOperation("143da787e4e5bc8f", "native compiles hook CommonJS text as one ES record, so the throwing body never runs")}`,
+  "carrier/consumed/fetching-pending/table-data": `RS_CHILD consumedRequire/table-data: ${RS_N2_RULE} carrier-v8 sections 2.1 and 5; BunLoaderKeyedLoad.cpp:1521-1531 fills A with parsed data; JSCommonJSModule.cpp:1816-1852 and populateESMExports:1077-1257 give answer/default and exact A identities without a body. The table's data has no twin of this operation, since r.js is read as JavaScript: the twin's onLoad hook stays registered and answers hook text on call 3, which native compiles as code and rejects with SyntaxError (same-K native run 0578c22d62e26121). The literal is checked against the official r.json probe of the same operation (note-n2-removal section 2, e3110b04 condition 3; m19-n2-removal-runs/twin/out/answers/data.rjson): every field with a probe counterpart equals it, except request, importedAgain and identity.default~req/default~A:exports/default~entry:exports, which R1 sets from the require's module where the probe's import takes the hook's answer.`,
+  "carrier/consumed/fetching-pending/lazy-cjs-text": `RS_CHILD consumedRequire/lazy-cjs-text: ${RS_N2_RULE} carrier-v8 sections 2.2 and 5 preserve the table-owned take; BunLoaderKeyedLoad.cpp:1534-1560 and JSCommonJSModule.cpp:1692-1730 install its text into A, and the bridge at :1816-1852 runs that text once. ${RS_N2_TWIN} Every field is the twin's except request, importedAgain and identity.default~req/default~A:exports/default~entry:exports, which R1 sets from the require's module; the twin's import takes the hook's answer, an empty ES namespace.`,
+  "carrier/consumed/fetching-pending/lazy-cjs-throw": `RS_CHILD consumedRequire/lazy-cjs-throw: ${RS_N2_RULE} carrier-v8 sections 2.2 and 5; JSCommonJSModule.cpp:201-230 marks A loaded before its one body throws, :1830-1843 removes A and preserves that error for the require. No record of the require stands, so the waiting import, the later require and the later import take the hook's answer, an empty ES namespace, with no later throw and no second body run. ${RS_N2_TWIN} Every field is the twin's; inner.error.stack, the require's own error, is compared by graph-file frames with the twin's (802d68ae, 3dd4441f decision 3).`,
   "carrier/consumed/provider/keyof-claimed": "2d1e0cff: a name registered at answer time serves its provider, with no later keyOf claim. Official Bun 1.4.5+a7733435c parent-virtual-provider-keyed-native/provider-keyed-native.json supplies the complete same-K provider record, including cache.filename and cacheAtEnd.filename. Spec v71 line 62 maps only the live e2 onLoad path from K to P. Native has no table: extra.keyOfPaths=[], extra.keyOfAsked=false, e2 load/compiled callbacks only, and callback order [hook:e2.mjs] are fork table-protocol test limits, not native callback observations or saved-branch literals.",
   "carrier/consumed/provider/keyof-not-claimed": "RS_CHILD provider/keyof-not-claimed: BunLoaderKeyedLoad.cpp:982-1014 records a virtual key after keyOf returns null; BunPlugin.cpp:1121-1179 invokes the provider once. ObjectModule.cpp:24-40 exports only provider; CommonJS.ts:289-299 materializes the loaded namespace-backed cache wrapper on the observer's cache read.",
   "carrier/consumed/provider/owned-excluded": "RS_CHILD provider/owned-excluded: the initial table resolution records ownership (BunLoaderKeyedLoad.cpp:210-221,790-799), which survives cache deletion. servesVirtualModule:982-1014 skips keyOf and BunPlugin.cpp:1132-1134 skips the provider. Two freshLoad bodies produce distinct original/final exports; the final namespace and cache share only the second.",
@@ -11766,10 +11772,7 @@ function rsPendingAssertions(cell: RsCell): { native: Record<string, true>; lite
     if (field !== "tableCalls" && field !== "hookCalls") append(value, field);
   return { native: {}, literal };
 }
-const RS_UNRESOLVED_LEAVES: Record<string, string[]> = {
-  "carrier/consumed/fetching-pending/lazy-cjs-throw":
-    ["request", "inner", "later", "importedAgain"].map(field => `${field}.error.stack`),
-};
+const RS_UNRESOLVED_LEAVES: Record<string, string[]> = {};
 function rsOraclePending(cell: RsCell, _cap: Record<string, unknown>, _native: Record<string, unknown>) {
   const fields = RS_UNRESOLVED_LEAVES[cell.named ?? ""];
   if (!fields || cell.nullLoad) return undefined;
@@ -11937,37 +11940,53 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
         } } : {}) },
     };
   }
-  if (["carrier/consumed/fetching-pending/table-data", "carrier/consumed/fetching-pending/lazy-cjs-text",
-    "carrier/consumed/fetching-pending/lazy-cjs-throw"].includes(name ?? "")) {
+  if (RS_N2_CELLS.includes(name ?? "")) {
     const data = name!.endsWith("/table-data");
     const bodyThrow = name!.endsWith("/lazy-cjs-throw");
-    const error = { error: {
-      class: { constructor: "Error", name: "Error" }, message: "consumed body error",
-      code: null, requireStack: null, specifier: null, referrer: null, position: null,
-      sourceURL: key,
-    } };
     const stages = [
       { at: "hook", call: 1, requiring: false, cacheIsA: false },
       { at: "require-returned", cacheAbsent: bodyThrow },
-      { at: "before-original-release", state: bodyThrow ? "rejected" : "fulfilled" },
+      { at: "before-original-release", state: "pending" },
       ...(bodyThrow ? [{ at: "hook", call: 2, requiring: false, cacheIsA: false }] : []),
     ];
+    const extra = { stages, getters: {}, requireReturned: {
+      evaluations: data ? 0 : 1, cacheAbsent: bodyThrow, cacheIsA: !bodyThrow,
+    } };
+    if (bodyThrow) {
+      const nativeInner = native?.inner as { error?: { stack?: unknown } } | undefined;
+      return {
+        request: result(through(empty)),
+        inner: { error: {
+          class: { constructor: "Error", name: "Error" }, message: "consumed body error",
+          code: null, requireStack: null, specifier: null, referrer: null,
+          stack: native ? graphFramesOf(nativeInner?.error?.stack) : undefined,
+          sourceURL: key, position: null,
+        } },
+        nested: null,
+        cache: { is: "other", ...module(empty) }, later: result(empty), importedAgain: result(empty),
+        cacheAtEnd: { is: "other", ...module(empty, false) },
+        modules: { A: module({ json: {} }), B: null },
+        identity: pairs({ "A~entry": false, "later~entry:exports": true, "namespace~namespaceAgain": true }),
+        evaluations: 1,
+        hookCalls: Array.from({ length: 2 }, () => ({ path: "<dir>/r.js" })), tableCalls: [],
+        extra,
+      };
+    }
+    // The require's module still stands, so the import takes it where the twin's import takes the hook's answer:
+    // request, importedAgain and the default~ pairs follow from that record.
     return {
-      request: bodyThrow ? error : result(through(ns)), inner: bodyThrow ? error : result(value), nested: null,
-      cache: bodyThrow ? null : { is: "A", ...module(value) }, later: bodyThrow ? error : result(value),
-      importedAgain: bodyThrow ? error : result(ns),
-      cacheAtEnd: bodyThrow ? null : { is: "A", ...module(value) },
-      modules: { A: module(bodyThrow ? { json: {} } : value), B: null },
-      identity: pairs(bodyThrow ? {} : {
+      request: result(through(ns)), inner: result(value), nested: null,
+      cache: { is: "A", ...module(value) }, later: result(value), importedAgain: result(ns),
+      cacheAtEnd: { is: "A", ...module(value) },
+      modules: { A: module(value), B: null },
+      identity: pairs({
         "A~entry": true, "req~A:exports": true, "default~req": true, "default~A:exports": true,
         "default~entry:exports": true, "later~req": true, "later~entry:exports": true,
         "namespace~namespaceAgain": true,
       }),
       evaluations: data ? 0 : 1,
-      hookCalls: Array.from({ length: bodyThrow ? 2 : 1 }, () => ({ path: "<dir>/r.js" })), tableCalls: [],
-      extra: { stages, getters: {}, requireReturned: {
-        evaluations: data ? 0 : 1, cacheAbsent: bodyThrow, cacheIsA: !bodyThrow,
-      } },
+      hookCalls: [{ path: "<dir>/r.js" }], tableCalls: [],
+      extra,
     };
   }
   const anchors = ["carrier/pending-hook-commonjs", "carrier/two-dynamic-roots", "carrier/late-fulfill-after-replacement",
@@ -12119,7 +12138,7 @@ function rsCarrierExpectedCalls(cell: RsCell): Record<string, unknown>[] | undef
       ...(name.startsWith("carrier/persistent-provider-")
         ? cell.nullLoad ? [load(1), { fn: "compiled", key, text: 1 }] : [load(1)] : [])];
   if (name?.startsWith("carrier/consumed/fetching-pending/"))
-    return [...entry("e.mjs"), load(1, null)];
+    return [...entry("e.mjs"), load(1, null), ...(name.endsWith("/lazy-cjs-throw") ? [load(2)] : [])];
   if (name === "carrier/pending-hook-commonjs" || name === "carrier/two-dynamic-roots") want = [load(1)];
   else if (name === "carrier/late-fulfill-after-replacement" || name === "carrier/late-reject-after-replacement")
     want = [...entry("e.mjs"), ...entry("e2.mjs"), load(1)];
@@ -12157,9 +12176,8 @@ function rsCarrierOrder(cell: RsCell): string[] | undefined {
   if (name.startsWith("carrier/replaced-by-module-") && !cell.nullLoad) return ["hook:r.js", "hook:r.js"];
   if (name.startsWith("carrier/persistent-provider-") && !cell.nullLoad)
     return ["hook:r.js", "hook:r.js", "hook:r.js", "load:1"];
-  if (["carrier/consumed/fetching-pending/table-data", "carrier/consumed/fetching-pending/lazy-cjs-text",
-    "carrier/consumed/fetching-pending/lazy-cjs-throw"].includes(name))
-    return ["hook:r.js", "load:1", ...(name.endsWith("/lazy-cjs-throw") ? ["hook:r.js"] : [])];
+  if (RS_N2_CELLS.includes(name))
+    return ["hook:r.js", "load:1", ...(name.endsWith("/lazy-cjs-throw") ? ["load:2", "hook:r.js"] : [])];
 }
 function rsCarrierCalls(cell: RsCell, record: Record<string, unknown>) {
   const expected = rsCarrierExpectedCalls(cell);
@@ -12609,6 +12627,11 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
     return { ...rest, hookCalls: rsCallbackView(hookCalls as Record<string, unknown>[]) };
   };
   const got = strip(k);
+  if (cell.named === "carrier/consumed/fetching-pending/lazy-cjs-throw") {
+    // The require's own error is compared by its graph-file frames (GRAPH_FRAME_RULING), as the twin's are.
+    const inner = got.inner as { error?: Record<string, unknown> } | null;
+    if (inner?.error) got.inner = { ...inner, error: { ...inner.error, stack: graphFramesOf(inner.error.stack) } };
+  }
   let expected = rsPlain(cell, t);
   if (!cell.nullLoad)
     expected = rsCarrierWant(cell, rsPlain(cell, t)) ?? rsTakeWant(cell, t);
@@ -12842,7 +12865,7 @@ function diagnosticsMatch(family: string, id: string, runs: Record<string, Child
   }
   if (family === "rs") {
     const cell = rsCells.find(cell => cell.id === (rsReplayAliases[id] ?? id));
-    return !cell || !!rsConsumedLifecycle(cell) || (!RS_CROSS_STAGE[cell.named ?? ""] &&
+    return !cell || !!rsConsumedLifecycle(cell) || RS_N2_CELLS.includes(cell.named ?? "") || (!RS_CROSS_STAGE[cell.named ?? ""] &&
       !cell.named?.startsWith("carrier/persistent-provider-"));
   }
   return true;
@@ -13153,7 +13176,8 @@ export function oracleCatalog() {
       const append = (value: unknown, field: string) => {
         if (rsUnresolved(rsOraclePending(cell, {}, {}), field) || rsObservedMetadata(cell, field)) return;
         if (value === undefined) {
-          rule(field, "native-twin", nativeReason);
+          rule(field, "native-twin", name === "carrier/consumed/fetching-pending/lazy-cjs-throw" && field === "inner.error.stack"
+            ? GRAPH_FRAME_RULING : nativeReason);
           return;
         }
         if (value !== null && typeof value === "object" && Object.keys(value).length) {
@@ -13314,7 +13338,7 @@ export function oracleCatalog() {
         : name === "carrier/consumed/fetching-settled"
         ? "Changed fixture: one trigger microtask separates fulfilled Fetching from its queued record-making reaction; old synchronous-trigger records do not establish this premise."
         : name.startsWith("carrier/consumed/fetching-pending/") && RS_CROSS_STAGE[name]
-          ? "Changed fixture: the cap's synchronous require meets no user hook, so its table answers undecided; retained records measure a matched hook's refused undefined answer."
+          ? "Changed fixture in both roles: the cap's synchronous require meets no user hook, so its table answers undecided, and the table answers null where the hook decided; the twin's require of lazy-cjs-text and lazy-cjs-throw follows the same Bun.plugin.clearAll() and reads the table's text, which names A first, from r.js. Retained records measure a twin whose hook answered the require and an import that the require completed before originalRelease."
         : name === "carrier/consumed/fetching-pending/file-read"
           ? "Changed fixture in both roles: clear hooks inside decided call 2 and reinstall after require; rsPlain drops no native hook call and refetchProbe native fields compare with the twin."
         : removedBinder
@@ -13545,6 +13569,9 @@ export function oracleCatalog() {
   comparatorOnly.push({ family: "rv11", id: "O19-owned-cycle-own-module-throw/no-hook/settled/no-hook",
     fields: ["steps[*].error.stack"], reason: GRAPH_FRAME_RULING,
     provenance: "802d68ae; graph-frame-saved-census/census.json (saved records only)." });
+  comparatorOnly.push({ family: "rs", id: "named/carrier/consumed/fetching-pending/lazy-cjs-throw",
+    fields: ["inner.error.stack"], reason: GRAPH_FRAME_RULING,
+    provenance: "802d68ae; 3dd4441f decision 3: the reference is the require's own error in the twin of the same operation (official Bun 1.4.5+a7733435c, m19-n2-removal-runs/rs-records)." });
   const offlineControls = OBSERVER_QUERY_IDS.map(id => ({ family: "observer", id,
     reason: "Pure planted-fault comparator control; no child runtime.",
     provenance: id === "observer/R13-live-plain-message"

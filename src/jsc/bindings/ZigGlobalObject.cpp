@@ -1009,23 +1009,8 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         if (!scope.exception())
             JSC::JSModuleLoader::drainSynchronousModuleQueue(globalObject);
         vm.m_synchronousModuleQueue = queue.prev;
-        if (auto* exception = scope.exception(); exception && vm.isTerminationException(exception)) [[unlikely]]
-            return {};
-        bool capturedEntryPending = capturedEntry
-            && capturedEntry == loader->getRegisteredMayBeNull(key, JSC::ScriptFetchParameters::Type::JavaScript)
-            && capturedEntry->status() == JSC::ModuleRegistryEntry::Status::Fetching
-            && capturedEntry->ensureFetchPromise(globalObject)->status() == JSC::JSPromise::Status::Pending;
-        if (auto* exception = scope.exception()) {
-            if (!capturedEntryPending)
-                return {};
-            JSValue error = exception->value();
-            (void)scope.tryClearException();
-            fetched = JSC::JSPromise::create(vm, globalObject->promiseStructure());
-            fetched->rejectAsHandled(vm, error);
-        }
-        bool fetchRejected = fetched && fetched->status() == JSC::JSPromise::Status::Rejected;
-        bool completesPendingImport = frame.took == Zig::GlobalObject::RequireBinderTake::TableTextOrData && capturedEntryPending;
-        if (!fetchRejected && frame.took != Zig::GlobalObject::RequireBinderTake::None && !completesPendingImport
+        RETURN_IF_EXCEPTION(scope, {});
+        if (frame.took != Zig::GlobalObject::RequireBinderTake::None
             && (!decisionConsumed || frame.took == Zig::GlobalObject::RequireBinderTake::CommonJSAnswer)) {
             requireRecord->load(vm, globalObject);
             RETURN_IF_EXCEPTION(scope, {});

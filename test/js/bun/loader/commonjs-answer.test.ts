@@ -1232,13 +1232,23 @@ describe.concurrent("a commonjs answer for a key that the table's resolve made, 
   );
 });
 
-type PendingTake = "invalid-json" | "success" | "delete-success" | "throw" | "delete-throw" | "file-read";
+type PendingTake = "invalid-json" | "success" | "delete-success" | "throw" | "delete-throw" | "file-read" | "es-text";
 
-function pendingTakeFiles(mode: PendingTake, cap = true): Record<string, string> {
+function pendingTakeFiles(
+  mode: PendingTake,
+  cap = true,
+  release: "answers" | "fails" = "answers",
+): Record<string, string> {
   const fileRead = mode === "file-read";
   const throws = mode === "throw" || mode === "delete-throw";
   const deletes = mode === "delete-success" || mode === "delete-throw";
-  const text = `
+  const esText = mode === "es-text";
+  const text = esText
+    ? `
+    globalThis.evaluations++;
+    export default { answer: true };
+  `
+    : `
     globalThis.evaluations++;
     globalThis.bodyModule = module;
     module.exports = { ${throws ? 'partial: "kept"' : "answer: true"} };
@@ -1248,8 +1258,8 @@ function pendingTakeFiles(mode: PendingTake, cap = true): Record<string, string>
   return {
     "observe.mjs": observe,
     "package.json": "{}",
-    "r.js": fileRead ? text : 'throw new Error("the table text must replace the file");\n',
-    "e.mjs": 'import * as ns from "./r.js";\nexport { ns };\n',
+    "r.js": fileRead || !cap ? text : 'throw new Error("the table text must replace the file");\n',
+    "e.mjs": `import * as ns from "./r.js";\n${esText ? "globalThis.importerRan = true;\n" : ""}export { ns };\n`,
     "requirer.cjs": "module.exports = { load: id => require(id), children: () => module.children };\n",
     "cap.mjs": `
       import { createRequire } from "node:module";
@@ -1273,8 +1283,9 @@ function pendingTakeFiles(mode: PendingTake, cap = true): Record<string, string>
         resolve: specifier => specifier === "./r.js" ? { key: id } : null,
         load(key, user, text) {
           if (key !== id) return null;
-          A = require.cache[id];
           loads.push({ user: user === null ? null : user.loader, text });
+          if (user !== null) return null;
+          A = require.cache[id];
           return ${fileRead ? "null" : `{ contents: ${JSON.stringify(mode === "invalid-json" ? "{bad" : text)}, loader: "${mode === "invalid-json" ? "json" : "js"}" }`};
         },
         require: () => require,
@@ -1326,13 +1337,13 @@ function pendingTakeFiles(mode: PendingTake, cap = true): Record<string, string>
         exports: A?.exports ?? null,
         bodyIsA: A !== undefined && globalThis.bodyModule === A,
         evaluations: globalThis.evaluations,
-        children: children(),
+        children: children(),${esText ? "\n        importerInRequire: globalThis.importerRan === true," : ""}
       };
       let repeatIsRequired = null;
       ${mode === "success" ? "repeatIsRequired = requirer.load(id) === required;" : ""}
       await setImmediate();
       const beforeRelease = state;
-      held.resolve({ contents: 'export default "original hook";', loader: "js" });
+      ${release === "answers" ? `held.resolve({ contents: 'export default "original hook";', loader: "js" });` : 'held.reject(globalThis.hookError = new Error("hook failed"));'}
       await outer;
       await setImmediate();
       let later = null;
@@ -1362,7 +1373,13 @@ function pendingTakeFiles(mode: PendingTake, cap = true): Record<string, string>
           syntaxError: requestErr instanceof SyntaxError,
           errorIsInner: requestErr !== undefined && Object.is(requestErr, innerErr),
           value: request?.ns.default ?? null,
-          defaultIsRequired: request !== undefined && request.ns.default === required,
+          defaultIsRequired: request !== undefined && request.ns.default === required,${esText ? "\n          nsIsRequired: request !== undefined && request.ns === required," : ""}${
+            release === "fails"
+              ? `
+          errorIsHookError: requestErr !== undefined && Object.is(requestErr, globalThis.hookError),
+          errorMessage: requestErr?.message ?? null,`
+              : ""
+          }
         },
         later,
         after: {
@@ -1380,79 +1397,47 @@ function pendingTakeFiles(mode: PendingTake, cap = true): Record<string, string>
   };
 }
 
-async function runPendingTake(mode: PendingTake) {
-  using dir = tempDir("commonjs-answer-pending-take", pendingTakeFiles(mode));
+async function runPendingTake(mode: PendingTake, release: "answers" | "fails" = "answers") {
+  using dir = tempDir("commonjs-answer-pending-take", pendingTakeFiles(mode, true, release));
   return await run(String(dir), "cap.mjs", bunExe());
 }
 
-describe.concurrent("carrier N2 table text and data during Fetching/Pending", () => {
-  test("invalid JSON table-data throws SyntaxError, removes the cache entry and rejects the outer import before originalRelease", async () => {
-    const cap = await runPendingTake("invalid-json");
-    expect(cap.record.premise).toEqual({ state: "pending", hookCalls: 1, cacheAbsent: true, loads: [] });
-    expect(cap.record.immediate).toMatchObject({
-      errorName: "SyntaxError",
-      syntaxError: true,
-      cacheAbsent: true,
-      evaluations: 0,
-      children: [],
-    });
-    expect(cap.record.beforeRelease).toBe("rejected");
-    expect(cap.record.request).toMatchObject({ state: "rejected", errorName: "SyntaxError", syntaxError: true });
-    expect(cap.record.after).toMatchObject({ cacheAbsent: true, evaluations: 0, children: [], hookCalls: 1 });
-    expect(cap.record.loadsAtRequireReturn).toEqual([{ user: null, text: 1 }]);
-    expect(cap.stderr).toBe("");
-    expect(cap.exitCode).toBe(0);
-  });
-
-  for (const mode of ["success", "delete-success"] as const) {
-    test(`lazy CommonJS-text ${mode}: fulfills the outer import before originalRelease, appends the captured module to parent.children once and does not resurrect a deleted cache entry`, async () => {
-      const cap = await runPendingTake(mode);
-      const deleted = mode === "delete-success";
-      const children = [{ id: `<dir>/r.js?${Q}`, isA: true }];
-      expect(cap.record.premise).toEqual({ state: "pending", hookCalls: 1, cacheAbsent: true, loads: [] });
-      expect(cap.record.immediate).toEqual({
-        errorName: null,
-        syntaxError: false,
-        errorIsBodyError: false,
-        required: { answer: true },
-        cacheAbsent: deleted,
-        cacheIsA: !deleted,
-        loaded: true,
-        exports: { answer: true },
-        bodyIsA: true,
-        evaluations: 1,
-        children,
-      });
-      expect(cap.record.repeatIsRequired).toBe(deleted ? null : true);
-      expect(cap.record.beforeRelease).toBe("fulfilled");
-      expect(cap.record.request).toEqual({
-        state: "fulfilled",
-        errorName: null,
-        syntaxError: false,
-        errorIsInner: false,
-        value: { answer: true },
-        defaultIsRequired: true,
-      });
-      expect(cap.record.after).toEqual({
-        cacheAbsent: deleted,
-        cacheIsA: !deleted,
-        loaded: true,
-        exports: { answer: true },
-        evaluations: 1,
-        children,
-        loads: [{ user: null, text: 1 }],
-        hookCalls: 1,
-      });
-      expect(cap.stderr).toBe("");
-      expect(cap.exitCode).toBe(0);
-    });
-  }
-
-  for (const mode of ["throw", "delete-throw"] as const) {
-    test(`lazy CommonJS-text ${mode}: preserves partial exports on the loaded module, removes it from require.cache and keeps it out of parent.children, and rejects every request with the identical body error before originalRelease without another load or evaluation`, async () => {
-      const cap = await runPendingTake(mode);
-      expect(cap.record.premise).toEqual({ state: "pending", hookCalls: 1, cacheAbsent: true, loads: [] });
-      expect(cap.record.immediate).toEqual({
+// Each value is official Bun 1.4.5's for the same held import and require with no table, r.js holding the text that the
+// cap's table answers (pendingTakeFiles(mode, false)), or r.json holding its data, with the twin's paths given the key.
+// Where the require's own record still stands, as in success, the import gets that record, not the hook's answer.
+const pendingChildren = [{ id: `<dir>/r.js?${Q}`, isA: true }];
+const pendingImmediate = {
+  "invalid-json": { errorName: "SyntaxError", syntaxError: true, cacheAbsent: true, evaluations: 0, children: [] },
+  "success": {
+    errorName: null,
+    syntaxError: false,
+    errorIsBodyError: false,
+    required: { answer: true },
+    cacheAbsent: false,
+    cacheIsA: true,
+    loaded: true,
+    exports: { answer: true },
+    bodyIsA: true,
+    evaluations: 1,
+    children: pendingChildren,
+  },
+  "delete-success": {
+    errorName: null,
+    syntaxError: false,
+    errorIsBodyError: false,
+    required: { answer: true },
+    cacheAbsent: true,
+    cacheIsA: false,
+    loaded: true,
+    exports: { answer: true },
+    bodyIsA: true,
+    evaluations: 1,
+    children: pendingChildren,
+  },
+  ...Object.fromEntries(
+    (["throw", "delete-throw"] as const).map(mode => [
+      mode,
+      {
         errorName: "Error",
         syntaxError: false,
         errorIsBodyError: true,
@@ -1464,36 +1449,218 @@ describe.concurrent("carrier N2 table text and data during Fetching/Pending", ()
         bodyIsA: true,
         evaluations: 1,
         children: [],
-      });
-      expect(cap.record.beforeRelease).toBe("rejected");
-      expect(cap.record.request).toEqual({
-        state: "rejected",
-        errorName: "Error",
-        syntaxError: false,
-        errorIsInner: true,
-        value: null,
-        defaultIsRequired: false,
-      });
-      expect(cap.record.later).toEqual({
-        requireErrorName: "Error",
-        importErrorName: "Error",
-        requireIsInner: true,
-        importIsInner: true,
-      });
+      },
+    ]),
+  ),
+} as Record<Exclude<PendingTake, "file-read">, Rec>;
+const hookAnswer = {
+  state: "fulfilled",
+  errorName: null,
+  syntaxError: false,
+  errorIsInner: false,
+  value: "original hook",
+  defaultIsRequired: false,
+};
+// A load that the hook's answer asks again, once no record of the require stands, answers null.
+const hookAnswerLoads = [
+  { user: null, text: 1 },
+  { user: "js", text: 2 },
+];
+
+describe.concurrent("carrier N2 table text and data during Fetching/Pending", () => {
+  test("invalid JSON table-data throws SyntaxError and removes the cache entry, and the outer import stays pending until originalRelease and takes the hook's answer, as official Bun does", async () => {
+    const cap = await runPendingTake("invalid-json");
+    expect(cap.record.premise).toEqual({ state: "pending", hookCalls: 1, cacheAbsent: true, loads: [] });
+    expect(cap.record.immediate).toMatchObject(pendingImmediate["invalid-json"]);
+    expect(cap.record.beforeRelease).toBe("pending");
+    expect(cap.record.request).toEqual(hookAnswer);
+    expect(cap.record.after).toMatchObject({
+      cacheAbsent: false,
+      evaluations: 0,
+      children: [],
+      loads: hookAnswerLoads,
+      hookCalls: 1,
+    });
+    expect(cap.record.loadsAtRequireReturn).toEqual([{ user: null, text: 1 }]);
+    expect(cap.stderr).toBe("");
+    expect(cap.exitCode).toBe(0);
+  });
+
+  for (const mode of ["success", "delete-success"] as const) {
+    const deleted = mode === "delete-success";
+    test(`lazy CommonJS-text ${mode}: appends the captured module to parent.children once, does not resurrect a deleted cache entry, and leaves the outer import pending until originalRelease, which then takes ${deleted ? "the hook's answer, as official Bun does" : "the require's module that still stands"}`, async () => {
+      const cap = await runPendingTake(mode);
+      expect(cap.record.premise).toEqual({ state: "pending", hookCalls: 1, cacheAbsent: true, loads: [] });
+      expect(cap.record.immediate).toEqual(pendingImmediate[mode]);
+      expect(cap.record.repeatIsRequired).toBe(deleted ? null : true);
+      expect(cap.record.beforeRelease).toBe("pending");
+      expect(cap.record.request).toEqual(
+        deleted
+          ? hookAnswer
+          : {
+              state: "fulfilled",
+              errorName: null,
+              syntaxError: false,
+              errorIsInner: false,
+              value: { answer: true },
+              defaultIsRequired: true,
+            },
+      );
       expect(cap.record.after).toEqual({
-        cacheAbsent: true,
-        cacheIsA: false,
+        cacheAbsent: false,
+        cacheIsA: !deleted,
         loaded: true,
-        exports: { partial: "kept" },
+        exports: { answer: true },
         evaluations: 1,
-        children: [],
-        loads: [{ user: null, text: 1 }],
+        children: pendingChildren,
+        loads: deleted ? hookAnswerLoads : [{ user: null, text: 1 }],
         hookCalls: 1,
       });
       expect(cap.stderr).toBe("");
       expect(cap.exitCode).toBe(0);
     });
   }
+
+  for (const mode of ["throw", "delete-throw"] as const) {
+    test(`lazy CommonJS-text ${mode}: preserves partial exports on the loaded module, removes it from require.cache and keeps it out of parent.children, and leaves the outer import pending until originalRelease, which then takes the hook's answer with no later error and no other evaluation, as official Bun does`, async () => {
+      const cap = await runPendingTake(mode);
+      expect(cap.record.premise).toEqual({ state: "pending", hookCalls: 1, cacheAbsent: true, loads: [] });
+      expect(cap.record.immediate).toEqual(pendingImmediate[mode]);
+      expect(cap.record.beforeRelease).toBe("pending");
+      expect(cap.record.request).toEqual(hookAnswer);
+      expect(cap.record.later).toEqual({
+        requireErrorName: null,
+        importErrorName: null,
+        requireIsInner: false,
+        importIsInner: false,
+      });
+      expect(cap.record.after).toEqual({
+        cacheAbsent: false,
+        cacheIsA: false,
+        loaded: true,
+        exports: { partial: "kept" },
+        evaluations: 1,
+        children: [],
+        loads: hookAnswerLoads,
+        hookCalls: 1,
+      });
+      expect(cap.stderr).toBe("");
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+
+  for (const mode of ["invalid-json", "success", "delete-success", "throw", "delete-throw"] as const) {
+    test(`${mode} with a failing hook: the import stays pending and is rejected with the hook's error, as official Bun does`, async () => {
+      const cap = await runPendingTake(mode, "fails");
+      const throws = mode === "throw" || mode === "delete-throw";
+      expect(cap.record.premise).toEqual({ state: "pending", hookCalls: 1, cacheAbsent: true, loads: [] });
+      if (mode === "invalid-json") expect(cap.record.immediate).toMatchObject(pendingImmediate[mode]);
+      else expect(cap.record.immediate).toEqual(pendingImmediate[mode]);
+      expect(cap.record.beforeRelease).toBe("pending");
+      expect(cap.record.request).toEqual({
+        state: "rejected",
+        errorName: "Error",
+        syntaxError: false,
+        errorIsInner: false,
+        errorIsHookError: true,
+        errorMessage: "hook failed",
+        value: null,
+        defaultIsRequired: false,
+      });
+      expect(cap.record.later).toEqual(
+        throws
+          ? { requireErrorName: "Error", importErrorName: "Error", requireIsInner: false, importIsInner: false }
+          : null,
+      );
+      const after = {
+        cacheAbsent: mode !== "success",
+        evaluations: mode === "invalid-json" ? 0 : 1,
+        children: mode === "success" || mode === "delete-success" ? pendingChildren : [],
+        loads: [{ user: null, text: 1 }],
+        hookCalls: 1,
+      };
+      if (mode === "invalid-json") expect(cap.record.after).toMatchObject(after);
+      else
+        expect(cap.record.after).toEqual({
+          ...after,
+          cacheIsA: mode === "success",
+          loaded: true,
+          exports: throws ? { partial: "kept" } : { answer: true },
+        });
+      expect(cap.record.loadsAtRequireReturn).toEqual([{ user: null, text: 1 }]);
+      expect(cap.stderr).toBe("");
+      expect(cap.exitCode).toBe(0);
+    });
+  }
+});
+
+// A require that makes an ES module settles a held import through a static importer inside the require, so the held
+// hook's later failure changes nothing. The module that the cap's table load sees (A) has no twin counterpart, since the
+// twin's ES body has no `module` to name, so only the import's, the require's and the cache's own fields are compared.
+test.concurrent("carrier ES text table answer with a failing hook: the static importer's held import settles inside the require with the require's module, as official Bun does", async () => {
+  const twinFiles = pendingTakeFiles("es-text", false, "fails");
+  const result = await pair({
+    ...pendingTakeFiles("es-text", true, "fails"),
+    // With no table, the twin's r.js holds the text that the cap's table answers; the cap's r.js must not be read.
+    "twin.mjs": `import { writeFileSync } from "node:fs";\nwriteFileSync(import.meta.dir + "/r.js", ${JSON.stringify(twinFiles["r.js"])});\n${twinFiles["cap.mjs"]}`,
+  });
+  const twin = result.twin();
+  const cap = result.cap();
+  const settled = {
+    state: "fulfilled",
+    errorName: null,
+    syntaxError: false,
+    errorIsInner: false,
+    value: { answer: true },
+    defaultIsRequired: false,
+    nsIsRequired: true,
+    errorIsHookError: false,
+    errorMessage: null,
+  };
+  const compared = (record: Rec) => {
+    const immediate = record.immediate as Rec;
+    const after = record.after as Rec;
+    return {
+      premise: record.premise,
+      immediate: {
+        errorName: immediate.errorName,
+        required: immediate.required,
+        cacheAbsent: immediate.cacheAbsent,
+        evaluations: immediate.evaluations,
+        children: immediate.children,
+        importerInRequire: immediate.importerInRequire,
+      },
+      beforeRelease: record.beforeRelease,
+      request: record.request,
+      later: record.later,
+      after: {
+        cacheAbsent: after.cacheAbsent,
+        evaluations: after.evaluations,
+        children: after.children,
+        hookCalls: after.hookCalls,
+      },
+    };
+  };
+  expect(compared(twin.record)).toEqual({
+    premise: { state: "pending", hookCalls: 1, cacheAbsent: true, loads: [] },
+    immediate: {
+      errorName: null,
+      required: { default: { answer: true } },
+      cacheAbsent: false,
+      evaluations: 1,
+      children: [],
+      importerInRequire: true,
+    },
+    beforeRelease: "fulfilled",
+    request: settled,
+    later: null,
+    after: { cacheAbsent: false, evaluations: 1, children: [], hookCalls: 1 },
+  });
+  expect(compared(cap.record)).toEqual(compared(twin.record));
+  expect(cap.record.loadsAtRequireReturn).toEqual([{ user: null, text: 1 }]);
+  expect((cap.record.after as Rec).loads).toEqual([{ user: null, text: 1 }]);
+  expect({ stderr: twin.stderr, exitCode: twin.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  expect({ stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({ stderr: "", exitCode: 0 });
 });
 
 test.concurrent("carrier N2 FileRead boundary: an undecided require whose table.load returns null leaves the outer import pending until originalRelease, as official Bun does", async () => {

@@ -810,7 +810,6 @@ public:
     enum class RequireBinderTake : uint8_t {
         None,
         FileRead,
-        TableTextOrData,
         CommonJSAnswer,
     };
 

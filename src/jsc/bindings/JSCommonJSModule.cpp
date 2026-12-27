@@ -1733,7 +1733,7 @@ std::optional<JSC::SourceCode> createCommonJSModule(
         sourceOrigin = sourceProvider->sourceOrigin();
         if (takes) {
             moduleObject->sourceCode = JSC::SourceCode(WTF::move(sourceProvider));
-            globalObject->requireBinderTookResult(moduleObject, loadTableId && !ownRead ? Zig::GlobalObject::RequireBinderTake::TableTextOrData : Zig::GlobalObject::RequireBinderTake::FileRead);
+            globalObject->requireBinderTookResult(moduleObject, Zig::GlobalObject::RequireBinderTake::FileRead);
         } else {
             moduleObject = createRequireMapModule(globalObject, graph, requireMap, requireMapKey, sourceURL, JSC::SourceCode(WTF::move(sourceProvider)));
             RETURN_IF_EXCEPTION(scope, {});

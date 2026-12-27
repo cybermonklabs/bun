@@ -1644,7 +1644,7 @@ bool requireBinderTakes(Zig::GlobalObject* globalObject, JSCommonJSModule* binde
     auto scope = DECLARE_THROW_SCOPE(vm);
     requireTranspiledSource<false>(globalObject->bunVM(), vm, globalObject, globalObject->moduleLoader(), &res, binder, key, jsString(vm, key), nullptr, identity, scope, file);
     RETURN_IF_EXCEPTION(scope, false);
-    globalObject->requireBinderTookResult(binder, identity && !identity->ownRead ? Zig::GlobalObject::RequireBinderTake::TableTextOrData : Zig::GlobalObject::RequireBinderTake::FileRead);
+    globalObject->requireBinderTookResult(binder, Zig::GlobalObject::RequireBinderTake::FileRead);
     return true;
 }
 

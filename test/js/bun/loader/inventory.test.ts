@@ -1158,21 +1158,31 @@ const rows: Record<string, readonly Case[]> = {
     [
       "carrier N2 table text and data during Fetching/Pending",
       "invalid JSON table-data",
-      "rejects the outer import before originalRelease",
+      "the outer import stays pending until originalRelease and takes the hook's answer",
     ],
     ...["success", "delete-success"].map(mode => [
       "carrier N2 table text and data during Fetching/Pending",
       `lazy CommonJS-text ${mode}`,
       "appends the captured module to parent.children once",
       "does not resurrect a deleted cache entry",
+      "leaves the outer import pending until originalRelease",
     ]),
     ...["throw", "delete-throw"].map(mode => [
       "carrier N2 table text and data during Fetching/Pending",
       `lazy CommonJS-text ${mode}`,
       "preserves partial exports on the loaded module",
-      "identical body error before originalRelease",
-      "without another load or evaluation",
+      "leaves the outer import pending until originalRelease",
+      "takes the hook's answer with no later error and no other evaluation",
     ]),
+    ...["invalid-json", "success", "delete-success", "throw", "delete-throw"].map(mode => [
+      "carrier N2 table text and data during Fetching/Pending",
+      `${mode} with a failing hook`,
+      "the import stays pending and is rejected with the hook's error",
+    ]),
+    [
+      "carrier ES text table answer with a failing hook",
+      "the static importer's held import settles inside the require with the require's module",
+    ],
     [
       "carrier N2 FileRead boundary",
       "table.load returns null",
