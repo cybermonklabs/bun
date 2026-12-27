@@ -12102,7 +12102,8 @@ function rsCarrierExpectedCalls(cell: RsCell): Record<string, unknown>[] | undef
     return [...entry("e.mjs"), ...entry("e2.mjs"),
       ...(name.startsWith("carrier/persistent-provider-") ? [load(1)] : [])];
   if (name?.startsWith("carrier/consumed/fetching-pending/"))
-    return [...entry("e.mjs"), load(1, null), ...(name.endsWith("/lazy-cjs-throw") ? [load(2)] : [])];
+    return [...entry("e.mjs"), load(1, null),
+      ...(name.endsWith("/lazy-cjs-throw") ? [load(2), { fn: "compiled", key, text: 2 }] : [])];
   if (name === "carrier/pending-hook-commonjs" || name === "carrier/two-dynamic-roots") want = [load(1)];
   else if (name === "carrier/stale-earlier-import-binder" || name === "carrier/removed-and-collected")
     want = [...entry("e.mjs"), ...entry("e2.mjs"), load(1), load(2)];
@@ -12139,7 +12140,7 @@ function rsCarrierOrder(cell: RsCell): string[] | undefined {
   if (name.startsWith("carrier/persistent-provider-") && cell.nullLoad)
     return ["hook:r.js", "hook:r.js"];
   if (RS_N2_CELLS.includes(name))
-    return ["hook:r.js", "load:1", ...(name.endsWith("/lazy-cjs-throw") ? ["load:2", "hook:r.js"] : [])];
+    return ["hook:r.js", "load:1", ...(name.endsWith("/lazy-cjs-throw") ? ["load:2", "compiled:2", "hook:r.js"] : [])];
 }
 function rsCarrierCalls(cell: RsCell, record: Record<string, unknown>) {
   const expected = rsCarrierExpectedCalls(cell);
