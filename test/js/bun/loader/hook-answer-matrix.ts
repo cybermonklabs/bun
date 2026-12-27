@@ -10973,7 +10973,18 @@ const NAMED = {
         S.drop();
       },
     }),
-  "carrier/abandoned-rejected": () => pendingImport({ target: entryId, settles: "reject" }),
+  // The table's commonjs answer stands for Bun's own read of r.js, so no hook decides the require in either role
+  // (f7a47b40), as in the N2 cells.
+  "carrier/abandoned-rejected": () =>
+    pendingImport({
+      target: entryId,
+      settles: "reject",
+      meanwhile: () => {
+        Bun.plugin.clearAll();
+        innerRequire();
+        for (const install of installers) install();
+      },
+    }),
   "carrier/abandoned-removed": () =>
     pendingImport({
       load: forwardLoad,
@@ -11408,16 +11419,18 @@ if (workerData.cap) {
 let requiring = false;
 const pending = Promise.withResolvers();
 if (workerData.mode === "later") setTimeout(() => pending.resolve({ contents: readFileSync(path, "utf8"), loader: "js" }), 500);
-Bun.plugin({
-  name: "pending",
-  setup(build) {
-    build.onLoad({ filter: /\/r\.js(\?omp-context=1)?$/ }, () => {
-      if (requiring) return { contents: readFileSync(path, "utf8"), loader: "js" };
-      parentPort.postMessage({ reached: "hook" });
-      return pending.promise;
-    });
-  },
-});
+const install = () =>
+  Bun.plugin({
+    name: "pending",
+    setup(build) {
+      build.onLoad({ filter: /\/r\.js(\?omp-context=1)?$/ }, () => {
+        if (requiring) return { contents: readFileSync(path, "utf8"), loader: "js" };
+        parentPort.postMessage({ reached: "hook" });
+        return pending.promise;
+      });
+    },
+  });
+install();
 function nextTask() {
   const { promise, resolve } = Promise.withResolvers();
   setTimeout(resolve, 0);
@@ -11430,6 +11443,9 @@ import(dir + "/e.mjs" + (workerData.cap ? "?" + Q : "")).then(
 );
 await nextTask();
 requiring = true;
+// The cap's table answers commonjs, as Bun's own read of r.js: no hook decides the require in either role (f7a47b40).
+const undecided = workerData.mode === "never";
+if (undecided) Bun.plugin.clearAll();
 let required;
 try {
   required = { value: JSON.stringify(require(id)) };
@@ -11437,6 +11453,7 @@ try {
   required = { error: { name: error?.name ?? null, message: String(error?.message ?? error).replaceAll(dir, "<dir>") } };
 }
 requiring = false;
+if (undecided) install();
 await nextTask();
 // The report goes out from a later task, once this entry module has finished evaluating: the parent terminates the
 // Worker on it, and a terminate() that lands inside the entry's evaluation closes with code 1 instead of 0.
@@ -12204,7 +12221,7 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
     pendingStatic: 1, cacheBeforeSyncFetch: true, old: result(through(ns)),
   };
   const hookCount = refetch || dropped || never ? 3 :
-    stale || beside || rejected ? 4 : two ? 3 :
+    stale || beside ? 4 : two ? 3 :
       tableTake ? 3 : noTake || sync ? 1 : 2;
   // The cap's require makes a CommonJS record, so the held import waits for its hook, as an undecided native require
   // leaves it (71bcf038, loader.d.ts:180-183): the hook's rejection fails it.
@@ -12291,9 +12308,10 @@ function rsCarrierExpectedCalls(cell: RsCell): Record<string, unknown>[] | undef
     want = [...entry("e.mjs"), ...entry("e2.mjs"), load(1), load(2)];
   else if (name === "carrier/sync-no-hook-read-for-itself")
     want = [...entry("e.mjs"), load(1, null), load(2, null)];
+  else if (name === "carrier/abandoned-rejected") want = [...entry("e.mjs"), load(1, null)];
   else if (name?.endsWith("/no-take") || name === "carrier/static-beside-dynamic-root" ||
     name === "carrier/static-and-sync-refetch" || name === "carrier/drop-while-pending" ||
-    name === "carrier/never-settles-continuation-collected" || name === "carrier/abandoned-rejected")
+    name === "carrier/never-settles-continuation-collected")
     want = [...entry("e.mjs"), load(1)];
   else want = [...entry("e.mjs"), load(1), load(2)];
   return want as Record<string, unknown>[];
@@ -12795,16 +12813,15 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
     return { ...rest, hookCalls: rsCallbackView(hookCalls as Record<string, unknown>[]) };
   };
   const got = strip(k);
-  if (
-    cell.named === "carrier/consumed/fetching-pending/lazy-cjs-throw" ||
-    cell.named === "carrier/abandoned-rejected"
-  ) {
-    // An error's stack is compared by its graph-file frames (GRAPH_FRAME_RULING), as the twin's are.
-    const field = cell.named === "carrier/abandoned-rejected" ? "request" : "inner";
-    const outcome = got[field] as { error?: Record<string, unknown> } | null;
+  // An error's stack is compared by its graph-file frames (GRAPH_FRAME_RULING), as the twin's are.
+  const graphStackField = cell.named === "carrier/consumed/fetching-pending/lazy-cjs-throw" ? "inner"
+    : cell.named === "carrier/abandoned-rejected" ? "request" : null;
+  const graphStack = (record: Record<string, unknown>) => {
+    const outcome = graphStackField ? record[graphStackField] as { error?: Record<string, unknown> } | null : null;
     if (outcome?.error)
-      got[field] = { ...outcome, error: { ...outcome.error, stack: graphFramesOf(outcome.error.stack) } };
-  }
+      record[graphStackField!] = { ...outcome, error: { ...outcome.error, stack: graphFramesOf(outcome.error.stack) } };
+  };
+  graphStack(got);
   let expected = rsPlain(cell, t);
   if (!cell.nullLoad)
     expected = rsCarrierWant(cell, rsPlain(cell, t)) ?? rsTakeWant(cell, t);
@@ -12843,17 +12860,12 @@ function rsJudge(cell: RsCell, twin: ChildRun, cap: ChildRun, physicalTwin?: Chi
     const capClose = capRealm.terminated as { value: { json: { code: number } } };
     const realm = structuredClone(nativeRealm);
     realm.terminated = { value: { json: { closed: true, code: capClose.value.json.code } } };
-    if (!cell.nullLoad && cell.named === "carrier/never-settles-realm-teardown") {
-      // The cap's require makes a CommonJS record, so the import waits for its hook, which never settles (71bcf038).
-      const messages = realm.messages as { state?: string; required?: { value: string } }[];
-      const report = messages.find(message => message.required);
-      if (report) Object.assign(report, { state: "pending", required: { value: '{"answer":true}' } });
-    }
     rsCatalogSet(expected, "extra.realm", realm);
   }
   if (rsConsumedLifecycle(cell) === "worker")
     rsCatalogSet(expected, "extra.realm.closeCode", rsWorkerRealm(t)?.closeCode);
   const want = strip(expected);
+  if (cell.named === "carrier/abandoned-rejected") graphStack(want);
   const left = new Set(label?.fields ?? []);
   const unequal: Record<string, { cap: unknown; want: unknown }> = { ...rsCarrierCalls(cell, k), ...lifecycleUnequal };
   if (hookTwin) {
