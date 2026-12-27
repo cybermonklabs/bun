@@ -643,9 +643,13 @@ declare module "bun:loader" {
    * A null loader is the loader map's pick for the key's plain path, never the extension registry. `reach` wraps the
    * text as Bun's `require` or `import` does, with `wrapper` in place of an overridden `Module.wrapper`; null or Bun's
    * own pair keeps Bun's wrapper. A parse or transform failure throws Bun's own error. Its aggregate error message
-   * names the native file path; each parse message's `position.file` keeps `key`. Text that Bun compiles as an ES
-   * module throws a TypeError. `text` is the key's next text number, kept with the compiled source, or null for
-   * a key whose query no live table holds.
+   * names the native file path; each parse message's `position.file` keeps `key`. The text compiles as CommonJS
+   * whatever module type Bun's resolver gives the key's plain path: its `.mjs` or `.mts` extension, or the
+   * `package.json` Bun read for it. Text that Bun gives an ES module both under that CommonJS type and with no type,
+   * where its contents alone decide, throws a TypeError: text with an `export` statement or a top-level `await`, an
+   * `import` statement with no use of `module` or `exports`, `import.meta` with no use of `module`, `exports`,
+   * `require`, `__filename` or `__dirname` and no `"use strict"`, and text that parses empty. `text` is the key's
+   * next text number, kept with the compiled source, or null for a key whose query no live table holds.
    */
   export function compileCommonJS(request: {
     key: string;

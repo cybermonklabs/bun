@@ -506,7 +506,8 @@ extern "C" fn BunLoader__loaderNamed(name: &bun_core::String) -> u8 {
 /// `package.json`'s alone ([`package_module_type`]) when `Bun__transpileFile` would hand it to the concurrent
 /// transpiler ([`transpiles_concurrently`]), else [`module_type_of`].
 const PACKAGE_MODULE_TYPE: i32 = 1;
-/// The module type Bun gives the key's plain path ([`module_type_of`]), and CommonJS where that gives none.
+/// CommonJS whatever module type Bun's resolver gives the key's plain path: its extension, or the `package.json` it
+/// read for the path. `compileCommonJS` is given text that its caller holds as CommonJS.
 const COMMON_JS_MODULE_TYPE: i32 = 2;
 /// No module type, so the contents decide: what Bun gives a plugin's `onLoad` text, for an `import` and a `require`
 /// alike (`Bun__transpileVirtualModule`).
@@ -531,8 +532,10 @@ extern "C" fn BunLoader__transpileKeyed(
     let mut virtual_source: Option<bun_ast::Source> = None;
     let mut blob: Option<crate::webcore::Blob> = None;
     let mut empty_commonjs = false;
-    let mut module_type = if module_type_from == TEXT_MODULE_TYPE {
+    let module_type = if module_type_from == TEXT_MODULE_TYPE {
         ModuleType::Unknown
+    } else if module_type_from == COMMON_JS_MODULE_TYPE {
+        ModuleType::Cjs
     } else {
         let file = file.expect("file module type requires the request's resolved file");
         let path_utf8 = file.path.to_utf8();
@@ -558,8 +561,7 @@ extern "C" fn BunLoader__transpileKeyed(
                 }
             }
             Ok(lr) => {
-                empty_commonjs = module_type_from != COMMON_JS_MODULE_TYPE
-                    && takes_empty_commonjs(lr.path.text, loader);
+                empty_commonjs = takes_empty_commonjs(lr.path.text, loader);
                 module_type_of(&lr)
             }
             Err(_) => ModuleType::Unknown,
@@ -572,10 +574,6 @@ extern "C" fn BunLoader__transpileKeyed(
     {
         *ret = ErrorableResolvedSource::ok(empty_commonjs_source(key.clone()));
         return;
-    }
-    if module_type_from == COMMON_JS_MODULE_TYPE && module_type == ModuleType::Unknown {
-        // `compileCommonJS` is given CommonJS text; a JSX probe has no `module` or `exports` that would say so.
-        module_type = ModuleType::Cjs;
     }
     let mut pairs: Vec<(Box<[u8]>, Box<[u8]>, Option<[u32; 2]>)> = Vec::new();
     let key_utf8 = (module_type_from == COMMON_JS_MODULE_TYPE).then(|| key.to_utf8());

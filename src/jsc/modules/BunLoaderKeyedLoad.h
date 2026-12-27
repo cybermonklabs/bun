@@ -312,7 +312,7 @@ enum class KeyedModuleType : int32_t {
     // As Bun's own import with no plugin registration of user code held and outside a synchronous load takes it: the
     // plain path's package.json alone on the concurrent transpiler, else as Path.
     Package = 1,
-    // As Path, and CommonJS where that gives none: the caller compiles the text as CommonJS.
+    // CommonJS whatever module type Bun's resolver gives the key's plain path: the caller holds the text as CommonJS.
     CommonJS = 2,
     // None, so the contents decide, as Bun's own import and require give a plugin's onLoad text.
     Text = 3,

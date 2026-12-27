@@ -316,9 +316,19 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_compileCommonJS, (JSGlobalObject * lexicalG
     ResolvedFile file = resolveFile(globalObject, key, reach == "require"_s);
     RETURN_IF_EXCEPTION(scope, {});
     uint64_t tableId = globalObject->m_loadTables.idOfKey(key);
-    ErrorableResolvedSource res;
-    transpileKeyedText(globalObject, key, &file, tableId, String(), Zig::toEncodedSlice(source.impl()), loader, res, KeyedModuleType::CommonJS);
+    ErrorableResolvedSource forced;
+    transpileKeyedText(globalObject, key, &file, tableId, String(), Zig::toEncodedSlice(source.impl()), loader, forced, KeyedModuleType::CommonJS);
     RETURN_IF_EXCEPTION(scope, {});
+    // The module type decides only the exports kind (js_parser/parse/parse_entry.rs:1914-1972). With no type,
+    // "use strict", require, __filename or __dirname make CommonJS a text whose ES syntax is no import or export
+    // statement and no top-level await, such as import.meta, which a CommonJS type makes an ES module; so only an ES
+    // result is compiled again.
+    ErrorableResolvedSource contents;
+    if (forced.success && !forced.result.value.isCommonJSModule) {
+        transpileKeyedText(globalObject, key, &file, tableId, String(), Zig::toEncodedSlice(source.impl()), loader, contents, KeyedModuleType::Text);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    ErrorableResolvedSource& res = contents.success && contents.result.value.isCommonJSModule ? contents : forced;
     if (!res.success) {
         Zig::throwException(scope, res.result.err, globalObject);
         return {};

@@ -1,5 +1,6 @@
-// compile-commonjs: `compileCommonJS` compiles one CommonJS file as Bun's own require compiles it and
-// returns its module function; `makeModuleRecord` gives a record bound to a key, on which Bun's own
+// compile-commonjs: `compileCommonJS` compiles one file as CommonJS, as Bun's own require or import compiles a
+// CommonJS file, whatever module type Bun's resolver gives the file's path, refuses text that is an ES module by its
+// own syntax, and returns its module function; `makeModuleRecord` gives a record bound to a key, on which Bun's own
 // `_compile` and Bun's own `Module._extensions` handlers run under the key.
 //
 // Each case runs two children over the same files in one directory: `cap.mjs`, which uses `bun:loader`,
@@ -998,6 +999,66 @@ Bun.plugin({
     expect(result.cap.argumentCount).toBe(result.twin.argc);
     expect(result.cap.cached).toEqual([]);
     expect(result.cap.hookCalls).toEqual([]);
+  });
+
+  // A body that no use of module, exports, require, __filename or __dirname makes CommonJS: only a module type does.
+  const NEUTRAL_BODY = `globalThis.__log.push("body");\nglobalThis.__argc = arguments.length;\n`;
+
+  test.each(["mjs", "mts"])("a neutral .%s file in a type: commonjs package by reach import compiles as CommonJS, as Bun's own import runs it", async ext => {
+    const file = `pkg/subject.${ext}`;
+    const { cap, twin } = compileCase({ file, loader: null, reach: "import" });
+    const result = await run({ "pkg/package.json": `{"type":"commonjs"}\n`, [file]: NEUTRAL_BODY }, cap, twin);
+    expectFullRun(result.cap, result.twin);
+    expect(result.cap.argumentCount).toBe(5);
+  });
+
+  test.each(["require", "import"] as const)('a typeless .js file with "use strict" and import.meta compiles as CommonJS with six arguments by reach %s, as Bun\'s own reach runs it', async reach => {
+    const { cap, twin } = compileCase({ file: "pkg/meta.js", loader: null, reach });
+    const body = `"use strict";\n${NEUTRAL_BODY}import.meta.url;\n`;
+    const result = await run({ "pkg/package.json": `{"name":"fixture"}\n`, "pkg/meta.js": body }, cap, twin);
+    expectFullRun(result.cap, result.twin);
+    expect(result.cap.argumentCount).toBe(6);
+  });
+
+  test("a .js file whose package.json Bun read while it was malformed compiles as CommonJS once the file says type: commonjs, as a fresh process imports it", async () => {
+    const capSetup = String.raw`
+await import(h.at("pkg/nested/probe.js"));
+h.write(h.at("pkg/nested/package.json"), ${JSON.stringify(`{"type":"commonjs"}\n`)});
+`;
+    const { cap, twin } = compileCase({ file: "pkg/nested/subject.js", loader: null, reach: "import", capSetup });
+    // A malformed nested manifest leaves the nearest named package's type in force, which Bun keeps once it has read it.
+    using dir = tempDir("bun-loader-compile-commonjs", {
+      "pkg/package.json": `{"name":"fixture","type":"module"}\n`,
+      "pkg/nested/package.json": "{\n",
+      "pkg/nested/probe.js": "export const probe = 1;\n",
+      "pkg/nested/subject.js": NEUTRAL_BODY,
+      "h.mjs": HELPER,
+      "cap.mjs": cap,
+      "twin.mjs": twin,
+    });
+    // The capability child repairs the manifest after Bun has read it malformed, so it runs to its exit before the
+    // twin, whose fresh process reads only the repaired manifest.
+    const capResult = await child(String(dir), "cap.mjs", [], bunExe());
+    const result = { cap: capResult, twin: await child(String(dir), "twin.mjs", [], await officialTwinExe()) };
+    expectFullRun(result.cap, result.twin);
+    expect(result.cap.argumentCount).toBe(5);
+  });
+
+  test.each([
+    ["an export statement", "export const value = 1;\n"],
+    ["an import statement", 'import "node:fs";\n'],
+    ["a top-level await", "await 0;\n"],
+    ["import.meta alone", "import.meta.url;\n"],
+  ])("a typeless .js file with %s is still refused, as Bun's own import gives it an ES module", async (_, statement) => {
+    const body = `globalThis.__log.push("body");\nglobalThis.__argc = typeof arguments === "undefined" ? "none" : arguments.length;\n${statement}`;
+    const { cap, twin } = compileCase({ file: "pkg/es.js", loader: null, reach: "import" });
+    const result = await run({ "pkg/package.json": `{"name":"fixture"}\n`, "pkg/es.js": body }, cap, twin);
+    expect(result.twin.argc).toBe("none");
+    expect(result.cap.failedAt).toBe("compile");
+    expect(result.cap.result).toEqual({
+      error: { name: "TypeError", message: `compileCommonJS does not compile ${result.cap.file}: Bun compiles it as an ES module` },
+    });
+    expect(result.cap.log).toEqual([]);
   });
 
   test("compileCommonJS for a key whose query no live table holds compiles and returns text: null", async () => {
