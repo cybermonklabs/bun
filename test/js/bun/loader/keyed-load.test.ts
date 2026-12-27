@@ -6900,7 +6900,7 @@ module.exports = { id: module.id, filename: module.filename, bodyFilename: __fil
 `;
   const driver = String.raw`
 import Module, { createRequire } from "node:module";
-import { readFileSync, symlinkSync } from "node:fs";
+import { readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { ownedCommonJS } from "./observe.mjs";
 const dir = import.meta.dir;
 const c = JSON.parse(readFileSync(dir + "/cell.json", "utf8"));
@@ -6915,6 +6915,12 @@ const json = c.scenario === "paths" || c.scenario === "direct";
 const file = json ? "d.json" : "m.js";
 const link = dir + "/sub/" + file;
 const real = dir + "/real/" + file;
+let cached = null;
+if (c.scenario === "replaced") {
+  writeFileSync(link, readFileSync(real));
+  cached = realpathSync.native(link);
+  rmSync(link);
+}
 symlinkSync(real, link);
 if (c.scenario === "two-links") symlinkSync(real, dir + "/sub/other.js");
 const calls = [];
@@ -6935,7 +6941,7 @@ if (cap) {
     resolve(specifier) {
       calls.push({ fn: "resolve", specifier });
       if (specifier === "./sub/" + file || specifier === "./sub/other.js")
-        return { key: dir + "/" + specifier.slice(2) + Q };
+        return { key: (cached ?? dir + "/" + specifier.slice(2)) + Q };
       return null;
     },
     load(key, user) { calls.push({ fn: "load", key }); return user; },
@@ -7002,6 +7008,12 @@ try {
         sameRecord: record === owner.require.cache[real + suffix],
         ...(cap ? { beforeDropCalls, afterDropCalls: calls.length } : {}),
       };
+    } else if (c.scenario === "replaced") {
+      const imported = (await import(dir + "/e.mjs" + Q)).value;
+      observed = {
+        ...base, ...metadata(first), runs: globalThis.runs,
+        cached, importedId: imported.id, sameImported: imported === first,
+      };
     } else if (c.scenario === "handler") {
       observed = { ...base, bodyFilename: first.bodyFilename, handlerFilenames };
     } else {
@@ -7043,6 +7055,7 @@ try {
       using dir = tempDir("f12-canonical", {
         "main.mjs": driver,
         "observe.mjs": observe,
+        "e.mjs": 'import value from "./sub/m.js";\nexport { value };\n',
         "cell.json": JSON.stringify({ scenario, role, ...extra }),
         "o.cjs": "module.exports = { require, module };\n",
         "sub/.keep": "",
@@ -7137,6 +7150,22 @@ try {
     expect(observed).toEqual(K.observed);
     expect(beforeDropCalls).toBeGreaterThan(0);
     expect(afterDropCalls).toBe(beforeDropCalls);
+  });
+
+  test("an import answered with the link key that Oh My Pi's stale cache entry gives, for a path that was a regular file and is now a symlink, gets the name that its require gets", async () => {
+    const { cap } = await roles("replaced", ["cap"]);
+    const key = "<dir>/real/m.js" + query;
+    // `cached` checks only this test's setup: the link path that a realpath cache taken before the swap answers.
+    expect(cap.observed).toMatchObject({
+      cached: "<dir>/sub/m.js",
+      id: key,
+      importedId: key,
+      sameImported: true,
+      runs: 1,
+      cacheKeys: [key],
+    });
+    expect(cap.loadKeys).toEqual([key]);
+    expect(cap.calls!.filter(call => call.fn === "load").map(call => call.key)).toEqual(["<dir>/e.mjs" + query]);
   });
 });
 
