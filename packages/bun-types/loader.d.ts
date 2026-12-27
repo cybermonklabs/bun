@@ -183,8 +183,9 @@ declare module "bun:loader" {
    * gets a table's own CommonJS answer, through the `require`'s own fetch or its binder fetch, and only for a fetch that
    * no user hook decided. An import that a user's hook holds while a `require` of the key runs ends as Bun's own does:
    * through a static importer it settles inside a `require` that made an ES module; otherwise it waits for its hook,
-   * whose error fails it, and then a record of the key that stands answers, a body's error included, as
-   * {@link registerLoad} says, or else the hook's answer does. CommonJS text, data and handler takes do not qualify.
+   * whose error fails it, and then, at a key that a load made, a record of the key that stands answers, a body's error
+   * included, as {@link registerLoad} says, or else the hook's answer does. A table's null answer makes no key. CommonJS
+   * text, data and handler takes do not qualify.
    * For a made key, a module in Bun's require cache that is not the load's current own module follows this order at
    * the reach: the user's hook; then, for a module already placed before the request, Bun's own read of the file, which
    * takes that module where the file is CommonJS, as Bun's own import does; then the table. This includes a
