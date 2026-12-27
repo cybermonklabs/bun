@@ -4389,6 +4389,113 @@ describe("require then import of a made key whose load answers null", () => {
   }
 });
 
+// Oh My Pi's owned route (legacy-pi-compat.ts requireOwned): requireWithOwner, whose loadKey runs requireUnderKey with
+// the request's parent, through the evaluate step for a CommonJS body and through requireStep's step for any other
+// file. A code file's body runs once and every reach of its key gets one object, in any order (R1). A data file is not
+// run, and its owned require is Bun's own read (5572e8e0, rule A): an import after the require parses the file again,
+// and a require after an import gives the import's value, as in Bun with no load. The expected values are official
+// Bun 1.4.5's rows in 5572e8e0, and the cap must equal its twin.
+describe("owned requires and imports of a key that the owner's table resolves, in either order", () => {
+  const body = `globalThis.bodies = (globalThis.bodies ?? 0) + 1;\nmodule.exports = { from: "file" };\n`;
+  const files = [
+    ["d.json", `{ "from": "file" }\n`, false],
+    ["d.toml", `from = "file"\n`, false],
+    ["d.cjs", body, true],
+    // No package.json gives the directory a type, so Bun reads this .js file as CommonJS.
+    ["d.js", body, true],
+  ] as const;
+  // "import+require": an import whose `load` runs the owned require, which the twin, with no table, makes just before
+  // the import. Its two values are the require's and then the import's.
+  const orders = [
+    ["require", "import", "require", "import"],
+    ["import", "require", "import"],
+    ["import+require", "require"],
+  ] as const;
+  // Whether each reach after the first gives the first reach's value (`same`, where the row states it) and shows a change
+  // made through that value (`sees`).
+  const official = (code: boolean, order: readonly string[]) => {
+    if (code) {
+      const later = order.length + (order[0] === "import+require" ? 0 : -1);
+      return { same: Array(later).fill(true), sees: Array(later).fill(true), bodies: 1 };
+    }
+    if (order[0] === "import") return { sees: [true, true], bodies: 0 };
+    const sees = order[0] === "require" ? [false, true, false] : [false, true];
+    return { same: sees, sees, bodies: 0 };
+  };
+  for (const [file, text, code] of files) {
+    for (const order of orders) {
+      test(`${file}, ${order.join(" then ")}: one object per code file and one body run, and Bun's own read of a data file, as in Bun`, async () => {
+        const script = (cap: boolean) => `
+          import { createRequire } from "node:module";
+          import { makeTable, ownedCommonJS, plainOf, report } from "./observe.mjs";
+          ${cap ? `import * as loader from "bun:loader";` : ""}
+          const require = createRequire(import.meta.url);
+          const file = import.meta.dir + "/${file}";
+          const id = file + ${JSON.stringify(cap ? "?" + Q : "")};
+          let inLoad = null;
+          ${
+            cap
+              ? `loader.registerLoad(makeTable({
+            resolve: specifier => (specifier === "./${file}" ? { key: id } : null),
+            load: () => {
+              const run = inLoad;
+              inLoad = null;
+              run?.();
+              return null;
+            },
+          }));
+          const loadKey = ${
+            code
+              ? "ownedCommonJS(loader)"
+              : "(key, load) => load.requireUnderKey(key, (type, referrer) => loader.requireStep(plainOf(key), type, referrer))"
+          };
+          const required = () => loader.requireWithOwner(import.meta.dir + "/cap.mjs?${Q}", require, "./${file}", loadKey);`
+              : `const required = () => require(file);`
+          }
+          // A require after an import of a data file gives the import's module namespace, whose default is the
+          // import's value. The change goes through the first value as soon as it is reached.
+          const values = [];
+          const namespaces = [];
+          const take = result => {
+            const namespace = result?.[Symbol.toStringTag] === "Module";
+            const value = namespace ? result.default : result;
+            if (values.length === 0) value.mark = "first";
+            values.push(value);
+            namespaces.push(namespace);
+          };
+          for (const reach of ${JSON.stringify(order)}) {
+            if (reach === "require") take(required());
+            else if (reach === "import") take((await import(id)).default);
+            else {
+              ${cap ? "inLoad = () => take(required());" : "take(required());"}
+              take((await import(id)).default);
+            }
+          }
+          const later = values.slice(1);
+          report({
+            from: values.map(value => value?.from ?? null),
+            namespaces,
+            same: later.map(value => value === values[0]),
+            sees: later.map(value => value?.mark === "first"),
+            bodies: globalThis.bodies ?? 0,
+          });
+        `;
+        const result = await pair({ [file]: text, "twin.mjs": script(false), "cap.mjs": script(true) });
+        const twin = result.twin();
+        const rows = official(code, order);
+        expect({
+          sees: twin.record.sees,
+          bodies: twin.record.bodies,
+          ...("same" in rows ? { same: twin.record.same } : {}),
+        }).toEqual(rows);
+        const cap = result.cap();
+        expect(cap.record).toEqual(twin.record);
+        expect(cap.exitCode).toBe(0);
+      });
+    }
+  }
+});
+
 // A require of a made key whose load answers null runs a replaced Module._extensions handler as Bun's own require
 // does, and the record that the handler fills is the key's: a later import of the key asks no table (loader.d.ts,
 // registerLoad) and gets what Bun's own import of the file gives after such a require. The load throws when it is
