@@ -6223,10 +6223,16 @@ function checkReaches(
         continue;
       }
       case "record-reuse": {
-        // A table's data answer's twin is a data file, whose import makes a module of its own, so the record that the
-        // import reuses carries an alias that no twin can show.
-        const replacesValue =
-          reach.gets !== "refusal" && (reach.hooks === 1 || (reach.form === "import" && isDataText(cell)));
+        // Where the twin's import made a module of its own, as a table's data answer's file twin does or a twin whose
+        // pending hook answer the import took, the record that the import reuses carries an alias that no twin can show.
+        const twinOwnModule =
+          reach.form === "import" &&
+          reach.gets !== "refusal" &&
+          !reach.gets.every(rel => {
+            const field = relField(t, rel);
+            return Array.isArray(field) && field.includes(rel.label);
+          });
+        const replacesValue = reach.gets !== "refusal" && (reach.hooks === 1 || twinOwnModule);
         reuse(name, reach.form, c, t, reach.gets, replacesValue);
       }
     }
