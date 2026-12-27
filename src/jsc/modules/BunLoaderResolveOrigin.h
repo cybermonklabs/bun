@@ -22,6 +22,7 @@ struct OwnedLoadRequest {
     JSC::JSValue options;
     JSC::JSValue requireResolved;
     int32_t argumentCount;
+    bool admittedMissingFile { false };
 };
 
 class JSOwnedLoad final : public JSC::JSDestructibleObject {
@@ -48,6 +49,7 @@ private:
     JSOwnedLoad(JSC::VM&, JSC::Structure*);
     State m_state { State::Unselected };
     int32_t m_argumentCount { 0 };
+    bool m_admittedMissingFile { false };
     JSC::WriteBarrier<JSC::Unknown> m_parent;
     JSC::WriteBarrier<JSC::Unknown> m_id;
     JSC::WriteBarrier<JSC::Unknown> m_specifier;
@@ -65,6 +67,9 @@ struct OwnedRequire {
     uint64_t tableId { 0 };
     JSC::JSObject* table { nullptr };
     WTF::Vector<WTF::String> queries;
+    // The table answered a file key that Bun's resolution found no file for; the request's written specifier
+    // resolved, which admitted it.
+    bool admittedMissingFile { false };
 };
 
 // The callback an `onResolve` registration of `callback` registers in its place when `callback` is a wrapper that

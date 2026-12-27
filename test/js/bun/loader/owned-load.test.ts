@@ -1901,6 +1901,85 @@ describe.concurrent("an owned requireUnderKey once its table is dropped", () => 
   });
 });
 
+// An owned request whose table answers a written specifier that Bun's own resolution finds with the key of a file that
+// Bun finds no file for is admitted. requireUnderKey of that key is then the owner's own require of it, resolved by Bun
+// alone, as official Bun resolves it with no table; requireUnderKey of any other key keeps the table's route.
+describe.concurrent("an owned requireUnderKey after its key was admitted with no file", () => {
+  const run = String.raw`
+    const run = fn => {
+      try { return { value: JSON.parse(JSON.stringify(fn())) }; }
+      catch (error) { return { error: { name: error.name, code: error.code ?? null, message: error.message, requireStack: error.requireStack ?? null } }; }
+    };
+  `;
+  test("from a base the plain table holds: Bun's own resolution error, with no plain resolve and no load of the key", async () => {
+    const setup = String.raw`${run}
+      const key = h.key("sub/m.js");
+      const base = h.createRequire(h.at("e.mjs"));
+    `;
+    const { twin, cap } = await pair(
+      { "e.mjs": "export {};\n", "other.cjs": 'module.exports = { from: "other" };\n' },
+      `${setup}
+       const first = run(() => base.resolve("./other.cjs"));
+       const second = run(() => base(key));
+       h.emit({ first, second });`,
+      `${setup}
+       const loads = [];
+       h.table(loader, {
+         resolve: specifier => (specifier === "./other.cjs" ? { key } : null),
+         load: (answered, user) => { loads.push(answered); return user; },
+       });
+       h.plainTable(loader, [h.at("e.mjs")], (specifier, referrer, type, user) => (user === null && specifier === key ? { key: specifier } : null));
+       let supplied = 0;
+       const second = run(() => h.own(loader, h.key("e.mjs"), base, "./other.cjs", (answered, load) =>
+         load.requireUnderKey(answered, (type, referrer) => { supplied++; return loader.requireStep(answered.split("?")[0], type, referrer); })));
+       h.emit({ second, loads, supplied, plain: h.plain.filter(call => call.specifier === key) }, loader);`,
+    );
+    const failure = {
+      error: {
+        name: "ResolveMessage",
+        code: "MODULE_NOT_FOUND",
+        message: `Cannot find module '<dir>/sub/m.js?${QUERY}'\nRequire stack:\n- <dir>/e.mjs`,
+        requireStack: ["<dir>/e.mjs"],
+      },
+    };
+    const native = { first: { value: "<dir>/other.cjs" }, second: failure };
+    finish(twin, cap, native, { second: failure, loads: [], supplied: 0, plain: [] });
+  });
+
+  test("of another key of its load: that key keeps the table's route, its supplier runs and no onResolve hook sees it", async () => {
+    using dir = tempDir("owned-load-cap", {
+      ...FILES,
+      "h.mjs": HELPER,
+      "owner.cjs": "exports.require = require; exports.module = module;",
+      "other.cjs": 'module.exports = { from: "other" };\n',
+      "sub/n.js": 'export default { from: "n" };\n',
+      "cap.mjs":
+        CAP +
+        String.raw`${run}
+        const o = h.native("./owner.cjs");
+        const hooks = [];
+        Bun.plugin({
+          name: "offers",
+          setup(build) {
+            build.onResolve({ filter: /n\.js/ }, args => { hooks.push(args.path); });
+          },
+        });
+        h.table(loader, { resolve: specifier => (specifier === "./other.cjs" ? { key: h.key("sub/m.js") } : null) });
+        const other = h.key("sub/n.js");
+        let supplied = 0;
+        const outcome = run(() => h.own(loader, h.key("owner.cjs"), o.require, "./other.cjs", (_answered, load) =>
+          load.requireUnderKey(other, (type, referrer) => { supplied++; return loader.requireStep(h.at("sub/n.js"), type, referrer); })));
+        h.emit({ outcome, supplied, hooks }, loader);`,
+    });
+    const cap = await child(String(dir), "cap.mjs");
+    expect({ result: cap.result, stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({
+      result: { outcome: { value: { default: { from: "n" } } }, supplied: 1, hooks: [] },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
 const DEBUG_PRIVATE_LOADER_FRAMES = ["requireWithOwner", "requireUnderKey", "firstCommonJS"];
 
 test.concurrent(

@@ -124,6 +124,13 @@ declare module "bun:loader" {
    * answer, before it admits the key: a failure throws that native error; the answered key's own file loads that key;
    * any other file loads the key that the owner's `keyOf` gives it, or, where `keyOf` gives none, Bun's own `require`
    * of that file. The owned-load capability replaces resolve-origin; mixed versions refuse by missing name.
+   *
+   * Where the owner's table answers a file key whose file Bun's resolution does not find, and Bun admits the request
+   * because its written specifier resolves, {@link OwnedLoad.requireUnderKey} of that key is this request's own
+   * `require` of it, as for a dropped load, but resolved by Bun alone: the plain table's `resolve` is not asked. Bun
+   * resolves the key again, running the `onResolve` hooks, so a file still missing throws Bun's own resolution error.
+   * A native cache entry already under such a key answers only after that same resolution of the key, which Bun's own
+   * `require` makes first, so a file still missing throws there too and the callback is not called.
    */
   export function requireWithOwner(
     ownerKey: string,
@@ -477,8 +484,9 @@ declare module "bun:loader" {
      * when none matched). A hook that answers another namespace, or the name of a `build.module()` or `mock.module()`
      * module, decides alone, apart from {@link PlainTable.record} for such a name that is one of `paths`. `type` is the
      * import's `type` attribute. Null is Bun's own resolution from `referrer`, in
-     * `mode`. Code that `eval` or `new Function` made, `import.meta.resolve`, `require.resolve` and a `require` given
-     * `paths`, which resolves from those paths, are not asked.
+     * `mode`. Code that `eval` or `new Function` made, `import.meta.resolve`, `require.resolve`, a `require` given
+     * `paths`, which resolves from those paths, and the second resolution of an owned request's own key that had no
+     * file when its written specifier admitted it ({@link requireWithOwner}) are not asked.
      */
     resolve(
       specifier: string,

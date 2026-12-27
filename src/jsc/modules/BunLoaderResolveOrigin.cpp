@@ -174,12 +174,13 @@ JSOwnedLoad* JSOwnedLoad::create(Zig::GlobalObject* globalObject, const OwnedLoa
     cell->m_options.set(vm, cell, request.options);
     cell->m_requireResolved.set(vm, cell, request.requireResolved);
     cell->m_argumentCount = request.argumentCount;
+    cell->m_admittedMissingFile = request.admittedMissingFile;
     return cell;
 }
 
 OwnedLoadRequest JSOwnedLoad::request() const
 {
-    return { m_parent.get(), m_id.get(), m_specifier.get(), m_parentFilename.get(), m_options.get(), m_requireResolved.get(), m_argumentCount };
+    return { m_parent.get(), m_id.get(), m_specifier.get(), m_parentFilename.get(), m_options.get(), m_requireResolved.get(), m_argumentCount, m_admittedMissingFile };
 }
 
 bool JSOwnedLoad::close()
@@ -343,6 +344,7 @@ JSValue resolveOwnedRequire(Zig::GlobalObject* globalObject, OwnedRequire& owned
             std::optional<ResolvedFile> file;
             rejectMissingFileKey(globalObject, key, owned.queries.span(), resolving, from, user, true, paths, request, &file);
             RETURN_IF_EXCEPTION(scope, {});
+            owned.admittedMissingFile = request.has_value();
             return jsString(vm, idOfAnsweredKey(globalObject, key, file));
         }
     }
@@ -450,13 +452,18 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireWithOwner, (JSGlobalObject * lexical
     JSMap* requireMap = globalObject->requireMap();
     bool placed = requireMap->has(globalObject, id);
     RETURN_IF_EXCEPTION(scope, {});
-    if (placed)
+    if (placed) {
+        if (owned.admittedMissingFile) {
+            id = JSValue::decode(Zig::resolveSyncPrivate(globalObject, id, parentFilename, false, false, paths, parent, options, nullptr, false));
+            RETURN_IF_EXCEPTION(scope, {});
+        }
         RELEASE_AND_RETURN(scope, JSValue::encode(requireAsBun()));
+    }
 
     size_t query = tables.queryStart(resolved);
     if (StringView(resolved).left(query == notFound ? resolved.length() : query).endsWith(".node"_s))
         RELEASE_AND_RETURN(scope, JSValue::encode(requireAsBun()));
-    auto* cell = JSOwnedLoad::create(globalObject, { parent, id, specifier, parentFilename, options, requireResolved, argumentCount });
+    auto* cell = JSOwnedLoad::create(globalObject, { parent, id, specifier, parentFilename, options, requireResolved, argumentCount, owned.admittedMissingFile });
     auto close = WTF::makeScopeExit([&] { cell->close(); });
     Identifier ownedEntryName = Identifier::fromUid(tables.ownedEntryName());
     auto ownedEntry = [&](JSValue entry) -> JSCommonJSModule* {

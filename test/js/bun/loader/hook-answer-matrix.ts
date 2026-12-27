@@ -4423,8 +4423,7 @@ export function topFrameIsNative(stack: unknown): boolean {
 }
 const GRAPH_FRAME_CELLS: Record<string, true> = {
   "O19-owned-cycle-own-module-throw/no-hook/settled/no-hook": true,
-  ...Object.fromEntries(["R1", "R2", "R3", "R7", "R8", "R10", "R11-js", "R11-json"]
-    .map(route => [`${route}/present/none/load-throws/one/none`, true])),
+  ...Object.fromEntries(["R1", "R2", "R3", "R7"].map(route => [`${route}/present/none/load-throws/one/none`, true])),
   "K11/load-throws-admitted": true, "K11/loadKey-throws-admitted": true, "row8/resolve-throws": true,
   "row4/published/throw": true,
   ...Object.fromEntries(["drop-between", "hook-drops", "resolve-drops"]
@@ -14897,22 +14896,21 @@ function dropTable(where) {
 }
 // An owned require of another specifier that the table maps to the same key, made inside the request.
 function reenter(spec) {
-  const outcome = outcomeOf(() => L.requireWithOwner(keyOf("o.cjs"), owner("o.cjs").require, spec, (_k, load) => load.require()));
+  const outcome = outcomeOf(() => L.requireWithOwner(keyOf("o.cjs"), owner("o.cjs").require, spec, (k, load) => loadKeys.step(k, load)));
   delete outcome.raw;
   tableCalls.push({ fn: "inner", spec, ...outcome });
 }
 const MADE = new Error("made by resolve");
 const loadKeys = {
-  require: (_k, load) => load.require(),
   step: (k, load) => load.requireUnderKey(k, (type, referrer) => L.requireStep(plainOf(k), type, referrer)),
   "saved-step": (k, load) => load.requireUnderKey(k, (type, referrer) => L.requireStep(plainOf(k), type, referrer)),
   "throw-own": () => {
     throw new LoadKeyError("loadKey's own");
   },
   "throw-resolution": k => req(plainOf(k)),
-  "make-target": (_k, load) => {
+  "make-target": (k, load) => {
     try {
-      return load.require();
+      return loadKeys.step(k, load);
     } finally {
       writeFileSync(at(c.makeTarget), "");
       event("written", { path: c.makeTarget });
@@ -14987,6 +14985,12 @@ function onResolve(h, args) {
         changing = false;
       }
     }
+    case "create":
+      if (!existsSync(at(h.path))) {
+        writeFileSync(at(h.path), h.contents);
+        event("changed", { how: "created" });
+      }
+      return undefined;
     default:
       return { path: at(h.path) };
   }
@@ -15254,6 +15258,17 @@ async function run(op) {
     case "children":
       children[op.owner] = owner(op.owner).module.children.map(child => child.id);
       return;
+    case "place": {
+      const module = new Module(keyOf(op.path));
+      module.exports = { from: "placed" };
+      module.loaded = true;
+      req.cache[keyOf(op.path)] = module;
+      seen.set(op.see, module.exports);
+      return;
+    }
+    case "entry":
+      seen.set(op.see, req.cache[keyOf(op.path)]?.exports);
+      return;
     case "held-import": {
       requestEvent(op.name);
       const pending = outcomeOf(start({ op: "import", x: op.x }));
@@ -15321,11 +15336,10 @@ const MF_ROUTES: Record<string, MfRoute> = {
   "R6-static": { subject: "d.json", kind: "mixed-static" },
   "R6-dynamic": { subject: "d.json", kind: "mixed-dynamic" },
   R7: { subject: "m.js", kind: "require-importer" },
-  R8: { subject: "m.js", kind: "owned", loadKey: "require" },
   R9: { subject: "m.js", kind: "owned", loadKey: "step" },
-  R10: { subject: "m.mfx", kind: "owned", loadKey: "require", extension: [".mfx", "user"] },
-  "R11-js": { subject: "m.js", kind: "owned", loadKey: "require", extension: [".js", "saved"] },
-  "R11-json": { subject: "d.json", kind: "owned", loadKey: "require", extension: [".json", "saved"] },
+  R10: { subject: "m.mfx", kind: "owned", loadKey: "step", extension: [".mfx", "user"] },
+  "R11-js": { subject: "m.js", kind: "owned", loadKey: "step", extension: [".js", "saved"] },
+  "R11-json": { subject: "d.json", kind: "owned", loadKey: "step", extension: [".json", "saved"] },
   R12: { subject: "m.js", kind: "direct-import" },
   R13: { subject: "m.js", kind: "resolved-before-drop" },
   R14: { subject: "d.json", kind: "typed-require", type: "json" },
@@ -15750,7 +15764,7 @@ function mfPrograms(axes: MfAxes): MfShape {
           ...(loadText ? { text: mfText(route.subject, "table"), loader: mfLoader(route.subject) } : {}),
         },
         reentry: `./sub/../${subject}`,
-        loadKeyBase: route.loadKey ?? "require",
+        loadKeyBase: route.loadKey ?? "step",
       },
     };
   };
@@ -15969,15 +15983,14 @@ for (const route of MF_ROUTE_NAMES)
   for (const user of MF_USERS)
     for (const state of ["absent", "present"] as const)
       mfAdd("MF-b", { route, state, change: "none", user, several: "one", paths: "none" });
-const MF_C_ROUTES = MF_ROUTE_NAMES.filter(route => /^R[1-8](-|$)|^R12$/.test(route));
+const MF_C_ROUTES = MF_ROUTE_NAMES.filter(route => /^R[1-79](-|$)|^R12$/.test(route));
 for (const several of MF_SEVERAL)
   for (const route of MF_C_ROUTES)
     for (const state of ["absent", "present"] as const)
       mfAdd("MF-c", { route, state, change: "none", user: "none", several, paths: "none" });
 for (const paths of MF_PATHS)
-  for (const route of ["R8", "R9"])
-    for (const state of ["absent", "present"] as const)
-      mfAdd("MF-d", { route, state, change: "none", user: "none", several: "one", paths });
+  for (const state of ["absent", "present"] as const)
+    mfAdd("MF-d", { route: "R9", state, change: "none", user: "none", several: "one", paths });
 for (const base of [
   "R13/dangling/in-hook/none/one/none",
   "R13/query-dir/none/none/one/none",
@@ -16045,7 +16058,7 @@ const mfDecided = (cap: MfRecord) => {
     : "the decision step made no record under K, published a file, or did not execute its setup body exactly once";
 };
 const mfImports = (spec: string) => `import * as ns0 from ${JSON.stringify(spec)};\nexport { ns0 };\n`;
-const mfOwned = (name: string, spec: string, loadKey = "require", owner = "o.cjs"): MfOp => ({
+const mfOwned = (name: string, spec: string, loadKey = "step", owner = "o.cjs"): MfOp => ({
   op: "owned",
   name,
   owner,
@@ -16159,7 +16172,7 @@ mfVariant(
 mfVariant(
   "K4/require",
   "control",
-  mfAxes("R8", "absent"),
+  mfAxes("R9", "absent"),
   (p, role) => {
     p.config.table!.map["./alias/m.js"] = { key: "sub/m.js" };
     p.config.ops = [
@@ -16252,7 +16265,7 @@ mfVariant(
       { op: "import", name: "first", x: "K:e.mjs", see: "first", seeAt: "ns0" },
       { op: "resolve-delete", spec: MF_W, path: "sub/m.js" },
       { ...mfOwned("second", role === "cap" ? "./alias/m.js" : MF_W), see: "second" },
-      { ...mfOwned("alias", "./alias/m.js", "require", "o2.cjs"), twin: true },
+      { ...mfOwned("alias", "./alias/m.js", "step", "o2.cjs"), twin: true },
     ];
   },
   {
@@ -16307,14 +16320,15 @@ for (const [n, options] of MF_K6_OPTIONS.entries())
     mfVariant(`K6/${route}/options-${n + 1}`, "control", mfAxes(route, "absent"), p => {
       p.files["e.mjs"] = text;
     });
-for (const route of ["R8", "R9", "R10", "R11-js", "R11-json", "R14"])
+for (const route of ["R9", "R10", "R11-js", "R11-json", "R14"])
   mfDropped.push({
     family: "K6",
     id: `K6/${route}`,
     rule: "official Bun refuses no option of a require before resolution: require('./absent.js', { type: 1 }) and require('./absent.js', 1) fail with MODULE_NOT_FOUND",
   });
-// K7: the written specifier resolves natively to another file, so B admits the request, and the fetch's read error
-// of K's absent file stays; with K's file present the request loads K.
+// K7: the written specifier resolves natively to another file, so B admits the request. An import keeps the fetch's
+// read error of K's absent file. An owned require resolves K again as Bun's own require does: a missing file throws
+// Bun's resolution error, and a file that appeared meanwhile loads. With K's file present the request loads K.
 const MF_OTHER = 'export default { from: "other" };\n';
 mfVariant(
   "K7/import",
@@ -16343,30 +16357,84 @@ mfVariant(
     proofs: [mfReachedSite(["./other.js"])],
   },
 );
+/** An owned require of ./other.cjs, which Bun's own resolution finds, while the table answers the absent sub/m.js. */
+function mfK7Owned(p: MfProgram, role: MfRole) {
+  p.files["other.cjs"] = 'module.exports = { from: "other" };\n';
+  p.config.table!.map = { "./other.cjs": { key: "sub/m.js" } };
+  p.config.ops =
+    role === "cap"
+      ? [mfOwned("request", "./other.cjs"), { op: "children", owner: "o.cjs" }]
+      : [
+          { ...mfOwned("request", "./other.cjs"), nativeKey: "sub/m.js" },
+          { op: "children", owner: "o.cjs" },
+        ];
+}
+mfVariant("K7/requireUnderKey", "control", mfAxes("R9", "absent"), mfK7Owned, {
+  label: {
+    name: "unchanged",
+    ruling:
+      "spec v71 line 62: the selected native operation uses the owner's require of K, including its missing-file resolution error",
+    guard: mfAsked(["./other.cjs"]),
+  },
+  proofs: [mfReachedSite(["./other.cjs"])],
+});
 mfVariant(
-  "K7/require",
+  "K7/appears-in-onResolve",
   "control",
-  mfAxes("R8", "absent"),
+  mfAxes("R9", "absent"),
   (p, role) => {
-    p.files["other.cjs"] = 'module.exports = { from: "other" };\n';
-    p.config.table!.map = { "./other.cjs": { key: "sub/m.js" } };
-    p.config.ops =
-      role === "cap"
-        ? [mfOwned("request", "./other.cjs"), { op: "children", owner: "o.cjs" }]
-        : [
-            { ...mfOwned("request", "./other.cjs"), nativeKey: "sub/m.js" },
-            { op: "children", owner: "o.cjs" },
-          ];
+    mfK7Owned(p, role);
+    p.config.hooks = [
+      {
+        hook: "onResolve",
+        filter: `${mfEscape("m.js")}\\?omp-context=1$`,
+        mode: "create",
+        role: "user",
+        path: "sub/m.js",
+        contents: mfBody("file"),
+      },
+    ];
+  },
+  { proofs: [mfReachedSite(["./other.cjs"])] },
+);
+mfVariant(
+  "K7/placed-never-existed",
+  "control",
+  mfAxes("R9", "absent"),
+  (p, role) => {
+    mfK7Owned(p, role);
+    p.config.ops = [
+      { op: "place", path: "sub/m.js", see: "placed" },
+      ...p.config.ops,
+      { op: "entry", path: "sub/m.js", see: "after" },
+    ];
   },
   {
-    label: {
-      name: "unchanged",
-      ruling:
-        "spec v71 line 62: the selected native operation uses the owner's require of K, including its missing-file resolution error",
-      guard: mfAsked(["./other.cjs"]),
-    },
     proofs: [mfReachedSite(["./other.cjs"])],
+    extra: cap => {
+      const calls = { load: cap.table.filter(call => call.fn === "load"), loadKeys: cap.loadKeys };
+      return calls.load.length || calls.loadKeys.length
+        ? { calls: { cap: calls, want: "no load and no loadKey call" } }
+        : {};
+    },
   },
+);
+mfVariant(
+  "K7/placed-loaded-then-deleted",
+  "control",
+  mfAxes("R9", "present"),
+  (p, role) => {
+    p.files["other.cjs"] = 'module.exports = { from: "other" };\n';
+    p.config.table!.map["./other.cjs"] = { key: "sub/m.js" };
+    const owned = (op: MfOp): MfOp => (role === "cap" ? op : { ...op, nativeKey: "sub/m.js" });
+    p.config.ops = [
+      owned({ ...mfOwned("first", MF_W), see: "first" }),
+      { op: "resolve-delete", spec: MF_W, path: "sub/m.js" },
+      owned({ ...mfOwned("second", "./other.cjs"), see: "second" }),
+      { op: "children", owner: "o.cjs" },
+    ];
+  },
+  { proofs: [mfReachedSite(["./other.cjs"])] },
 );
 mfVariant(
   "K7/present",
@@ -16533,7 +16601,7 @@ const mfLoadKeyStandIn = (file: string): MfHook => ({
   hook: "onLoad", filter: `${mfEscape(file)}$`, mode: "throw", role: "stand-in",
   error: "LoadKeyError", message: "loadKey's own",
 });
-mfVariant("K11/loadKey-throws-admitted", "control", mfAxes("R8", "absent"), (p, role) => {
+mfVariant("K11/loadKey-throws-admitted", "control", mfAxes("R9", "absent"), (p, role) => {
   p.files["other.cjs"] = 'module.exports = { from: "other" };\n';
   p.config.table!.map = { "./other.cjs": { key: "sub/m.js" } };
   p.config.ops = [mfOwned("request", "./other.cjs", "throw-own"), { op: "children", owner: "o.cjs" }];
@@ -16541,7 +16609,6 @@ mfVariant("K11/loadKey-throws-admitted", "control", mfAxes("R8", "absent"), (p, 
 });
 mfAlias("K11/onLoad-throws-admitted", "R1/present/none/onload-throws/one/none");
 // K12: a failed owned require adds no child edge.
-mfAlias("K12/R8", "R8/absent/none/none/one/none");
 mfAlias("K12/R9", "R9/absent/none/none/one/none");
 
 // The removed capabilities: each variant shows the capability gone, native's resolution
@@ -16675,7 +16742,7 @@ for (const [mode, loadKey] of [
   mfVariant(
     `row4/gone/${mode}`,
     "capability",
-    mfAxes("R8", "absent"),
+    mfAxes("R9", "absent"),
     p => {
       p.config.ops = [mfOwned("request", MF_W, loadKey), { op: "children", owner: "o.cjs" }];
     },
@@ -16684,7 +16751,7 @@ for (const [mode, loadKey] of [
   mfVariant(
     `row4/published/${mode}`,
     "capability",
-    mfAxes("R8", "present"),
+    mfAxes("R9", "present"),
     (p, role) => {
       // loadKey's own value has no native equal; its own throw has the K11 stand-in twin (04a6375c section 4).
       p.config.ops = role === "cap" || mode === "throw" ? [mfOwned("request", MF_W, loadKey)] : [];
@@ -16708,7 +16775,7 @@ for (const [mode, loadKey] of [
 mfVariant(
   "row4/virtual-module",
   "capability",
-  mfAxes("R8", "absent"),
+  mfAxes("R9", "absent"),
   (p, role) => {
     p.config.virtual = [{ name: "P:sub/m.js", exports: { fromVirtual: true } }];
     if (role === "cap") p.config.table!.map = {};
@@ -16741,7 +16808,7 @@ mfVariant(
 mfVariant(
   "row6/gone/loadKey-creates",
   "capability",
-  mfAxes("R8", "absent"),
+  mfAxes("R9", "absent"),
   p => {
     p.config.makeTarget = "sub/m.js";
     p.config.ops = [mfOwned("request", MF_W, "make-target"), { op: "children", owner: "o.cjs" }];
@@ -16933,7 +17000,7 @@ for (const control of mfRevisitControls) {
     ],
   });
 }
-for (const route of ["R8", "R9"]) {
+for (const route of ["R9"]) {
   for (const graph of ["inside-graph", "outside-graph"]) {
     const target = "other/sub/m.js";
     mfVariant(`paths-other/${route}/${graph}`, "control", mfAxes(route, "present"), p => {
@@ -16971,7 +17038,7 @@ for (const cell of mfCells) {
       if (op.op === "import") op.setupRecordAt = ["ns0"];
   }
 }
-for (const route of ["R8", "R9"]) {
+for (const route of ["R9"]) {
   const cell = mfCells.find(cell => cell.id === `${route}/present/none/reentry/one/none`)!;
   for (const op of cell.shape.programs.twin.config.ops)
     if (op.op === "owned") {
@@ -17046,7 +17113,7 @@ for (const route of ["R11-js", "R11-json"]) {
     p.config.table!.map[`./sub/${file}`] = { key: physical };
     p.config.ops = [mfOwned("request", `./sub/${file}`, "saved-step"), { op: "children", owner: "o.cjs" }];
     if (role === "twin") p.config.ops = [
-      { op: "owned", name: "request", owner: "o.cjs", spec: `./${physical}`, loadKey: "require" },
+      { op: "owned", name: "request", owner: "o.cjs", spec: `./${physical}`, loadKey: "saved-step" },
       { op: "children", owner: "o.cjs" },
     ];
     if (role === "cap") shape.capSpecs = [`./sub/${file}`];
@@ -17058,7 +17125,7 @@ for (const route of ["R11-js", "R11-json"]) {
       ? null : "the canonical saved-handler route did not receive the real-path key and filename"],
   });
 }
-for (const route of ["R1", "R2", "R3", "R7", "R8", "R10", "R11-js", "R11-json"]) {
+for (const route of ["R1", "R2", "R3", "R7"]) {
   const absent = mfCells.find(cell => cell.id === `${route}/absent/none/load-throws/one/none`)!;
   const prior = absent.twinCheck;
   absent.resolutionDiagnostics = true;
@@ -17362,7 +17429,7 @@ export function missingFileMatrixCells() {
         "MF-a": routes * MF_STATES.length * MF_CHANGES.length,
         "MF-b": routes * MF_USERS.length * 2,
         "MF-c": MF_SEVERAL.length * MF_C_ROUTES.length * 2,
-        "MF-d": MF_PATHS.length * 2 * 2,
+        "MF-d": MF_PATHS.length * 2,
       },
       "every combination of the axes, as a cell or dropped by a named rule",
     );

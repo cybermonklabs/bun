@@ -296,7 +296,7 @@ static KeyedCompletion serveLoader(Zig::GlobalObject* globalObject, const String
 }
 
 // The unbound require builtin is overridable; compose its native resolution and loading steps without calling it.
-static JSValue requireKeyAsBun(Zig::GlobalObject* globalObject, JSValue keyValue, const OwnedLoadRequest* attribution)
+static JSValue requireKeyAsBun(Zig::GlobalObject* globalObject, JSValue keyValue, const OwnedLoadRequest* attribution, bool plainResolve = true)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -316,7 +316,7 @@ static JSValue requireKeyAsBun(Zig::GlobalObject* globalObject, JSValue keyValue
         paths = options.get(globalObject, builtinNames.pathsPublicName());
         RETURN_IF_EXCEPTION(scope, {});
     }
-    JSValue id = JSValue::decode(Zig::resolveSyncPrivate(globalObject, keyValue, parentFilename, false, false, paths, parent, options, nullptr));
+    JSValue id = JSValue::decode(Zig::resolveSyncPrivate(globalObject, keyValue, parentFilename, false, false, paths, parent, options, nullptr, plainResolve));
     RETURN_IF_EXCEPTION(scope, {});
     JSValue requireResolved = globalObject->get(globalObject, builtinNames.requireResolvedPrivateName());
     RETURN_IF_EXCEPTION(scope, {});
@@ -406,6 +406,12 @@ JSValue requireUnderKeyImpl(Zig::GlobalObject* globalObject, JSValue keyValue, J
     RETURN_IF_EXCEPTION(scope, {});
     bool made = globalObject->m_loadTables.isOwnedKey(key);
     globalObject->m_loadTables.recordMadeKey(key);
+    if (attribution && attribution->admittedMissingFile) {
+        String id = attribution->id.toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (id == key)
+            RELEASE_AND_RETURN(scope, requireKeyAsBun(globalObject, keyValue, attribution, false));
+    }
     if (!globalObject->m_loadTables.idOfKey(key))
         RELEASE_AND_RETURN(scope, requireKeyAsBun(globalObject, keyValue, attribution));
     MarkedArgumentBuffer roots;

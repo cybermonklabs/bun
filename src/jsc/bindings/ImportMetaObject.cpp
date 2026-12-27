@@ -205,7 +205,7 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
     return resolveSyncPrivate(lexicalGlobalObject, callFrame->argument(0), callFrame->argument(1), callFrame->argument(2).isTrue(), callFrame->argument(3).isTrue(), callFrame->argument(4), callFrame->argument(5), callFrame->argument(6), nullptr);
 }
 
-JSC::EncodedJSValue resolveSyncPrivate(JSC::JSGlobalObject* lexicalGlobalObject, JSValue moduleName, JSValue from, bool isESM, bool isRequireDotResolve, JSValue userPathList, JSValue parentModule, JSValue resolveFilenameOptions, Bun::OwnedRequire* owner)
+JSC::EncodedJSValue resolveSyncPrivate(JSC::JSGlobalObject* lexicalGlobalObject, JSValue moduleName, JSValue from, bool isESM, bool isRequireDotResolve, JSValue userPathList, JSValue parentModule, JSValue resolveFilenameOptions, Bun::OwnedRequire* owner, bool plainResolve)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -373,7 +373,7 @@ JSC::EncodedJSValue resolveSyncPrivate(JSC::JSGlobalObject* lexicalGlobalObject,
     }
 
     // A native require whose base is a path of the realm's plain table resolves through it (BunLoaderPlainLoad.h).
-    if (!isESM && !isRequireDotResolve && globalObject && globalObject->m_loadTables.plainTable().isInstalled()) {
+    if (plainResolve && !isESM && !isRequireDotResolve && globalObject && globalObject->m_loadTables.plainTable().isInstalled()) {
         JSValue plain = Bun::resolvePlainRequire(globalObject, moduleName, from, parentModule);
         RETURN_IF_EXCEPTION(scope, {});
         if (plain)

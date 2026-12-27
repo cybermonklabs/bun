@@ -26,8 +26,10 @@ using namespace JSC;
 using namespace WebCore;
 
 // `$resolveSync`, the resolution of Bun's own `require` and `require.resolve`; `owner` is the request of a
-// `bun:loader` requireWithOwner call whose owner's table resolves it, and null for any other.
-JSC::EncodedJSValue resolveSyncPrivate(JSC::JSGlobalObject*, JSC::JSValue moduleName, JSC::JSValue from, bool isESM, bool isRequireDotResolve, JSC::JSValue userPathList, JSC::JSValue parentModule, JSC::JSValue resolveFilenameOptions, Bun::OwnedRequire* owner);
+// `bun:loader` requireWithOwner call whose owner's table resolves it, and null for any other. `plainResolve` false
+// leaves the plain table's `resolve` out, for the second resolution of an owned request's admitted missing key, which
+// Bun's own resolver decides.
+JSC::EncodedJSValue resolveSyncPrivate(JSC::JSGlobalObject*, JSC::JSValue moduleName, JSC::JSValue from, bool isESM, bool isRequireDotResolve, JSC::JSValue userPathList, JSC::JSValue parentModule, JSC::JSValue resolveFilenameOptions, Bun::OwnedRequire* owner, bool plainResolve = true);
 
 class ImportMetaObject final : public JSC::JSDestructibleObject {
 public:
