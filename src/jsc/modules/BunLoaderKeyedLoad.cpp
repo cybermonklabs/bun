@@ -33,6 +33,7 @@
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/ScriptFetchParameters.h>
 #include <JavaScriptCore/StackVisitor.h>
+#include <wtf/Scope.h>
 #include <wtf/SetForScope.h>
 #include <wtf/URL.h>
 #include <wtf/text/MakeString.h>

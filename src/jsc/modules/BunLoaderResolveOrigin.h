@@ -28,7 +28,7 @@ class JSOwnedLoad final : public JSC::JSDestructibleObject {
 public:
     using Base = JSC::JSDestructibleObject;
     static constexpr unsigned StructureFlags = Base::StructureFlags;
-    static constexpr DestructionMode needsDestruction = NeedsDestruction;
+    static constexpr JSC::DestructionMode needsDestruction = JSC::NeedsDestruction;
     template<typename CellType, JSC::SubspaceAccess>
     static JSC::CompleteSubspace* subspaceFor(JSC::VM& vm) { return &vm.destructibleObjectSpace(); }
     DECLARE_INFO;
