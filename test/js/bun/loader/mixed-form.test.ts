@@ -296,7 +296,7 @@ describe.concurrent("a specifier that a module under the key requests with and w
     });
   }
 
-  test("a key of the same file reached through a symlink counts as that file", async () => {
+  test("a key of the same file reached through a symlink counts as that file and loads under the key of its real path, as a require of it does", async () => {
     const result = await mixedPair(
       mixedForms["typed import first"],
       `specifier => (specifier === "./g.js" ? { key: dir + "/link.js?omp-context=1" } : null)`,
@@ -306,9 +306,25 @@ describe.concurrent("a specifier that a module under the key requests with and w
     const cap = result.cap();
     expect(cap.record).toEqual({
       ...native,
-      url: `file://<dir>/link.js?${Q}`,
+      url: `file://<dir>/g.js?${Q}`,
       resolves: asked("./g.js"),
-      loads: [`<dir>/m.mjs?${Q}`, `<dir>/link.js?${Q}`],
+      loads: [`<dir>/m.mjs?${Q}`, `<dir>/g.js?${Q}`],
+    });
+    expect(cap.exitCode).toBe(0);
+  });
+
+  test("an extensionless key of the file counts as that file and loads under the file's own key", async () => {
+    const result = await mixedPair(
+      mixedForms["typed import first"],
+      `specifier => (specifier === "./g.js" ? { key: dir + "/g?omp-context=1" } : null)`,
+    );
+    expect(result.twin().record).toEqual(native);
+    const cap = result.cap();
+    expect(cap.record).toEqual({
+      ...native,
+      url: `file://<dir>/g.js?${Q}`,
+      resolves: asked("./g.js"),
+      loads: [`<dir>/m.mjs?${Q}`, `<dir>/g.js?${Q}`],
     });
     expect(cap.exitCode).toBe(0);
   });

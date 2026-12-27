@@ -287,22 +287,6 @@ static JSValue ownedIdOfTarget(Zig::GlobalObject* globalObject, OwnedRequire& ow
     return {};
 }
 
-static JSValue ownedIdOfAnsweredKey(Zig::GlobalObject* globalObject, const String& key, const std::optional<ResolvedFile>& file)
-{
-    auto& vm = globalObject->vm();
-    if (!file)
-        return jsString(vm, key);
-    auto& tables = globalObject->m_loadTables;
-    size_t query = tables.queryStart(key);
-    ASSERT(query != notFound);
-    String path = file->path.toWTFString();
-    if (path.contains('?') || StringView(key).left(query) == path)
-        return jsString(vm, key);
-    String id = makeString(path, StringView(key).substring(query));
-    tables.recordMadeKey(id);
-    return jsString(vm, id);
-}
-
 JSValue resolveOwnedRequire(Zig::GlobalObject* globalObject, OwnedRequire& owned, JSValue specifierValue, JSValue fromValue, RequirePaths paths)
 {
     if (!fromValue.isString())
@@ -352,14 +336,14 @@ JSValue resolveOwnedRequire(Zig::GlobalObject* globalObject, OwnedRequire& owned
                 auto target = resolveRequireUnderPaths(globalObject, key, resolving, from, user, *paths, &file);
                 RETURN_IF_EXCEPTION(scope, {});
                 if (!target)
-                    return ownedIdOfAnsweredKey(globalObject, key, file);
+                    return jsString(vm, idOfAnsweredKey(globalObject, key, file));
                 RELEASE_AND_RETURN(scope, ownedIdOfTarget(globalObject, owned, *target));
             }
             std::optional<NativeResolution> request;
             std::optional<ResolvedFile> file;
             rejectMissingFileKey(globalObject, key, owned.queries.span(), resolving, from, user, true, paths, request, &file);
             RETURN_IF_EXCEPTION(scope, {});
-            return ownedIdOfAnsweredKey(globalObject, key, file);
+            return jsString(vm, idOfAnsweredKey(globalObject, key, file));
         }
     }
 

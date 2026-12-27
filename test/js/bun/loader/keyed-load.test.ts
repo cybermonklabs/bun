@@ -2853,12 +2853,13 @@ describe.concurrent(
 // path reads: the one that Bun's own resolution of the path gives, whose extension gives the loader, and whose extension
 // and package give the module type. Bun follows a symlinked file always, and a symlinked directory unless
 // --preserve-symlinks keeps the link's path. Each child makes the links before its first request of them. The cap's
-// table resolve makes the key of `./<path>` in e.mjs, which the cap requests under the key; the twin requests e.mjs,
+// table resolve answers the key of `./<path>` in e.mjs, which the cap requests under the key; the twin requests e.mjs,
 // which imports the path itself, or requires the path. requireUnderKey with requireStep's step stands for the twin's
-// require; it refuses a file's own CommonJS body, so the two compare by the kind of module that each gives. A static
-// import of the key itself and a require of the key get the key of the path that Bun's own resolution gives, the
-// target's. A path whose directory holds `?` compares with Bun's own load of the same file under a directory without
-// it, since Bun's own load cuts a path at its first `?`. A key whose plain path names no file,
+// require; it refuses a file's own CommonJS body, so the two compare by the kind of module that each gives. That
+// answered key, a static import of the key itself and a require of the key load under the key of the path that Bun's
+// own resolution gives, which `load` is asked about. A path whose directory holds `?` compares with Bun's own load of
+// the same file under a directory without it, since Bun's own load cuts a path at its first `?`. A key whose plain
+// path names no file,
 // through a link whose target is missing or with no link, fails as Bun's own request of what the request wrote fails
 // where the table's resolve answered the key, typed, untyped or both: natively, for requireWithOwner, a require of that
 // specifier from o.cjs, whatever its loadKey runs. A throw of loadKey other than Bun's own resolution failure of the
@@ -3065,7 +3066,7 @@ describe.concurrent("a made key whose plain path is a symlink", () => {
       cap
         ? `registerLoad(makeTable({
       resolve: specifier => (specifier === ${JSON.stringify(written)} ? { key } : null),
-      load: answered => (${answer === "its file's text"} && answered === key ? { contents: readFileSync(path, "utf8"), loader: "js" } : null),
+      load: answered => (${answer === "its file's text"} && answered === dir + "/${c.links[c.at] ?? c.at}?${Q}" ? { contents: readFileSync(path, "utf8"), loader: "js" } : null),
     }));`
         : ""
     }

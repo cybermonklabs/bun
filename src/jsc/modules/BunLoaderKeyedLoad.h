@@ -289,6 +289,10 @@ void rejectMissingFileKey(Zig::GlobalObject*, const WTF::String& key, std::span<
 // resolution of `specifier` from `importer`, once the user's hooks answered `user`, searching those paths. Its failure
 // is thrown; a file that is `key`'s own, with symlinks resolved, gives nullopt; any other target is given.
 std::optional<NativeResolution> resolveRequireUnderPaths(Zig::GlobalObject*, const WTF::String& key, const WTF::String& specifier, const WTF::String& importer, const WTF::String& user, std::span<const BunString> paths, std::optional<ResolvedFile>* = nullptr);
+// The id that a request of `key` loads, a table's answer whose file Bun's own resolution gave as `file`
+// (rejectMissingFileKey, resolveRequireUnderPaths): where that file is at another path that holds no `?`, that path with
+// the key's query, which Bun records as a made key; else `key`.
+WTF::String idOfAnsweredKey(Zig::GlobalObject*, const WTF::String& key, const std::optional<ResolvedFile>& file);
 
 // `table.compiled(key, text, source, by, loader)`: Bun is about to compile `source`, the text of `key` numbered `text`,
 // with the JavaScript loader `loader`, for an `import` or a `require` (`by`); with no loader for Bun's own `_compile`.

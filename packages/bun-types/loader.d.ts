@@ -103,9 +103,12 @@ declare module "bun:loader" {
    * A present native cache entry bypasses the callback. Otherwise `loadKey` receives the resolved file key and a
    * selector; its original result, including undefined, is returned. Selected operations apply child effects at
    * their native point. A later callback throw neither replays nor reverses them.
-   * An answered file key reached through a symlink uses the resolved real path with its load query when that path
-   * holds no `?`, including the same-file `options.paths` case. Bun records that name as a made key.
-   * A table answers the real-path key for a file whose real path holds `?`.
+   * An answered file key whose file Bun's own resolution of its plain path finds at another path, such as a symlink's
+   * target or the file of an extensionless or directory key, uses that path with its load query when that path holds no
+   * `?`, including the same-file `options.paths` case; an import that such a key serves gets the same name. Bun records
+   * that name as a made key. Where that path holds `?`, the request keeps the answered key; a table answers the
+   * real-path key for such a file, since Bun's own `require` of a key that is a link to it fails (see
+   * {@link registerLoad}).
    *
    * Without a successful selection, only the exact marked module made or reused by Bun's cache writer supplies a
    * default child. Unmarked incidental records supply none. Explicit no-child and namespace selections take precedence.
@@ -222,10 +225,11 @@ declare module "bun:loader" {
      *
      * A specifier that the importing text requests with two or more `type`s, one of them maybe none, is asked about
      * once, with a null `type`, since Bun is not told which request it resolves. Every request of it then gets one
-     * module. An answer's key whose plain path is an absolute path serves when that path, with symlinks resolved, is
-     * the file of Bun's own resolution of `specifier`, or when that resolution fails. Bun's own resolution serves
-     * otherwise, also for a `{ boundModule: true }` answer, a key of another namespace, an answer that Bun refuses and
-     * a throw of `resolve`.
+     * module. An answer's key whose plain path is an absolute path serves when the file that Bun's own resolution of
+     * that path finds (the path itself where the key holds no load's query or that resolution finds no file), with
+     * symlinks resolved, is the file of Bun's own resolution of `specifier`, or when that resolution fails. Bun's own
+     * resolution serves otherwise, also for a `{ boundModule: true }` answer, a key of another namespace, an answer
+     * that Bun refuses and a throw of `resolve`.
      *
      * It is not asked about a request whose user `onResolve` hook answered another namespace or the name of a
      * `build.module()` or `mock.module()` module: that answer decides, as in Bun's own resolution.
@@ -240,6 +244,8 @@ declare module "bun:loader" {
      * before hooks run, or to another live load. Bun uses the request's import or require mode. Only the written
      * specifier uses the captured `onResolve` answer and the require's `options.paths`. The error is that written
      * request's native resolution error, with the importing key or the require's effective parent as its referrer.
+     * An import that such a key serves, whose file Bun's own resolution of the key's plain path finds at another path
+     * that holds no `?`, loads under that path with the key's query, the name that {@link requireWithOwner} gives it.
      *
      * When a require that passes `options.paths`, an empty array included, gets an answered file key, Bun resolves its
      * written specifier natively under those paths, once, with the captured `onResolve` answer, before it admits the
@@ -380,6 +386,9 @@ declare module "bun:loader" {
    * there, also after the load is dropped: in loading, in resolution, in `import.meta`, in `require.cache`, in stack
    * traces and in messages. It splits every other string at its first `?`, as its own loading does: a key whose final
    * query no load of the realm registered, and every specifier that a source writes and that equals no recorded key.
+   * Bun's own `require` of a recorded key whose path is a link to a file whose real path holds `?` is the exception:
+   * it resolves to that real path with the key's query, a string that equals no recorded key, so Bun reads the real
+   * path as its own loading does, cut at its first `?`, and the `require` fails as Bun's own read of that path fails.
    *
    * A recorded key is a load's for the realm, also once its table is dropped, and a `build.module()` or
    * `mock.module()` module never serves it, also one registered after Bun recorded the key. While Bun's require cache or

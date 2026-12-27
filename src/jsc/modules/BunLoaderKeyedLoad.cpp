@@ -1362,7 +1362,7 @@ static String realPathOf(const String& path)
 #endif
 }
 
-static std::optional<Identifier> sharedAnswer(Zig::GlobalObject* globalObject, const String& key, const String& path, const String& specifier, const String& referrer, const String& user, std::optional<NativeResolution>& request)
+static std::optional<Identifier> sharedAnswer(Zig::GlobalObject* globalObject, const String& key, const std::optional<ResolvedFile>& file, const String& path, const String& specifier, const String& referrer, const String& user, std::optional<NativeResolution>& request)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1370,9 +1370,9 @@ static std::optional<Identifier> sharedAnswer(Zig::GlobalObject* globalObject, c
         request.emplace(resolvePathAfterUserHooks(globalObject, specifier, referrer, user, false));
     RETURN_IF_EXCEPTION(scope, std::nullopt);
     if (request->failure)
-        return Identifier::fromString(vm, key);
-    if (isAbsolutePath(request->path) && realPathOf(path) == realPathOf(request->path))
-        return Identifier::fromString(vm, key);
+        return Identifier::fromString(vm, idOfAnsweredKey(globalObject, key, file));
+    if (isAbsolutePath(request->path) && realPathOf(file ? file->path.toWTFString() : path) == realPathOf(request->path))
+        return Identifier::fromString(vm, idOfAnsweredKey(globalObject, key, file));
     return Identifier::fromString(vm, request->query.isEmpty() ? request->path : makeString(request->path, request->query));
 }
 
@@ -1393,6 +1393,21 @@ std::optional<NativeResolution> resolveRequireUnderPaths(Zig::GlobalObject* glob
         return std::nullopt;
     }
     return WTF::move(request);
+}
+
+String idOfAnsweredKey(Zig::GlobalObject* globalObject, const String& key, const std::optional<ResolvedFile>& file)
+{
+    if (!file)
+        return key;
+    auto& tables = globalObject->m_loadTables;
+    size_t query = tables.queryStart(key);
+    ASSERT(query != notFound);
+    String path = file->path.toWTFString();
+    if (path.contains('?') || StringView(key).left(query) == path)
+        return key;
+    String id = makeString(path, StringView(key).substring(query));
+    tables.recordMadeKey(id);
+    return id;
 }
 
 std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JSModuleLoader* loader, JSValue specifierValue, JSValue referrerValue)
@@ -1481,16 +1496,17 @@ std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JS
         }
         if (!key->isNull()) {
             std::optional<NativeResolution> request;
-            rejectMissingFileKey(globalObject, *key, resolvingQueries.span(), resolving, referrer, user, false, {}, request);
+            std::optional<ResolvedFile> file;
+            rejectMissingFileKey(globalObject, *key, resolvingQueries.span(), resolving, referrer, user, false, {}, request, &file);
             RETURN_IF_EXCEPTION(scope, std::nullopt);
             if (!mixed) {
-                return Identifier::fromString(vm, *key);
+                return Identifier::fromString(vm, idOfAnsweredKey(globalObject, *key, file));
             }
             // A key of no file, such as a bound module's or a plugin namespace's, has no asset for a typed request, so
             // every request gets Bun's own resolution.
             String path = tables.plainPathOfKey(*key);
             if (isAbsolutePath(path))
-                RELEASE_AND_RETURN(scope, sharedAnswer(globalObject, *key, path, resolving, referrer, user, request));
+                RELEASE_AND_RETURN(scope, sharedAnswer(globalObject, *key, file, path, resolving, referrer, user, request));
         }
     }
 
