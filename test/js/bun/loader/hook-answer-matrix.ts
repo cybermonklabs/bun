@@ -17005,6 +17005,15 @@ function mfCompared(cell: MfCell, record: MfRecord, category: "setup" | "twin se
     unhandled: record.unhandled,
   };
 }
+/**
+ * A static root whose two dependencies import the same missing file: official Bun transpiles both on its worker pool,
+ * so either importer's rejection can come first, and the cap's error must equal one whole native importer error.
+ */
+function mfHasCompetingStaticImporters(cell: MfCell) {
+  return ["R1", "R4-json", "R4-text", "R6-static"].some(
+    route => cell.id === `${route}/absent/none/none/two-modules/none`,
+  );
+}
 function mfJudge(cell: MfCell, twinRun: ChildRun, capRun: ChildRun, importerTwins: (ChildRun | undefined)[] = []) {
   const twin = twinRun.record as unknown as MfRecord;
   const cap = capRun.record as unknown as MfRecord;
@@ -17077,7 +17086,7 @@ function mfJudge(cell: MfCell, twinRun: ChildRun, capRun: ChildRun, importerTwin
       return { ...load, id: url + (childKeys.get(path) ?? path) };
     });
   const got = mfCompared(cell, cap, "setup");
-  if (cell.id === "R6-static/absent/none/none/two-modules/none") {
+  if (mfHasCompetingStaticImporters(cell)) {
     const candidates = importerTwins.map((run, index) => {
       const importer = `<dir>/e${index + 1}.mjs`;
       same("twin self-check", `importer-e${index + 1}.recorded`, !!run?.record, true,
@@ -17173,7 +17182,7 @@ async function runMfCell(cell: MfCell) {
     runChild(harness().bunExe(), files("cap"), "cap", false, cell.flags),
   ]);
   const importerTwins: ChildRun[] = [];
-  if (cell.id === "R6-static/absent/none/none/two-modules/none")
+  if (mfHasCompetingStaticImporters(cell))
     for (const importer of ["e1.mjs", "e2.mjs"]) {
       const nativeFiles = files("twin");
       nativeFiles["cell.json"] = JSON.stringify({
