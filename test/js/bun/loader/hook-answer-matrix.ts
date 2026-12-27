@@ -10090,8 +10090,11 @@ async function generated() {
     }
     captureA();
     duringLoad();
+    // After the answer, the table runs r.js's body once before it answers, as Oh My Pi does, so the twin is Bun's own
+    // read of the CommonJS file and both sides count one body (9838d6bf).
     if (placer === "require" && route === "import")
-      return withNames(kind === "placed" ? S.innerValue : globalThis.exportsOf(null));
+      return withNames(kind === "placed" ? S.innerValue
+        : moment === "after-answer" ? runFile(path, { exports: {} }) : globalThis.exportsOf(null));
     let m = { exports: {} };
     if (kind === "placed" && placer === "publish") m = S.B;
     else if (kind === "placed" && placer === "require") m = S.A;
