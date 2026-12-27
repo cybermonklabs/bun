@@ -13715,6 +13715,12 @@ export function oracleCatalog() {
         fields: ["loads"],
         reason: "74602193 / 1b38462a-3f40-4158-a38c-07dc4e4ac774: native Bun has no plain table callback. Table-only protocol under 6a43051f section 3 requires loads to equal exactly two { path: '<dir>/<file>', user: null } entries ({ path: '<dir>/v.mjs', user: null } twice for code, and the matching v.{json,toml,yaml,xml} twice for the four data loaders).",
       },
+      ...rfCells.filter(cell => cell.limit).map(cell => ({
+        family: "rf", id: cell.id,
+        fields: ["result", "error.code", "error.requireStack", "error.specifier", "error.referrer", "error.stack",
+          "error.sourceURL", "error.position", "calls", "exitCode", "stderr"],
+        reason: cell.limit!.reason, provenance: cell.limit!.provenance,
+      })),
     ],
     changedNonRsCells,
     comparatorOnly,
@@ -13743,7 +13749,9 @@ export function rsMatrixCells() {
 // without it, since Bun's own load cuts a path at its first `?`: the twin's paths are mapped to the cap's before the
 // comparison. Where the cap's request makes no key, Bun's own require of the cap's own layout is the twin instead,
 // require(P) for behaviour and require(K) for names. Each child makes its links before its first request; a cell with
-// flags runs its child again under them.
+// flags runs its child again under them. For a cell with a recorded limit of the test, the twin is Bun's own require
+// of the link by its name from inside its directory, in the cap's own layout: it gives the error's class and message,
+// and the rest of the cap's record must stay the one that the limit names.
 
 type RfRoute = "import" | "esm-require" | "require" | "require-step" | "compile" | "cjs-answer";
 interface RfCell {
@@ -13772,6 +13780,8 @@ interface RfCell {
   pathMap?: [string, string][];
   /** The twins run in the cap's own layout: require(P) gives behaviour and require(K) gives names. */
   ownLayout?: boolean;
+  /** A recorded limit of the test: why, its sources, and the cap's record apart from the error's class and message. */
+  limit?: { reason: string; provenance: string; record: RfRecord };
 }
 
 const rfNeutral = "globalThis.ran.push(typeof arguments);\n";
@@ -13848,11 +13858,23 @@ const RF_QUESTION: Record<string, Omit<RfCell, "id" | "route">> = {
     ],
   },
 };
+const RF_QUESTION_REQUIRE_LIMIT: NonNullable<RfCell["limit"]> = {
+  reason: "ec7477ab Design 4, agreed in 826d3caf point 2: a limit of the test, because the first trigger of e256c4cf's posted gate fires: \"the read needs a change beyond that shared reader change\", the reader change that R11-json/query-dir already has. The cap records K = <dir>/q?y/m.js?omp-context=1 (L.runText) and requires K; no table answers. Bun's resolution splits the recorded K at its final ?, follows the link and gives R = <dir>/real/q?x/m.js?omp-context=1, the target with K's query. R equals no recorded key, so Bun splits it at its first ? (loader.d.ts:379-382), reads <dir>/real/q and throws BuildMessage ENOENT. Official Bun 1.4.5 gives the same error for its own read of this layout (f1102df3), so the limit is against the fork's own text only: loader.d.ts:379 says that a recorded key's path ends at its final ?, and here the reader cuts the linked target at its first. K is not discarded: requireResolved passes originalId = K (CommonJS.ts:133, :139), and K reaches both fetch sites as originalSpecifier (ModuleLoader.cpp:767, :797, :1545). A fix through originalSpecifier at those two sites is possible, but it is a change beyond that shared reader change, as recording R or splitting R at its final ? would be. The twin is that official read in the cap's own layout: createRequire inside q?y, then require(\"./m.js\"); the cap's error class and message are compared with its error. Official Bun has no table and no hook, so calls and tableCalls stay [], and the rest of the cap's record keeps its fail-first values: exit code 0, empty stderr, no signal, result null, and error code, requireStack, specifier, referrer, stack, sourceURL and position null.",
+  provenance: "ec7477ab Design 4; 826d3caf point 2; e256c4cf posted gate, first trigger; f1102df3 (INFRA-7799's architect): the twin, and official Bun 1.4.5+a7733435c's record of this layout, one fresh process a line: require(\"./m.js\") from createRequire inside q?y, inside link or inside real/q?x, and an import or require of <dir>/link/m.js, each throw BuildMessage ENOENT reading \"<dir>/real/q\"; an import or require of <dir>/q?y/m.js or ./q?y/m.js throws ResolveMessage Cannot find module. Trace: member19-post-42mn8-short-designs-md@v1 section 6. Fail-first: saved run m19-6kkfg-corrected-suites-wi_s83wy, rf-matrix/records/record-matrix/103143360-1798356195000/rf/question-directory/link-under-q?y-to-target-under-q?x/require.{verdict,cap,twin}.json (the verdict fails on result, error); the 42mn8 release run commit10-suite/release-rf-matrix/records/record-matrix/103147456-1798374026111 holds the same cap record.",
+  record: {
+    result: null,
+    error: { code: null, requireStack: null, specifier: null, referrer: null, stack: null, sourceURL: null, position: null },
+    calls: [],
+    tableCalls: [],
+  },
+};
 for (const [name, layout] of Object.entries(RF_QUESTION))
   for (const route of RF_ROUTES) {
     const { pathMap, ...rest } = layout;
     const ownLayout = name === "link-to-target-under-q?x" && route === "require";
-    rfAdd({ id: `question-directory/${name}/${route}`, route, ...rest, ...(ownLayout ? { ownLayout } : { pathMap }) });
+    const limit = name === "link-under-q?y-to-target-under-q?x" && route === "require";
+    rfAdd({ id: `question-directory/${name}/${route}`, route, ...rest,
+      ...(ownLayout ? { ownLayout } : limit ? { limit: RF_QUESTION_REQUIRE_LIMIT } : { pathMap }) });
   }
 
 // The package type through a link: a commonjs answer whose module.exports carries __esModule, read through a link in
@@ -14168,7 +14190,12 @@ async function request() {
     case "esm-require":
       return viaEntry(require(entry).ns);
     case "require": {
-      const value = require(c.cap || c.requestKey ? key : at);
+      // Bun's own require cuts a path that holds "?" at its first "?" and stops at the resolve, so a limit's twin
+      // requires the link by its name from inside its directory, which reaches Bun's own read of the link's target.
+      const name = at.lastIndexOf("/");
+      const value = c.cap || c.requestKey ? require(key)
+        : c.limit ? createRequire(at.slice(0, name) + "/caller.js")("./" + at.slice(name + 1))
+        : require(at);
       return { ran: globalThis.ran, kind: kindOf(value), value: describe(value) };
     }
     // requireUnderKey refuses a file's own CommonJS body, so this route compares the kind of module each gives; with
@@ -14230,7 +14257,7 @@ function rfConfig(cell: RfCell, cap: boolean, requestKey = false) {
   const viaEntry =
     cell.route === "esm-require" || cell.route === "cjs-answer" || (cell.route === "import" && !cell.key);
   const key = cell.key ?? `${capAt}?${queries[0]}`;
-  const own = cap || !!cell.ownLayout;
+  const own = cap || !!cell.ownLayout || !!cell.limit;
   return {
     ...cell,
     cap,
@@ -14254,7 +14281,7 @@ function rfFiles(cell: RfCell, cap: boolean, requestKey = false): Record<string,
   const attr = cell.attr ? ` with { type: ${JSON.stringify(cell.attr)} }` : "";
   return {
     ...cell.files,
-    ...(cap || cell.ownLayout ? cell.capFiles : {}),
+    ...(cap || cell.ownLayout || cell.limit ? cell.capFiles : {}),
     "e.mjs": `import * as ns from ${JSON.stringify(from)}${attr};\nexport { ns };\n`,
     "cell.json": JSON.stringify(config),
     [`${cap ? "cap" : "twin"}.mjs`]: RF_CHILD,
@@ -14362,6 +14389,7 @@ function rfJudge(cell: RfCell, twin: ChildRun, cap: ChildRun, names?: ChildRun) 
   const t = twin.record as unknown as Record<string, unknown>;
   const k = cap.record as unknown as Record<string, unknown>;
   same("twin self-check", "table calls", t.tableCalls, [], "no table");
+  if (cell.limit) return rfLimitJudge(cell, t as unknown as RfRecord, cap);
   const { tableCalls: _tableCalls, tableServed, ...got } = k;
   const want = cell.ownLayout ? rfOwnLayoutWant(t as unknown as RfRecord, names) : rfWant(cell, t);
   const unequal: Record<string, { cap: unknown; want: unknown }> = {};
@@ -14398,6 +14426,14 @@ function rfJudge(cell: RfCell, twin: ChildRun, cap: ChildRun, names?: ChildRun) 
       Object.fromEntries(fields.map(field => [field, unequal[field].want])),
       "twin",
     );
+}
+// The limit's record, with the error's class and message from Bun's own read in the cap's layout.
+function rfLimitJudge(cell: RfCell, twin: RfRecord, cap: ChildRun) {
+  same("twin self-check", "error", twin.error !== null, true, "an error from Bun's own read");
+  rsCleanRun(cap);
+  const { record } = cell.limit!;
+  const error = { ...record.error, class: twin.error!.class, message: twin.error!.message };
+  same("cap", "record", cap.record, { ...record, error }, "the limit's record and the twin's error class and message");
 }
 
 async function runRfCell(cell: RfCell) {
