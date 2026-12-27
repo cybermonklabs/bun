@@ -13868,6 +13868,17 @@ export function oracleCatalog() {
         provenance: "0f1ddc3e; 3258ea71",
       },
       {
+        family: "own",
+        ids: recordCells
+          .filter(cell => cell.family === "own" && cell.route === "SB" && refusedDecision(cell.decision))
+          .map(cell => cell.id),
+        sourceClass: "ordinary-specifier",
+        caller: "RECORD_CHILD own(require.cache[id], plain); the saved builtin handler is given the plain filename",
+        messageSource: "existing P twin",
+        otherFieldsSource: "existing P twin",
+        provenance: "0f1ddc3e; 3258ea71",
+      },
+      {
         family: "real-consumer", sourceClass: "ordinary-specifier",
         caller: "CommonJS require('./v.mjs') of a TLA module with no plain-table record remap",
         messageSource: "existing P twin",
