@@ -41,6 +41,11 @@ const KINDS: Record<string, KindInfo> = {
   obj: { accepted: true },
   "obj-esm-default": { accepted: true },
   "obj-esm-undefined": { accepted: true, requireOnly: true },
+  // Bun fills only a `require`'s CommonJS record for an object answer whose `__esModule` reads truthy and whose
+  // `default` is not undefined (ModuleLoader.cpp serveOnLoadResult): these two edges of that shape are row 2 of
+  // 68d1bf7d, as official Bun 1.4.5 gives them (d0fff895).
+  "obj-esm-null": { accepted: true, explicitOnly: true },
+  "obj-esm-inherited": { accepted: true, explicitOnly: true },
   "obj-esm-getter-throws": { accepted: true, requireOnly: true },
   "obj-default-getter-throws": { accepted: true },
   "obj-no-exports": { accepted: false },
@@ -298,6 +303,7 @@ const formOf = (slot: Slot): "import" | "require" => (slot.form === "import" ? "
 // Routes whose code reads an accepted answer twice: U6 decides them as read once, as natively.
 const DOUBLE_READ = new Set(["5", "9", "7", "2P", "5s", "7s", "10+12", "10+11 (unmade)", "19 → 10+12"]);
 const GETTER_KINDS = new Set(["obj-esm-getter-throws", "obj-default-getter-throws"]);
+const CJS_OBJECT_KINDS = new Set(["obj-esm-default", "obj-esm-null", "obj-esm-inherited"]);
 // On record reuse the hook's answer gets Bun's own handling for the request's target, which these accepted answers
 // fail as natively: code that does not parse, and an object whose __esModule or default getter throws.
 const HANDLING_FAILS = new Set(["code-bad", ...GETTER_KINDS]);
@@ -366,7 +372,7 @@ function nativeLeaves(form: "import" | "require", kind: string, mode: Mode, step
   if (form === "require") {
     if (mode === "pending" || kind === "code-bad" || GETTER_KINDS.has(kind)) return { record: "none" };
     if (kind === "code-json") return json;
-    if (kind === "obj-esm-default") return { record: "cjs", label: step, mapped: true };
+    if (CJS_OBJECT_KINDS.has(kind)) return { record: "cjs", label: step, mapped: true };
     return { record: "es", label: step, mapped: true };
   }
   if (kind === "code-bad" || GETTER_KINDS.has(kind)) return { record: "observed" };
@@ -378,7 +384,7 @@ function stepLeaves(kind: string, step: string): State {
   // Bun gives a JSON text's loader-json source to a plain provider (ML:437-438) and parses it as JavaScript, so the
   // record keeps its SyntaxError and no module is left in Bun's require map.
   if (kind === "code-json") return { record: "es-error", label: step, mapped: false };
-  if (kind === "obj-esm-default") return { record: "cjs", label: step, mapped: true, byStep: true };
+  if (CJS_OBJECT_KINDS.has(kind)) return { record: "cjs", label: step, mapped: true, byStep: true };
   return { record: "es", label: step, mapped: true, byStep: true };
 }
 function inFlightBinds(mode: Mode, kind: string, result: Result) {
@@ -1013,6 +1019,10 @@ interface Program {
   keyOfStep?: Ref;
   /** The requested key of the owned request whose OwnedLoad serves the hook file's key instead of its own. */
   otherRequested?: Ref;
+  /** A reach before which both roles drop every user hook. */
+  dropHooksBefore?: string;
+  /** A reach before which both roles put a loaded module that user code made under the reach's key. */
+  placeBefore?: string;
 }
 
 const throwing = (name: string, esm: boolean) =>
@@ -2851,7 +2861,7 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
     program: cell =>
       keyedProgram(
         "v.cjs",
-        cell.variant === "again"
+        cell.variant?.startsWith("again")
           ? [
               { op: "host", s: "step[host]", phase: "setup" },
               HOOK,
@@ -2862,6 +2872,11 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
         {
           resolves: { "./v.cjs": "v.cjs" },
           ...(cell.variant === "self-require" ? { ownedRequire: "step", answerKind: "self-require" } : {}),
+          // A file with no CommonJS syntax, so that Bun's own read of it is not the record the hook's answer filled.
+          ...(cell.variant === "again-dropped"
+            ? { dropHooksBefore: "reach[import]", files: { "v.cjs": 'globalThis.log.push("file:v.cjs");\n' } }
+            : {}),
+          ...(cell.variant === "again-placed" ? { placeBefore: "reach[import]" } : {}),
         },
       )(),
   });
@@ -2879,28 +2894,41 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
     ],
   }));
   const resolveHost = resolveCall("./v.cjs", "P:host.cjs", "require");
-  for (const kind of ["code-es", "obj-esm-default"])
-    add(
-      slot,
-      "hook",
-      "settled",
-      kind,
-      {
-        result: "keyed-rule",
-        family: "witness",
-        tables: [
-          exact("step[host]", ALL_FNS, []),
-          exact(
-            "step[request]",
-            ["load", "compiled", "resolve"],
-            kind === "code-es" ? [resolveHost, compiled("K:v.cjs", 1, "require", "js", "decision")] : [resolveHost],
-          ),
-          exact("step[again]", ALL_FNS, [resolveHost]),
-        ],
-        hooks: { as: "twin" },
-      },
-      { variant: "again" },
-    );
+  const again = (kind: string): Expected => ({
+    result: "keyed-rule",
+    family: "witness",
+    tables: [
+      exact("step[host]", ALL_FNS, []),
+      exact(
+        "step[request]",
+        ["load", "compiled", "resolve"],
+        kind === "code-es" ? [resolveHost, compiled("K:v.cjs", 1, "require", "js", "decision")] : [resolveHost],
+      ),
+      exact("step[again]", ALL_FNS, [resolveHost]),
+    ],
+    hooks: { as: "twin" },
+  });
+  for (const kind of ["code-es", "obj-esm-default", "obj-esm-inherited"])
+    add(slot, "hook", "settled", kind, again(kind), { variant: "again" });
+  // A null default carries no identity for a reach to relate, so the record twin's values decide this cell.
+  add(slot, "hook", "settled", "obj-esm-null", again("obj-esm-null"), {
+    variant: "again",
+    reaches: [
+      { form: "import", expected: "record-reuse", gets: [], hooks: 1 },
+      { form: "require", expected: "record-reuse", gets: [], hooks: 0 },
+    ],
+  });
+  // b1ac578a: with the hooks dropped, the import gets the load's one record and runs no file, where Bun's own read of a
+  // file with no CommonJS syntax gives a module of its own; a module that user code put under the key is no load's
+  // record, so the hook's answer passes it by and it stays, as in Bun.
+  add(slot, "hook", "settled", "obj-esm-default", again("obj-esm-default"), { variant: "again-dropped" });
+  add(slot, "hook", "settled", "obj-esm-default", again("obj-esm-default"), {
+    variant: "again-placed",
+    reaches: [
+      { form: "import", expected: "native-twin" },
+      { form: "require", expected: "native-twin" },
+    ],
+  });
   add(
     slot,
     "hook",
@@ -3502,7 +3530,7 @@ export function observeRsMembership(cache: object, key: string) {
 // phase and step it happened in, so a step's record holds what happened while it was current, also for the in-flight
 // steps that settle later. With "uninstrumented" it installs no unhandledRejection listener and prints a line per step.
 const HARNESS = String.raw`
-import { createRequire } from "node:module";
+import Module, { createRequire } from "node:module";
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -3626,6 +3654,13 @@ function makeAnswer(kind, i, prefix) {
       break;
     case "obj-esm-default":
       answer = { exports: { __esModule: true, default: { from: "answer " + i } }, loader: "object" };
+      label(answer.exports.default, name + ".default");
+      break;
+    case "obj-esm-null":
+      answer = { exports: { __esModule: true, default: null }, loader: "object" };
+      break;
+    case "obj-esm-inherited":
+      answer = { exports: Object.assign(Object.create({ __esModule: true }), { default: { from: "answer " + i } }), loader: "object" };
       label(answer.exports.default, name + ".default");
       break;
     case "obj-esm-undefined":
@@ -4426,6 +4461,13 @@ export async function main(asRole, loader, uninstrumented) {
     state.phase = "reach";
     const name = "reach[" + form + "]";
     if (role === "twin" && name === cell.recordReferenceBefore) Bun.plugin.clearAll();
+    if (name === cell.dropHooksBefore) Bun.plugin.clearAll();
+    if (name === cell.placeBefore) {
+      const placed = new Module(T(cell.reach));
+      placed.exports = { from: "placed" };
+      placed.loaded = true;
+      cache[T(cell.reach)] = placed;
+    }
     if (form === "import") await awaitStep(name, () => import(T(cell.reach)));
     else syncStep(name, () => req(T(cell.reach)));
   }
@@ -4881,7 +4923,7 @@ function cjsImportReference(cell: Cell): { before: string; previous: string; noH
       cell.slot.state.startsWith("cjs-record") && !cell.expected.setAside?.refused)
     return { before: "step[request]", previous: "step[0]", noHook: !cell.slot.hookAtFirstReach };
   if (cell.slot.id === "O19-owned-first" && cell.variant === "again" &&
-      cell.kind === "obj-esm-default" && cell.mode === "settled")
+      CJS_OBJECT_KINDS.has(cell.kind) && cell.mode === "settled")
     return { before: "reach[import]", previous: "step[again]", noHook: false };
   return null;
 }
@@ -4937,6 +4979,8 @@ function childConfig(cell: Cell, program: Program) {
     policy: program.policy ?? "each",
     first: program.first ?? null,
     keyOfStep: program.keyOfStep ?? null,
+    dropHooksBefore: program.dropHooksBefore ?? null,
+    placeBefore: program.placeBefore ?? null,
     refetch: program.refetch ?? null,
     parent: program.parent ?? null,
     orderLog: !!program.orderLog,
@@ -6567,7 +6611,8 @@ function judge(cell: Cell, program: Program, runs: Runs) {
       "the same complete standing record before the no-hook import");
     same("twin self-check", "record-twin.previous.loaded", unhookedCache.key.loaded, true,
       "a standing CommonJS record, not a materialized ES namespace");
-    same("twin self-check", "record-twin.previous.exports.kind", unhookedCache.key.exports?.kind, "exports");
+    same("twin self-check", "record-twin.previous.exports.kind", unhookedCache.key.exports?.kind,
+      cell.kind === "obj-esm-null" ? "null" : "exports");
     const ordered = stepNames(program, cell);
     for (const name of ordered.slice(ordered.indexOf(reference.before))) {
       const native = stepOf(recordTwin, name, "twin self-check");
