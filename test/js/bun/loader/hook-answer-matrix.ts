@@ -5447,6 +5447,7 @@ function compareFullCache(
   twinCache: TerminalCacheRec | undefined,
   program: Program,
   replaced: ReadonlySet<string>,
+  aliases: readonly string[] = [],
 ) {
   for (const [category, recorded] of [["setup", capCache], ["twin self-check", twinCache]] as const)
     same(category, `${where}.recorded`,
@@ -5468,7 +5469,16 @@ function compareFullCache(
   same("cap", `${where}.key.present`, cKey.present, tKey.present);
   same("cap", `${where}.key.filename`, cKey.filename, wantFilename);
   same("cap", `${where}.key.loaded`, cKey.loaded, tKey.loaded);
-  same("cap", `${where}.key.exports`, stripExportAliases(cKey.exports, replaced), stripExportAliases(tKey.exports, replaced));
+  const wantExports =
+    tKey.exports && aliases.length
+      ? { ...tKey.exports, is: [...new Set([...tKey.exports.is, ...aliases])].sort() }
+      : tKey.exports;
+  same(
+    "cap",
+    `${where}.key.exports`,
+    stripExportAliases(cKey.exports, replaced),
+    stripExportAliases(wantExports, replaced),
+  );
   same("cap", `${where}.inFlight`, c.inFlight, t.inFlight);
   if (keyed) {
     if (cPath.present) {
@@ -6425,7 +6435,8 @@ function judge(cell: Cell, program: Program, runs: Runs) {
       const call2 = cap.hookCalls.find(call => call.n === 2)?.i;
       holds("step[require]", c, rel(`answer[${call2}].default`, "value.is"));
       // A late answer that Bun's handling fails, at the fetch or when its object module evaluates, fails the import as
-      // the twin's fails, so no record is taken.
+      // the twin's fails, so no record is taken. Otherwise the import takes the load's one record, so its default is the
+      // entry's exports (R1, spec line 36).
       const imported = stepOf(cap, "step[import]");
       const twinImported = stepOf(twin, "step[import]");
       const lateFails = LATE_FAILS_CJS.has(program.first ?? "code-es");
@@ -6506,8 +6517,30 @@ function judge(cell: Cell, program: Program, runs: Runs) {
         return at >= 0 && at <= index;
       }));
     };
-    const compareCache = (where: string, cCache: TerminalCacheRec | undefined, tCache: TerminalCacheRec | undefined, rep: ReadonlySet<string>) =>
-      compareFullCache(where, cCache, tCache, program, recordTwin || esRequireReference(cell) ? new Set() : rep);
+    // R1 (spec line 36): the import that a set-aside direct import settles takes the load's one record, so the entry's
+    // exports is that import's default (3a7dab96 item 2). The hooked twin holds a second record, so the alias comes
+    // from R1 and the steps the twin settled, never from the cap.
+    const r1Aliases = (record: ChildRecord) =>
+      e.family === "set-aside-direct" && !LATE_FAILS_CJS.has(program.first ?? "code-es")
+        ? record.steps
+            .filter(step => step.name.endsWith("[import]") && step.outcome === "value")
+            .map(step => `${step.name}.default`)
+        : [];
+    const compareCache = (
+      where: string,
+      cCache: TerminalCacheRec | undefined,
+      tCache: TerminalCacheRec | undefined,
+      rep: ReadonlySet<string>,
+      aliases: readonly string[],
+    ) =>
+      compareFullCache(
+        where,
+        cCache,
+        tCache,
+        program,
+        recordTwin || esRequireReference(cell) ? new Set() : rep,
+        aliases,
+      );
     for (const stopStep of rv11StopSteps(cell, program)) {
       const pair = runs.stops?.[stopStep];
       const twinStop = reference ? pair?.recordTwin : pair?.twin;
@@ -6519,7 +6552,7 @@ function judge(cell: Cell, program: Program, runs: Runs) {
       same("twin self-check", `${stopStep}.stopChild.stopAt`, twinStop!.record!.stopAt, stopStep, "the requested stop step");
       const stopCap = pair!.cap.record!.terminalCache;
       const stopTwin = twinStop!.record!.terminalCache;
-      compareCache(`${stopStep}.inCache`, stopCap, stopTwin, replacedUpTo(stopStep));
+      compareCache(`${stopStep}.inCache`, stopCap, stopTwin, replacedUpTo(stopStep), r1Aliases(twinStop!.record!));
       if (e.family === "U2" && (!program.keyed || !stopTwin?.path.present)) {
         same("cap", `${stopStep}.inCache.path`, stopCap?.path, stopTwin?.path);
         same("cap", `${stopStep}.inCache.plainProvenance`, stopCap?.plainProvenance, stopTwin?.plainProvenance);
@@ -6535,7 +6568,13 @@ function judge(cell: Cell, program: Program, runs: Runs) {
         { key: mainTwin.key.present, path: mainTwin.path.present, inFlight: mainTwin.inFlight },
         "main run presence observation");
     }
-    compareCache("terminalCache", cap.terminalCache, (recordTwin ?? twin).terminalCache, replaced);
+    compareCache(
+      "terminalCache",
+      cap.terminalCache,
+      (recordTwin ?? twin).terminalCache,
+      replaced,
+      r1Aliases(recordTwin ?? twin),
+    );
     if (e.family === "U2" && (!program.keyed || !twin.terminalCache?.path.present)) {
       same("cap", "terminalCache.path", cap.terminalCache?.path, twin.terminalCache?.path);
       same("cap", "terminalCache.plainProvenance", cap.terminalCache?.plainProvenance, twin.terminalCache?.plainProvenance);
