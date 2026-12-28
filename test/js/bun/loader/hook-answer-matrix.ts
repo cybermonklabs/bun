@@ -6743,9 +6743,14 @@ function judge(cell: Cell, program: Program, runs: Runs) {
   }
   if (isOwned(cell)) {
     const childrenTwin = recordTwin ?? twin;
+    const rep = recordTwin || esRequireReference(cell) ? new Set<string>() : replaced;
+    const unaliased = (children: unknown) =>
+      Array.isArray(children)
+        ? children.map(child => ({ ...child, exportsIs: filterReplacedLabels(child.exportsIs, rep) }))
+        : children;
     for (const step of childrenTwin.steps)
       if (step.children !== undefined)
-        same("cap", `${step.name}.children`, stepOf(cap, step.name).children, step.children);
+        same("cap", `${step.name}.children`, unaliased(stepOf(cap, step.name).children), unaliased(step.children));
   }
   if (e.superseded) compareSettlement(cell, cap, twin);
   const sameOperation = cell.producer !== "table-own" && e.family !== "U2" && e.family !== "U3";
