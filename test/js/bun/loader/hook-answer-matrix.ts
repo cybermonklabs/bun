@@ -9526,10 +9526,13 @@ interface OverlapCell {
 // and then gets the record that the decision filled, the load's own (68d1bf7d row 2 with R1, loader.d.ts registerLoad).
 // A static import's entry, registered and Fetching, gets M13's set-aside (U5), which the `require` binds. The key is
 // made by runText (`made`), on the O19 routes by the owner's resolve, and on U13 by the reach's own requireUnderKey as
-// it starts, before the hook's answer fills its record (d83acc2e option A). The saved builtin's `require` asks no hook.
+// it starts, before the hook's answer fills its record (d83acc2e option A). That making chooses no record of an entry
+// that came before it: a finished entry keeps the twin's values, and a static entry in flight gets the filled record as
+// a dynamic one does. The saved builtin's `require` asks no hook.
 function overlapLabel(cell: Omit<OverlapCell, "id" | "label">): OverlapCell["label"] {
   if (cell.decision !== "object" || cell.route === "SB") return null;
   if (cell.key !== "made" && cell.route === "R13") return null;
+  if (cell.key !== "made" && cell.route === "U13") return cell.entry === "done" ? null : "record-reuse";
   return cell.entry === "static" ? "set-aside" : "record-reuse";
 }
 const overlapCells: OverlapCell[] = [];
