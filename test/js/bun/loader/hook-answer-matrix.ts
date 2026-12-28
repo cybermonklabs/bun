@@ -9824,6 +9824,9 @@ async function runOverlapLabelControl(cell: OverlapCell, makings: KeyMaking[]) {
     () => null,
     (error: unknown) => error,
   );
+  judgeOverlapLabelControl(cell, makings, outcome);
+}
+function judgeOverlapLabelControl(cell: OverlapCell, makings: KeyMaking[], outcome: unknown) {
   const refused = outcome instanceof Unequal && outcome.category === "cap" && outcome.field === "label";
   if (cell.route === "U13") {
     // Only the label is this control's: the overlap cell of the same id judges every value.
@@ -13781,14 +13784,13 @@ export function replayMatrixCell(family: string, id: string, input: Record<strin
     if (!cell) throw new Error(`Unknown overlap cell: ${id}`);
     judgement = () => {
       if (!control) return overlapJudge(cell, runs.twin, runs.twinAlone, runs.cap, runs.capAlone);
-      let refused: unknown;
+      let outcome: unknown = null;
       try {
         overlapJudge(cell, runs.twin, runs.twinAlone, runs.cap, runs.capAlone);
       } catch (error) {
-        refused = error;
+        outcome = error;
       }
-      same("cap", "rejected field", refused instanceof Unequal ? refused.field : null, "label", "the unmade-key label guard");
-      same("cap", "refused makings", refused instanceof Unequal ? refused.got : null, control[1], "the unmade key's recorded makings");
+      judgeOverlapLabelControl(cell, control[1], outcome);
     };
     selfCheck = () => {
       same("twin self-check", "exitCode", runs.twin.exitCode, 0);
