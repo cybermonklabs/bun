@@ -7520,6 +7520,236 @@ module.exports = out;
     });
     expect(result.cap().record).toEqual({ ...twin.record, resolves: [] });
   });
+
+  test("a user's module.filename assignment of the module's own key wins over the key's path", async () => {
+    const script = (cap: boolean) => `
+      import { createRequire } from "node:module";
+      import { makeTable, report } from "./observe.mjs";
+      ${cap ? 'import { registerLoad, runText } from "bun:loader";' : ""}
+      const require = createRequire(import.meta.url);
+      const id = import.meta.dir + "/own.cjs"${cap ? ` + "?${Q}"` : ""};
+      ${cap ? `registerLoad(makeTable());\n      runText(id, 1);` : ""}
+      const own = require(id).module;
+      const before = own.filename;
+      own.filename = own.id;
+      report({ before, after: own.filename, id: own.id });
+    `;
+    const result = await pair({
+      "own.cjs": "module.exports = { module };\n",
+      "twin.mjs": script(false),
+      "cap.mjs": script(true),
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ before: "<dir>/own.cjs", after: "<dir>/own.cjs", id: "<dir>/own.cjs" });
+    const key = `<dir>/own.cjs?${Q}`;
+    expect(result.cap().record).toEqual({ before: twin.record.before, after: key, id: key });
+  });
+
+  test("a .js handler that writes module.exports itself, with no body, under a key that runText recorded: module.filename and the cache entry's filename are the twin's plain path, and module.id keeps the key", async () => {
+    const script = (cap: boolean) => `
+      import Module, { createRequire } from "node:module";
+      import { makeTable, report } from "./observe.mjs";
+      ${cap ? 'import { registerLoad, runText } from "bun:loader";' : ""}
+      const require = createRequire(import.meta.url);
+      const id = import.meta.dir + "/subject.js"${cap ? ` + "?${Q}"` : ""};
+      const seen = [];
+      Module._extensions[".js"] = function (module, filename) {
+        seen.push({ filename, moduleFilename: module.filename });
+        module.exports = { from: "handler" };
+      };
+      ${cap ? `registerLoad(makeTable());\n      runText(id, 1);` : ""}
+      const value = require(id);
+      const cached = require.cache[id];
+      report({ value, seen, filename: cached.filename, id: cached.id, same: cached.exports === value });
+    `;
+    const result = await pair({
+      "subject.js": 'module.exports = { from: "body" };\n',
+      "twin.mjs": script(false),
+      "cap.mjs": script(true),
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({
+      value: { from: "handler" },
+      seen: [{ filename: "<dir>/subject.js", moduleFilename: "<dir>/subject.js" }],
+      filename: "<dir>/subject.js",
+      id: "<dir>/subject.js",
+      same: true,
+    });
+    const cap = result.cap();
+    expect({ record: cap.record, stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({
+      record: { ...twin.record, id: `<dir>/subject.js?${Q}` },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.each(["require", "import"] as const)(
+    "%s of a key that a table's own CommonJS text makes first: the body's __filename and module.filename are one name, the twin's plain path",
+    async form => {
+      const body = "module.exports = { filename: __filename, moduleFilename: module.filename };\n";
+      const script = (cap: boolean) => `
+        import { createRequire } from "node:module";
+        import { makeTable, report } from "./observe.mjs";
+        ${cap ? 'import { registerLoad } from "bun:loader";' : ""}
+        const require = createRequire(import.meta.url);
+        const id = import.meta.dir + "/v.cjs"${cap ? ` + "?${Q}"` : ""};
+        ${cap ? `registerLoad(makeTable({ load: key => (key === id ? { contents: ${JSON.stringify(body)}, loader: "js" } : null) }));` : ""}
+        const value = ${form === "require" ? "require(id)" : "(await import(id)).default"};
+        report({ value, cached: require.cache[id].filename });
+      `;
+      const result = await pair(
+        { "v.cjs": body, "twin.mjs": script(false), "cap.mjs": script(true) },
+        undefined,
+        undefined,
+        {},
+        { "v.cjs": 'throw new Error("the file on disk ran");\n' },
+      );
+      const twin = result.twin();
+      expect(twin.record).toEqual({
+        value: { filename: "<dir>/v.cjs", moduleFilename: "<dir>/v.cjs" },
+        cached: "<dir>/v.cjs",
+      });
+      const cap = result.cap();
+      expect({ record: cap.record, stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({
+        record: twin.record,
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
+
+  test("an import's CommonJS module under a key that runText recorded, read through require.cache from a sibling import's onLoad hook, after its fetch and before its body: its filename is the twin's plain path", async () => {
+    const script = (cap: boolean) => `
+      import { createRequire } from "node:module";
+      import { makeTable, report } from "./observe.mjs";
+      ${cap ? 'import { registerLoad, runText } from "bun:loader";' : ""}
+      const require = createRequire(import.meta.url);
+      const id = import.meta.dir + "/v.cjs"${cap ? ` + "?${Q}"` : ""};
+      let seen = null;
+      Bun.plugin({
+        name: "window reader",
+        setup(build) {
+          build.onLoad({ filter: /later\\.txt$/ }, () => {
+            const entry = require.cache[id];
+            seen = entry ? { filename: entry.filename, loaded: entry.loaded } : null;
+            return { exports: { default: "later" }, loader: "object" };
+          });
+        },
+      });
+      ${cap ? `registerLoad(makeTable());\n      runText(id, 1);` : ""}
+      const { value } = await import("./e.mjs");
+      report({ seen, value, after: require.cache[id].filename });
+    `;
+    const later = 'import later from "./later.txt" with { type: "text" };\nexport { value, later };\n';
+    const result = await pair(
+      {
+        "v.cjs": "module.exports = { filename: module.filename };\n",
+        "later.txt": "later",
+        "e.mjs": 'import value from "./v.cjs";\n' + later,
+        "twin.mjs": script(false),
+        "cap.mjs": script(true),
+      },
+      undefined,
+      undefined,
+      {},
+      { "e.mjs": `import value from "./v.cjs?${Q}";\n` + later },
+    );
+    const twin = result.twin();
+    expect(twin.record).toEqual({
+      seen: { filename: "<dir>/v.cjs", loaded: false },
+      value: { filename: "<dir>/v.cjs" },
+      after: "<dir>/v.cjs",
+    });
+    const cap = result.cap();
+    expect({ record: cap.record, stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({
+      record: twin.record,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a .js handler that assigns the module's own key to module.filename and then compiles the file: the assignment stands through the body and after it", async () => {
+    const script = (cap: boolean) => `
+      import Module, { createRequire } from "node:module";
+      import { readFileSync } from "node:fs";
+      import { makeTable, report } from "./observe.mjs";
+      ${cap ? 'import { registerLoad, runText } from "bun:loader";' : ""}
+      const require = createRequire(import.meta.url);
+      const id = import.meta.dir + "/subject.js"${cap ? ` + "?${Q}"` : ""};
+      Module._extensions[".js"] = function (module, filename) {
+        module.filename = module.id;
+        module._compile(readFileSync(filename, "utf8"), filename);
+      };
+      ${cap ? `registerLoad(makeTable());\n      runText(id, 1);` : ""}
+      const value = require(id);
+      report({ value, after: require.cache[id].filename });
+    `;
+    const result = await pair({
+      "subject.js": "module.exports = { filename: module.filename };\n",
+      "twin.mjs": script(false),
+      "cap.mjs": script(true),
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ value: { filename: "<dir>/subject.js" }, after: "<dir>/subject.js" });
+    const key = `<dir>/subject.js?${Q}`;
+    const cap = result.cap();
+    expect({ record: cap.record, stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({
+      record: { value: { filename: key }, after: key },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a CommonJS child that an ES module under a key that runText recorded requires through import.meta.require: its module.parent's filename is the twin's plain path", async () => {
+    const script = (cap: boolean) => `
+      import { makeTable, report } from "./observe.mjs";
+      ${cap ? 'import { registerLoad, runText } from "bun:loader";' : ""}
+      const id = import.meta.dir + "/e.mjs"${cap ? ` + "?${Q}"` : ""};
+      ${cap ? `registerLoad(makeTable());\n      runText(id, 1);` : ""}
+      const { child } = await import(id);
+      report({ child });
+    `;
+    const result = await pair({
+      "e.mjs": 'export const child = import.meta.require("./child.cjs");\n',
+      "child.cjs": "module.exports = { parentFilename: module.parent?.filename ?? null };\n",
+      "twin.mjs": script(false),
+      "cap.mjs": script(true),
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ child: { parentFilename: "<dir>/e.mjs" } });
+    const cap = result.cap();
+    expect({ record: cap.record, stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({
+      record: twin.record,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a CommonJS child of the module that createRequire makes for a key that runText recorded: its module.parent's filename is the key that user code gave, as the twin's", async () => {
+    const script = (cap: boolean) => `
+      import { createRequire } from "node:module";
+      import { makeTable, report } from "./observe.mjs";
+      ${cap ? 'import { registerLoad, runText } from "bun:loader";' : ""}
+      const id = import.meta.dir + "/owner.cjs?${Q}";
+      ${cap ? `registerLoad(makeTable());\n      runText(id, 1);` : ""}
+      const child = createRequire(id)("./child.cjs");
+      report({ child });
+    `;
+    const result = await pair({
+      "owner.cjs": "",
+      "child.cjs": "module.exports = { parentFilename: module.parent?.filename ?? null };\n",
+      "twin.mjs": script(false),
+      "cap.mjs": script(true),
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ child: { parentFilename: `<dir>/owner.cjs?${Q}` } });
+    const cap = result.cap();
+    expect({ record: cap.record, stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({
+      record: twin.record,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 });
 
 // `table.load`'s fourth argument, the module of the `require` whose fetch reads the file, by identity, and the requests
