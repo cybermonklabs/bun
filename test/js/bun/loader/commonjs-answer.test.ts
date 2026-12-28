@@ -2180,6 +2180,7 @@ try {
 }
 trace.push(")");
 if (removal === "after") removeEntry();
+if (removal === "delete") delete require.cache[id];
 // No event marks an import that is still pending; one task turn lets a settlement that the require caused run first.
 const turn = Promise.withResolvers();
 setTimeout(turn.resolve, 0);
@@ -2302,6 +2303,13 @@ describe.concurrent("a static import that a user's hook holds, a require that re
       twin: { ...failed, cacheAtRelease: false },
       cap: {},
       loads: [null],
+    },
+    {
+      name: "the record deleted from require.cache after the require made it, the table answering, so a load made the key: no record stands at release and the held hook's answer stands",
+      cell: { via: "static", kind: "body", release: "answers", removal: "delete" },
+      twin: { ...answered, cacheAtRelease: false },
+      cap: {},
+      loads: [null, "js"],
     },
     {
       name: "removal before the require made the record, the table answering, so a load made the key: the load's own record stands and answers in place of the held hook's value",
