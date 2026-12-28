@@ -5552,10 +5552,20 @@ function compareInCache(where: string, c: StepRec, t: StepRec, program: Program)
   cachePresenceRecorded(`${where}.inCache`, t.inCache, "twin self-check");
   compareCachePresence(`${where}.inCache`, c.inCache!, t.inCache!, program, false);
 }
+function keyMadeByLoad(cell: Cell) {
+  return (
+    cell.slot.key === "made" ||
+    cell.producer === "table-own" ||
+    cell.producer === "table-own-over-hook" ||
+    cell.slot.form === "requireStep+requireUnderKey" ||
+    cell.slot.form === "requireWithOwner"
+  );
+}
 function compareFullCache(
   where: string,
   capCache: TerminalCacheRec | undefined,
   twinCache: TerminalCacheRec | undefined,
+  cell: Cell,
   program: Program,
   replaced: ReadonlySet<string>,
   aliases: readonly string[] = [],
@@ -5575,8 +5585,13 @@ function compareFullCache(
     throw new Unequal("cap", where, { key: cKey, path: cPath }, tKey, "twin (both K and P absent where native has P)");
   const keyed = program.reach[0] === "K";
   const plainTarget = `<dir>/${program.reach.slice(2)}`;
+  const keyTarget = `${plainTarget}?${Q}`;
   const wantFilename =
-    keyed && !program.twinKeyString && tKey.filename === plainTarget ? `${plainTarget}?${Q}` : tKey.filename;
+    keyed && (tKey.filename === plainTarget || tKey.filename === keyTarget)
+      ? keyMadeByLoad(cell)
+        ? plainTarget
+        : keyTarget
+      : tKey.filename;
   same("cap", `${where}.key.present`, cKey.present, tKey.present);
   same("cap", `${where}.key.filename`, cKey.filename, wantFilename);
   same("cap", `${where}.key.loaded`, cKey.loaded, tKey.loaded);
@@ -6698,6 +6713,7 @@ function judge(cell: Cell, program: Program, runs: Runs) {
         where,
         cCache,
         tCache,
+        cell,
         program,
         recordTwin || esRequireReference(cell) ? new Set() : rep,
         aliases,
@@ -11978,14 +11994,6 @@ function rsAt(record: Record<string, unknown>, path: string): unknown {
   const value = record[head] as Record<string, unknown> | undefined;
   return rest.length === 0 ? value : value?.[rest.join(".")];
 }
-// The cells where Bun itself builds r.js under the key that the load made: load answers null, or CommonJS text. That
-// module's filename is the plain path, as with no loader (8a8b5308), so the twin's stands.
-const RS_BUN_BUILT_AT_MADE_KEY: Record<string, true> = {
-  "binder/deleted-entry-keeps-handed-names": true,
-  "carrier/abandoned-rejected/load-null": true,
-  "carrier/never-settles-realm-teardown/load-null": true,
-  "carrier/take-commonjs-text": true,
-};
 function rsPlain(cell: RsCell, native: Record<string, unknown>): Record<string, unknown> {
   const roleFiles = ["file-read", "drop-before-refetch", "isolation-cache", "no-loader", "plain-table",
     "hijacked-extension", "no-decision"]
@@ -12019,7 +12027,7 @@ function rsPlain(cell: RsCell, native: Record<string, unknown>): Record<string, 
     const keyedTwin =
       cell.named === "carrier/consumed/provider/keyof-claimed" ||
       cell.named === "carrier/consumed/provider/owned-excluded";
-    if (!published && !keyedTwin && !RS_BUN_BUILT_AT_MADE_KEY[cell.named ?? ""] && module.filename === "<dir>/r.js")
+    if ((tail === "B" || module.is === "B") && !published && !keyedTwin && module.filename === "<dir>/r.js")
       module.filename = `<dir>/r.js?${Q}`;
     if (Array.isArray(module.children))
       module.children = module.children.map(child => roles.find(role => role.native === child)?.keyed ?? child);
@@ -12559,7 +12567,7 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
   const empty = { namespace: [] };
   const through = (namespace: unknown) => ({ namespace: [["ns", namespace]] });
   const result = (value: unknown) => ({ value });
-  const module = (exports: unknown, loaded = true) => ({ loaded, filename: key, children: [], exports });
+  const module = (exports: unknown, loaded = true) => ({ loaded, filename: "<dir>/r.js", children: [], exports });
   const pairs = (changes: Record<string, boolean | null>) => ({
     "A~B": null, "A~entry": null, "B~entry": null,
     "req~A:exports": null, "req~B:exports": null,
@@ -12629,16 +12637,17 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
     const claimed = name.endsWith("/keyof-claimed");
     const owned = name.endsWith("/owned-excluded");
     const provided = { namespace: [["provider", true]] };
+    const providerName = claimed || owned ? { filename: key } : {};
     const observed: Record<string, unknown> = native
       ? structuredClone(native)
       : {
           request: result(through(provided)),
           inner: null,
           nested: null,
-          cache: { is: "other", ...module(provided) },
+          cache: { is: "other", ...module(provided), ...providerName },
           later: result(provided),
           importedAgain: result(provided),
-          cacheAtEnd: { is: "other", ...module(provided, claimed) },
+          cacheAtEnd: { is: "other", ...module(provided, claimed), ...providerName },
           modules: { A: null, B: null },
           identity: pairs({
             "later~entry:exports": true,
@@ -12750,6 +12759,7 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
   if (!anchors.includes(name ?? "") && !tableTake && !noTake && !sync)
     return undefined;
   const carrierModule = module(value);
+  const placedB = { ...carrierModule, filename: key };
   const outer = { namespace: [["default", { json: { outer: true } }], ["outer", true]] };
   const two = name === "carrier/two-dynamic-roots";
   const stale = name === "carrier/stale-earlier-import-binder" || name === "carrier/removed-and-collected";
@@ -12831,14 +12841,14 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
         : result(staticRequest ? through(noTake || tableTake ? outer : ns) : ns),
     inner: noTake ? null : result(value),
     nested: null,
-    cache: { is: cacheName, ...carrierModule },
+    cache: { is: cacheName, ...(noTake ? placedB : carrierModule) },
     later: result(value),
     importedAgain: never ? { skipped: true } : rejected ? { pending: "after 5000ms" } :
       result(noTake || tableTake ? outer : ns),
-    cacheAtEnd: { is: cacheName, ...carrierModule },
+    cacheAtEnd: { is: cacheName, ...(noTake ? placedB : carrierModule) },
     modules: {
       A: noTake ? null : carrierModule,
-      B: noTake ? carrierModule : sync ? { ...carrierModule, loaded: false, exports: { json: { readForItself: true } } } : null,
+      B: noTake ? placedB : sync ? { ...placedB, loaded: false, exports: { json: { readForItself: true } } } : null,
     },
     identity, evaluations: noTake ? 0 : stale ? 2 : 1,
     hookCalls: Array.from({ length: hookCount }, () => ({ path: "<dir>/r.js" })),
@@ -12963,8 +12973,12 @@ function rsTakeOverrides(cell: RsCell): Record<string, unknown> | undefined {
   const want: Record<string, unknown> = {};
   const exports = name === "carrier/take-commonjs-text" ? { answer: true } :
     name === "carrier/take-data-value" ? { data: 1 } : { fromHandler: true };
-  const filename = RS_BUN_BUILT_AT_MADE_KEY[name ?? ""] ? "<dir>/r.js" : `<dir>/r.js?${Q}`;
-  const module = { loaded: name !== "carrier/take-replaced-handler", filename, children: [], exports: { json: exports } };
+  const module = {
+    loaded: name !== "carrier/take-replaced-handler",
+    filename: "<dir>/r.js",
+    children: [],
+    exports: { json: exports },
+  };
   const outer = { value: { namespace: [["default", { json: { outer: true } }], ["outer", true]] } };
   want.request = outer;
   want.importedAgain = structuredClone(outer);
