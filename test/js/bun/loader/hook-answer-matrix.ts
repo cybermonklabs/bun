@@ -15436,7 +15436,7 @@ function rfWant(cell: RfCell, twin: Record<string, unknown>) {
     if (result.cache && typeof result.cache === "object") {
       const cache = result.cache as Record<string, unknown>;
       const nativeFilename = cache.filename;
-      cache.filename = cell.leave === "published" ? `<dir>/${config.at}` : `<dir>/${config.key}`;
+      cache.filename = `<dir>/${config.at}`;
       if (cell.leave === "published" || cache.id === nativeFilename) cache.id = `<dir>/${config.key}`;
     }
   }
