@@ -32,6 +32,16 @@ const makeModuleRecord: (key: string, parent: object | null) => object = $newCpp
   "jsBunLoader_makeModuleRecord",
   2,
 );
+const nativeRequireOf: (module: object) => Function = $newCppFunction(
+  "BunLoaderCompileCommonJS.cpp",
+  "jsBunLoader_nativeRequireOf",
+  1,
+);
+const makeModuleOfKey: (key: string, parent?: unknown) => object = $newCppFunction(
+  "BunLoaderCompileCommonJS.cpp",
+  "jsBunLoader_makeModuleOfKey",
+  2,
+);
 const moduleWrapper: () => readonly [start: string, end: string] | null = $newCppFunction(
   "BunLoaderModuleWrapper.cpp",
   "jsBunLoader_moduleWrapper",
@@ -96,6 +106,8 @@ export default {
   requireUnderKey,
   compileCommonJS,
   makeModuleRecord,
+  nativeRequireOf,
+  makeModuleOfKey,
   moduleWrapper,
   nativeOnlyResolveHook,
   ownHook,

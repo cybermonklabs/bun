@@ -137,6 +137,30 @@ static void putModuleGraphRequireMain(VM& vm, JSFunction* requireFunction, JSCom
         requireFunction->putDirectCustomAccessor(vm, WebCore::builtinNames(vm).mainPublicName(), JSC::CustomGetterSetter::create(vm, jsModuleGraphRequireMainGetter, nullptr), JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::ReadOnly);
 }
 
+JSObject* nativeRequireOfModule(VM& vm, Zig::GlobalObject* globalObject, JSCommonJSModule* moduleObject)
+{
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    SourceCode resolveSourceCode = makeSource("resolve"_s, SourceOrigin(), SourceTaintedOrigin::Untainted);
+    JSFunction* resolveFunction = JSC::JSBoundFunction::create(vm,
+        globalObject,
+        globalObject->requireResolveFunctionUnbound(),
+        moduleObject,
+        ArgList(), 1, Bun::commonStrings(vm).resolveString(), resolveSourceCode);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+
+    SourceCode requireSourceCode = makeSource("require"_s, SourceOrigin(), SourceTaintedOrigin::Untainted);
+    JSFunction* requireFunction = JSC::JSBoundFunction::create(vm,
+        globalObject,
+        globalObject->requireFunctionUnbound(),
+        moduleObject,
+        ArgList(), 1, Bun::commonStrings(vm).requireString(), requireSourceCode);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    requireFunction->putDirect(vm, vm.propertyNames->resolve, resolveFunction, 0);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    putModuleGraphRequireMain(vm, requireFunction, moduleObject);
+    return requireFunction;
+}
+
 // The source a graph's module is compiled from: the same text, in a code-cache entry of its
 // overlay shape's own. A graph's wrapper runs under the graph's overlay (below), and JSC's code
 // cache shares compiled code, baseline JIT code included, between everything with the same key;
@@ -196,7 +220,6 @@ bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObject, JS
             Bun__VM__noteCommonJSEvaluation(globalObject->bunVM(), JSValue::encode(filename));
     }
 
-    JSFunction* resolveFunction = nullptr;
     JSObject* requireFunction = nullptr;
     const auto initializeModuleObject = [&]() {
         if (keyedRequire) {
@@ -206,24 +229,8 @@ bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObject, JS
             moduleObject->hasBody = true;
             return;
         }
-        SourceCode resolveSourceCode = makeSource("resolve"_s, SourceOrigin(), SourceTaintedOrigin::Untainted);
-        resolveFunction = JSC::JSBoundFunction::create(vm,
-            globalObject,
-            globalObject->requireResolveFunctionUnbound(),
-            moduleObject,
-            ArgList(), 1, Bun::commonStrings(vm).resolveString(), resolveSourceCode);
+        requireFunction = nativeRequireOfModule(vm, globalObject, moduleObject);
         RETURN_IF_EXCEPTION(scope, );
-
-        SourceCode requireSourceCode = makeSource("require"_s, SourceOrigin(), SourceTaintedOrigin::Untainted);
-        requireFunction = JSC::JSBoundFunction::create(vm,
-            globalObject,
-            globalObject->requireFunctionUnbound(),
-            moduleObject,
-            ArgList(), 1, Bun::commonStrings(vm).requireString(), requireSourceCode);
-        RETURN_IF_EXCEPTION(scope, );
-        requireFunction->putDirect(vm, vm.propertyNames->resolve, resolveFunction, 0);
-        RETURN_IF_EXCEPTION(scope, );
-        putModuleGraphRequireMain(vm, uncheckedDowncast<JSFunction>(requireFunction), moduleObject);
         moduleObject->putDirect(vm, WebCore::clientData(vm)->builtinNames().requirePublicName(), requireFunction, 0);
         RETURN_IF_EXCEPTION(scope, );
         moduleObject->hasEvaluated = true;

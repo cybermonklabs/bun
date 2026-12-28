@@ -5,7 +5,7 @@
  *
  * @example
  * ```ts
- * import { capabilities, registerLoad } from "bun:loader";
+ * import { capabilities, nativeRequireOf, registerLoad } from "bun:loader";
  * import { createRequire } from "node:module";
  *
  * if (capabilities.includes("keyed-load")) {
@@ -14,7 +14,7 @@
  *     boundModule: { default: {} },
  *     resolve: () => null,
  *     load: () => null,
- *     require: key => createRequire(key.slice(0, key.lastIndexOf("?"))),
+ *     require: (key, module) => (module ? nativeRequireOf(module) : createRequire(key.slice(0, key.lastIndexOf("?")))),
  *     compiled() {},
  *     keyOf: () => null,
  *     builtin: () => false,
@@ -244,11 +244,19 @@ declare module "bun:loader" {
      * the path that the user's `file` `onResolve` hooks returned (`user`; null when none matched). `specifier` is what
      * the importing text wrote, also where Bun renames a builtin's specifier; for an `import()` of a computed
      * specifier, it is the string the call passed. `referrer` is the importing module's plain path, or the base of the
-     * `require`, and `type` the import's `type` attribute (null for a `require`). `site` is the {@link ImportSite} of an
-     * `import()`; null for a static import and a `require`. An `import()` whose calling frame runs other code under the
-     * key than a text that this load numbered, such as eval or `new Function` code or a text that another load or
-     * realm numbered, is not asked about: it resolves from the importing module's plain path, as Bun's own import does.
-     * Null is Bun's own resolution, in `mode`.
+     * `require` as a string: the requiring module's `filename`, which user code can set to any value, such as a
+     * relative path, a `file:` URL or a non-string, which Bun gives in its string form. Bun's own resolution cuts a
+     * `file://` prefix from a base, with no decoding, and takes the base's directory from its text alone, with no
+     * symlink followed: the part before its last separator that is not at the end, where a separator is `/` on POSIX
+     * and `/` or `\` on Windows. A drive such as `C:` stays in front of that part, so on Windows `C:\x.cjs` resolves
+     * from `C:\`. Where that part is empty, as for `/x.cjs` (or `\x.cjs` on Windows), or is not an absolute path, Bun
+     * resolves from the working directory that `path.resolve` uses. A base of `bun:main` or a `macro:` path resolves
+     * from that directory too. In a compiled binary, a base under `/$bunfs/` is first looked up among the executable's
+     * own files and otherwise resolves from that directory. `type` is the import's `type` attribute (null for a
+     * `require`). `site` is the {@link ImportSite} of an `import()`; null for a static import and a `require`. An
+     * `import()` whose calling frame runs other code under the key than a text that this load numbered, such as eval
+     * or `new Function` code or a text that another load or realm numbered, is not asked about: it resolves from the
+     * importing module's plain path, as Bun's own import does. Null is Bun's own resolution, in `mode`.
      *
      * So a literal `import()` of a builtin that Bun renames, such as `"fs"`, is asked about the renamed form, such as
      * `"node:fs"`, where its call runs a text older than the last one that this table numbered, and where a string or a
@@ -367,10 +375,12 @@ declare module "bun:loader" {
     /**
      * The `require` of the module that runs under `key`: an ES module's lexical `require` and `import.meta.require`,
      * asked once per module record whose text uses either, and a keyed CommonJS body's `require` and `module.require`,
-     * asked at each evaluation. Bun asks synchronously, before the body runs, and throws a TypeError for an answer
-     * that is not a function.
+     * asked at each evaluation. For a CommonJS body Bun passes the body's module as `module`. An answer that calls
+     * {@link requireWithOwner} with {@link nativeRequireOf}`(module)` resolves as Bun's own `require` of that module:
+     * from the module's `filename` at each call, whatever value user code assigns, and through the load. Bun asks
+     * synchronously, before the body runs, and throws a TypeError for an answer that is not a function.
      */
-    require(key: string): NodeJS.Require;
+    require(key: string, module?: NodeJS.Module): NodeJS.Require;
 
     /**
      * Bun compiled `source` under `key`, numbered `text` as `load` numbers texts, and the key's entry takes it; Bun
@@ -711,10 +721,28 @@ declare module "bun:loader" {
    * Bun's own module record for the key's plain path, with Bun's own `id`, `filename` and `parent`, bound to the live
    * load that holds the key's query; it throws for a key that no live load holds. Bun's own `_compile` and
    * `Module._extensions` handlers called on the record run under the key: `table.compiled` first, then
-   * `table.require(key)` as the body's `require`. Once the load is dropped, the record is Bun's own. Because this
-   * record is neither placed by `require` nor holds source, CommonJS-answer adoption keeps its `loaded`.
+   * `table.require(key, module)` as the body's `require`, with this record as `module`. Once the load is dropped, the
+   * record is Bun's own. Because this record is neither placed by `require` nor holds source, CommonJS-answer adoption
+   * keeps its `loaded`.
    */
   export function makeModuleRecord(key: string, parent: NodeJS.Module | null): NodeJS.Module;
+
+  /**
+   * Bun's own `require` of a CommonJS module object, as Bun gives it to a body that no table serves: it resolves from
+   * the module's `filename` at each call, whatever value user code assigns, and so do its `resolve` and
+   * `resolve.paths`. It is not put on the module. {@link requireWithOwner} takes it as the module's own `require`, with
+   * the module as the parent. Throws a TypeError for a value that is not a CommonJS module object.
+   */
+  export function nativeRequireOf(module: NodeJS.Module): NodeJS.Require;
+
+  /**
+   * A CommonJS module object as Bun makes one for a key of a live load: `module.id` is the key, and `module.filename`
+   * shows the key's path, without its query, until user code assigns it. It is not loaded, not in `require.cache` and
+   * bound to no load. `module.parent` is `parent`, or undefined when it is omitted. A `parent` that is a CommonJS
+   * module gives it that module's `Bun.ModuleGraph`; with no such `parent` it has none, also when it is made inside
+   * `graph.run()`. Throws a TypeError for a key that is not a string or that no live load holds.
+   */
+  export function makeModuleOfKey(key: string, parent?: NodeJS.Module): NodeJS.Module;
 
   /**
    * The strings user code assigned to `Module.wrapper`, which Bun's CommonJS loading compiles around each module, or

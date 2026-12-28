@@ -85,8 +85,8 @@ JSC::JSObject* nativeOnlyResolveCallback(JSC::JSObject* callback);
 // nativeOnlyResolveHook wrappers, then the owner's `table.resolve`, then Bun's own resolution in its `require` mode,
 // searching `paths` when the request passed them (nullopt: none; an empty list searches nothing). With `paths`, Bun's
 // own resolution of the specifier under them decides which file a table's file key loads. The empty value leaves the
-// request to Bun's own resolution: no live table holds the owner key's query any more, the base is not a string, or
-// the specifier is empty.
+// request to Bun's own resolution: no live table holds the owner key's query any more, or the specifier is empty. A
+// base that is not a string is resolved, and its table asked, in the string form that Bun's own resolution gives it.
 JSC::JSValue resolveOwnedRequire(Zig::GlobalObject*, OwnedRequire&, JSC::JSValue specifier, JSC::JSValue from, std::optional<std::span<const BunString>> paths);
 
 JSC_DECLARE_HOST_FUNCTION(jsBunLoader_nativeOnlyResolveHook);

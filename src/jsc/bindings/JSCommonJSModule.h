@@ -95,8 +95,8 @@ public:
     /// Borrowed from the keyed reader only during its synchronous custom-extension call; nested calls restore it.
     const ResolvedFile* m_keyedReadFile { nullptr };
     // A load's CommonJS text of `m_keyedTextKey`, which an import's fetch (createCommonJSModule) or a `require`
-    // (evaluate) of the key gave the record: its body's `require` is the load's `table.require(key)` at each evaluation
-    // while the table `m_keyedTextTableId` is registered.
+    // (evaluate) of the key gave the record: its body's `require` is the load's `table.require(key, module)`, with this
+    // record as `module`, at each evaluation while the table `m_keyedTextTableId` is registered.
     uint64_t m_keyedTextTableId { 0 };
     WTF::String m_keyedTextKey;
     // The `namespace` of the `bun:loader` table's commonjs answer that filled or made this record (setCommonJSAnswer):
@@ -237,6 +237,10 @@ JSC::Structure* createCommonJSModuleStructure(
     Zig::GlobalObject* globalObject);
 
 bool evaluateCommonJSModuleOnce(JSC::VM&, Zig::GlobalObject*, JSCommonJSModule*, JSC::JSString* dirname, JSC::JSValue filename, JSC::JSValue require = {});
+// Bun's own `require` of `module`, as evaluateCommonJSModuleOnce gives it to a body that no table serves: bound to the
+// module, with its own bound `resolve`, so that it resolves from the module's `filename` at each call. It is not put on
+// the module.
+JSC::JSObject* nativeRequireOfModule(JSC::VM&, Zig::GlobalObject*, JSCommonJSModule*);
 
 JSC::JSValue beginCommonJSChild(JSC::VM&, JSC::JSValue child, JSC::JSValue parent);
 // The filename Bun's require resolves from, given `filename`, what a read of the parent's `filename` gave: the key,

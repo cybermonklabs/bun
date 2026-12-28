@@ -272,8 +272,6 @@ static JSValue ownedIdOfTarget(Zig::GlobalObject* globalObject, OwnedRequire& ow
 
 JSValue resolveOwnedRequire(Zig::GlobalObject* globalObject, OwnedRequire& owned, JSValue specifierValue, JSValue fromValue, RequirePaths paths)
 {
-    if (!fromValue.isString())
-        return {};
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto& tables = globalObject->m_loadTables;
@@ -285,12 +283,13 @@ JSValue resolveOwnedRequire(Zig::GlobalObject* globalObject, OwnedRequire& owned
     // Bun's own resolution refuses an empty id with its own error.
     if (specifier.isEmpty())
         return {};
-    String from = fromValue.toWTFString(globalObject);
-    RETURN_IF_EXCEPTION(scope, {});
 
+    // Taken before the base's conversion, whose user code can drop the load.
     owned.tableId = tableId;
     owned.table = tables.objectOfId(tableId);
     owned.queries = tables.queriesOfId(tableId);
+    String from = fromValue.toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
 
     String resolving = resolvingSpecifier(specifier);
     String user;
