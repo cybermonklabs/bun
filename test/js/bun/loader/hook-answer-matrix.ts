@@ -4647,6 +4647,7 @@ type ChildRun = {
   stackTraceLimit?: number;
   stackCompanion?: ChildRun;
   rsObservationStatus?: Record<string, unknown>[];
+  timing?: { start: number; end: number };
   launch?: {
     mode: "test-isolate" | "compiled-commonjs";
     argv: string[];
@@ -5075,6 +5076,7 @@ async function runChild(
   stackTraceLimit?: number,
   childEnv: Readonly<Record<string, string>> = {},
 ): Promise<ChildRun> {
+  const start = performance.now();
   using dir = harness().tempDir("hook-answer", files);
   const cwd = String(dir);
   const clean = (text: string) => text.replaceAll(cwd, "<dir>");
@@ -5103,7 +5105,7 @@ async function runChild(
       exitCode, signalCode: compiler.signalCode, producer };
     if (exitCode !== 0 || compiler.signalCode)
       return { record: null, exitCode, signalCode: compiler.signalCode, stderr: clean(stderr), stepLines: 0,
-        errorLines: [], launch: { mode: launch, argv: [], stdout: "", build } };
+        errorLines: [], launch: { mode: launch, argv: [], stdout: "", build }, timing: { start, end: performance.now() } };
     build.output = await compiledFileIdentity(join(cwd, "embedded-runner"), "<dir>/embedded-runner");
   }
   const argv = launch === "test-isolate"
@@ -5140,7 +5142,7 @@ async function runChild(
     ...(debug !== undefined ? { debug } : {}),
     ...(observedStackLimit !== undefined ? { stackTraceLimit: observedStackLimit } : {}),
     ...(launch === "script" ? {} : { launch: { mode: launch, argv: argv.map(clean), stdout: clean(stdout),
-      ...(build ? { build } : {}) } }) };
+      ...(build ? { build } : {}) } }), timing: { start, end: performance.now() } };
   if (stackTraceLimit === undefined)
     stackReruns.set(run, () =>
       runChild(exe, files, role, uninstrumented, flags, launch, FULL_STACK_TRACE_LIMIT, childEnv),
@@ -5368,12 +5370,14 @@ async function judgeRecorded(
   twinSelfCheck?: () => void,
 ) {
   await observeFullStacks(runs);
+  const start = performance.now();
   const { failure } = recordedFailure(runs, judgement, twinSelfCheck, {
     exactStack: exactStackCell(family, id),
     releaseDiagnosticsPassed: releaseDiagnosticsPassedFor(family, id),
   });
   const needsArchitect = matrixNeedsArchitect(family, id, runs);
-  writeCellRecords(family, id, { ...runs, verdict: { ...verdictOf(id, failure), ...(needsArchitect ? { needsArchitect } : {}) } });
+  writeCellRecords(family, id, { ...runs, verdict: { ...verdictOf(id, failure), ...(needsArchitect ? { needsArchitect } : {}),
+    judging: { start, end: performance.now() } } });
   if (failure) throw failure;
   if (!failure && needsArchitect)
     throw new Unequal("disposition", "needsArchitect", needsArchitect, "a complete native or contract oracle", "required");
@@ -10377,6 +10381,7 @@ function rsStop(observation, value, entry) {
   else console.log(JSON.stringify({ record: rel(record), debug: Bun.version.includes("debug") }));
   process.exit(0);
 }
+const entryIsHeldA = entry => !!S.A && entry === S.A;
 function observeRsCache(site, read, dependency = null) {
   const index = rsObservations.length;
   const key = rsRealm + ":" + index;
@@ -10389,6 +10394,8 @@ function observeRsCache(site, read, dependency = null) {
     else S.observedEntry = entry;
   }
   if (c.rsStopAt === key) { const entry = require.cache[id]; rsStop(observation, read(entry), entry); }
+  if (read === entryIsHeldA && !S.A &&
+    !rsObservations.some(earlier => ["capture-A", "capture-prior", "is"].includes(earlier.dependency))) return false;
   return rsMarker(key);
 }
 const observedIdentity = (name, fallback) => ({ $rsIdentity: name, realm: rsRealm, fallback });
@@ -10994,7 +11001,7 @@ async function consumedRequire(mode, lifetime = null) {
   hook(/\/r\.js$/, () => {
     calls++;
     stages.push({ at: "hook", call: calls, requiring: !!S.innerRequiring,
-      cacheIsA: observeRsCache("hook-" + calls, entry => !!S.A && entry === S.A, "A") });
+      cacheIsA: observeRsCache("hook-" + calls, entryIsHeldA, "A") });
     if (nestedNew) {
       stages.push({ at: "nested-New-hook-threw" });
       throw new Error("consumed New hook");
@@ -11153,7 +11160,7 @@ async function consumedRequire(mode, lifetime = null) {
   S.extra.requireReturned = {
     evaluations: globalThis.evaluations,
     cacheAbsent: !(id in require.cache),
-    cacheIsA: observeRsCache("require-returned", entry => !!S.A && entry === S.A, "A"),
+    cacheIsA: observeRsCache("require-returned", entryIsHeldA, "A"),
   };
   if (pendingClaim) {
     S.extra.synchronous = S.inner;
@@ -14760,6 +14767,7 @@ export function oracleCatalog() {
     },
     rsObservation: {
       raw: "cache observations are membership-plus-prefix markers; observer.<role>.stop.<realm>:<index> supplies the terminal read",
+      unheldA: "a hook or require-returned read of whether the entry is A, reached while S.A is null and before any capture-A, capture-prior or is observation of its realm, is false in every child of that role and records false with no stop",
       operands: "one live module read only during require of the exact key, only for an original fixture operand, null is a harness fault; body-supplied modules stay the source where available",
       identity: "one earlier read per whole-program identity child; every other compared field and later stop value must equal that role's no-read main run",
       prior: "a prior-identity child of the pre-later stop prefix has one earlier prior read and one terminal read; all other prefix fields equal the plain stop, whose prefix equals main",
