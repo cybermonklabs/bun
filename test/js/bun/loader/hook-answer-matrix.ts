@@ -12976,9 +12976,27 @@ function rsTakeOverrides(cell: RsCell): Record<string, unknown> | undefined {
   want.identity = identity;
   return want;
 }
+const RS_HELD_IMPORT_R1 = ["carrier/consumed/remove-in-default/object", "carrier/consumed/replace-in-default/object"];
+const RS_HELD_IMPORT_R1_RULE =
+  "68d1bf7d row 2 with R1 on top at a key that a load made (522683c4), and the load's own record of a require target that a user hook's answer filled at a made key (1317f5f5, d83acc2e option A): the table's resolve made r.js's key, the require's hook answers an object with __esModule and a default, which fills A, so A is the load's own record. The import that its own hook held settles with A, so its default is A's exports, the require's value and the entry's exports; in remove-in-default the later import takes A too, while in replace-in-default the key's entry is the replacement root's, which the twin's later import also takes. Every other field is the twin's.";
+function rsHeldImportR1(cell: RsCell): Record<string, unknown> | undefined {
+  const name = cell.named ?? "";
+  if (!RS_HELD_IMPORT_R1.includes(name)) return undefined;
+  const ns = {
+    namespace: [
+      ["acquired", true],
+      ["default", { json: { acquired: true } }],
+    ],
+  };
+  return {
+    request: { value: { namespace: [["ns", ns]] } },
+    ...(name.includes("/remove-in-") ? { importedAgain: { value: ns } } : {}),
+    identity: { "default~req": true, "default~A:exports": true, "default~entry:exports": true },
+  };
+}
 function rsTakeWant(cell: RsCell, native: Record<string, unknown>) {
   const want = rsPlain(cell, native);
-  const overrides = rsTakeOverrides(cell);
+  const overrides = rsTakeOverrides(cell) ?? rsHeldImportR1(cell);
   if (!overrides) return want;
   return { ...want, ...overrides, identity: {
     ...want.identity as Record<string, unknown>, ...overrides.identity as Record<string, unknown>,
@@ -14013,6 +14031,7 @@ export function oracleCatalog() {
     const pending = !!rsOraclePending(cell, {}, {});
     const carrier = !cell.nullLoad && !!rsCarrierWant(cell);
     const takes = !cell.nullLoad && !!rsTakeOverrides(cell);
+    const heldR1 = !cell.nullLoad && !!rsHeldImportR1(cell);
     const worker = name === "carrier/worker-terminated-mid-import" || name === "carrier/never-settles-realm-teardown" ||
       lifecycle === "worker";
     const newFixture = !!RS_CATALOG_NEW[name] || name.startsWith("carrier/persistent-provider-") ||
@@ -14130,25 +14149,34 @@ export function oracleCatalog() {
           );
         }
       }
-    } else if (takes) {
-      const overrides = rsTakeOverrides(cell)!;
+    } else if (takes || heldR1) {
+      const overrides = (rsTakeOverrides(cell) ?? rsHeldImportR1(cell))!;
+      const reason = takes
+        ? "Nonqualifying take: outer answer stays outside cached A; require-side A remains."
+        : RS_HELD_IMPORT_R1_RULE;
       for (const field of RS_CATALOG_NATIVE_FIELDS) {
         if (field === "identity") {
           for (const [pair, value] of Object.entries(overrides.identity as Record<string, unknown>)) {
-            rule(`identity.${pair}`, "contract-literal", "Nonqualifying take: outer answer stays outside cached A; require-side A remains.", value);
+            rule(`identity.${pair}`, "contract-literal", reason, value);
             rsCatalogSet(expectedRecord, `identity.${pair}`, value);
           }
           rule("identity", "native-twin", nativeReason);
         } else if (field in overrides) {
-          rule(field, "contract-literal", "Nonqualifying take: outer answer stays outside cached A; require-side A remains.", overrides[field]);
+          rule(field, "contract-literal", reason, overrides[field]);
           expectedRecord[field] = overrides[field];
         } else rule(field, "native-twin", nativeReason);
       }
       rule("tableCalls", "excluded-unmatched-stage", "rsTableContract: per-key consecutive load text numbers; no native table.");
-      const loads = [1, 2].map(text => ({ key: `<dir>/r.js?${Q}`, text, user: null }));
-      rule("derived.rLoads", "contract-literal",
-        "Derived view: raw tableCalls with fn=load and key r.js, keeping key/text/user; both nonqualifying take loads, not a carrier mark.", loads);
-      rsCatalogSet(expectedRecord, "derived.rLoads", loads);
+      if (takes) {
+        const loads = [1, 2].map(text => ({ key: `<dir>/r.js?${Q}`, text, user: null }));
+        rule(
+          "derived.rLoads",
+          "contract-literal",
+          "Derived view: raw tableCalls with fn=load and key r.js, keeping key/text/user; both nonqualifying take loads, not a carrier mark.",
+          loads,
+        );
+        rsCatalogSet(expectedRecord, "derived.rLoads", loads);
+      }
     } else {
       for (const field of RS_CATALOG_NATIVE_FIELDS) rule(field, "native-twin", nativeReason);
       rule("tableCalls", "excluded-unmatched-stage", "rsTableContract: per-key consecutive load text numbers; no native table.");
