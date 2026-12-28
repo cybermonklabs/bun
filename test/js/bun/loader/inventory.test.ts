@@ -1245,19 +1245,18 @@ const rows: Record<string, readonly Case[]> = {
   ],
 };
 
-function words(text: string): string[] {
-  return text
+/**
+ * The text's words joined by spaces, with a space at each end. No word holds a space, so a term's words appear in a
+ * name as a run exactly when the name's run includes the term's. The suite also runs under a debug build's
+ * JavaScriptCore, where a JavaScript loop over the words of every name and term outlasts the cell's timeout.
+ */
+function wordRun(text: string): string {
+  const words = text
     .toLowerCase()
     .split(/[^a-z0-9#@.$_?-]+/)
     .map(word => word.replace(/\.+$/, ""))
     .filter(word => word.length > 0);
-}
-
-function holds(name: readonly string[], term: readonly string[]): boolean {
-  for (let start = 0; start + term.length <= name.length; start++) {
-    if (term.every((word, i) => name[start + i] === word)) return true;
-  }
-  return false;
+  return ` ${words.join(" ")} `;
 }
 
 const fileOf = (capability: string) => `${capability}.test.ts`;
@@ -1268,15 +1267,15 @@ function unescapeXml(text: string): string {
   );
 }
 
-let listing: Promise<Map<string, string[][]>> | undefined;
+let listing: Promise<Map<string, string[]>> | undefined;
 
 /**
- * The full name of every test that each capability file here registers, as words, read from the JUnit
+ * The full name of every test that each capability file here registers, as a word run, read from the JUnit
  * report of a child `bun test` whose name filter matches no test, so that no test body runs.
  */
-function listTests(): Promise<Map<string, string[][]>> {
+function listTests(): Promise<Map<string, string[]>> {
   return (listing ??= (async () => {
-    const names = new Map<string, string[][]>();
+    const names = new Map<string, string[]>();
     const files = Object.keys(rows)
       .map(fileOf)
       .filter(file => existsSync(join(import.meta.dir, file)));
@@ -1307,7 +1306,7 @@ function listTests(): Promise<Map<string, string[][]>> {
       // JUnit's classname lists the describe blocks innermost first.
       const scopes = classname ? classname.split(" > ").toReversed() : [];
       const list = names.get(file) ?? [];
-      list.push(words([...scopes, name].join(" ")));
+      list.push(wordRun([...scopes, name].join(" ")));
       names.set(file, list);
     }
     return names;
@@ -1322,7 +1321,10 @@ for (const [capability, cases] of Object.entries(rows)) {
     expect(existsSync(join(import.meta.dir, file)), `${file} does not exist`).toBe(true);
     const names = (await listTests()).get(file) ?? [];
     const missing = cases
-      .filter(terms => !names.some(name => terms.every(term => holds(name, words(term)))))
+      .filter(terms => {
+        const runs = terms.map(wordRun);
+        return !names.some(name => runs.every(run => name.includes(run)));
+      })
       .map(terms => terms.join(" + "));
     expect(missing).toEqual([]);
   });
