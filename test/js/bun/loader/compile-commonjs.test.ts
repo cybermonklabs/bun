@@ -70,7 +70,8 @@ export function view(value, file) {
 }
 
 // A load table that records every call it receives. load passes the user's decision on unchanged, as
-// the loader does; builtin answers from options.owned, the owned lines of each text number, or false.
+// the loader does; builtin answers from options.owned, the owned lines of each text number, or false; require answers
+// options.require(key, module) where given.
 export function recordingTable(loader, options = {}) {
   const calls = [];
   const requires = new Map();
@@ -86,8 +87,9 @@ export function recordingTable(loader, options = {}) {
       calls.push({ fn: "load", key: k, user: view(user), text });
       return user;
     },
-    require(k) {
+    require(k, module) {
       calls.push({ fn: "require", key: k });
+      if (options.require) return options.require(k, module);
       let fn = requires.get(k);
       if (!fn) {
         const real = createRequire(k.slice(0, k.indexOf("?")));
@@ -858,6 +860,76 @@ extra = {
     expect(result.cap.keyOf).toEqual([{ fn: "keyOf", path: (result.cap.key as string).replace("body.js?omp-context=1", "outside.mjs") }]);
     expect(result.cap.compiled).toEqual([]);
     expect(result.cap.load).toBe(0);
+  });
+
+  const MODULE_REQUIRE = `require: (k, module) => (module ? loader.nativeRequireOf(module) : Module.createRequire(k.slice(0, k.indexOf("?"))))`;
+  const SUB_DEPS = { "dep.cjs": `module.exports = "dir";\n`, "sub/dep.cjs": `module.exports = "sub";\n` };
+
+  test("a handler that sets module.filename before it calls the saved original: the body's require resolves from that filename, as the twin's does, through a table answer on the record that Bun passes", async () => {
+    const handler = String.raw`
+const own = Module._extensions[".js"];
+function handler(module, filename) {
+  globalThis.__seen.push({ thisIsModule: this === module, filename });
+  module.filename = h.at("sub/x.cjs");
+  return own.call(this, module, filename);
+}
+Module._extensions[".js"] = handler;
+`;
+    const { cap, twin } = handlerCase({ file: "body.js", handler, table: `{ ${MODULE_REQUIRE} }` });
+    const result = await run(
+      { "body.js": `module.exports = { dep: require("./dep.cjs") };\n`, ...SUB_DEPS },
+      cap,
+      twin,
+    );
+    expect(result.twin.result).toEqual({ value: { dep: "sub" } });
+    expect(result.cap.result).toEqual(result.twin.result);
+    expect(result.cap.seen).toEqual(result.twin.seen);
+  });
+
+  test("a handler that sets module.filename and then calls module._compile: the body's require resolves from that filename, as the twin's does, through a table answer on the record that Bun passes", async () => {
+    const handler = String.raw`
+function handler(module, filename) {
+  globalThis.__seen.push({ thisIsModule: this === module, filename });
+  module.filename = h.at("sub/x.cjs");
+  module._compile(h.read(filename), filename);
+}
+Module._extensions[".js"] = handler;
+`;
+    const { cap, twin } = handlerCase({ file: "body.js", handler, table: `{ ${MODULE_REQUIRE} }` });
+    const result = await run(
+      { "body.js": `module.exports = { dep: require("./dep.cjs") };\n`, ...SUB_DEPS },
+      cap,
+      twin,
+    );
+    expect(result.twin.result).toEqual({ value: { dep: "sub" } });
+    expect(result.cap.result).toEqual(result.twin.result);
+    expect(result.cap.seen).toEqual(result.twin.seen);
+    expect(result.cap.compiled).toEqual([
+      {
+        fn: "compiled",
+        key: result.cap.key,
+        text: 1,
+        source: `module.exports = { dep: require("./dep.cjs") };\n`,
+        reach: ["compile"],
+      },
+    ]);
+  });
+
+  test("a handler that calls the saved original with a graph file in another directory: that file's require resolves from the record's own filename, as the twin's does, through a table answer on the record that Bun passes", async () => {
+    const table = `{ keyOf: path => (path === h.at("sub/other.js") ? h.key("sub/other.js") : null), ${MODULE_REQUIRE} }`;
+    const files = {
+      "body.js": `module.exports = "body";\n`,
+      "sub/other.js": `module.exports = { dep: require("./dep.cjs") };\n`,
+      ...SUB_DEPS,
+    };
+    const { cap, twin } = handlerCase({ file: "body.js", handler: redirect("sub/other.js"), table });
+    const result = await run(files, cap, twin);
+    expect(result.twin.result).toEqual({ value: { dep: "dir" } });
+    expect(result.cap.result).toEqual(result.twin.result);
+    expect(result.cap.seen).toEqual(result.twin.seen);
+    expect(result.cap.keyOf).toEqual([
+      { fn: "keyOf", path: (result.cap.key as string).replace("body.js?omp-context=1", "sub/other.js") },
+    ]);
   });
 
   test("the record as this of each handler: a user handler that wraps another user handler that calls the saved original", async () => {

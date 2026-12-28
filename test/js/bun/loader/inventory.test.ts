@@ -464,6 +464,35 @@ const rows: Record<string, readonly Case[]> = {
     ]),
     ["a compiled callback that requires the key of an import's CommonJS text gets the record that the text made"],
     ["the stack comparison leaves out only the harness's frames", "a caller frame that differs still differs"],
+    ...[
+      ["a user's module.filename assignment wins", "through a table answer on the module that Bun passes"],
+      ["an owned require on the module that Bun passes gets the load's record", "whose body runs once"],
+      ["after its load is dropped", "a plain table for the key's path is not asked"],
+      ["an owned require on the module that Bun passes, with no assignment", "names the key"],
+      ["an import of a CommonJS body", "through a table answer on the module that Bun passes"],
+    ].map(terms => ["a served CommonJS module's names", ...terms]),
+    ...["relative", "bare", "ownNumber", "ownUndefined", "fileUrl"].map(name => [
+      "an owned require after module.filename = x",
+      name,
+      "the owner's table is asked with that string",
+    ]),
+    [
+      "an owned require after module.filename = x",
+      "an own module.filename object whose toString drops the load",
+      "the require's result, stderr and exit code are the twin's",
+    ],
+    [
+      "nativeRequireOf",
+      "resolves as the module's own require",
+      "throws a TypeError for a value that is not a CommonJS module",
+    ],
+    [
+      "makeModuleOfKey",
+      "a given parent is kept",
+      "a key that no live load holds throws a TypeError",
+      "a key that is not a string throws a TypeError without being converted",
+    ],
+    ["makeModuleOfKey", "Bun.ModuleGraph", "none with no module parent, also made in graph.run"],
   ],
   "load-require": [
     ["free require"],
@@ -654,6 +683,9 @@ const rows: Record<string, readonly Case[]> = {
     ["makeModuleRecord", "parent"],
     ["delete require.cache"],
     ["onResolve", "namespace bun"],
+    ["a handler that sets module.filename before it calls the saved original", "the record that Bun passes"],
+    ["a graph file in another directory", "the record's own filename", "the record that Bun passes"],
+    ["a handler that sets module.filename and then calls module._compile", "the record that Bun passes"],
   ],
   "module-wrapper": crossed(
     ["no assignment", "a user pair", "own pair written back", "second user pair"],

@@ -622,7 +622,7 @@ describe("@types/bun integration test", () => {
 
   // Runs on debug builds too, same as the Bun.mmap block above.
   describe("bun:loader", () => {
-    test("BunLoaderName, nativeOnlyResolveHook, ownHook, requireWithOwner, runText and the tables' resolve mode and site check as declared", async () => {
+    test("BunLoaderName, nativeOnlyResolveHook, ownHook, requireWithOwner, runText, nativeRequireOf, makeModuleOfKey and the tables' resolve mode, site and require check as declared", async () => {
       const checkDir = join(TEMP_DIR, "bun-loader-check");
       const tsconfig = structuredClone(sourceTsconfig);
       tsconfig.include = ["bun-loader.ts"];
@@ -630,7 +630,7 @@ describe("@types/bun integration test", () => {
       await mkdir(checkDir, { recursive: true });
       await makeTree(checkDir, {
         "tsconfig.json": JSON.stringify(tsconfig, null, 2),
-        "bun-loader.ts": `import { bodyThrew, capabilities, nativeOnlyResolveHook, ownHook, requireWithOwner, requireStep, runText, type OwnedLoad, type OwnedStep, type BunLoaderName, type ImportSite, type LoadTable, type PlainTable, type TableAnswer } from "bun:loader";
+        "bun-loader.ts": `import { bodyThrew, capabilities, makeModuleOfKey, nativeOnlyResolveHook, nativeRequireOf, ownHook, requireWithOwner, requireStep, runText, type OwnedLoad, type OwnedStep, type BunLoaderName, type ImportSite, type LoadTable, type PlainTable, type TableAnswer } from "bun:loader";
            import type { OnResolveArgs } from "bun";
            import { createRequire } from "node:module";
 
@@ -774,6 +774,18 @@ describe("@types/bun integration test", () => {
            const named: TableAnswer = { loader: "commonjs", exports: () => 1, namespace: { default: 1 } };
            // @ts-expect-error - a commonjs answer's namespace is a names object
            const numbered: TableAnswer = { loader: "commonjs", exports: 1, namespace: 42 };
+           const onModule: LoadTable = { ...loadTable, require: (key, module) => (module ? nativeRequireOf(module) : createRequire(key)) };
+           onModule.require("/project/entry.mjs?owner=one", {} as NodeJS.Module);
+           onModule.require("/project/entry.mjs?owner=one");
+           // @ts-expect-error - require is given the body's module, not its filename
+           onModule.require("/project/entry.mjs?owner=one", "/project/entry.mjs");
+           const made: NodeJS.Module = makeModuleOfKey("/project/entry.mjs?owner=one");
+           makeModuleOfKey("/project/entry.mjs?owner=one", made);
+           requireWithOwner("/project/entry.mjs?owner=one", nativeRequireOf(made), "./dep.mjs", loadKey);
+           // @ts-expect-error - nativeRequireOf takes a module object
+           nativeRequireOf("/project/entry.mjs");
+           // @ts-expect-error - makeModuleOfKey's parent is a module object
+           makeModuleOfKey("/project/entry.mjs?owner=one", "/project/entry.mjs");
            const plainTable: PlainTable = {
              paths: new Set(["/project/plain.mjs"]),
              load: () => null,

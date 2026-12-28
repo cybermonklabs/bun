@@ -45,6 +45,20 @@ export function ownedCommonJS(L) {
       };
     });
 }
+/**
+ * A table's require answer built on Bun's own require of the CommonJS body's module, which Bun passes as the second
+ * argument (loader.d.ts LoadTable.require), or on createRequire of the key's path where it passes none; with owned, an
+ * owned require of the key over it. L is bun:loader, which the twin has not.
+ */
+export function answerOnModule(L, owned = false) {
+  const loadKey = key => {
+    throw new Error("loadKey " + key);
+  };
+  return (key, module) => {
+    const base = module ? L.nativeRequireOf(module) : createRequire(plainOf(key));
+    return owned ? (id, ...rest) => L.requireWithOwner(key, base, id, loadKey, ...rest) : base;
+  };
+}
 export function rel(value) {
   return JSON.parse(JSON.stringify(value ?? null, (_, v) => (typeof v === "string" ? v.replaceAll(dir, "<dir>") : v)));
 }
@@ -7444,26 +7458,37 @@ if (globalThis.assign) {
 }
 out.nested = at(() => require("./dep.cjs").from);
 out.resolved = at(() => require.resolve("./dep.cjs"));
+out.paths = at(() => require.resolve.paths("./dep.cjs"));
 out.moduleRequire = at(() => module.require("./dep.cjs").from);
 out.resolveFilename = at(() => Module._resolveFilename("./dep.cjs", module));
 out.missing = at(() => require("./missing.cjs"));
 module.exports = out;
 `;
-  async function served(assign: boolean) {
+  async function served(assign: boolean, answer: "plain" | "module" | "owned" | "dropped" = "plain") {
+    const table = {
+      plain: "makeTable()",
+      module: "{ ...makeTable(), require: answerOnModule(L) }",
+      owned: "{ ...makeTable(), require: answerOnModule(L, true) }",
+      dropped: "makeTable()",
+    }[answer];
+    const dropped = `
+      drop();
+      L.setPlainTable({ paths: new Set([plain]), resolve: (specifier, referrer) => (plainResolves.push({ specifier, referrer }), null), load: () => null });`;
     const script = (cap: boolean) => `
       import { createRequire } from "node:module";
-      import { callsOf, makeTable, report } from "./observe.mjs";
-      ${cap ? 'import { registerLoad, runText } from "bun:loader";' : ""}
+      import { answerOnModule, callsOf, makeTable, report } from "./observe.mjs";
+      ${cap ? 'import * as L from "bun:loader";' : ""}
       const require = createRequire(import.meta.url);
       const plain = import.meta.dir + "/body.cjs";
       const onResolve = [];
+      const plainResolves = [];
       Bun.plugin({ name: "importers", setup(build) {
         build.onResolve({ filter: /(dep|missing)\\.cjs$/ }, args => { onResolve.push({ path: args.path, importer: args.importer }); });
       } });
       globalThis.assign = ${assign ? 'import.meta.dir + "/sub/x.cjs"' : "null"};
-      ${cap ? `registerLoad(makeTable());\n      runText(plain + "?${Q}", 1);` : ""}
+      ${cap ? `const drop = L.registerLoad(${table});\n      L.runText(plain + "?${Q}", 1);${answer === "dropped" ? dropped : ""}` : ""}
       const value = require(plain${cap ? ` + "?${Q}"` : ""});
-      report({ value, onResolve${cap ? ', resolves: callsOf("resolve").map(({ specifier, referrer }) => ({ specifier, referrer }))' : ""} });
+      report({ value, onResolve${cap ? ', resolves: callsOf("resolve").map(({ specifier, referrer }) => ({ specifier, referrer }))' : ""}${cap && answer === "dropped" ? ", plainResolves" : ""} });
     `;
     return pair({
       "body.cjs": body,
@@ -7510,15 +7535,123 @@ module.exports = out;
     });
   });
 
-  test("a user's module.filename assignment wins: the getter gives it, and the body's requires resolve from it, as the twin's do", async () => {
-    const result = await served(true);
+  test("a user's module.filename assignment wins: the getter gives it, and the body's requires resolve from it, as the twin's do, through a table answer on the module that Bun passes", async () => {
+    const result = await served(true, "module");
     const twin = result.twin();
     expect(twin.record.value).toMatchObject({
       assigned: "<dir>/sub/x.cjs",
       nested: "sub",
       resolved: "<dir>/sub/dep.cjs",
+      paths: ["<dir>/sub"],
     });
     expect(result.cap().record).toEqual({ ...twin.record, resolves: [] });
+  });
+
+  test("after module.filename = <dir>/x.cjs, an owned require on the module that Bun passes gets the load's record of a file that the load holds, whose body runs once, as the twin's require does", async () => {
+    const body = `module.filename = __dirname + "/x.cjs";
+module.exports = { dep: require("./dep.cjs"), viaModule: module.require("./dep.cjs") };
+`;
+    const script = (cap: boolean) => `
+      import { createRequire } from "node:module";
+      import { answerOnModule, callsOf, makeTable, report } from "./observe.mjs";
+      ${cap ? 'import * as L from "bun:loader";' : ""}
+      const require = createRequire(import.meta.url);
+      const suffix = ${cap ? `"?${Q}"` : '""'};
+      const depId = import.meta.dir + "/dep.cjs" + suffix;
+      const onResolve = [];
+      Bun.plugin({ name: "importers", setup(build) {
+        build.onResolve({ filter: /^\\.\\/dep\\.cjs$/ }, args => { onResolve.push({ path: args.path, importer: args.importer }); });
+      } });
+      ${cap ? `L.registerLoad({ ...makeTable({ resolve: specifier => (specifier === "./dep.cjs" ? { key: depId } : null) }), require: answerOnModule(L, true) });` : ""}
+      const first = require(depId);
+      const value = require(import.meta.dir + "/body.cjs" + suffix);
+      report({ same: value.dep === first && value.viaModule === first, bodies: globalThis.depBodies, onResolve${cap ? ', resolves: callsOf("resolve").map(({ specifier, referrer }) => ({ specifier, referrer }))' : ""} });
+    `;
+    const result = await pair({
+      "body.cjs": body,
+      "dep.cjs": 'globalThis.depBodies = (globalThis.depBodies ?? 0) + 1;\nmodule.exports = { from: "dir" };\n',
+      "twin.mjs": script(false),
+      "cap.mjs": script(true),
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({
+      same: true,
+      bodies: 1,
+      onResolve: [
+        { path: "./dep.cjs", importer: "<dir>/x.cjs" },
+        { path: "./dep.cjs", importer: "<dir>/x.cjs" },
+      ],
+    });
+    const asked = { specifier: "./dep.cjs", referrer: "<dir>/x.cjs" };
+    expect(result.cap().record).toEqual({ ...twin.record, resolves: [asked, asked] });
+  });
+
+  test("after its load is dropped, Bun's own require of a body under the key resolves from the key, as the twin's from its path, and a plain table for the key's path is not asked", async () => {
+    const result = await served(false, "dropped");
+    const twin = result.twin();
+    const cap = result.cap();
+    const pick = (value: Rec) => ({
+      nested: value.nested,
+      resolved: value.resolved,
+      moduleRequire: value.moduleRequire,
+      resolveFilename: value.resolveFilename,
+    });
+    expect(pick(twin.record.value as Rec)).toMatchObject({
+      nested: "dir",
+      resolved: "<dir>/dep.cjs",
+      moduleRequire: "dir",
+    });
+    expect({
+      ...pick(cap.record.value as Rec),
+      onResolve: cap.record.onResolve,
+      plainResolves: cap.record.plainResolves,
+    }).toEqual({
+      ...pick(twin.record.value as Rec),
+      onResolve: twin.record.onResolve,
+      plainResolves: [],
+    });
+  });
+
+  test("an owned require on the module that Bun passes, with no assignment, names the key in a missing file's referrer, require stack and Require stack line, where the twin names its path", async () => {
+    const result = await served(false, "owned");
+    const key = `<dir>/body.cjs?${Q}`;
+    const twinMissing = (result.twin().record.value as Rec).missing as Rec;
+    const capMissing = (result.cap().record.value as Rec).missing as { error: Rec };
+    expect(twinMissing).toMatchObject({ error: { name: "ResolveMessage", referrer: "<dir>/body.cjs" } });
+    expect(capMissing.error.referrer).toBe(key);
+    expect((capMissing.error.requireStack as string[])[0]).toBe(key);
+    expect((capMissing.error.message as string).split("\n")).toContain(`- ${key}`);
+    expect(unkeyed(capMissing)).toEqual(twinMissing);
+  });
+
+  test("an import of a CommonJS body under a key that runText recorded: after module.filename = <dir>/sub/x.cjs, its require resolves from it, as the twin's does, through a table answer on the module that Bun passes", async () => {
+    const body = `module.filename = __dirname + "/sub/x.cjs";\nmodule.exports = { from: require("./dep.cjs").from };\n`;
+    const script = (cap: boolean) => `
+      import { answerOnModule, makeTable, report } from "./observe.mjs";
+      ${cap ? 'import * as L from "bun:loader";' : ""}
+      const id = import.meta.dir + "/body.cjs"${cap ? ` + "?${Q}"` : ""};
+      const asked = [];
+      ${
+        cap
+          ? `const answer = answerOnModule(L);
+      L.registerLoad({ ...makeTable(), require: (key, module) => (asked.push({ key, module: module === undefined ? null : module.id }), answer(key, module)) });
+      L.runText(id, 1);`
+          : ""
+      }
+      const { from } = (await import(id)).default;
+      report({ from${cap ? ", asked" : ""} });
+    `;
+    const result = await pair({
+      "body.cjs": body,
+      "dep.cjs": 'module.exports = { from: "dir" };\n',
+      "sub/dep.cjs": 'module.exports = { from: "sub" };\n',
+      "twin.mjs": script(false),
+      "cap.mjs": script(true),
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({ from: "sub" });
+    const key = `<dir>/body.cjs?${Q}`;
+    expect(result.cap().record).toEqual({ ...twin.record, asked: [{ key, module: key }] });
   });
 
   test("a user's module.filename assignment of the module's own key wins over the key's path", async () => {
@@ -7748,6 +7881,282 @@ module.exports = out;
       record: twin.record,
       stderr: "",
       exitCode: 0,
+    });
+  });
+});
+
+describe.concurrent("an owned require after module.filename = x", () => {
+  const body = `const at = f => {
+  try {
+    return f();
+  } catch (e) {
+    return { error: { name: e?.name ?? null, code: e?.code ?? null, message: String(e?.message), referrer: e?.referrer ?? null,
+      requireStack: e?.requireStack ?? null } };
+  }
+};
+const cases = {
+  relative: ["set", "sub/x.cjs"],
+  bare: ["set", "foo"],
+  ownNumber: ["own", 42],
+  ownUndefined: ["own", undefined],
+  fileUrl: ["set", "file://" + __dirname + "/sub/x.cjs"],
+};
+const out = {};
+for (const [name, [how, value]] of Object.entries(cases)) {
+  if (how === "own") Object.defineProperty(module, "filename", { value, configurable: true, writable: true });
+  else module.filename = value;
+  const importers = onResolve.length;
+  const resolves = tableResolves.length;
+  const dep = at(() => require("./dep.cjs").from);
+  const missing = at(() => require("./missing.cjs"));
+  out[name] = { dep, missing, importers: onResolve.slice(importers), resolves: tableResolves.slice(resolves) };
+  if (how === "own") delete module.filename;
+}
+module.exports = out;
+`;
+  const script = (cap: boolean) => `
+    import { createRequire } from "node:module";
+    import { answerOnModule, makeTable, report } from "./observe.mjs";
+    ${cap ? 'import * as L from "bun:loader";' : ""}
+    const require = createRequire(import.meta.url);
+    const id = import.meta.dir + "/body.cjs"${cap ? ` + "?${Q}"` : ""};
+    globalThis.onResolve = [];
+    globalThis.tableResolves = [];
+    Bun.plugin({ name: "importers", setup(build) {
+      build.onResolve({ filter: /^\\.\\/(dep|missing)\\.cjs$/ }, args => { onResolve.push({ path: args.path, importer: args.importer }); });
+    } });
+    ${cap ? `L.registerLoad({ ...makeTable({ resolve: (specifier, referrer) => (tableResolves.push({ specifier, referrer }), null) }), require: answerOnModule(L, true) });\n    L.runText(id, 1);` : ""}
+    process.chdir(import.meta.dir + "/cwd");
+    report({ value: require(id) });
+  `;
+  const shared = once(() =>
+    pair({
+      "body.cjs": body,
+      "dep.cjs": 'module.exports = { from: "dir" };\n',
+      "sub/dep.cjs": 'module.exports = { from: "sub" };\n',
+      "cwd/dep.cjs": 'module.exports = { from: "cwd" };\n',
+      "twin.mjs": script(false),
+      "cap.mjs": script(true),
+    }),
+  );
+
+  test.each([
+    ["relative", "sub/x.cjs", "cwd"],
+    ["bare", "foo", "cwd"],
+    ["ownNumber", "42", "cwd"],
+    ["ownUndefined", "undefined", "cwd"],
+    ["fileUrl", "file://<dir>/sub/x.cjs", "sub"],
+  ])(
+    "%s: after module.filename = %s, the dependency, the importer, the referrer and the require stack are the twin's, and the owner's table is asked with that string",
+    async (name, referrer, dep) => {
+      const result = await shared();
+      const twin = (result.twin().record.value as Rec)[name] as Rec;
+      expect(twin).toMatchObject({ dep, resolves: [] });
+      expect((result.cap().record.value as Rec)[name]).toEqual({
+        ...twin,
+        resolves: [
+          { specifier: "./dep.cjs", referrer },
+          { specifier: "./missing.cjs", referrer },
+        ],
+      });
+    },
+  );
+
+  test("an own module.filename object whose toString drops the load: the require's result, stderr and exit code are the twin's, and the owner's table, taken before that conversion, is asked with the string", async () => {
+    const body = `const at = f => {
+  try {
+    return f();
+  } catch (e) {
+    return { error: { name: e?.name ?? null, message: String(e?.message) } };
+  }
+};
+Object.defineProperty(module, "filename", {
+  value: { toString: () => (globalThis.drop(), __dirname + "/sub/x.cjs") },
+  configurable: true,
+  writable: true,
+});
+module.exports = { dep: at(() => require("./dep.cjs").from), importers: onResolve };
+`;
+    const script = (cap: boolean) => `
+      import { createRequire } from "node:module";
+      import { answerOnModule, makeTable, report } from "./observe.mjs";
+      ${cap ? 'import * as L from "bun:loader";' : ""}
+      const require = createRequire(import.meta.url);
+      const id = import.meta.dir + "/body.cjs"${cap ? ` + "?${Q}"` : ""};
+      globalThis.onResolve = [];
+      const tableResolves = [];
+      Bun.plugin({ name: "importers", setup(build) {
+        build.onResolve({ filter: /^\\.\\/dep\\.cjs$/ }, args => { onResolve.push({ path: args.path, importer: args.importer }); });
+      } });
+      globalThis.drop = ${cap ? `L.registerLoad({ ...makeTable({ resolve: (specifier, referrer) => (tableResolves.push({ specifier, referrer }), null) }), require: answerOnModule(L, true) });\n      L.runText(id, 1)` : "() => {}"};
+      report({ value: require(id)${cap ? ", tableResolves" : ""} });
+    `;
+    const result = await pair({
+      "body.cjs": body,
+      "dep.cjs": 'module.exports = { from: "dir" };\n',
+      "sub/dep.cjs": 'module.exports = { from: "sub" };\n',
+      "twin.mjs": script(false),
+      "cap.mjs": script(true),
+    });
+    const twin = result.twin();
+    expect(twin.record).toEqual({
+      value: { dep: "sub", importers: [{ path: "./dep.cjs", importer: "<dir>/sub/x.cjs" }] },
+    });
+    const cap = result.cap();
+    expect({ record: cap.record, stderr: cap.stderr, exitCode: cap.exitCode }).toEqual({
+      record: { ...twin.record, tableResolves: [{ specifier: "./dep.cjs", referrer: "<dir>/sub/x.cjs" }] },
+      stderr: twin.stderr,
+      exitCode: twin.exitCode,
+    });
+  });
+});
+
+describe.concurrent("nativeRequireOf", () => {
+  test("nativeRequireOf of a module that Bun's own require runs, with no table, resolves as the module's own require before and after module.filename = <dir>/sub/x.cjs, and throws a TypeError for a value that is not a CommonJS module", async () => {
+    const body = `const r = globalThis.requireOf ? globalThis.requireOf(module) : require;
+const look = () => ({ from: r("./dep.cjs").from, resolved: r.resolve("./dep.cjs"), paths: r.resolve.paths("./dep.cjs") });
+const before = look();
+module.filename = __dirname + "/sub/x.cjs";
+module.exports = { before, after: look(), installed: module.require === require };
+`;
+    const script = (cap: boolean) => `
+      import { createRequire } from "node:module";
+      import { report } from "./observe.mjs";
+      ${cap ? 'import * as L from "bun:loader";' : ""}
+      const require = createRequire(import.meta.url);
+      const attempt = f => {
+        try {
+          return { value: f() };
+        } catch (e) {
+          return { error: { name: e?.name ?? null, message: String(e?.message) } };
+        }
+      };
+      ${cap ? "globalThis.requireOf = module => L.nativeRequireOf(module);" : ""}
+      const value = attempt(() => require(import.meta.dir + "/body.cjs"));
+      report({ value${cap ? ", refused: [{}, undefined].map(v => attempt(() => L.nativeRequireOf(v)))" : ""} });
+    `;
+    const result = await pair({
+      "body.cjs": body,
+      "dep.cjs": 'module.exports = { from: "dir" };\n',
+      "sub/dep.cjs": 'module.exports = { from: "sub" };\n',
+      "twin.mjs": script(false),
+      "cap.mjs": script(true),
+    });
+    const twin = result.twin();
+    expect(twin.record).toMatchObject({
+      value: {
+        value: {
+          before: { from: "dir", resolved: "<dir>/dep.cjs" },
+          after: { from: "sub", resolved: "<dir>/sub/dep.cjs" },
+          installed: true,
+        },
+      },
+    });
+    const refusal = { error: { name: "TypeError", message: "nativeRequireOf expects a CommonJS module" } };
+    expect(result.cap().record).toEqual({ ...twin.record, refused: [refusal, refusal] });
+  });
+});
+
+// Expected values come from the module kinds that Bun makes: a graph means the bypass of requireWithOwner and the
+// graph's cache, as for a createRequire made in graph.run.
+describe.concurrent("makeModuleOfKey", () => {
+  const cap = String.raw`
+import Module, { createRequire } from "node:module";
+import { callsOf, makeTable, report } from "./observe.mjs";
+import * as L from "bun:loader";
+const require = createRequire(import.meta.url);
+const dir = import.meta.dir;
+const P = dir + "/body.cjs";
+const K = P + "?omp-context=1";
+const attempt = f => {
+  try {
+    return { value: f() };
+  } catch (e) {
+    return { error: { name: e?.name ?? null, message: String(e?.message) } };
+  }
+};
+L.registerLoad(makeTable());
+L.runText(K, 1);
+const parent = require("./parent.cjs");
+const made = attempt(() => {
+  const m = L.makeModuleOfKey(K);
+  const first = {
+    filename: m.filename,
+    id: m.id,
+    parent: m.parent === undefined ? "undefined" : m.parent === null ? null : "other",
+    loaded: m.loaded,
+    cached: K in require.cache,
+  };
+  m.filename = dir + "/sub/x.cjs";
+  return { ...first, assigned: m.filename, from: L.nativeRequireOf(m)("./dep.cjs").from };
+});
+const given = attempt(() => L.makeModuleOfKey(K, parent).parent === parent);
+const refused = attempt(() => L.makeModuleOfKey(dir + "/a.cjs?other=1"));
+let keyRead = false;
+const nonString = attempt(() => L.makeModuleOfKey({ toString: () => ((keyRead = true), K) }));
+const graph = new Bun.ModuleGraph();
+const loadKey = key => {
+  throw new Error("loadKey " + key);
+};
+const reach = (module, file) => {
+  const before = callsOf("resolve").length;
+  const got = attempt(() => L.requireWithOwner(K, L.nativeRequireOf(module), "./" + file, loadKey).from);
+  return { got, resolves: callsOf("resolve").length - before, host: (dir + "/" + file) in require.cache };
+};
+const graphModule = graph.run(() => new Module(P));
+const graphs = attempt(() => ({
+  noParentInRun: reach(graph.run(() => L.makeModuleOfKey(K)), "g1.cjs"),
+  graphParent: reach(L.makeModuleOfKey(K, graphModule), "g2.cjs"),
+  hostParentInRun: reach(graph.run(() => L.makeModuleOfKey(K, parent)), "g3.cjs"),
+}));
+report({ made, given, refused, nonString, keyRead, graphs });
+`;
+  const shared = once(async () => {
+    using dir = tempDir("keyed-load", {
+      "observe.mjs": observe,
+      "cap.mjs": cap,
+      "parent.cjs": "module.exports = module;\n",
+      "sub/dep.cjs": 'module.exports = { from: "sub" };\n',
+      ...Object.fromEntries(["g1", "g2", "g3"].map(name => [`${name}.cjs`, `module.exports = { from: "${name}" };\n`])),
+    });
+    return await run(String(dir), ["cap.mjs"]);
+  });
+
+  test("makeModuleOfKey of a key that a live load holds: module.filename is the key's path, module.id the key, module.parent undefined, not loaded and not in require.cache; an assignment moves module.filename and the base of its nativeRequireOf; a given parent is kept; a key that no live load holds throws a TypeError, and a key that is not a string throws a TypeError without being converted", async () => {
+    const { record } = await shared();
+    expect({
+      made: record.made,
+      given: record.given,
+      refused: record.refused,
+      nonString: record.nonString,
+      keyRead: record.keyRead,
+    }).toEqual({
+      made: {
+        value: {
+          filename: "<dir>/body.cjs",
+          id: `<dir>/body.cjs?${Q}`,
+          parent: "undefined",
+          loaded: false,
+          cached: false,
+          assigned: "<dir>/sub/x.cjs",
+          from: "sub",
+        },
+      },
+      given: { value: true },
+      nonString: { error: { name: "TypeError", message: "makeModuleOfKey expects a key" } },
+      keyRead: false,
+      refused: {
+        error: { name: "TypeError", message: "No live load of this realm holds the query of <dir>/a.cjs?other=1" },
+      },
+    });
+  });
+
+  test("makeModuleOfKey's Bun.ModuleGraph: none with no module parent, also made in graph.run, and a module parent's own, so an owned require on its nativeRequireOf asks the table and loads into the host's cache unless that parent is a graph's", async () => {
+    const { record } = await shared();
+    const load = (from: string) => ({ got: { value: from }, resolves: 1, host: true });
+    const graph = (from: string) => ({ got: { value: from }, resolves: 0, host: false });
+    expect(record.graphs).toEqual({
+      value: { noParentInRun: load("g1"), graphParent: graph("g2"), hostParentInRun: load("g3") },
     });
   });
 });
