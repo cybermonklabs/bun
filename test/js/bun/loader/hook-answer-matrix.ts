@@ -12334,15 +12334,24 @@ async function runRsObservers(
   const run = (stop: string | null, read: string | null) =>
     runChild(exe, rsProbeFiles(files, stop, read), role === "cap" ? "cap" : "twin", false, [], launch);
   for (const state of rsObserverStates(runs[role].record)) {
+    const unread = new Set(
+      state.observations
+        .filter(observation => observation.dependency === "capture-prior" && !observation.present)
+        .map(observation => observation.key),
+    );
     for (const observation of state.observations) {
       if (used.has(observation.key)) {
-        runs[rsProbeName(role, observation.key)] = await run(observation.key, null);
+        const stop = (runs[rsProbeName(role, observation.key)] = await run(observation.key, null));
         for (const earlier of state.observations.filter(earlier => earlier.index < observation.index &&
           (earlier.dependency === "capture-A" || earlier.dependency === "capture-prior")))
-            runs[rsProbeName(role, observation.key, earlier.key)] = await run(observation.key, earlier.key);
+          runs[rsProbeName(role, observation.key, earlier.key)] = unread.has(earlier.key)
+            ? stop
+            : await run(observation.key, earlier.key);
       }
       if (["capture-A", "capture-prior", "is"].includes(observation.dependency ?? ""))
-        runs[rsProbeName(role, null, observation.key)] = await run(null, observation.key);
+        runs[rsProbeName(role, null, observation.key)] = unread.has(observation.key)
+          ? runs[role]
+          : await run(null, observation.key);
     }
   }
 }
