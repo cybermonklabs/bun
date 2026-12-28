@@ -3,6 +3,7 @@
 #include "BunLoaderResolveOrigin.h"
 
 #include "BunClientData.h"
+#include "BunLoaderFault.h"
 #include "BunLoaderKeyedLoad.h"
 #include "BunLoaderOwnHooks.h"
 #include "BunLoaderUserLoadHooks.h"
@@ -272,6 +273,8 @@ static JSValue ownedIdOfTarget(Zig::GlobalObject* globalObject, OwnedRequire& ow
 
 JSValue resolveOwnedRequire(Zig::GlobalObject* globalObject, OwnedRequire& owned, JSValue specifierValue, JSValue fromValue, RequirePaths paths)
 {
+    if (!fromValue.isString() && loaderFault(LoaderFault::FilenameNonstringBypass)) [[unlikely]]
+        return {};
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto& tables = globalObject->m_loadTables;
@@ -284,12 +287,25 @@ JSValue resolveOwnedRequire(Zig::GlobalObject* globalObject, OwnedRequire& owned
     if (specifier.isEmpty())
         return {};
 
-    // Taken before the base's conversion, whose user code can drop the load.
-    owned.tableId = tableId;
-    owned.table = tables.objectOfId(tableId);
-    owned.queries = tables.queriesOfId(tableId);
-    String from = fromValue.toWTFString(globalObject);
-    RETURN_IF_EXCEPTION(scope, {});
+    String from;
+    if (loaderFault(LoaderFault::FilenameTableAfterBase)) [[unlikely]] {
+        from = fromValue.toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        owned.tableId = tableId;
+        owned.table = tables.objectOfId(tableId);
+        owned.queries = tables.queriesOfId(tableId);
+    } else {
+        // Taken before the base's conversion, whose user code can drop the load.
+        owned.tableId = tableId;
+        owned.table = tables.objectOfId(tableId);
+        owned.queries = tables.queriesOfId(tableId);
+        from = fromValue.toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    if (loaderFault(LoaderFault::FilenameUrlAsPath) && from.startsWith("file://"_s)) [[unlikely]]
+        from = from.substring(7);
+    else if (loaderFault(LoaderFault::FilenameValueFromKey) && !from.startsWith('/') && !from.startsWith("file://"_s)) [[unlikely]]
+        from = owned.ownerKey;
 
     String resolving = resolvingSpecifier(specifier);
     String user;

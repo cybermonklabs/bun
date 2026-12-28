@@ -84,6 +84,7 @@
 #include "wtf/text/StringImpl.h"
 #include "JSCommonJSExtensions.h"
 #include "BunLoaderCompileCommonJS.h"
+#include "BunLoaderFault.h"
 #include "ObjectModule.h"
 
 #include "ErrorCode.h"
@@ -428,7 +429,7 @@ JSValue requireParentFilename(JSValue parent, JSValue filename)
 {
     auto* module = dynamicDowncast<JSCommonJSModule>(parent);
     JSString* shown = module ? module->m_shownFilename.get() : nullptr;
-    if (shown && filename == JSValue(shown))
+    if (shown && filename == JSValue(shown) && !loaderFault(LoaderFault::ParentFilenameShown))
         return module->m_filename.get();
     return filename;
 }
@@ -829,7 +830,8 @@ JSC_DEFINE_CUSTOM_SETTER(setterFilename,
     JSString* string = JSValue::decode(value).toString(globalObject);
     RETURN_IF_EXCEPTION(scope, false);
     thisObject->m_filename.set(globalObject->vm(), thisObject, string);
-    thisObject->m_shownFilename.set(globalObject->vm(), thisObject, string);
+    if (!loaderFault(LoaderFault::SetterKeepsShown))
+        thisObject->m_shownFilename.set(globalObject->vm(), thisObject, string);
     return true;
 }
 
@@ -1385,7 +1387,7 @@ JSValue JSCommonJSModule::shownFilename(Zig::GlobalObject* globalObject)
     auto scope = DECLARE_THROW_SCOPE(vm);
     String keyString = asString(key)->value(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    if (!tables.isOwnedKey(keyString))
+    if (!tables.isOwnedKey(keyString) || loaderFault(LoaderFault::CapKeepsKey))
         return key;
     JSString* shown = jsString(vm, tables.plainPathOfKey(keyString));
     m_shownFilename.set(vm, this, shown);
@@ -1925,7 +1927,7 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                     if (auto* moduleObject = dynamicDowncast<JSCommonJSModule>(entry)) {
                         if (!moduleObject->hasEvaluated) {
                             bool keep = reused && moduleObject->placedByRequire && moduleObject->sourceCode.isNull();
-                            JSValue keyedRequire = Bun::keyedTextRequire(globalObject, moduleObject);
+                            JSValue keyedRequire = Bun::keyedTextRequire(globalObject, moduleObject, !loaderFault(LoaderFault::FilenameImportNoModule));
                             if (!scope.exception()) {
                                 evaluateCommonJSModuleOnce(
                                     vm,
@@ -1949,7 +1951,7 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                                     JSValue evicted = moduleObject->filename();
                                     String key = moduleKey.string();
                                     auto& tables = globalObject->m_loadTables;
-                                    if (evicted.isString() && (tables.tableOfKey(key) || tables.isOwnedKey(key))) {
+                                    if (evicted.isString() && (tables.tableOfKey(key) || tables.isOwnedKey(key)) && !loaderFault(LoaderFault::EvictByFilename)) {
                                         String filename = asString(evicted)->value(globalObject);
                                         RETURN_IF_EXCEPTION(scope, void());
                                         if (filename != key && tables.plainPathOfKey(key) == filename)

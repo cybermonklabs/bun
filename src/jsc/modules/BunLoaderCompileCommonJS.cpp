@@ -2,12 +2,14 @@
 
 #include "BunLoaderCompileCommonJS.h"
 
+#include "BunLoaderFault.h"
 #include "BunLoaderKeyedLoad.h"
 #include "BunLoaderUserLoadHooks.h"
 #include "CodeGenerationFromStrings.h"
 #include "headers.h"
 #include "helpers.h"
 #include "JSCommonJSModule.h"
+#include "ModuleGraph.h"
 #include "ModuleLoader.h"
 #include "ZigGlobalObject.h"
 #include "ZigSourceProvider.h"
@@ -15,6 +17,7 @@
 #include <JavaScriptCore/Completion.h>
 #include <JavaScriptCore/FunctionExecutable.h>
 #include <JavaScriptCore/JSArray.h>
+#include <JavaScriptCore/JSBoundFunction.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSSourceCode.h>
 #include <wtf/Scope.h>
@@ -43,7 +46,8 @@ static JSValue requireOfKey(Zig::GlobalObject* globalObject, uint64_t tableId, c
         return {};
     MarkedArgumentBuffer arguments;
     arguments.append(jsString(vm, key));
-    arguments.append(record);
+    if (record && !loaderFault(LoaderFault::FilenameNoModule))
+        arguments.append(record);
     ASSERT(!arguments.hasOverflowed());
     JSValue require = callLoadTable(globalObject, table, "require"_s, arguments);
     RETURN_IF_EXCEPTION(scope, {});
@@ -76,6 +80,27 @@ static void readWrapperPair(JSGlobalObject* globalObject, JSValue wrapper, Strin
     RETURN_IF_EXCEPTION(scope, );
 }
 
+static EncodedJSValue moduleOfKeyUnderFault(Zig::GlobalObject* globalObject, const String& key, JSValue parent)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* parentModule = dynamicDowncast<JSCommonJSModule>(parent);
+    JSValue given = parent;
+    if (loaderFault(LoaderFault::ModuleOfKeyNullParent) && parent.isUndefined())
+        given = jsNull();
+    else if (loaderFault(LoaderFault::ModuleOfKeyParentGraphIgnored) && parentModule)
+        given = JSValue();
+    auto* module = JSCommonJSModule::create(globalObject, key, constructEmptyObject(globalObject), false, given);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (loaderFault(LoaderFault::ModuleOfKeyUserMade))
+        module->madeByBun = false;
+    else if (loaderFault(LoaderFault::ModuleOfKeyGraph) && !parentModule)
+        module->setModuleGraph(vm, currentModuleGraph(globalObject));
+    else if (loaderFault(LoaderFault::ModuleOfKeyParentGraphIgnored) && parentModule)
+        module->m_parent = JSC::Weak<JSCommonJSModule>(parentModule);
+    return JSValue::encode(module);
+}
+
 } // namespace CompileCommonJS
 
 using namespace CompileCommonJS;
@@ -85,11 +110,11 @@ JSObject* loadTableOfRecord(Zig::GlobalObject* globalObject, const JSCommonJSMod
     return record->m_loadTableId ? globalObject->m_loadTables.objectOfId(record->m_loadTableId) : nullptr;
 }
 
-JSValue keyedTextRequire(Zig::GlobalObject* globalObject, JSCommonJSModule* record)
+JSValue keyedTextRequire(Zig::GlobalObject* globalObject, JSCommonJSModule* record, bool passModule)
 {
     if (!record->m_keyedTextTableId)
         return {};
-    return requireOfKey(globalObject, record->m_keyedTextTableId, record->m_keyedTextKey, record);
+    return requireOfKey(globalObject, record->m_keyedTextTableId, record->m_keyedTextKey, passModule ? record : nullptr);
 }
 
 EncodedJSValue compileUnderLoad(Zig::GlobalObject* globalObject, JSCommonJSModule* record, const String& content, JSValue filename, const String& filenameString)
@@ -111,7 +136,7 @@ EncodedJSValue compileUnderLoad(Zig::GlobalObject* globalObject, JSCommonJSModul
     unsigned text = globalObject->m_loadTables.nextText(tableId, key);
     callCompiled(globalObject, globalObject->m_loadTables.objectOfId(tableId), key, text, jsString(vm, content), "compile"_s);
     RETURN_IF_EXCEPTION(scope, {});
-    JSValue require = requireOfKey(globalObject, tableId, key, record);
+    JSValue require = requireOfKey(globalObject, tableId, key, loaderFault(LoaderFault::FilenameCompileNoModule) ? nullptr : record);
     RETURN_IF_EXCEPTION(scope, {});
 
     unsigned wrapperStart = 0;
@@ -251,7 +276,7 @@ BoundBuiltinLoad builtinLoaderUnderLoad(Zig::GlobalObject* globalObject, JSCommo
     RETURN_IF_EXCEPTION(scope, BoundBuiltinLoad::Served);
     auto provider = Zig::SourceProvider::create(globalObject, resolved, SourceProviderSourceType::Program);
     provider->setLoadIdentity(tableId, text);
-    JSValue require = requireOfKey(globalObject, tableId, key, record);
+    JSValue require = requireOfKey(globalObject, tableId, key, loaderFault(LoaderFault::FilenameSavedHandlerNoModule) ? nullptr : record);
     RETURN_IF_EXCEPTION(scope, BoundBuiltinLoad::Served);
     record->fromOwnRead = false;
     record->sourceCode = SourceCode(WTF::move(provider));
@@ -407,8 +432,17 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_nativeRequireOf, (JSGlobalObject * lexicalG
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* module = dynamicDowncast<JSCommonJSModule>(callFrame->argument(0));
+    if (!module && loaderFault(LoaderFault::NativeRequireOfUnchecked) && callFrame->argument(0).isObject()) [[unlikely]]
+        RELEASE_AND_RETURN(scope, JSValue::encode(JSBoundFunction::create(vm, globalObject, globalObject->requireFunctionUnbound(), callFrame->argument(0), ArgList(), 1, jsString(vm, String("require"_s)), makeSource("require"_s, SourceOrigin(), SourceTaintedOrigin::Untainted))));
     if (!module)
         return throwVMTypeError(globalObject, scope, "nativeRequireOf expects a CommonJS module"_s);
+    if (loaderFault(LoaderFault::NativeRequireOfFixed)) [[unlikely]] {
+        JSValue filename = module->get(globalObject, WebCore::clientData(vm)->builtinNames().filenamePublicName());
+        RETURN_IF_EXCEPTION(scope, {});
+        String path = filename.toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        RELEASE_AND_RETURN(scope, JSValue::encode(JSCommonJSModule::createBoundRequireFunction(vm, globalObject, path)));
+    }
     RELEASE_AND_RETURN(scope, JSValue::encode(nativeRequireOfModule(vm, globalObject, module)));
 }
 
@@ -418,13 +452,15 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_makeModuleOfKey, (JSGlobalObject * lexicalG
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue keyValue = callFrame->argument(0);
-    if (!keyValue.isString())
+    if (!keyValue.isString() && !loaderFault(LoaderFault::ModuleOfKeyKeyConverted))
         return throwVMTypeError(globalObject, scope, "makeModuleOfKey expects a key"_s);
     String key = keyValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     globalObject->m_loadTables.recordMadeKey(key);
-    if (!globalObject->m_loadTables.idOfKey(key))
+    if (!globalObject->m_loadTables.idOfKey(key) && !loaderFault(LoaderFault::ModuleOfKeyUnchecked))
         return throwVMTypeError(globalObject, scope, makeString("No live load of this realm holds the query of "_s, key));
+    if (loaderFault(LoaderFault::ModuleOfKeyUserMade) || loaderFault(LoaderFault::ModuleOfKeyNullParent) || loaderFault(LoaderFault::ModuleOfKeyGraph) || loaderFault(LoaderFault::ModuleOfKeyParentGraphIgnored)) [[unlikely]]
+        RELEASE_AND_RETURN(scope, moduleOfKeyUnderFault(globalObject, key, callFrame->argument(1)));
     // `parent` goes as given, so an omitted one reads undefined, as for `new Module(key)`; makeModuleRecord's null would
     // read null. Unlike that constructor, a module with no module parent takes no Bun.ModuleGraph, also inside
     // `graph.run`: a body that reaches its load's files there would get a second module of each in the graph's cache.
