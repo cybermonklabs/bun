@@ -4890,7 +4890,7 @@ function expectedRv11Twin(cell: Cell, program: Program, twin: ChildRecord, messa
   }
   // Where the twin requests what the cell's code writes, its own names stand: the step's requireStep(P) names P, and
   // the require of K that both write character for character names K (0f1ddc3e, fd6daf6f item 2).
-  if (twinRequestsKey(cell)) {
+  if (twinRequestsKey(cell, program)) {
     const ownNames = new Set([
       "reach[require]",
       ...program.ops.filter(op => op.op === "step" && op.s).map(op => op.s!),
@@ -4915,11 +4915,12 @@ function expectedRv11Twin(cell: Cell, program: Program, twin: ChildRecord, messa
 }
 // The eager step cells' refused parse of a pending code-bad answer reaches unhandled as a BuildMessage that only a
 // native run of the same request can name, so their twin's require reach requests K as the cap's does.
-const twinRequestsKey = (cell: Cell) =>
+const twinRequestsKey = (cell: Cell, program: Program) =>
   cell.slot.form === "requireStep+requireUnderKey" &&
   cell.mode === "pending" &&
   cell.kind === "code-bad" &&
-  !cell.variant;
+  !cell.variant &&
+  program.ops.some(op => op.op === "step");
 const refPath = (ref: Ref) => `<dir>/${ref.slice(2)}${ref[0] === "K" ? "?" + Q : ""}`;
 const inFlight = (slot: Slot) => /^(es-entry-no-record|no entry)/.test(slot.state);
 const isDirect = (slot: Slot) => slot.state.startsWith("no entry");
@@ -5001,7 +5002,7 @@ function childConfig(cell: Cell, program: Program) {
     plainRecord: !!program.plainRecord,
     keyed: !!program.keyed,
     twinKeyString: !!program.twinKeyString,
-    twinKeyRequire: twinRequestsKey(cell),
+    twinKeyRequire: twinRequestsKey(cell, program),
     policy: program.policy ?? "each",
     first: program.first ?? null,
     keyOfStep: program.keyOfStep ?? null,
