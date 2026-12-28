@@ -1424,7 +1424,8 @@ describe.concurrent("owned-load explicit selection, supplier, flags, namespace a
         });
         const out = {};
         Module._extensions[".ext"] = function (mod, filename) {
-          out.handlerIdIsKey = mod.id === key("h.ext") && mod.filename === key("h.ext") && filename === at("h.ext");
+          out.handlerIdIsKey = mod.id === key("h.ext");
+          out.handlerFilenameIsPath = mod.filename === at("h.ext") && filename === at("h.ext");
           out.handlerCacheSame = require.cache[key("h.ext")] === mod;
           mod.exports = { from: "ext" };
         };
@@ -1473,6 +1474,7 @@ describe.concurrent("owned-load explicit selection, supplier, flags, namespace a
     expect(run.exitCode).toBe(0);
     expect(JSON.parse(run.stdout.trim())).toEqual({
       handlerIdIsKey: true,
+      handlerFilenameIsPath: true,
       handlerCacheSame: true,
       extSame: true,
       extChildrenCount: 1,
