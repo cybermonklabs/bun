@@ -437,9 +437,11 @@ declare module "bun:loader" {
    *
    * A module that Bun makes under a key that a load made or recorded (a CommonJS or data module, an ES module's
    * `require.cache` entry, or a hook's object answer) gives the key's path without its query as `module.filename`, and
-   * keeps the key as `module.id`. For a CommonJS module, that is the same path as its body's `__filename`. Bun's
-   * require cache holds the module under the key, so `require.cache[module.id] === module`, and deleting that entry
-   * makes the next `require` of the key build the module again.
+   * keeps the key as `module.id`. For a CommonJS module, that is the same path as its body's `__filename` when the key
+   * was recorded before the body ran; a body that ran before a later request recorded its key keeps the key as its
+   * `__filename`, while `module.filename` gives the path from then on. Bun's require cache holds the module under the
+   * key, so `require.cache[module.id] === module`, and deleting that entry makes the next `require` of the key build
+   * the module again.
    *
    * A recorded key is a load's for the realm, also once its table is dropped. A `build.module()` or `mock.module()`
    * module registered under it, also after Bun recorded the key, is asked about it as in Bun's own load: after the
