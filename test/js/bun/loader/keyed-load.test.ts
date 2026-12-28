@@ -934,6 +934,142 @@ describe.concurrent("the site of each import() in a module under the key, in .mj
   });
 });
 
+// Only the text number that compileCommonJS gives a CommonJS body makes its import() the key's own, and each site names
+// the text that runs it: text 1 after the key's file is compiled again, then text 2. A plain table whose record names
+// another load's record of the target for host imports shows which route the body's imports took. The body's record
+// calls are a list of their own, so that a diff names them on the line that changes.
+test.concurrent(
+  "an import(), literal and computed, in each of two texts that compileCommonJS compiled of one CommonJS body under the key: resolve gets each its own site and the number of the text that runs it, and its null gives Bun's own record of the target, not the record that a plain table's record names for host imports before and after",
+  async () => {
+    const body = place(
+      [
+        `const literal = ⟦L⟧import("./t.mjs");`,
+        `const computed = ⟦C⟧import(["./t", ".mjs"].join(""));`,
+        `module.exports = [literal, computed];`,
+        ``,
+      ].join("\n"),
+    );
+    const result = await pair({
+      "t.mjs": `(globalThis.runs ??= []).push(import.meta.url);\nexport const url = import.meta.url;\n`,
+      "b.cjs": body.text,
+      "twin.mjs": `
+        import { createRequire } from "node:module";
+        import { frames, report } from "./observe.mjs";
+        const target = import.meta.dir + "/t.mjs";
+        const asked = [];
+        Bun.plugin({
+          setup(build) {
+            build.onResolve({ filter: /^\\.\\/t\\.mjs$/ }, args => {
+              const frame = frames(new Error())[0];
+              asked.push({ importer: args.importer, at: frame ? { line: frame.line, column: frame.column } : null });
+            });
+          },
+        });
+        const require = createRequire(import.meta.url);
+        const runBody = () => {
+          delete require.cache[require.resolve("./b.cjs")];
+          return require("./b.cjs");
+        };
+        const before = await import(target);
+        const imports = await Promise.all([...runBody(), ...runBody()]);
+        const after = await import(target);
+        report({ urls: imports.map(ns => ns.url), sameAsHost: imports.map(ns => ns === before), hostAgain: after === before, runs: globalThis.runs, asked });
+      `,
+      "cap.mjs": `${capPrelude}
+        import { compileCommonJS, setPlainTable } from "bun:loader";
+        import { createRequire } from "node:module";
+        import { readFileSync } from "node:fs";
+        import { dirname } from "node:path";
+        import { makeTable, report } from "./observe.mjs";
+        const target = import.meta.dir + "/t.mjs";
+        const resolves = [];
+        const records = { host: [], body: [] };
+        let reaching = "host";
+        registerLoad({
+          queries: [${JSON.stringify(Q)}],
+          boundModule: {},
+          resolve(specifier, referrer, type, user, mode, ...site) {
+            resolves.push({ specifier, referrer, type, user, mode, site: site.length ? site[0] : "absent" });
+            return null;
+          },
+          load: () => null,
+          require: key => createRequire(key.split("?")[0]),
+          compiled() {},
+          keyOf: () => null,
+          builtin: () => false,
+        });
+        registerLoad(makeTable({ name: "selected", queries: ["omp-context=2"] }));
+        const selected = await import(target + "?omp-context=2");
+        setPlainTable({
+          paths: new Set([target]),
+          load: () => null,
+          resolve: () => null,
+          record(path, mode, type) {
+            records[reaching].push({ path, mode, type });
+            return { key: target + "?omp-context=2" };
+          },
+        });
+        const before = await import(target);
+        const file = import.meta.dir + "/b.cjs";
+        const compile = () => compileCommonJS({ key: file + "?${Q}", source: readFileSync(file, "utf8"), loader: "js", reach: "require", wrapper: null });
+        const first = compile();
+        const second = compile();
+        const runBody = compiled => {
+          const module = { exports: {} };
+          reaching = "body";
+          compiled.fn.call(module.exports, module.exports, createRequire(file), module, file, dirname(file));
+          reaching = "host";
+          return module.exports;
+        };
+        const imports = await Promise.all([...runBody(first), ...runBody(second)]);
+        const after = await import(target);
+        report({
+          urls: imports.map(ns => ns.url),
+          sameAsHost: imports.map(ns => ns === before),
+          hostAgain: after === before,
+          runs: globalThis.runs,
+          texts: [first.text, second.text],
+          hostIsSelected: [before === selected, after === selected],
+          resolves,
+          recordsOfHost: records.host,
+          recordsOfBody: records.body,
+        });
+      `,
+    });
+    const own = "file://<dir>/t.mjs";
+    const twin = result.twin();
+    expect(twin.record).toEqual({
+      urls: [own, own, own, own],
+      sameAsHost: [true, true, true, true],
+      hostAgain: true,
+      runs: [own],
+      asked: [body.at.L, body.at.C, body.at.L, body.at.C].map(at => ({ importer: "<dir>/b.cjs", at })),
+    });
+    const cap = result.cap();
+    const asked = (site: Site, text: number) => ({
+      specifier: "./t.mjs",
+      referrer: "<dir>/b.cjs",
+      type: null,
+      user: null,
+      mode: "import",
+      site: { text, ...site },
+    });
+    const record = { path: "<dir>/t.mjs", mode: "import", type: null };
+    expect(cap.record).toEqual({
+      urls: twin.record.urls,
+      sameAsHost: [false, false, false, false],
+      hostAgain: true,
+      runs: [`${own}?omp-context=2`, own],
+      texts: [1, 2],
+      hostIsSelected: [true, true],
+      resolves: [asked(body.at.L, 1), asked(body.at.C, 1), asked(body.at.L, 2), asked(body.at.C, 2)],
+      recordsOfHost: [record, record],
+      recordsOfBody: [],
+    });
+    expect(cap.exitCode).toBe(0);
+  },
+);
+
 // Bun's linker renames the literal "fs" of a static import and of an import() to "node:fs", the specifier that a
 // computed import() passes too. Each literal is asked about as written, the computed one about what it passed.
 test.concurrent(
