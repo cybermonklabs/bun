@@ -7625,7 +7625,7 @@ module.exports = { dep: require("./dep.cjs"), viaModule: module.require("./dep.c
   });
 
   test("an import of a CommonJS body under a key that runText recorded: after module.filename = <dir>/sub/x.cjs, its require resolves from it, as the twin's does, through a table answer on the module that Bun passes", async () => {
-    const body = `module.filename = __dirname + "/sub/x.cjs";\nmodule.exports = { from: require("./dep.cjs").from };\n`;
+    const body = `module.filename = __dirname + "/sub/x.cjs";\nmodule.exports = { from: require("./dep.cjs").from, module };\n`;
     const script = (cap: boolean) => `
       import { answerOnModule, makeTable, report } from "./observe.mjs";
       ${cap ? 'import * as L from "bun:loader";' : ""}
@@ -7634,12 +7634,12 @@ module.exports = { dep: require("./dep.cjs"), viaModule: module.require("./dep.c
       ${
         cap
           ? `const answer = answerOnModule(L);
-      L.registerLoad({ ...makeTable(), require: (key, module) => (asked.push({ key, module: module === undefined ? null : module.id }), answer(key, module)) });
+      L.registerLoad({ ...makeTable(), require: (key, module) => (asked.push({ key, module }), answer(key, module)) });
       L.runText(id, 1);`
           : ""
       }
-      const { from } = (await import(id)).default;
-      report({ from${cap ? ", asked" : ""} });
+      const exported = (await import(id)).default;
+      report({ from: exported.from${cap ? ", asked: asked.map(({ key, module }) => ({ key, body: module === exported.module }))" : ""} });
     `;
     const result = await pair({
       "body.cjs": body,
@@ -7650,8 +7650,9 @@ module.exports = { dep: require("./dep.cjs"), viaModule: module.require("./dep.c
     });
     const twin = result.twin();
     expect(twin.record).toEqual({ from: "sub" });
+    // The body's module is the first in an empty require map, so Bun gives it the id "." rather than the key.
     const key = `<dir>/body.cjs?${Q}`;
-    expect(result.cap().record).toEqual({ ...twin.record, asked: [{ key, module: key }] });
+    expect(result.cap().record).toEqual({ ...twin.record, asked: [{ key, body: true }] });
   });
 
   test("a user's module.filename assignment of the module's own key wins over the key's path", async () => {
