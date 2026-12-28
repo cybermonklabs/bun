@@ -1056,8 +1056,6 @@ JSValue requireTranspiledSource(
         target->hasEvaluated = true;
         target->hasBody = true;
         target->fromOwnRead = !keyed || keyed->ownRead;
-        target->showPathOfOwnedKey(globalObject);
-        RETURN_IF_EXCEPTION(scope, {});
         RELEASE_AND_RETURN(scope, target);
 
     }
@@ -1073,8 +1071,6 @@ JSValue requireTranspiledSource(
         target->hasEvaluated = true;
         target->hasBody = true;
         target->fromOwnRead = !keyed || keyed->ownRead;
-        target->showPathOfOwnedKey(globalObject);
-        RETURN_IF_EXCEPTION(scope, {});
         RELEASE_AND_RETURN(scope, target);
     } else if (res->result.value.tag == SyntheticModuleType::CommonJSCustomExtension) {
         if constexpr (isExtension) {

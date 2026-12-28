@@ -22,8 +22,9 @@ export function require(this: JSCommonJSModule, _id: string) {
 $overriddenName = "require";
 $visibility = "Private";
 export function overridableRequire(this: JSCommonJSModule, originalId: string, options?: { paths?: string[] }) {
-  // `filename` can be a user getter, so read it once, before the module is added to the require map. A module Bun
-  // built under a recorded key shows the key's path there; its requires still resolve from the key.
+  // `filename` can be a user getter, so read it once, before the module is added to the require map. A module that Bun
+  // made under a key that a load made or recorded gives the key's path there, so map it back: requires resolve from
+  // the key.
   const parentFilename = $requireParentFilename(this, this?.filename);
   const id = $resolveSync(originalId, parentFilename, false, false, options ? options.paths : undefined, this, options);
   return $requireResolved.$call(this, id, originalId, parentFilename, $argumentCount(), $argument(1));

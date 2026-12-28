@@ -52,9 +52,8 @@ public:
     mutable JSC::WriteBarrier<JSString> m_id;
     // Initialized eagerly; can be overridden.
     mutable JSC::WriteBarrier<Unknown> m_filename;
-    // `module.filename` as user code reads it, where it differs from m_filename: the path of the recorded key that
-    // m_filename holds, for a module Bun built under that key, as `__filename` gives it. m_filename keeps the key, which
-    // Bun's require map and diagnostics use.
+    // What `module.filename` gives once shownFilename decided it. m_filename keeps the key, which Bun's require map,
+    // eviction and diagnostics use.
     mutable JSC::WriteBarrier<JSString> m_shownFilename;
     // Initialized eagerly; can be overridden.
     mutable JSC::WriteBarrier<JSString> m_dirname;
@@ -121,6 +120,9 @@ public:
     // CommonJS.ts requireResolved (jsFunctionRequireCommonJS) or requireUnderKey. User code cannot set it, so a record
     // that user code made and put in require.cache is never taken for one (hasNoBody).
     bool placedByRequire { false };
+    // Bun made the module object for a key of its require map or of an import (create with a key,
+    // createRequireMapModule), not user code's `new Module()` or createRequire's module.
+    bool madeByBun { false };
     // Its `require` bound the key's import entry without reading the file (requireLoadRecord, requireImportedRecord),
     // which Bun's own `require` reads before the module loader fetches it, so that require's own fetch of the entry
     // makes that read (functionEsmLoadSync takes the mark for its frame).
@@ -200,8 +202,10 @@ public:
     // derives the names with an `__esModule` marker ignored as `ignoreESModuleAnnotation` says.
     void setCommonJSAnswer(JSC::VM&, JSC::JSValue exports, JSC::JSObject* names, bool ignoreESModuleAnnotation);
     JSValue filename() { return m_filename.get(); }
-    // Gives `module.filename` the path of the recorded key that m_filename holds, for a data module Bun fills under it.
-    void showPathOfOwnedKey(Zig::GlobalObject*);
+    // `module.filename`. A module that Bun made under a key that a load made or recorded shows the key's path without
+    // its query, unless user code assigned the filename. It is decided when read, not when Bun fills the module,
+    // because a load can record the key after that fill.
+    JSValue shownFilename(Zig::GlobalObject*);
 
     bool load(JSC::VM& vm, Zig::GlobalObject* globalObject);
 
@@ -236,7 +240,7 @@ bool evaluateCommonJSModuleOnce(JSC::VM&, Zig::GlobalObject*, JSCommonJSModule*,
 
 JSC::JSValue beginCommonJSChild(JSC::VM&, JSC::JSValue child, JSC::JSValue parent);
 // The filename Bun's require resolves from, given `filename`, what a read of the parent's `filename` gave: the key,
-// where that read gave the key's path that `module.filename` shows for a module Bun built under a recorded key.
+// where that read gave the key's path, as a module that Bun made under a key that a load made or recorded shows it.
 JSC::JSValue requireParentFilename(JSC::JSValue parent, JSC::JSValue filename);
 struct CommonJSRequirePrelude {
     WTF::String referrer;

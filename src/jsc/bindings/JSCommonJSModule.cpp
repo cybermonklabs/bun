@@ -239,8 +239,6 @@ bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObject, JS
         if (tables.isOwnedKey(key)) {
             String path = tables.plainPathOfKey(key);
             bodyFilename = jsString(vm, path);
-            if (filename == moduleObject->filename())
-                moduleObject->m_shownFilename.set(vm, moduleObject, asString(bodyFilename));
             size_t dirnameEnd = key.reverseFind(PLATFORM_SEP);
             if (dirnameEnd != notFound && dirnameEnd >= path.length()) {
                 size_t physicalDirnameEnd = path.reverseFind(PLATFORM_SEP);
@@ -248,11 +246,6 @@ bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObject, JS
                 RETURN_IF_EXCEPTION(scope, false);
             }
         }
-    }
-    // A handler's `_compile` can run the body with another filename; `module.filename` still follows the module's key.
-    if (filename != moduleObject->filename()) {
-        moduleObject->showPathOfOwnedKey(globalObject);
-        RETURN_IF_EXCEPTION(scope, false);
     }
 
     if (Bun__VM__specifierIsEvalEntryPoint(globalObject->bunVM(), JSValue::encode(filename))) [[unlikely]] {
@@ -635,9 +628,8 @@ JSC_DEFINE_CUSTOM_GETTER(getterFilename, (JSC::JSGlobalObject * globalObject, JS
     if (!thisObject) [[unlikely]] {
         return JSValue::encode(jsUndefined());
     }
-    if (JSString* shown = thisObject->m_shownFilename.get())
-        return JSValue::encode(shown);
-    return JSValue::encode(thisObject->m_filename.get());
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    RELEASE_AND_RETURN(scope, JSValue::encode(thisObject->shownFilename(defaultGlobalObject(globalObject))));
 }
 JSC_DEFINE_CUSTOM_GETTER(getterId, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
 {
@@ -830,7 +822,7 @@ JSC_DEFINE_CUSTOM_SETTER(setterFilename,
     JSString* string = JSValue::decode(value).toString(globalObject);
     RETURN_IF_EXCEPTION(scope, false);
     thisObject->m_filename.set(globalObject->vm(), thisObject, string);
-    thisObject->m_shownFilename.clear();
+    thisObject->m_shownFilename.set(globalObject->vm(), thisObject, string);
     return true;
 }
 
@@ -1121,6 +1113,7 @@ JSCommonJSModule* JSCommonJSModule::create(
         0);
     out->hasEvaluated = hasEvaluated;
     out->hasBody = hasEvaluated;
+    out->madeByBun = true;
     if (parent && parent.isCell()) {
         if (auto* parentModule = dynamicDowncast<JSCommonJSModule>(parent)) {
             out->setModuleGraph(vm, parentModule->moduleGraph());
@@ -1373,18 +1366,23 @@ void JSCommonJSModule::setExportsObject(JSC::JSValue exportsObject)
     this->putDirect(vm(), JSC::PropertyName(clientData(vm())->builtinNames().exportsPublicName()), exportsObject, 0);
 }
 
-void JSCommonJSModule::showPathOfOwnedKey(Zig::GlobalObject* globalObject)
+JSValue JSCommonJSModule::shownFilename(Zig::GlobalObject* globalObject)
 {
-    auto& tables = globalObject->m_loadTables;
+    if (JSString* shown = m_shownFilename.get())
+        return shown;
     JSValue key = m_filename.get();
-    if (!tables.hasOwnedKeys() || !key.isString())
-        return;
+    auto& tables = globalObject->m_loadTables;
+    if (!madeByBun || !key.isString() || !tables.hasOwnedKeys())
+        return key;
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     String keyString = asString(key)->value(globalObject);
-    RETURN_IF_EXCEPTION(scope, );
-    if (tables.isOwnedKey(keyString))
-        m_shownFilename.set(vm, this, jsString(vm, tables.plainPathOfKey(keyString)));
+    RETURN_IF_EXCEPTION(scope, {});
+    if (!tables.isOwnedKey(keyString))
+        return key;
+    JSString* shown = jsString(vm, tables.plainPathOfKey(keyString));
+    m_shownFilename.set(vm, this, shown);
+    return shown;
 }
 
 void JSCommonJSModule::setCommonJSAnswer(JSC::VM& vm, JSC::JSValue exports, JSC::JSObject* names, bool ignoreESModuleAnnotation)
@@ -1735,6 +1733,7 @@ static JSCommonJSModule* createRequireMapModule(Zig::GlobalObject* globalObject,
         vm,
         globalObject->CommonJSModuleObjectStructure(),
         requireMapKey, filename, dirname, sourceCode, graph);
+    moduleObject->madeByBun = true;
 
     moduleObject->putDirect(vm,
         WebCore::clientData(vm)->builtinNames().exportsPublicName(),
