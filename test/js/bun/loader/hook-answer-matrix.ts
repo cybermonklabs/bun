@@ -239,6 +239,7 @@ type Family =
   | "M2"
   | "set-aside"
   | "set-aside-direct"
+  | "set-aside-held"
   | "map-first"
   | "witness";
 
@@ -2602,6 +2603,24 @@ for (const form of ["import", "require"] as const) {
     { variant: "map-first" },
   );
 }
+const heldImportOwn = (direct: boolean, request: Calls): Expected => ({
+  result: "set-aside",
+  family: direct ? "set-aside-direct" : "set-aside-held",
+  tables: [...noSetupCalls, request, exact("phase:settlement", NONE, [], "K:v.mjs")],
+  hooks: { as: "phased", setup: 1, request: 1, settlement: 0, twin: true },
+  reaches: [
+    {
+      form: "import",
+      expected: "record-reuse",
+      gets: [
+        rel(`${direct ? "step[import]" : "step[probe]"}.value`, "value.is"),
+        rel("step[require].value", "value.defaultIs"),
+      ],
+      hooks: 0,
+    },
+    { form: "require", expected: "record-reuse", gets: [rel("step[require].value", "value.is")], hooks: 0 },
+  ],
+});
 // The in-flight subroute of requireUnderKey, and of the owned require.
 for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
   [
@@ -2667,7 +2686,10 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
     cross(
       slot,
       { name: "rep", extra: { settled: ["obj-esm-getter-throws", "obj-default-getter-throws"] } },
-      inFlightTwin(slot),
+      (kind, mode) =>
+        kind === "obj-esm-default" && mode === "settled"
+          ? heldImportOwn(false, exact("phase:request", NONE, [], "K:v.mjs"))
+          : inFlightTwin(slot)(kind, mode),
     );
     addLate(slot, "code-es", inFlightTwin(slot)("code-es", "settled"));
   } else {
@@ -2708,28 +2730,7 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
         ...lateOf(cell),
       })(),
   });
-  add(
-    slot,
-    "hook",
-    "settled",
-    "obj-esm-default",
-    {
-      result: "native-twin",
-      family: "native",
-      tables: [
-        ...noSetupCalls,
-        exact("phase:request", NONE, [], "K:v.mjs"),
-        exact("phase:settlement", NONE, reportedLoad("K:v.mjs", { call: 1 }, 1, "import"), "K:v.mjs"),
-      ],
-      hooks: { as: "phased", setup: 1, request: 1, settlement: 0, twin: true },
-    },
-    {
-      reaches: [
-        { form: "import", expected: "native-twin" },
-        { form: "require", expected: "native-twin" },
-      ],
-    },
-  );
+  add(slot, "hook", "settled", "obj-esm-default", heldImportOwn(true, exact("phase:request", NONE, [], "K:v.mjs")));
 }
 {
   const slot = defineSlot({
@@ -2757,16 +2758,7 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
         { policy: "held-after", request: "step[require]", parent: "K:v.mjs", keyOfStep: "K:v.mjs", resolves: { "./v.mjs": "entry.mjs" } },
       )(),
   });
-  add(slot, "hook", "settled", "obj-esm-default", {
-    result: "native-twin",
-    family: "native",
-    tables: [
-      ...noSetupCalls,
-      exact("phase:request", NONE, [], "K:v.mjs"),
-      exact("phase:settlement", NONE, reportedLoad("K:v.mjs", { call: 1 }, 1, "import"), "K:v.mjs"),
-    ],
-    hooks: { as: "phased", setup: 1, request: 1, settlement: 0, twin: true },
-  });
+  add(slot, "hook", "settled", "obj-esm-default", heldImportOwn(false, exact("phase:request", NONE, [], "K:v.mjs")));
 }
 // The specifier carries the load's query and the table's resolve answers null, so the owned require reaches loadKey
 // with a key that no load made yet: any answer of resolve would make it first.
@@ -2791,16 +2783,16 @@ for (const [id, key, madeBy, form, route, requestOp, setupCalls, beforeOps] of [
         { policy: "held", request: "step[require]", parent: "K:v.mjs" },
       )(),
   });
-  add(slot, "hook", "settled", "obj-esm-default", {
-    result: "native-twin",
-    family: "native",
-    tables: phasedCalls(noSetupCalls, [resolveCall(spec, "P:entry.mjs", "require")], false, [
-      "load",
-      "compiled",
-      "resolve",
-    ]),
-    hooks: { ...phasedHooks(false), twin: true },
-  });
+  add(
+    slot,
+    "hook",
+    "settled",
+    "obj-esm-default",
+    heldImportOwn(
+      false,
+      exact("phase:request", ["load", "compiled", "resolve"], [resolveCall(spec, "P:entry.mjs", "require")], "K:v.mjs"),
+    ),
+  );
 }
 {
   const spec = "./v.mjs?omp-context=1";
@@ -6575,9 +6567,13 @@ function judge(cell: Cell, program: Program, runs: Runs) {
       compareHooks(program.request, c, c, e.hooks, program);
       break;
     }
-    case "set-aside-direct": {
+    case "set-aside-direct":
+    case "set-aside-held": {
       aftermath = false;
       checkPhases(cell, program, cap, twin);
+      const importStep = e.family === "set-aside-held" ? "step[probe]" : "step[import]";
+      if (e.family === "set-aside-held")
+        compareStep("step[parent]", stepOf(cap, "step[parent]"), stepOf(twin, "step[parent]"), e.hooks, program);
       const c = stepOf(cap, "step[require]");
       compareStep("step[require]", c, stepOf(twin, "step[require]"), e.hooks, program);
       const call1 = cap.hookCalls.find(call => call.n === 1)?.i;
@@ -6586,12 +6582,12 @@ function judge(cell: Cell, program: Program, runs: Runs) {
       // A late answer that Bun's handling fails, at the fetch or when its object module evaluates, fails the import as
       // the twin's fails, so no record is taken. Otherwise the import takes the load's one record, so its default is the
       // entry's exports (R1, spec line 36).
-      const imported = stepOf(cap, "step[import]");
-      const twinImported = stepOf(twin, "step[import]");
+      const imported = stepOf(cap, importStep);
+      const twinImported = stepOf(twin, importStep);
       const lateFails = LATE_FAILS_CJS.has(program.first ?? "code-es");
-      if (lateFails) compareRefusal("step[import]", imported, twinImported);
-      else holds("step[import]", imported, rel("step[require].value", "value.defaultIs"));
-      compareInCache("step[import]", imported, twinImported, program);
+      if (lateFails) compareRefusal(importStep, imported, twinImported);
+      else holds(importStep, imported, rel("step[require].value", "value.defaultIs"));
+      compareInCache(importStep, imported, twinImported, program);
       const secondObject = cap.steps.filter(step =>
         step.value?.is.some(name => name === `answer[${call1}]` || name === `answer[${call1}].default`),
       );
@@ -6674,15 +6670,23 @@ function judge(cell: Cell, program: Program, runs: Runs) {
         return at >= 0 && at <= index;
       }));
     };
-    // R1 (spec line 36): the import that a set-aside direct import settles takes the load's one record, so the entry's
+    // R1 (spec line 36): the import that a set-aside settles takes the load's one record, so the entry's
     // exports is that import's default (3a7dab96 item 2). The hooked twin holds a second record, so the alias comes
     // from R1 and the steps the twin settled, never from the cap.
+    const r1Import = (name: string) =>
+      e.family === "set-aside-direct" || e.family === "set-aside-held"
+        ? name.endsWith("[import]") || name === "step[probe]"
+        : e.family === "set-aside" &&
+          !reference &&
+          !e.setAside?.refused &&
+          !!e.setAside?.gets?.some(r => r.field === "value.defaultIs" && !r.path) &&
+          name === program.request;
     const r1Aliases = (record: ChildRecord) =>
-      e.family === "set-aside-direct" && !LATE_FAILS_CJS.has(program.first ?? "code-es")
-        ? record.steps
-            .filter(step => step.name.endsWith("[import]") && step.outcome === "value")
-            .map(step => `${step.name}.default`)
-        : [];
+      LATE_FAILS_CJS.has(program.first ?? "code-es")
+        ? []
+        : record.steps
+            .filter(step => r1Import(step.name) && step.outcome === "value")
+            .map(step => `${step.name}.default`);
     const compareCache = (
       where: string,
       cCache: TerminalCacheRec | undefined,
