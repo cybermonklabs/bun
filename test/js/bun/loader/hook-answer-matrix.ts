@@ -5552,20 +5552,29 @@ function compareInCache(where: string, c: StepRec, t: StepRec, program: Program)
   cachePresenceRecorded(`${where}.inCache`, t.inCache, "twin self-check");
   compareCachePresence(`${where}.inCache`, c.inCache!, t.inCache!, program, false);
 }
-function keyMadeByLoad(cell: Cell) {
-  return (
-    cell.slot.key === "made" ||
-    cell.producer === "table-own" ||
-    cell.producer === "table-own-over-hook" ||
-    cell.slot.form === "requireStep+requireUnderKey" ||
-    cell.slot.form === "requireWithOwner"
-  );
+function keyRecordedAt(cell: Cell, program: Program): (snapshot: string) => boolean {
+  if (cell.slot.key === "made" || cell.producer === "table-own" || cell.producer === "table-own-over-hook")
+    return () => true;
+  const stepAnswers = cell.mode === "settled" && accepted(cell.kind);
+  const at = new Map<string, boolean>();
+  const inFlight: string[] = [];
+  let recorded = false;
+  for (const op of program.ops) {
+    if (op.op === "make" || op.op === "keyOfStep") recorded = true;
+    else if (["step", "underKeyLoader", "owned"].includes(op.op) && (op.phase !== "request" || stepAnswers))
+      recorded = true;
+    if (op.op === "held" || op.op === "direct" || op.op === "start")
+      inFlight.push(op.s!, ...(op.op === "held" ? ["step[probe]"] : []));
+    else if (op.op === "settle" || op.op === "finish") for (const name of inFlight.splice(0)) at.set(name, recorded);
+    else if (op.s) at.set(op.s, recorded);
+  }
+  return snapshot => at.get(snapshot) ?? recorded;
 }
 function compareFullCache(
   where: string,
   capCache: TerminalCacheRec | undefined,
   twinCache: TerminalCacheRec | undefined,
-  cell: Cell,
+  keyRecorded: boolean,
   program: Program,
   replaced: ReadonlySet<string>,
   aliases: readonly string[] = [],
@@ -5588,7 +5597,7 @@ function compareFullCache(
   const keyTarget = `${plainTarget}?${Q}`;
   const wantFilename =
     keyed && (tKey.filename === plainTarget || tKey.filename === keyTarget)
-      ? keyMadeByLoad(cell)
+      ? keyRecorded
         ? plainTarget
         : keyTarget
       : tKey.filename;
@@ -6702,7 +6711,9 @@ function judge(cell: Cell, program: Program, runs: Runs) {
         : record.steps
             .filter(step => r1Import(step.name) && step.outcome === "value")
             .map(step => `${step.name}.default`);
+    const recordedAt = keyRecordedAt(cell, program);
     const compareCache = (
+      snapshot: string,
       where: string,
       cCache: TerminalCacheRec | undefined,
       tCache: TerminalCacheRec | undefined,
@@ -6713,7 +6724,7 @@ function judge(cell: Cell, program: Program, runs: Runs) {
         where,
         cCache,
         tCache,
-        cell,
+        recordedAt(snapshot),
         program,
         recordTwin || esRequireReference(cell) ? new Set() : rep,
         aliases,
@@ -6729,7 +6740,14 @@ function judge(cell: Cell, program: Program, runs: Runs) {
       same("twin self-check", `${stopStep}.stopChild.stopAt`, twinStop!.record!.stopAt, stopStep, "the requested stop step");
       const stopCap = pair!.cap.record!.terminalCache;
       const stopTwin = twinStop!.record!.terminalCache;
-      compareCache(`${stopStep}.inCache`, stopCap, stopTwin, replacedUpTo(stopStep), r1Aliases(twinStop!.record!));
+      compareCache(
+        stopStep,
+        `${stopStep}.inCache`,
+        stopCap,
+        stopTwin,
+        replacedUpTo(stopStep),
+        r1Aliases(twinStop!.record!),
+      );
       if (e.family === "U2" && (!program.keyed || !stopTwin?.path.present)) {
         same("cap", `${stopStep}.inCache.path`, stopCap?.path, stopTwin?.path);
         same("cap", `${stopStep}.inCache.plainProvenance`, stopCap?.plainProvenance, stopTwin?.plainProvenance);
@@ -6746,6 +6764,7 @@ function judge(cell: Cell, program: Program, runs: Runs) {
         "main run presence observation");
     }
     compareCache(
+      "terminalCache",
       "terminalCache",
       cap.terminalCache,
       (recordTwin ?? twin).terminalCache,
@@ -11994,6 +12013,18 @@ function rsAt(record: Record<string, unknown>, path: string): unknown {
   const value = record[head] as Record<string, unknown> | undefined;
   return rest.length === 0 ? value : value?.[rest.join(".")];
 }
+// Carriers whose module A sits at the hand-written key with nothing that records it: no entry import's resolve
+// answers ./r.js with the key, the load answers null, or the key is a registered build.module() name.
+const RS_UNRECORDED_KEY: Record<string, true> = {
+  "named/carrier/pending-hook-null": true,
+  "named/carrier/two-dynamic-roots/load-null": true,
+  "named/carrier/never-settles-realm-teardown/load-null": true,
+  "named/carrier/worker-terminated-mid-import/load-null": true,
+  "named/carrier/abandonment-without-take": true,
+  "named/carrier/consumed/load-own/post-provide/restored": true,
+  "named/carrier/consumed/provider/keyof-claimed": true,
+  "named/carrier/consumed/provider/keyof-not-claimed": true,
+};
 function rsPlain(cell: RsCell, native: Record<string, unknown>): Record<string, unknown> {
   const roleFiles = ["file-read", "drop-before-refetch", "isolation-cache", "no-loader", "plain-table",
     "hijacked-extension", "no-decision"]
@@ -12011,6 +12042,7 @@ function rsPlain(cell: RsCell, native: Record<string, unknown>): Record<string, 
     native: `<dir>/${file}`, keyed: `<dir>/${file}?${Q}`,
   }));
   const want = expectedDiagnostics(structuredClone(native), [...roles, ...roleFiles]);
+  const recorded = !rsHookEsTwin(cell) && !RS_UNRECORDED_KEY[cell.id];
   const moduleRoles = ["cache", "cacheAtEnd", "modules.A", "modules.B",
     "extra.providerReach.cacheBeforeDelete", "extra.providerReach.cache"];
   for (const path of moduleRoles) {
@@ -12023,12 +12055,9 @@ function rsPlain(cell: RsCell, native: Record<string, unknown>): Record<string, 
     const published =
       (cell.placer === "publish" || cell.named === "carrier/reentry-record-first") &&
       (tail === "B" || module.is === "B");
-    // The provider cells whose twin requests K report native K's own filenames.
-    const keyedTwin =
-      cell.named === "carrier/consumed/provider/keyof-claimed" ||
-      cell.named === "carrier/consumed/provider/owned-excluded";
-    if ((tail === "B" || module.is === "B") && !published && !keyedTwin && module.filename === "<dir>/r.js")
-      module.filename = `<dir>/r.js?${Q}`;
+    const userMade = (tail === "B" || module.is === "B") && !published;
+    if (!published && (module.filename === "<dir>/r.js" || module.filename === `<dir>/r.js?${Q}`))
+      module.filename = recorded && !userMade ? "<dir>/r.js" : `<dir>/r.js?${Q}`;
     if (Array.isArray(module.children))
       module.children = module.children.map(child => roles.find(role => role.native === child)?.keyed ?? child);
   }
@@ -12515,7 +12544,7 @@ const RS_CROSS_STAGE: Record<string, string> = {
   "carrier/consumed/provider/keyof-not-claimed":
     "887d6352, 5c2c9318 and 3258ea71: Bun asks no keyOf for a registered build.module() name (loader.d.ts LoadTable.load and keyOf), so the table's keyOf answer decides nothing. servesVirtualModule (BunLoaderKeyedLoad.cpp:1260-1270) records the virtual key with no keyOf call, and the provider serves it as on official Bun. Every field is the official twin's (rsPlain of the plain-path run), extra.keyOfPaths [] and extra.keyOfAsked false included; the table calls are e2.mjs's load and compiled only, with no keyOf call for <dir>/r.js.",
   "carrier/consumed/provider/owned-excluded":
-    "6a43051f B3: the key that the setup's table answer made is the load's, and the provider that e2.mjs's onLoad hook registers under it serves e2.mjs's import of it, as official Bun 1.4.5+a7733435c given K asks it (the K twin's e.mjs imports ./r.js?omp-context=1). Every field is the K twin's, its filenames included; the table calls are the setup's e.mjs load and compiled and one load of the key, and e2.mjs's load and compiled, with no keyOf call and no second load of the key.",
+    "6a43051f B3: the key that the setup's table answer made is the load's, and the provider that e2.mjs's onLoad hook registers under it serves e2.mjs's import of it, as official Bun 1.4.5+a7733435c given K asks it (the K twin's e.mjs imports ./r.js?omp-context=1). Every field is the K twin's except the filenames, which give the recorded key's plain path <dir>/r.js; the table calls are the setup's e.mjs load and compiled and one load of the key, and e2.mjs's load and compiled, with no keyOf call and no second load of the key.",
   "carrier/consumed/claimed-pending/worker-terminated": `RS_CHILD inWorker('claimed-pending'): carrier-v8 sections 1,3,4 supplies the object once, removes/restores A in hook and export getter, refuses the new pending fetch and removes A. ObjectModule.cpp:24-40 reads acquired once; CommonJS.ts:132-140 preserves the TypeError. The serialized snapshot has three hooks, no K table call, zero bodies and pending original import. The parent realm independently loads K once with freshLoad after termination. ${RS_WORKER_CLOSE_RULE}`,
   "carrier/consumed/claimed-pending/unreferenced-continuation": "RS_CHILD consumedUnreferenced: carrier-v8 sections 1,3,4 supplies one object/export getter, then refuses the new pending source and removes A without running a body. The snapshot is captured before removeEntry and every owning handle is cleared. After its frame returns and GC, both hook WeakRefs must be dead, original import still pending, and the independent index must return to baseline where exported. A fresh e2.mjs import executes RS_R once; its namespace/default/cache share only that new exports object.",
 };
@@ -12646,7 +12675,7 @@ function rsCarrierWant(cell: RsCell, native?: Record<string, unknown>): Record<s
     const claimed = name.endsWith("/keyof-claimed");
     const owned = name.endsWith("/owned-excluded");
     const provided = { namespace: [["provider", true]] };
-    const providerName = claimed || owned ? { filename: key } : {};
+    const providerName = claimed ? { filename: key } : {};
     const observed: Record<string, unknown> = native
       ? structuredClone(native)
       : {
