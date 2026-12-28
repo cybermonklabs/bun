@@ -19,7 +19,7 @@ JSC::JSObject* loadTableOfRecord(Zig::GlobalObject*, const JSCommonJSModule* rec
 // The `require` of a load's CommonJS text that a fetch made (JSCommonJSModule::m_keyedTextTableId), asked of its table
 // at each evaluation as LoadTable.require says; empty for any other record, or once a callback dropped the table, and
 // the body then gets Bun's own. A table's answer that is no function is thrown.
-JSC::JSValue keyedTextRequire(Zig::GlobalObject*, JSCommonJSModule* record);
+JSC::JSValue keyedTextRequire(Zig::GlobalObject*, JSCommonJSModule* record, bool passModule = true);
 
 // Bun's own `_compile` on a record bound to a live load: `table.compiled(key, text, content, "compile")`, then the
 // content wrapped as `_compile` wraps it, under the key, with `table.require(key, record)` as `require` and

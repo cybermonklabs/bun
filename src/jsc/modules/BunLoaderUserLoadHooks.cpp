@@ -4,6 +4,7 @@
 
 #include "BunClientData.h"
 #include "BunLoaderAnswer.h"
+#include "BunLoaderFault.h"
 #include "BunLoaderKeyedLoad.h"
 #include "BunLoaderResolveOrigin.h"
 #include "helpers.h"
@@ -354,7 +355,9 @@ JSC_DEFINE_HOST_FUNCTION(jsBunLoader_requireStep, (JSGlobalObject * lexicalGloba
         JSValue originalSpecifier = id != path ? jsString(vm, path) : JSValue();
         BunString referrer = Bun::toString(referrerString);
         scope.release();
-        {
+        if (loaderFault(LoaderFault::NoPathScope)) [[unlikely]] {
+            refusePendingRequire(globalObject, uncheckedDowncast<JSPromise>(user.promise), id, path, &referrer, originalSpecifier);
+        } else {
             SetForScope pathOnly { tables.pathArgument(), path };
             refusePendingRequire(globalObject, uncheckedDowncast<JSPromise>(user.promise), id, path, &referrer, originalSpecifier);
         }
@@ -494,7 +497,9 @@ JSValue requireUnderKeyImpl(Zig::GlobalObject* globalObject, JSValue keyValue, J
             arguments.append(jsString(vm, prelude.referrer));
             ASSERT(!arguments.hasOverflowed());
             JSValue supplied;
-            {
+            if (loaderFault(LoaderFault::NoPendingKeyScope)) [[unlikely]] {
+                supplied = JSC::call(globalObject, stepValue, JSC::getCallData(stepValue), jsUndefined(), arguments);
+            } else {
                 SetForScope pendingRequireKey { globalObject->m_loadTables.pendingRequireKey(), key };
                 supplied = JSC::call(globalObject, stepValue, JSC::getCallData(stepValue), jsUndefined(), arguments);
             }

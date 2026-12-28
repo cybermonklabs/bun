@@ -38,6 +38,7 @@
 
 #include "../modules/ObjectModule.h"
 #include "BunLoaderAnswer.h"
+#include "BunLoaderFault.h"
 #include "JSCommonJSModule.h"
 #include "IsolatedModuleCache.h"
 #include "ModuleGraph.h"
@@ -509,7 +510,17 @@ JSValue serveOnLoadResult(
         JSC::JSObject* object = onLoadResult.value.object.getObject();
         if (commonJSModule) {
             const auto& __esModuleIdentifier = vm.propertyNames->__esModule;
-            auto esModuleValue = object->getIfPropertyExists(globalObject, __esModuleIdentifier);
+            JSValue esModuleValue;
+            if (loaderFault(LoaderFault::ESModuleOwnKey)) [[unlikely]] {
+                bool own = object->hasOwnProperty(globalObject, __esModuleIdentifier);
+                if (scope.exception()) [[unlikely]] {
+                    return rejectOrResolve({});
+                }
+                if (own)
+                    esModuleValue = object->get(globalObject, __esModuleIdentifier);
+            } else {
+                esModuleValue = object->getIfPropertyExists(globalObject, __esModuleIdentifier);
+            }
             if (scope.exception()) [[unlikely]] {
                 return rejectOrResolve({});
             }
@@ -518,7 +529,12 @@ JSValue serveOnLoadResult(
                 if (scope.exception()) [[unlikely]] {
                     return rejectOrResolve({});
                 }
-                if (defaultValue && !defaultValue.isUndefined()) {
+                bool takesDefault = defaultValue && !defaultValue.isUndefined();
+                if (loaderFault(LoaderFault::DefaultTruthy)) [[unlikely]]
+                    takesDefault = defaultValue && defaultValue.toBoolean(globalObject);
+                else if (loaderFault(LoaderFault::DefaultIn)) [[unlikely]]
+                    takesDefault = !!defaultValue;
+                if (takesDefault) {
                     commonJSModule->setExportsObject(defaultValue);
                     commonJSModule->hasEvaluated = true;
                     return commonJSModule;
@@ -1693,7 +1709,8 @@ BUN_DEFINE_HOST_FUNCTION(jsFunctionOnLoadObjectResultResolve, (JSC::JSGlobalObje
 
     bool wasModuleMock = pendingModule->wasModuleMock;
 
-    JSC::JSValue result = handleVirtualModuleResult<false>(static_cast<Zig::GlobalObject*>(globalObject), objectResult, &res, &specifier, &referrer, wasModuleMock, nullptr, pendingModule->defaultLoader);
+    BunLoaderType defaultLoader = loaderFault(LoaderFault::AWithoutB) ? BunLoaderTypeNone : pendingModule->defaultLoader;
+    JSC::JSValue result = handleVirtualModuleResult<false>(static_cast<Zig::GlobalObject*>(globalObject), objectResult, &res, &specifier, &referrer, wasModuleMock, nullptr, defaultLoader);
     if (!scope.exception() && !res.success) [[unlikely]] {
         throwException(globalObject, scope, result);
     }

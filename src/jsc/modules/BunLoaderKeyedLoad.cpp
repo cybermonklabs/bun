@@ -5,6 +5,7 @@
 #include "BunLoaderAnswer.h"
 
 #include "BunLoaderCallSite.h"
+#include "BunLoaderFault.h"
 
 #include "BunLoaderResolvedFile.h"
 #include "BunLoaderOwnHooks.h"
@@ -1089,7 +1090,7 @@ void LoadTables::clearOwnModuleIf(const String& key, const JSCommonJSModule* mod
 
 bool LoadTables::isLoadsOwnModule(const String& key, const JSCommonJSModule* record)
 {
-    if (!record)
+    if (!record || loaderFault(LoaderFault::ImportOwnModule))
         return false;
     auto own = m_ownModules.find(key);
     if (own == m_ownModules.end())
@@ -1403,9 +1404,12 @@ void refusePendingRequire(Zig::GlobalObject* globalObject, JSPromise* answer, co
         }
     }
     BunString idZ = Bun::toString(id);
-    BunString hookPathZ = Bun::toString(hookPath);
+    bool v1Rule = loaderFault(LoaderFault::V1PlainPath);
+    String plainPath = v1Rule ? globalObject->m_loadTables.plainPathOfKey(id) : String();
+    BunString hookPathZ = Bun::toString(v1Rule ? plainPath : hookPath);
+    BunLoaderType defaultLoader = loaderFault(LoaderFault::NoneLoader) ? BunLoaderTypeNone : Bun__getDefaultLoader(globalObject, &hookPathZ);
     // Nothing handles the promise this gives, as nothing handles the one Bun's own `require` gets (fetchCommonJSModule).
-    handlePendingVirtualModuleResult(globalObject, answer, &idZ, referrer, false, Bun__getDefaultLoader(globalObject, &hookPathZ));
+    handlePendingVirtualModuleResult(globalObject, answer, &idZ, referrer, false, defaultLoader);
     RETURN_IF_EXCEPTION(scope, );
     throwAsyncModuleRequire(globalObject, scope, messagePath);
 }
@@ -1433,7 +1437,7 @@ JSValue requireImportedRecord(Zig::GlobalObject* globalObject, JSModuleLoader* l
     // Bun's own `require`, so a hook's object answer is the require's own module and anything else throws the body's
     // error again.
     auto* cyclic = dynamicDowncast<CyclicModuleRecord>(entry->record());
-    if (cyclic && cyclic->evaluationError())
+    if (cyclic && cyclic->evaluationError() && !loaderFault(LoaderFault::M4Rethrows))
         return {};
     // requireLoadRecord then serves the `require`, decided or not, as it serves one of a key with no import entry.
     bool unplaced = requireRecordUnplaced(globalObject, entry, target, key);
@@ -1721,6 +1725,8 @@ std::optional<Identifier> resolveKeyedImport(Zig::GlobalObject* globalObject, JS
             }
             key = WTF::move(answered);
         }
+        if (key->isNull() && dynamicImport && loaderFault(LoaderFault::ImportNullToPlain)) [[unlikely]]
+            return std::nullopt;
         if (!key->isNull()) {
             std::optional<NativeResolution> request;
             std::optional<ResolvedFile> file;
