@@ -12356,12 +12356,41 @@ function rsObservationKeys(value: unknown): string[] {
   if ("$rsObservation" in record) return [String(record.$rsObservation)];
   return Object.entries(record).flatMap(([key, item]) => key === "rsObserver" ? [] : rsObservationKeys(item));
 }
+// Bun runs 20 concurrent tests at once, 5 under ASAN, and each child is a whole Bun process: with no cap, the largest
+// rs cells together start hundreds of children, which compete for CPU and memory with the 5 s settle deadline that
+// their records read.
+const RS_CELL_CHILDREN = 4;
+/** Starts at most `size` of the calls given to it at once, in the order given. */
+function childPool(size: number) {
+  let active = 0;
+  const waiting: (() => void)[] = [];
+  return async <T>(start: () => Promise<T>): Promise<T> => {
+    if (active === size) {
+      const slot = Promise.withResolvers<void>();
+      waiting.push(slot.resolve);
+      await slot.promise;
+    } else active++;
+    try {
+      return await start();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+}
 async function runRsObservers(
-  runs: Record<string, ChildRun>, role: string, exe: string, files: Record<string, string>, launch?: ChildLaunch,
+  runs: Record<string, ChildRun>,
+  role: string,
+  exe: string,
+  files: Record<string, string>,
+  pool: ReturnType<typeof childPool>,
+  launch?: ChildLaunch,
 ) {
   const used = new Set(rsObservationKeys(runs[role].record));
   const run = (stop: string | null, read: string | null) =>
-    runChild(exe, rsProbeFiles(files, stop, read), role === "cap" ? "cap" : "twin", false, [], launch);
+    pool(() => runChild(exe, rsProbeFiles(files, stop, read), role === "cap" ? "cap" : "twin", false, [], launch));
+  const probes: [string, Promise<ChildRun>][] = [];
   for (const state of rsObserverStates(runs[role].record)) {
     const unread = new Set(
       state.observations
@@ -12370,19 +12399,24 @@ async function runRsObservers(
     );
     for (const observation of state.observations) {
       if (used.has(observation.key)) {
-        const stop = (runs[rsProbeName(role, observation.key)] = await run(observation.key, null));
+        const stop = run(observation.key, null);
+        probes.push([rsProbeName(role, observation.key), stop]);
         for (const earlier of state.observations.filter(earlier => earlier.index < observation.index &&
           (earlier.dependency === "capture-A" || earlier.dependency === "capture-prior")))
-          runs[rsProbeName(role, observation.key, earlier.key)] = unread.has(earlier.key)
-            ? stop
-            : await run(observation.key, earlier.key);
+          probes.push([
+            rsProbeName(role, observation.key, earlier.key),
+            unread.has(earlier.key) ? stop : run(observation.key, earlier.key),
+          ]);
       }
       if (["capture-A", "capture-prior", "is"].includes(observation.dependency ?? ""))
-        runs[rsProbeName(role, null, observation.key)] = unread.has(observation.key)
-          ? runs[role]
-          : await run(null, observation.key);
+        probes.push([
+          rsProbeName(role, null, observation.key),
+          unread.has(observation.key) ? Promise.resolve(runs[role]) : run(null, observation.key),
+        ]);
     }
   }
+  const results = await Promise.all(probes.map(([, probe]) => probe));
+  probes.forEach(([name], i) => (runs[name] = results[i]));
 }
 /** Resolves stop values and accepts an earlier identity only when its child changes no other compared field. */
 export function resolveRsObservations(role: string, run: ChildRun, probes: Record<string, ChildRun>): ChildRun {
@@ -13905,14 +13939,19 @@ async function runRsCell(cell: RsCell) {
     ...(messageTwin ? { "message-twin": messageTwin } : {}),
     ...(plainTwin ? { "plain-twin": plainTwin } : {}),
   };
-  for (const role of ["twin", "cap", ...(plainTwin ? ["plain-twin"] : [])])
-    await runRsObservers(
-      runs,
-      role,
-      role === "cap" ? harness().bunExe() : twinExe,
-      rsFiles(cell, role === "cap", false, role === "plain-twin"),
-      cell.launch,
-    );
+  const pool = childPool(RS_CELL_CHILDREN);
+  await Promise.all(
+    ["twin", "cap", ...(plainTwin ? ["plain-twin"] : [])].map(role =>
+      runRsObservers(
+        runs,
+        role,
+        role === "cap" ? harness().bunExe() : twinExe,
+        rsFiles(cell, role === "cap", false, role === "plain-twin"),
+        pool,
+        cell.launch,
+      ),
+    ),
+  );
   if (cap.record && (cell.named === "carrier/abandonment-without-take" || rsConsumedLifecycle(cell) === "unreferenced"))
     writeCellRecords("rs", cell.id, {
       sizeAssertion: { id: cell.id, ...rsSizeVerdict(cell, cap.record as unknown as Record<string, unknown>) },
